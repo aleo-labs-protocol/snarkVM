@@ -68,11 +68,11 @@ impl VariableBase {
     /// Multi-scalar multiplications over field elements, several at once.
     ///
     /// Returns the sum of `base * scalar` over each of `msms`, in their
-    /// order. Every MSM runs on the CPU, also in a `cuda` build. The MSMs
-    /// below the bucket method's cutoff go together through
-    /// `AffineCurve::msm_lanes` where the curve has lanes. Every other MSM
-    /// takes the method that [`Self::msm`] picks for its size on the CPU.
-    /// See `batched::msm` for bases outside the prime-order subgroup.
+    /// order. Every MSM runs on the CPU, also in a `cuda` build. On
+    /// BLS12-377 G1, the MSMs below the bucket method's cutoff share parallel
+    /// jobs, which use `AffineCurve::msm_lanes` where the CPU has lanes. Every
+    /// other MSM takes the method that [`Self::msm`] picks for its size on
+    /// the CPU. See `batched::msm` for bases outside the prime-order subgroup.
     ///
     /// Hazard: do not send these MSMs to a CUDA device. Proof verification
     /// calls this function, both in `VM::check_transaction` and in finalize's
@@ -86,13 +86,21 @@ impl VariableBase {
                 terms.iter().map(|(base, scalar)| (*base, scalar.to_bigint())).unzip();
             Self::msm_on_cpu(&bases, &scalars)
         };
+        if TypeId::of::<G>() != TypeId::of::<G1Affine>() {
+            return msms.iter().map(|terms| msm(terms)).collect();
+        }
         let is_small = |terms: &[(G, G::ScalarField)]| terms.len() < batched::BUCKET_MIN_BASES;
         let small: Vec<_> = msms.iter().copied().filter(|terms| is_small(terms)).collect();
-        let mut small_sums = G::msm_lanes(&small).map(Vec::into_iter);
+        let mut small_sums = batched::msm_small_many(&small).into_iter();
         msms.iter()
             .map(|terms| {
-                let sum = small_sums.as_mut().filter(|_| is_small(terms)).and_then(Iterator::next);
-                sum.unwrap_or_else(|| msm(terms))
+                if is_small(terms) {
+                    // `msm_small_many` returns one sum per MSM of `small`, which holds every
+                    // small MSM in order.
+                    small_sums.next().unwrap()
+                } else {
+                    msm(terms)
+                }
             })
             .collect()
     }
@@ -294,6 +302,46 @@ mod tests {
             let (bases, scalars): (Vec<_>, Vec<_>) =
                 msm.iter().map(|(base, scalar)| (*base, scalar.to_bigint())).unzip();
             assert_eq!(sum.to_affine(), VariableBase::msm(&bases, &scalars).to_affine(), "{} bases", msm.len());
+        }
+    }
+
+    /// `msm_small_many` gives each MSM's naive sum in pools of any size, which
+    /// split the MSMs into different jobs: large MSMs, one-term MSMs, empty
+    /// MSMs, and a run of zero scalars that leaves whole jobs to the scalar
+    /// path, since the lanes take no job without two nonzero terms.
+    #[test]
+    fn test_msm_small_many_in_pools() {
+        use itertools::Itertools;
+        use snarkvm_curves::ProjectiveCurve;
+        use snarkvm_fields::{One, Zero};
+        use snarkvm_utilities::Uniform;
+
+        let mut rng = TestRng::default();
+        let mut msms: Vec<Vec<(G1Affine, Fr)>> = [0, 1, 300, 2, 1, 0, 100, 31, 64, 5]
+            .into_iter()
+            .map(|n| (0..n).map(|_| (G1Affine::rand(&mut rng), Fr::rand(&mut rng))).collect())
+            .collect();
+        for (_, scalar) in &mut msms[2][1..299] {
+            *scalar = Fr::zero();
+        }
+        msms[6][5].0 = G1Affine::zero();
+        msms[6][6].1 = Fr::one();
+        msms[7][0].1 = -Fr::one();
+        let slices: Vec<&[_]> = msms.iter().map(Vec::as_slice).collect();
+        let naive: Vec<_> = msms
+            .iter()
+            .map(|msm| {
+                let (bases, scalars): (Vec<_>, Vec<_>) =
+                    msm.iter().map(|(base, scalar)| (*base, scalar.to_bigint())).unzip();
+                VariableBase::msm_naive(&bases, &scalars).to_affine()
+            })
+            .collect();
+        for threads in [1, 2, 3, 7, 16] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            let sums = pool.install(|| batched::msm_small_many(&slices));
+            for ((msm, sum), naive) in msms.iter().zip_eq(&sums).zip_eq(&naive) {
+                assert_eq!(sum.to_affine(), *naive, "{threads} threads, {} bases", msm.len());
+            }
         }
     }
 

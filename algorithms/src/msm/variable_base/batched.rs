@@ -13,11 +13,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::borrow::Cow;
+use std::{any::TypeId, borrow::Cow};
 
-use snarkvm_curves::{AffineCurve, ProjectiveCurve};
-use snarkvm_fields::{Field, One, PrimeField, Zero};
-use snarkvm_utilities::{BigInteger, cfg_into_iter};
+use snarkvm_curves::{
+    AffineCurve,
+    ProjectiveCurve,
+    bls12_377::{FqParameters, G1Affine},
+};
+use snarkvm_fields::{Field, One, PrimeField, Zero, ifma};
+use snarkvm_utilities::{BigInteger, cfg_into_iter, parallel::max_available_threads};
 
 use itertools::Itertools;
 
@@ -748,19 +752,109 @@ pub fn straus<G: AffineCurve, const WINDOW: usize>(
 /// lanes and Straus's method are several times faster.
 pub(super) const BUCKET_MIN_BASES: usize = 32;
 
-/// Returns the sum of `base * scalar` through `AffineCurve::msm_lanes`, over
-/// the shorter of `bases` and `scalars`, or `None` if the curve has no lane
-/// path for them or a scalar is not below the modulus.
-fn msm_in_lanes<G: AffineCurve>(
-    bases: &[G],
-    scalars: &[<G::ScalarField as PrimeField>::BigInteger],
-) -> Option<G::Projective> {
-    let terms = bases
-        .iter()
-        .zip(scalars)
-        .map(|(base, scalar)| Some((*base, G::ScalarField::from_bigint(*scalar)?)))
-        .collect::<Option<Vec<_>>>()?;
-    G::msm_lanes(&[&terms])?.into_iter().next()
+/// The fewest terms of a job of `msm_small_many` where the curve has lanes. A
+/// call of the lanes costs the same doublings for one term of an MSM as for 64,
+/// so a smaller job wastes most of them.
+const LANE_JOB_MIN_TERMS: usize = 32;
+
+/// The fewest terms of a job of `msm_small_many` without lanes. Straus's method
+/// spends more on its tables than on its doublings from a few terms up.
+const STRAUS_JOB_MIN_TERMS: usize = 16;
+
+/// Whether `AffineCurve::msm_lanes` runs for `G` on this CPU. Only the size of
+/// a job depends on it, so a wrong answer costs time but not correctness.
+fn has_lanes<G: AffineCurve>() -> bool {
+    TypeId::of::<G>() == TypeId::of::<G1Affine>() && ifma::is_supported::<FqParameters>()
+}
+
+/// Splits the terms of `msms` into at most `max_jobs` jobs whose sizes differ
+/// by at most one, each of at least `min_terms` terms unless there is only one
+/// job. A job is a list of parts, and a part is the index of its MSM and a run
+/// of that MSM's terms. Every term is in exactly one part, and the parts keep
+/// the order of the terms.
+fn small_jobs<'a, T>(msms: &[&'a [T]], min_terms: usize, max_jobs: usize) -> Vec<Vec<(usize, &'a [T])>> {
+    let total: usize = msms.iter().map(|terms| terms.len()).sum();
+    let num_jobs = (total / min_terms.max(1)).clamp(1, max_jobs.max(1));
+    // The first `total % num_jobs` jobs take one term more than the others.
+    let job_len = |job: usize| total / num_jobs + usize::from(job < total % num_jobs);
+    let mut jobs = Vec::with_capacity(num_jobs);
+    let mut job = Vec::new();
+    let mut room = job_len(0);
+    for (index, mut terms) in msms.iter().copied().enumerate() {
+        while !terms.is_empty() {
+            let (part, rest) = terms.split_at(terms.len().min(room));
+            job.push((index, part));
+            room -= part.len();
+            terms = rest;
+            if room == 0 {
+                jobs.push(std::mem::take(&mut job));
+                room = job_len(jobs.len());
+            }
+        }
+    }
+    jobs
+}
+
+/// Returns the index and the sum of each part of `job`: through
+/// `AffineCurve::msm_lanes` for the whole job, or else through `msm_scalar` for
+/// each part.
+fn sum_job<G: AffineCurve>(job: &[(usize, &[(G, G::ScalarField)])]) -> Vec<(usize, G::Projective)> {
+    let parts: Vec<_> = job.iter().map(|(_, terms)| *terms).collect();
+    let sums = G::msm_lanes(&parts).unwrap_or_else(|| {
+        parts
+            .iter()
+            .map(|terms| {
+                let (bases, scalars): (Vec<_>, Vec<_>) =
+                    terms.iter().map(|(base, scalar)| (*base, scalar.to_bigint())).unzip();
+                msm_scalar(&bases, &scalars)
+            })
+            .collect()
+    });
+    job.iter().map(|(index, _)| *index).zip_eq(sums).collect()
+}
+
+/// Returns the sum of each MSM of `msms`. Their terms are split into jobs that
+/// run in parallel, so one MSM can use every thread of the pool.
+pub(super) fn msm_small_many<G: AffineCurve>(msms: &[&[(G, G::ScalarField)]]) -> Vec<G::Projective> {
+    let min_terms = if has_lanes::<G>() { LANE_JOB_MIN_TERMS } else { STRAUS_JOB_MIN_TERMS };
+    let jobs = small_jobs(msms, min_terms, max_available_threads());
+    let job_sums: Vec<_> = cfg_into_iter!(jobs).map(|job| sum_job(&job)).collect();
+    let mut sums = vec![G::Projective::zero(); msms.len()];
+    for (index, sum) in job_sums.into_iter().flatten() {
+        sums[index] += sum;
+    }
+    sums
+}
+
+/// Returns the sum of `bases[i] * scalars[i]` without the lanes: GLV for one
+/// base, Straus's method for more. `bases` and `scalars` have the same length.
+fn msm_scalar<G: AffineCurve>(bases: &[G], scalars: &[<G::ScalarField as PrimeField>::BigInteger]) -> G::Projective {
+    // A zero scalar adds nothing and a unit scalar adds its base, so
+    // neither needs a table or a scalar multiplication.
+    let one = <G::ScalarField as PrimeField>::BigInteger::from(1u64);
+    let mut sum = G::Projective::zero();
+    let (bases, scalars) = if scalars.iter().any(|scalar| scalar.is_zero() || *scalar == one) {
+        let mut rest = (Vec::with_capacity(scalars.len()), Vec::with_capacity(scalars.len()));
+        for (base, scalar) in bases.iter().zip_eq(scalars) {
+            if *scalar == one {
+                sum.add_assign_mixed(base);
+            } else if !scalar.is_zero() {
+                rest.0.push(*base);
+                rest.1.push(*scalar);
+            }
+        }
+        (Cow::Owned(rest.0), Cow::Owned(rest.1))
+    } else {
+        (Cow::Borrowed(bases), Cow::Borrowed(scalars))
+    };
+    // One base shares no doublings, so it goes through the curve's own
+    // scalar multiplication, GLV on BLS12-377, which halves the doublings.
+    if let ([base], [scalar]) = (&*bases, &*scalars)
+        && let Some(scalar) = G::ScalarField::from_bigint(*scalar)
+    {
+        return sum + base.to_projective() * scalar;
+    }
+    sum + straus::<G, STRAUS_WINDOW>(&bases, &scalars)
 }
 
 /// Returns the sum of `bases[i] * scalars[i]` over `0..scalars.len()`.
@@ -772,8 +866,9 @@ fn msm_in_lanes<G: AffineCurve>(
 /// Hazard: for a base outside the prime-order subgroup, the curve's GLV
 /// multiplication and its lanes can return another sum than Straus's method,
 /// which differs by a point whose order divides the cofactor. So the sum
-/// depends on the CPU. A pairing maps that point to one, so a pairing check on
-/// the sum does not.
+/// depends on the CPU and on how `msm_small_many` splits the terms across the
+/// threads. A pairing maps that point to one, so a pairing check on the sum
+/// does not.
 pub fn msm<G: AffineCurve>(bases: &[G], scalars: &[<G::ScalarField as PrimeField>::BigInteger]) -> G::Projective {
     assert!(scalars.len() <= bases.len());
     let n = scalars.len();
@@ -785,35 +880,18 @@ pub fn msm<G: AffineCurve>(bases: &[G], scalars: &[<G::ScalarField as PrimeField
     );
 
     if n < BUCKET_MIN_BASES {
-        // A zero scalar adds nothing and a unit scalar adds its base, so
-        // neither needs a table or a scalar multiplication.
-        let one = <G::ScalarField as PrimeField>::BigInteger::from(1u64);
-        let mut sum = G::Projective::zero();
-        let (bases, scalars) = if scalars.iter().any(|scalar| scalar.is_zero() || *scalar == one) {
-            let mut rest = (Vec::with_capacity(n), Vec::with_capacity(n));
-            for (base, scalar) in bases.iter().zip_eq(scalars) {
-                if *scalar == one {
-                    sum.add_assign_mixed(base);
-                } else if !scalar.is_zero() {
-                    rest.0.push(*base);
-                    rest.1.push(*scalar);
-                }
-            }
-            (Cow::Owned(rest.0), Cow::Owned(rest.1))
-        } else {
-            (Cow::Borrowed(bases), Cow::Borrowed(scalars))
-        };
-        // One base shares no doublings, so it goes through the curve's own
-        // scalar multiplication, GLV on BLS12-377, which halves the doublings.
-        if let ([base], [scalar]) = (&*bases, &*scalars)
-            && let Some(scalar) = G::ScalarField::from_bigint(*scalar)
-        {
-            return sum + base.to_projective() * scalar;
+        // The jobs take field elements, and a scalar at or above the modulus is not
+        // one.
+        let terms = bases
+            .iter()
+            .zip_eq(scalars)
+            .map(|(base, scalar)| Some((*base, G::ScalarField::from_bigint(*scalar)?)))
+            .collect::<Option<Vec<_>>>();
+        match terms {
+            // `msm_small_many` returns one sum per MSM.
+            Some(terms) => msm_small_many(&[&terms]).pop().unwrap(),
+            None => msm_scalar(bases, scalars),
         }
-        if let Some(in_lanes) = msm_in_lanes(&bases, &scalars) {
-            return sum + in_lanes;
-        }
-        sum + straus::<G, STRAUS_WINDOW>(&bases, &scalars)
     } else {
         let c = best_window_size(n, num_bits);
         bucket_msm_with_window(bases, scalars, c)
@@ -853,6 +931,49 @@ mod tests {
             .map(|(base, scalar)| base.mul_bits(BitIteratorBE::new(*scalar).skip(256 - num_bits)))
             .sum::<snarkvm_curves::bls12_377::G1Projective>()
             .to_affine()
+    }
+
+    /// `small_jobs` puts every term in one part, in order, and makes jobs of
+    /// nearly equal size within its bounds.
+    #[test]
+    fn test_small_jobs() {
+        let terms: Vec<usize> = (0..1000).collect();
+        for sizes in [&[][..], &[0], &[1], &[0, 0, 3], &[31, 1, 0, 2, 64], &[500, 1, 1, 1, 300, 0, 197], &[7; 40]] {
+            let mut start = 0;
+            let msms: Vec<&[usize]> = sizes
+                .iter()
+                .map(|n| {
+                    start += n;
+                    &terms[start - n..start]
+                })
+                .collect();
+            let total: usize = sizes.iter().sum();
+            for min_terms in [0, 1, 16, 32, 100] {
+                for max_jobs in [0, 1, 3, 16] {
+                    let case = format!("sizes {sizes:?}, min_terms {min_terms}, max_jobs {max_jobs}");
+                    let jobs = small_jobs(&msms, min_terms, max_jobs);
+                    // Every term once, in order, each part within its MSM.
+                    let flat: Vec<_> = jobs.iter().flatten().collect();
+                    assert!(flat.iter().all(|(_, part)| !part.is_empty()), "{case}");
+                    let concatenated: Vec<usize> = flat.iter().flat_map(|(_, part)| part.iter().copied()).collect();
+                    assert_eq!(concatenated, terms[..total], "{case}");
+                    for (index, part) in &flat {
+                        let first = part[0];
+                        assert!(msms[*index].contains(&first) && msms[*index].contains(part.last().unwrap()), "{case}");
+                    }
+                    // Bounds on the number and the size of the jobs.
+                    assert!(jobs.len() <= max_jobs.max(1), "{case}");
+                    assert_eq!(jobs.is_empty(), total == 0, "{case}");
+                    let lens: Vec<usize> =
+                        jobs.iter().map(|job| job.iter().map(|(_, part)| part.len()).sum()).collect();
+                    if jobs.len() > 1 {
+                        assert!(lens.iter().all(|len| *len >= min_terms), "{case}: {lens:?}");
+                        let (most, least) = (lens.iter().max().unwrap(), lens.iter().min().unwrap());
+                        assert!(most - least <= 1, "{case}: {lens:?}");
+                    }
+                }
+            }
+        }
     }
 
     /// Every digit is zero or odd and below `2^(window - 1)` in magnitude, two
