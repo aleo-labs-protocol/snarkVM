@@ -747,10 +747,19 @@ pub fn straus<G: AffineCurve, const WINDOW: usize>(
     sum
 }
 
-/// The fewest bases that `msm` sums by the bucket method. Below it, each window
-/// holds too few points to amortize its batched inversions, and the curve's
-/// lanes and Straus's method are several times faster.
-pub(super) const BUCKET_MIN_BASES: usize = 32;
+/// The default of `VariableBase::bucket_min_bases` where the CPU has the IFMA
+/// lanes. Below it, each window of the bucket method holds too few points to
+/// amortize its batched inversions, and the lanes are faster.
+const BUCKET_MIN_BASES_LANES: usize = 32;
+
+/// The default of `VariableBase::bucket_min_bases` without the IFMA lanes,
+/// where Straus's method takes the smaller MSMs.
+const BUCKET_MIN_BASES_SCALAR: usize = 32;
+
+/// Returns the default of `VariableBase::bucket_min_bases` for this CPU.
+pub(super) fn default_bucket_min_bases() -> usize {
+    if ifma::is_supported::<FqParameters>() { BUCKET_MIN_BASES_LANES } else { BUCKET_MIN_BASES_SCALAR }
+}
 
 /// The fewest terms of a job of `msm_small_many` where the curve has lanes. A
 /// call of the lanes costs the same doublings for one term of an MSM as for 64,
@@ -857,19 +866,31 @@ fn msm_scalar<G: AffineCurve>(bases: &[G], scalars: &[<G::ScalarField as PrimeFi
     sum + straus::<G, STRAUS_WINDOW>(&bases, &scalars)
 }
 
-/// Returns the sum of `bases[i] * scalars[i]` over `0..scalars.len()`.
+/// Returns the sum of `bases[i] * scalars[i]` over `0..scalars.len()`, by the
+/// bucket method from `VariableBase::bucket_min_bases` terms up.
 ///
 /// Panics if `scalars.len() > bases.len()`. Each scalar must be below
 /// `2^G::ScalarField::size_in_bits()`; bits at or above `size_in_bits()` are
 /// ignored.
 ///
 /// Hazard: for a base outside the prime-order subgroup, the curve's GLV
-/// multiplication and its lanes can return another sum than Straus's method,
-/// which differs by a point whose order divides the cofactor. So the sum
-/// depends on the CPU and on how `msm_small_many` splits the terms across the
-/// threads. A pairing maps that point to one, so a pairing check on the sum
-/// does not.
+/// multiplication and its lanes can return another sum than Straus's method
+/// and the bucket method, which differs by a point whose order divides the
+/// cofactor. So the sum depends on the CPU, on `SNARKVM_MSM_BUCKET_MIN_BASES`
+/// and on how `msm_small_many` splits the terms across the threads. A pairing
+/// maps that point to one, so a pairing check on the sum does not.
 pub fn msm<G: AffineCurve>(bases: &[G], scalars: &[<G::ScalarField as PrimeField>::BigInteger]) -> G::Projective {
+    msm_with_min_bases(bases, scalars, super::VariableBase::bucket_min_bases().0)
+}
+
+/// `msm` with the cutoff `min_bases` in place of
+/// `VariableBase::bucket_min_bases`.
+#[doc(hidden)]
+pub fn msm_with_min_bases<G: AffineCurve>(
+    bases: &[G],
+    scalars: &[<G::ScalarField as PrimeField>::BigInteger],
+    min_bases: usize,
+) -> G::Projective {
     assert!(scalars.len() <= bases.len());
     let n = scalars.len();
     let bases = &bases[..n];
@@ -879,7 +900,8 @@ pub fn msm<G: AffineCurve>(bases: &[G], scalars: &[<G::ScalarField as PrimeField
         "MSM scalars must be below 2^size_in_bits()",
     );
 
-    if n < BUCKET_MIN_BASES {
+    // The bucket method takes no MSM without a term.
+    if n < min_bases.max(1) {
         // The jobs take field elements, and a scalar at or above the modulus is not
         // one.
         let terms = bases
