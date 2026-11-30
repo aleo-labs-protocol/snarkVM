@@ -396,6 +396,38 @@ impl<N: Network> StackTrait<N> for Stack<N> {
         }
     }
 
+    /// Returns the placeholder value of the given register type. Each literal in it is
+    /// `Literal::placeholder`, and the zero address owns a record.
+    fn placeholder_value(&self, register_type: &RegisterType<N>) -> Result<Value<N>> {
+        match register_type {
+            RegisterType::Plaintext(plaintext_type) => {
+                let plaintext = self.placeholder_plaintext(plaintext_type, 0)?;
+                // Ensure the plaintext value matches the plaintext type.
+                self.matches_plaintext(&plaintext, plaintext_type)?;
+                Ok(Value::Plaintext(plaintext))
+            }
+            RegisterType::Record(record_name) => Ok(Value::Record(self.placeholder_record(record_name)?)),
+            RegisterType::ExternalRecord(locator) => {
+                let stack = self.get_external_stack(locator.program_id())?;
+                Ok(Value::Record(stack.placeholder_record(locator.resource())?))
+            }
+            RegisterType::Future(locator) => {
+                let future = self.placeholder_future(locator, 0)?;
+                // Ensure the future value matches the future type.
+                self.matches_future(&future, locator)?;
+                Ok(Value::Future(future))
+            }
+            RegisterType::DynamicRecord => Ok(Value::DynamicRecord(DynamicRecord::new_unchecked(
+                Address::zero(),
+                Field::zero(),
+                Group::zero(),
+                U8::zero(),
+                None,
+            ))),
+            RegisterType::DynamicFuture => Ok(Value::DynamicFuture(Self::placeholder_dynamic_future()?)),
+        }
+    }
+
     /// Returns a record for the given record name, with the given burner address and nonce.
     fn sample_record<R: Rng + CryptoRng>(
         &self,

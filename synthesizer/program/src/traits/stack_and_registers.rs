@@ -164,6 +164,10 @@ pub trait StackTrait<N: Network>: crate::sealed_execution::Sealed {
         rng: &mut R,
     ) -> Result<Value<N>>;
 
+    /// Returns the placeholder value of the given register type. Each literal in it is
+    /// `Literal::placeholder`, and the zero address owns a record.
+    fn placeholder_value(&self, register_type: &RegisterType<N>) -> Result<Value<N>>;
+
     /// Returns a record for the given record name, with the given burner address and nonce.
     fn sample_record<R: Rng + CryptoRng>(
         &self,
