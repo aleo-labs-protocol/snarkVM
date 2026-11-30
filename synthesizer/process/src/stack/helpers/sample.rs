@@ -254,6 +254,11 @@ impl<N: Network> Stack<N> {
         Ok(Future::new(*locator.program_id(), *locator.resource(), arguments))
     }
 
+    /// Returns the placeholder value of each of the given input types.
+    pub(crate) fn placeholder_inputs(&self, input_types: &[ValueType<N>]) -> Result<Vec<Value<N>>> {
+        input_types.iter().map(|input_type| self.placeholder_value(&input_type.into())).collect()
+    }
+
     /// Returns the placeholder record of the given record name.
     pub(crate) fn placeholder_record(&self, record_name: &Identifier<N>) -> Result<Record<N, Plaintext<N>>> {
         // Retrieve the record type from the program.

@@ -294,16 +294,26 @@ impl<N: Network> CallTrait<N> for CallDynamic<N> {
             let r1cs = A::eject_r1cs_and_reset();
             let (request, caller_response_outputs) = {
                 // Resolve the program and function.
-                let target = resolve_dynamic_target(
-                    registers.call_stack_ref(),
-                    stack,
-                    &program_name_as_field.eject_value(),
-                    &program_network_as_field.eject_value(),
-                    &function_name_as_field.eject_value(),
-                )?;
+                // Without values, a target from non-constant operands is not resolved, as their values are meaningless.
+                let is_constant_target = program_name_as_field.is_constant()
+                    && program_network_as_field.is_constant()
+                    && function_name_as_field.is_constant();
+                let target = match registers.call_stack_ref().without_values() && !is_constant_target {
+                    true => None,
+                    false => resolve_dynamic_target(
+                        registers.call_stack_ref(),
+                        stack,
+                        &program_name_as_field.eject_value(),
+                        &program_network_as_field.eject_value(),
+                        &function_name_as_field.eject_value(),
+                    )?,
+                };
 
-                // Eject the circuit inputs.
-                let inputs = inputs.eject_value();
+                // Eject the circuit inputs. Without values, they are meaningless, and only the dummy outputs are used.
+                let inputs = match registers.call_stack_ref().without_values() {
+                    true => Vec::new(),
+                    false => inputs.eject_value(),
+                };
 
                 // Set the (console) caller.
                 let console_caller = Some(*stack.program_id());
@@ -393,50 +403,36 @@ impl<N: Network> CallTrait<N> for CallDynamic<N> {
                     CallStack::AuthorizeRequests(..) => {
                         return Err(anyhow!("Cannot 'execute' a function in 'authorize requests' mode.").into());
                     }
-                    // In `Synthesize` or `CheckDeployment` mode, we use dummy inputs and outputs to avoid building a full sub-circuit.
-                    CallStack::Synthesize(_, private_key, ..) | CallStack::CheckDeployment(_, private_key, ..) => {
-                        // Note that it does not matter what program ID we use here, since we are only synthesizing dummy outputs.
-                        let program_id = ProgramID::from_str("a.aleo")?;
-                        // Note that it does not matter what function name we use here, since we are only synthesizing dummy outputs.
-                        let function_name = Identifier::<N>::from_str("a")?;
-
-                        // Compute the address.
-                        let address = Address::try_from(private_key)?;
-
-                        // Construct the request verification inputs.
+                    // In `Synthesize` or `CheckDeployment` mode, the sub-circuit is not built. The request verification
+                    // inputs and the outputs are placeholders.
+                    CallStack::Synthesize(..) | CallStack::CheckDeployment(..) => {
+                        let zero = Field::zero();
                         let request_verification_inputs = CalleeDynamicRequest {
                             network_id: U16::new(N::ID),
-                            program_id,
-                            function_name,
-                            signer: Address::rand(rng),
-                            sk_tag: Field::rand(rng),
-                            tvk: Field::rand(rng),
-                            tcm: Field::rand(rng),
+                            // The program ID and the function name do not affect the circuit.
+                            program_id: ProgramID::from_str("a.aleo")?,
+                            function_name: Identifier::<N>::from_str("a")?,
+                            signer: Address::zero(),
+                            sk_tag: zero,
+                            tvk: zero,
+                            tcm: zero,
                             caller_input_ids: self
                                 .operand_types()
                                 .iter()
                                 .map(|type_| match type_ {
-                                    ValueType::Constant(..) => Ok(InputID::Constant(Field::rand(rng))),
-                                    ValueType::Public(..) => Ok(InputID::Public(Field::rand(rng))),
-                                    ValueType::Private(..) => Ok(InputID::Private(Field::rand(rng))),
-                                    ValueType::Record(..) => Ok(InputID::Record(
-                                        Field::rand(rng),
-                                        Group::rand(rng),
-                                        Field::rand(rng),
-                                        Field::rand(rng),
-                                        Field::rand(rng),
-                                    )),
-                                    ValueType::ExternalRecord(..) => Ok(InputID::ExternalRecord(Field::rand(rng))),
+                                    ValueType::Constant(..) => Ok(InputID::Constant(zero)),
+                                    ValueType::Public(..) => Ok(InputID::Public(zero)),
+                                    ValueType::Private(..) => Ok(InputID::Private(zero)),
+                                    ValueType::Record(..) => Ok(InputID::Record(zero, Group::zero(), zero, zero, zero)),
+                                    ValueType::ExternalRecord(..) => Ok(InputID::ExternalRecord(zero)),
                                     ValueType::Future(..) => Err(anyhow!("A future cannot be input directly")),
-                                    ValueType::DynamicRecord => Ok(InputID::DynamicRecord(Field::rand(rng))),
+                                    ValueType::DynamicRecord => Ok(InputID::DynamicRecord(zero)),
                                     ValueType::DynamicFuture => {
                                         Err(anyhow!("A dynamic future cannot be input directly"))
                                     }
                                 })
                                 .collect::<Result<Vec<_>>>()?,
                         };
-
-                        // Sample the outputs.
                         let callee_response_outputs = self
                             .destination_types()
                             .iter()
@@ -446,12 +442,9 @@ impl<N: Network> CallTrait<N> for CallDynamic<N> {
                                     Err(anyhow!("A dynamic call cannot return an external record."))
                                 }
                                 ValueType::Future(_) => Err(anyhow!("A dynamic call cannot return a future.")),
-                                // Sample the value.
-                                _ => stack.sample_value(&address, &output_type.into(), rng),
+                                _ => stack.placeholder_value(&output_type.into()),
                             })
                             .collect::<Result<Vec<_>>>()?;
-
-                        // Return the request verification inputs and response.
                         (request_verification_inputs, callee_response_outputs)
                     }
                     // In PackageRun mode, we sign and execute the request once.
@@ -729,8 +722,8 @@ impl<N: Network> CallTrait<N> for CallDynamic<N> {
             // Restore the caller's circuit, which was saved before the callee was synthesized.
             A::inject_r1cs(r1cs);
 
-            // Restore the caller's synthesis limits, which the ejection cleared, if they hold after calls.
-            registers.call_stack_ref().set_synthesis_limits::<A>(true);
+            // Restore the caller's synthesis mode, and its limits if they hold after calls. The ejection cleared both.
+            registers.call_stack_ref().set_synthesis_settings::<A>(true);
 
             use circuit::Inject;
 

@@ -218,9 +218,7 @@ impl<N: Network> Stack<N> {
         &self,
         consensus_version: ConsensusVersion,
         deployment: &Deployment<N>,
-        // Retained for API compatibility. Deployment verification is intentionally deterministic:
-        // all randomness is drawn from `seeded_rng` (seeded by the deployment ID) so that every
-        // validator computes the same result.
+        // Unused. Deployment verification draws no randomness.
         _rng: &mut R,
     ) -> Result<()> {
         let timer = timing_span!("Stack::verify_deployment").entered();
@@ -283,9 +281,8 @@ impl<N: Network> Stack<N> {
         // Construct the call stacks and assignments used to verify the certificates.
         let mut call_stacks = Vec::with_capacity(deployment.function_verifying_keys().len());
 
-        // Sample a dummy `root_tvk` for circuit synthesis.
+        // A root call has no root `tvk` and no caller.
         let root_tvk = None;
-        // Sample a dummy `caller` for circuit synthesis.
         let caller = None;
 
         // Check that the number of functions matches the number of function verifying keys.
@@ -301,65 +298,23 @@ impl<N: Network> Stack<N> {
             return Ok(());
         }
 
-        // Create a seeded rng to use for input value and sub-stack generation.
-        // This is needed to ensure that the verification results of deployments are consistent across all parties,
-        // because currently there is a possible flakiness due to overflows in Field to Scalar casting.
-        let seed = u64::from_bytes_le(&deployment.to_deployment_id()?.to_bytes_le()?[0..8])?;
-        let mut seeded_rng = rand_chacha::ChaChaRng::seed_from_u64(seed);
-
-        // Seed a new RNG to sample some of the random values without altering `seeded_rng`.
-        let mut sub_seeded_rng = rand_chacha::ChaChaRng::seed_from_u64(seeded_rng.random());
+        // Initialize the burner private key. Without values, no request is signed with it.
+        let burner_private_key = PrivateKey::try_from(Field::zero())?;
 
         // Iterate through the program functions and construct the callstacks and corresponding assignments.
         for (function, (_, (verifying_key, _))) in
             deployment.program().functions().values().zip_eq(deployment.function_verifying_keys())
         {
-            // Initialize a burner private key.
-            let burner_private_key = PrivateKey::new(&mut sub_seeded_rng)?;
-            // Compute the burner address.
-            let burner_address = Address::try_from(&burner_private_key)?;
             // Retrieve the input types.
             let input_types = function.input_types();
-            // Retrieve the program checksum, if the program has a constructor.
-            let program_checksum = match self.program().contains_constructor() {
-                true => Some(self.program_checksum_as_field()?),
-                false => None,
-            };
-            // Sample the inputs.
-            let inputs = input_types
-                .iter()
-                .map(|input_type| match input_type {
-                    ValueType::ExternalRecord(locator) => {
-                        // Retrieve the external stack.
-                        let stack = self.get_external_stack(locator.program_id())?;
-                        // Sample the input.
-                        stack.sample_value(
-                            &burner_address,
-                            &ValueType::Record(*locator.resource()).into(),
-                            &mut seeded_rng,
-                        )
-                    }
-                    _ => self.sample_value(&burner_address, &input_type.into(), &mut seeded_rng),
-                })
-                .collect::<Result<Vec<_>>>()?;
-            timing_event!("Sample the inputs");
-            // Set 'is_root' to true. In particular, this guarantees self.caller is set to self.signer.
-            let is_root = true;
-
-            // Compute the request, with a burner private key.
-            let request = Request::sign(
-                &burner_private_key,
+            // Compute the request. Without values, its values do not affect the circuit, so they are placeholders.
+            let request = Request::placeholder(
+                Address::zero(),
                 *program_id,
                 *function.name(),
-                inputs.into_iter(),
+                self.placeholder_inputs(&input_types)?,
                 &input_types,
-                root_tvk,
-                is_root,
-                program_checksum,
                 false,
-                // Draw the request nonce from the secondary seeded RNG as well, so no part of the
-                // `CheckDeployment` synthesis depends on the ambient RNG. See the burner note above.
-                &mut sub_seeded_rng,
             )?;
             timing_event!("Compute the request for {}", function.name());
             // Initialize the assignments.
@@ -410,11 +365,10 @@ impl<N: Network> Stack<N> {
         }
 
         // Verify the certificates.
-        let rngs = (0..call_stacks.len()).map(|_| StdRng::from_seed(seeded_rng.random())).collect::<Vec<_>>();
-        cfg_into_iter!(call_stacks).zip_eq(deployment.function_verifying_keys()).zip_eq(rngs).try_for_each(
-            |(((function_name, call_stack, assignments), (_, (verifying_key, certificate))), mut rng)| {
+        cfg_into_iter!(call_stacks).zip_eq(deployment.function_verifying_keys()).try_for_each(
+            |((function_name, call_stack, assignments), (_, (verifying_key, certificate)))| {
                 // Synthesize the circuit.
-                if let Err(err) = self.execute_function::<A, _>(call_stack, caller, root_tvk, &mut rng) {
+                if let Err(err) = self.execute_function::<A, _>(call_stack, caller, root_tvk, &mut NoRng) {
                     bail!("Failed to synthesize the circuit for '{function_name}': {err}")
                 }
                 // Check the certificate.
@@ -443,56 +397,9 @@ impl<N: Network> Stack<N> {
                 .records()
                 .iter()
                 .map(|(record_name, _record_type)| {
-                    // Construct a random `TranslationAssignment`.
-                    // Note: All randomness here is drawn from `seeded_rng` (seeded by the deployment
-                    // ID), not the ambient `_rng`, so that the translation assignment — and thus the
-                    // certificate check below — is identical across all validators.
-                    let program_id = *self.program_id();
-                    let function_id = Field::<N>::from_u64(Uniform::rand(&mut sub_seeded_rng));
-                    let record_name = *record_name;
-                    let record_static = self.sample_record(
-                        &Address::rand(&mut sub_seeded_rng),
-                        &record_name,
-                        Group::rand(&mut sub_seeded_rng),
-                        &mut sub_seeded_rng,
-                    )?;
-                    let record_dynamic = DynamicRecord::<N>::from_record(&record_static)?;
-                    let translation_index: u16 = Uniform::rand(&mut sub_seeded_rng);
-                    let tvk = Uniform::rand(&mut sub_seeded_rng);
-                    let record_register_index = Uniform::rand(&mut sub_seeded_rng);
-                    let record_view_key: Option<Field<N>> = UniformExt::rand_option(&mut sub_seeded_rng);
-                    let gamma: Option<Group<N>> = UniformExt::rand_option(&mut sub_seeded_rng);
-                    let id_dynamic = compute_console_dynamic_or_external_record_id(
-                        function_id,
-                        record_dynamic.to_fields()?,
-                        tvk,
-                        U16::new(record_register_index),
-                    )?;
-                    let is_to_static = Uniform::rand(&mut sub_seeded_rng);
-                    let is_external_record = Uniform::rand(&mut sub_seeded_rng);
-                    let id_static = Uniform::rand(&mut sub_seeded_rng);
-
-                    timing_event!("Sample the inputs to the translation circuit for record {record_name}");
-
-                    Ok((
-                        record_name,
-                        translation_index,
-                        TranslationAssignment::new(
-                            record_static,
-                            record_dynamic,
-                            program_id,
-                            function_id,
-                            record_name,
-                            is_to_static,
-                            is_external_record,
-                            tvk,
-                            record_view_key,
-                            gamma,
-                            record_register_index,
-                            id_dynamic,
-                            id_static,
-                        ),
-                    ))
+                    let (translation_index, translation_assignment) =
+                        self.placeholder_translation_assignment(record_name)?;
+                    Ok((*record_name, translation_index, translation_assignment))
                 })
                 .collect::<Result<Vec<_>>>()?;
 
@@ -539,7 +446,7 @@ impl<N: Network> Stack<N> {
                 };
 
                 // Synthesize the circuit.
-                match translation_assignment.to_circuit_assignment::<A>(translation_index, variable_limit, constraint_limit, non_zero_limit) {
+                match translation_assignment.to_circuit_assignment_with_mode::<A>(translation_index, variable_limit, constraint_limit, non_zero_limit, circuit::SynthesisMode::WithoutValues) {
                     Err(err) => Err(anyhow!("Failed to synthesize the circuit for '{record_name}': {err}")),
                     Ok(circuit_assignment) => {
                         // Ensure the certificate is valid.
@@ -556,6 +463,40 @@ impl<N: Network> Stack<N> {
         drop(timer);
 
         Ok(())
+    }
+
+    /// Returns a translation index and a `TranslationAssignment` of placeholder values for the given record.
+    pub(crate) fn placeholder_translation_assignment(
+        &self,
+        record_name: &Identifier<N>,
+    ) -> Result<(u16, TranslationAssignment<N>)> {
+        let function_id = Field::<N>::zero();
+        let tvk = Field::<N>::zero();
+        let record_register_index = 0u16;
+        let record_static = self.placeholder_record(record_name)?;
+        let record_dynamic = DynamicRecord::<N>::from_record(&record_static)?;
+        let id_dynamic = compute_console_dynamic_or_external_record_id(
+            function_id,
+            record_dynamic.to_fields()?,
+            tvk,
+            U16::new(record_register_index),
+        )?;
+        let translation_assignment = TranslationAssignment::new(
+            record_static,
+            record_dynamic,
+            *self.program_id(),
+            function_id,
+            *record_name,
+            false,
+            false,
+            tvk,
+            None,
+            None,
+            record_register_index,
+            id_dynamic,
+            Field::zero(),
+        );
+        Ok((0, translation_assignment))
     }
 }
 
@@ -634,3 +575,30 @@ fn plaintext_size_in_bits_raw<N: Network>(
         }
     }
 }
+
+/// A random number generator that halts when a value is drawn from it.
+pub(crate) struct NoRng;
+
+impl NoRng {
+    fn halt() -> ! {
+        snarkvm_utilities::vm_halt("A synthesis without values drew a random value".to_string())
+    }
+}
+
+impl rand::TryRng for NoRng {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> core::result::Result<u32, Self::Error> {
+        Self::halt()
+    }
+
+    fn try_next_u64(&mut self) -> core::result::Result<u64, Self::Error> {
+        Self::halt()
+    }
+
+    fn try_fill_bytes(&mut self, _dest: &mut [u8]) -> core::result::Result<(), Self::Error> {
+        Self::halt()
+    }
+}
+
+impl rand::TryCryptoRng for NoRng {}

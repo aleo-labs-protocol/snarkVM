@@ -3676,7 +3676,6 @@ dependencies = [
  "indexmap 2.14.0",
  "itertools 0.15.0",
  "rand",
- "rand_chacha",
  "rayon",
  "serde_json",
  "snarkvm-algorithms",

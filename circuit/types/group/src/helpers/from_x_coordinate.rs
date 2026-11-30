@@ -95,8 +95,8 @@ mod tests {
     ///
     /// A rejected `x` gets the off-curve witness `(x, 0)`, and `enforce_in_group` divides it by the cofactor. On these
     /// values, the additions and doublings of that scalar multiplication reach `Z = 0`, and the conversion to affine
-    /// panics. Deployment verification rejects a program that synthesizes such a value, so this list is consensus
-    /// behavior. It depends on the exact sequence of operations in `Affine::mul_bits`.
+    /// panics. Without values, synthesis computes this witness only for a constant `x`. The list depends on the exact
+    /// sequence of operations in `Affine::mul_bits`.
     /// This list is not complete. See https://gist.github.com/cbeck88/e3c1de2c277754330e3d9d7702d1c54f for the search that found these values.
     const PANICKING_X: [&str; 8] = [
         "796759711718485194403126097657075135760429205353416317620271785354282588780",

@@ -1477,8 +1477,8 @@ impl<N: Network> ProgramCore<N> {
     }
 
     /// Returns `true` if a program contains any string type.
-    /// Before ConsensusVersion::V12, variable-length string sampling when using them as inputs caused deployment synthesis to be inconsistent and abort with probability 63/64.
-    /// After ConsensusVersion::V12, string types are disallowed.
+    /// A string has no fixed length, so the circuit of a function with a string input depends on the input.
+    /// From ConsensusVersion::V12, string types are disallowed.
     #[inline]
     pub fn contains_string_type(&self) -> bool {
         self.mappings.values().any(|mapping| mapping.contains_string_type())

@@ -105,8 +105,8 @@ impl<N: Network> Process<N> {
 
 /// Ensures that no function in the program of `stack` makes a static `call` to a function with a constant output.
 ///
-/// Deployment synthesis samples the outputs of a static call, and a constant output enters the caller's circuit as a
-/// constant.
+/// Synthesis does not build the callee of a static call. It uses placeholders for the outputs, and a constant output
+/// enters the caller's circuit as a constant.
 fn ensure_no_static_calls_to_constant_outputs<N: Network>(stack: &Stack<N>) -> Result<()> {
     let program = stack.program();
     for function in program.functions().values() {
@@ -264,7 +264,7 @@ mod tests {
         Ok(())
     }
 
-    /// Returns a program that casts `x` to a group with `op`, as a non-constant value, for every sampled input.
+    /// Returns a program that casts `x` to a group with `op`, as a non-constant value, whatever its input.
     fn cast_program(op: &str, index: usize, x: &str) -> Program<CurrentNetwork> {
         Program::from_str(&format!(
             "program off_curve_cast_{index}.aleo;\n\nfunction f:\n    input r0 as field.private;\n    is.eq r0 r0 into r1;\n    ternary r1 {x}field 1field into r2;\n    {op} r2 into r3 as group;\n    output r3 as group.private;\n\nconstructor:\n    assert.eq edition 0u16;\n"
@@ -290,8 +290,8 @@ mod tests {
         .unwrap()
     }
 
-    /// The verdicts depend on the sequence of operations in the point arithmetic, through the off-curve witness of a
-    /// rejected `x`. The tests of the circuit `Group::from_x_coordinate` pin the full lists of values.
+    /// A deployment that casts a field with no group element is made and accepted at every version: without values,
+    /// the cast does not compute a point.
     #[test]
     fn test_verify_deployment_off_curve_cast_verdicts() {
         let rng = &mut TestRng::default();
@@ -301,37 +301,20 @@ mod tests {
             ("cast", "2"),
             ("cast", "1"),
             ("cast", "993836843171880604782108004137850162404213406205532410908816984011375463874"),
+            ("cast", "7647702037709885229845698841124471395615470129800647510314961670563126650261"),
             ("cast.lossy", "2"),
             ("cast.lossy", "1646887550125418539688483748007992615780454861634823357515367456465219956426"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let program = cast_program(op, index, x);
-            let deployment = Process::load().unwrap().deploy::<CurrentAleo, _>(&program, rng).unwrap();
-            Process::load()
-                .unwrap()
-                .verify_deployment::<CurrentAleo, _>(ConsensusVersion::latest(), &deployment, rng)
-                .unwrap();
-        }
-
-        for (index, (op, x)) in [
-            ("cast", "7647702037709885229845698841124471395615470129800647510314961670563126650261"),
             ("cast.lossy", "8118073244815719018718382245642935365868859196959840368889557166795111106598"),
         ]
         .into_iter()
         .enumerate()
         {
             let program = cast_program(op, index, x);
+            let deployment = Process::load().unwrap().deploy::<CurrentAleo, _>(&program, rng).unwrap();
             let process = Process::load().unwrap();
-            assert!(try_vm_runtime(|| process.deploy::<CurrentAleo, _>(&program, &mut TestRng::default())).is_err());
-
-            let deployment = deployment_with_keys_of(&process, &program, &cast_program(op, index, "2"), rng);
-            let process = Process::load().unwrap();
-            let result = try_vm_runtime(|| {
-                process.verify_deployment::<CurrentAleo, _>(ConsensusVersion::latest(), &deployment, rng)
-            });
-            assert!(result.is_err(), "the deployment must be rejected by a panic during synthesis");
+            for consensus_version in [ConsensusVersion::V22, ConsensusVersion::V23] {
+                process.verify_deployment::<CurrentAleo, _>(consensus_version, &deployment, rng).unwrap();
+            }
         }
     }
 
@@ -347,10 +330,9 @@ mod tests {
         let x = "993836843171880604782108004137850162404213406205532410908816984011375463874";
         assert_eq!(deployment.program(), &cast_program("cast", 0, x));
 
-        Process::load()
-            .unwrap()
-            .verify_deployment::<CurrentAleo, _>(ConsensusVersion::latest(), &deployment, rng)
-            .unwrap();
+        for consensus_version in [ConsensusVersion::V22, ConsensusVersion::V23] {
+            Process::load().unwrap().verify_deployment::<CurrentAleo, _>(consensus_version, &deployment, rng).unwrap();
+        }
     }
 
     /// A halt in deployment synthesis on a rayon worker does not reach the host's panic hook.
@@ -641,24 +623,11 @@ function private_output:
         let process = Process::load()?;
         process.lock().add_program(&Program::from_str(CONSTANT_OUTPUT_CALLEE)?)?;
 
-        // Before V23, the caller's circuit depends on the value that synthesis samples for the constant output. The
-        // verifier samples it with a seed derived from the deployment, which is fixed by the program. So only some
-        // programs with such a call can be deployed, and each attempt below uses a new program name.
-        let mut accepted = None;
-        for attempt in 0..32 {
-            let program = program_calling(&format!("calls_constant_{attempt}"), "constant_output")?;
-            let deployment = process.deploy::<CurrentAleo, _>(&program, rng)?;
-            match process.verify_deployment::<CurrentAleo, _>(ConsensusVersion::V22, &deployment, rng) {
-                Ok(()) => {
-                    accepted = Some(deployment);
-                    break;
-                }
-                Err(error) => {
-                    assert!(!error.to_string().contains(CONSTANT_OUTPUT_REJECTION), "unexpected error: {error}")
-                }
-            }
-        }
-        let deployment = accepted.expect("a deployment of the caller must be accepted before V23");
+        // Before V23, the caller's circuit depends on the value of the constant output. Key synthesis and the
+        // deployment check both use the placeholder `false`, so the deployment is accepted.
+        let program = program_calling("calls_constant", "constant_output")?;
+        let deployment = process.deploy::<CurrentAleo, _>(&program, rng)?;
+        process.verify_deployment::<CurrentAleo, _>(ConsensusVersion::V22, &deployment, rng)?;
 
         // From V23, the same deployment is rejected.
         for consensus_version in [ConsensusVersion::V23, ConsensusVersion::latest()] {
@@ -796,7 +765,7 @@ finalize foo:
         ))
     }
 
-    /// The off-curve `cast` deployment is rejected by a halt, so the rejection does not reach the host's panic hook.
+    /// The off-curve `cast` deployment is accepted without a panic, so nothing reaches the host's panic hook.
     #[test]
     fn test_verify_deployment_off_curve_cast_skips_host_hook() {
         use std::sync::Mutex;
@@ -841,23 +810,20 @@ finalize foo:
         let x = "7647702037709885229845698841124471395615470129800647510314961670563126650261";
         let program = cast_program("cast", 0, x);
         let rng = &mut TestRng::default();
-        let process = Process::load().unwrap();
-        let deployment = deployment_with_keys_of(&process, &program, &cast_program("cast", 0, "2"), rng);
+        let deployment = Process::load().unwrap().deploy::<CurrentAleo, _>(&program, rng).unwrap();
         let process = Process::load().unwrap();
         assert!(
             host_hook_calls.lock().expect("The hook does not panic while it holds the lock").is_empty(),
             "the setup must not panic"
         );
 
-        let result = try_vm_runtime(|| {
-            process.verify_deployment::<CurrentAleo, _>(ConsensusVersion::latest(), &deployment, rng)
-        });
+        // Without values, the cast does not compute a point.
+        let result = process.verify_deployment::<CurrentAleo, _>(ConsensusVersion::V23, &deployment, rng);
         // Restore the default hook, so that the assertions below print their messages.
         drop(std::panic::take_hook());
-        let payload = result.expect_err("the deployment must be rejected by a halt during synthesis");
-        assert!(payload.is::<VmHalt>(), "the rejection must be a VM halt");
+        result.expect("the deployment must be accepted");
         let host_hook_calls = host_hook_calls.lock().expect("The hook does not panic while it holds the lock");
-        assert!(host_hook_calls.is_empty(), "the rejection must not reach the host hook: {host_hook_calls:#?}");
+        assert!(host_hook_calls.is_empty(), "no panic may reach the host hook: {host_hook_calls:#?}");
     }
 
     /// Returns the outcome of `verify_deployment`, with a halt as `Err`.

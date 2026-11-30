@@ -500,8 +500,11 @@ impl<N: Network, const VARIANT: u8> CastOperation<N, VARIANT> {
                     // Retrieve the plaintext value from the element.
                     let plaintext = match element {
                         circuit::Value::Plaintext(plaintext) => {
-                            // Ensure the plaintext matches the element type.
-                            stack.matches_plaintext(&plaintext.eject_value(), array_type.next_element_type())?;
+                            // Ensure the plaintext matches the element type. Without values, a non-constant plaintext
+                            // holds meaningless values, and the program's type check covers its type.
+                            if A::computes_values(plaintext.eject_mode()) {
+                                stack.matches_plaintext(&plaintext.eject_value(), array_type.next_element_type())?;
+                            }
                             // Output the plaintext.
                             plaintext.clone()
                         }
@@ -575,11 +578,14 @@ impl<N: Network, const VARIANT: u8> CastOperation<N, VARIANT> {
                     // Retrieve the plaintext value from the entry.
                     let plaintext = match entry {
                         circuit::Value::Plaintext(plaintext) => {
-                            // Ensure the entry matches the register type.
-                            stack.matches_register_type(
-                                &circuit::Value::Plaintext(plaintext.clone()).eject_value(),
-                                &register_type,
-                            )?;
+                            // Ensure the entry matches the register type. Without values, a non-constant entry holds
+                            // meaningless values, and the program's type check covers its type.
+                            if A::computes_values(plaintext.eject_mode()) {
+                                stack.matches_register_type(
+                                    &circuit::Value::Plaintext(plaintext.clone()).eject_value(),
+                                    &register_type,
+                                )?;
+                            }
                             // Output the plaintext.
                             plaintext.clone()
                         }
@@ -979,7 +985,7 @@ impl<N: Network, const VARIANT: u8> CastOperation<N, VARIANT> {
 
 macro_rules! cast_to_struct_common {
     ($N: ident, $struct_name: expr, $inputs: expr, $stack: expr, $plaintext: path, $record: path, $future: path,
-     $eject_value: expr, $process_member: expr
+     $eject_value: expr, $process_member: expr, $check_values: expr
     ) => {{
         // Ensure the operands length is at least the minimum.
         if $inputs.len() < $N::MIN_STRUCT_ENTRIES {
@@ -1010,7 +1016,9 @@ macro_rules! cast_to_struct_common {
             let plaintext = match member {
                 $plaintext(plaintext) => {
                     // Ensure the member matches the register type.
-                    $stack.matches_plaintext(&$eject_value(plaintext), member_type)?;
+                    if $check_values(plaintext) {
+                        $stack.matches_plaintext(&$eject_value(plaintext), member_type)?;
+                    }
                     // Output the plaintext.
                     plaintext.clone()
                 }
@@ -1051,7 +1059,8 @@ impl<N: Network, const VARIANT: u8> CastOperation<N, VARIANT> {
             Value::Record,
             Value::Future,
             |x: &Plaintext<_>| x.clone(),
-            |x: &Identifier<_>| *x
+            |x: &Identifier<_>| *x,
+            |_: &Plaintext<_>| true
         );
         // Construct the struct.
         Ok(Plaintext::Struct(members, Default::default()))
@@ -1073,7 +1082,9 @@ impl<N: Network, const VARIANT: u8> CastOperation<N, VARIANT> {
             circuit::Value::Record,
             circuit::Value::Future,
             |x: &circuit::Plaintext<_>| x.eject_value(),
-            |x: &Identifier<N>| circuit::Identifier::constant(*x)
+            |x: &Identifier<N>| circuit::Identifier::constant(*x),
+            // Without values, a non-constant member holds meaningless values. The program's type check covers its type.
+            |x: &circuit::Plaintext<A>| A::computes_values(x.eject_mode())
         );
         // Construct the struct.
         Ok(circuit::Plaintext::Struct(members, Default::default()))

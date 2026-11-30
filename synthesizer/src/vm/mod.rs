@@ -3708,7 +3708,7 @@ constructor:
         // Deploy the program.
         let _deployment = vm.deploy(&caller_private_key, &program(0), None, 0, None, rng).unwrap();
         // Check the deployment.
-        // NOTE: this will only consistently pass if string sampling is updated.
+        // NOTE: the circuit of a function with a string input depends on the length of the string.
         // vm.check_transaction(&deployment, None, rng).unwrap();
 
         // let block = sample_next_block(&vm, &caller_private_key, &[deployment], rng).unwrap();

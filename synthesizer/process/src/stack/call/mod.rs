@@ -17,7 +17,7 @@ use crate::{CallStack, Registers, Stack, compute_function_id, stack::Address, tr
 use console::{
     account::Field,
     network::prelude::*,
-    program::{Identifier, InputID, Literal, OutputID, Plaintext, ProgramID, Register, Request, Value, ValueType},
+    program::{Identifier, InputID, Literal, OutputID, Plaintext, ProgramID, Request, Value, ValueType},
     types::{Group, U16},
 };
 use snarkvm_synthesizer_error::*;
