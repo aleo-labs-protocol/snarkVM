@@ -465,6 +465,50 @@ impl<N: Network> Stack<N> {
         Ok(())
     }
 
+    /// Samples a translation index and a `TranslationAssignment` for the given record.
+    #[cfg(test)]
+    pub(crate) fn sample_translation_assignment<R: Rng + CryptoRng>(
+        &self,
+        record_name: &Identifier<N>,
+        rng: &mut R,
+    ) -> Result<(u16, TranslationAssignment<N>)> {
+        let program_id = *self.program_id();
+        let function_id = Field::<N>::from_u64(Uniform::rand(rng));
+        let record_name = *record_name;
+        let record_static = self.sample_record_internal(&Address::rand(rng), &record_name, Group::rand(rng), 0, rng)?;
+        let record_dynamic = DynamicRecord::<N>::from_record(&record_static)?;
+        let translation_index: u16 = Uniform::rand(rng);
+        let tvk = Uniform::rand(rng);
+        let record_register_index = Uniform::rand(rng);
+        let record_view_key: Option<Field<N>> = UniformExt::rand_option(rng);
+        let gamma: Option<Group<N>> = UniformExt::rand_option(rng);
+        let id_dynamic = compute_console_dynamic_or_external_record_id(
+            function_id,
+            record_dynamic.to_fields()?,
+            tvk,
+            U16::new(record_register_index),
+        )?;
+        let is_to_static = Uniform::rand(rng);
+        let is_external_record = Uniform::rand(rng);
+        let id_static = Uniform::rand(rng);
+        let translation_assignment = TranslationAssignment::new(
+            record_static,
+            record_dynamic,
+            program_id,
+            function_id,
+            record_name,
+            is_to_static,
+            is_external_record,
+            tvk,
+            record_view_key,
+            gamma,
+            record_register_index,
+            id_dynamic,
+            id_static,
+        );
+        Ok((translation_index, translation_assignment))
+    }
+
     /// Returns a translation index and a `TranslationAssignment` of placeholder values for the given record.
     pub(crate) fn placeholder_translation_assignment(
         &self,

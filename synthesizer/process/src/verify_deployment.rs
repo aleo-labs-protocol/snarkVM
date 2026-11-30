@@ -138,6 +138,7 @@ fn ensure_no_static_calls_to_constant_outputs<N: Network>(stack: &Stack<N>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::test_utils::{check_deployment_assignment, execution_assignment, shared_process};
     use snarkvm_utilities::{VmHalt, try_vm_runtime};
     use std::ops::Deref;
 
@@ -318,6 +319,24 @@ mod tests {
         }
     }
 
+    /// The target of the `call.dynamic` is a closure or a function, depending on a bit of `self.signer`. Deployment
+    /// verification does not resolve a computed target, so it accepts each such deployment.
+    #[test]
+    fn test_verify_deployment_accepts_computed_dynamic_target() {
+        let rng = &mut TestRng::default();
+        for i in 0..4 {
+            let program = Program::<CurrentNetwork>::from_str(&format!(
+                "program computed_target_{i}.aleo;\n\nclosure some_closure:\n    input r0 as field;\n    add r0 r0 into r1;\n    output r1 as field;\n\nfunction some_function:\n    input r0 as field.public;\n    serialize.bits.raw self.signer (address) into r1 ([boolean; 253u32]);\n    cast 'some_closure' into r2 as field;\n    cast 'some_function' into r3 as field;\n    ternary r1[0u32] r2 r3 into r4;\n    call.dynamic 'computed_target_{i}' 'aleo' r4 with r0 (as field.public) into r5 (as field.public);\n    output r5 as field.public;\n\nconstructor:\n    assert.eq true true;\n"
+            ))
+            .unwrap();
+            let deployment = Process::load().unwrap().deploy::<CurrentAleo, _>(&program, rng).unwrap();
+            let process = Process::load().unwrap();
+            for consensus_version in [ConsensusVersion::V22, ConsensusVersion::V23] {
+                process.verify_deployment::<CurrentAleo, _>(consensus_version, &deployment, rng).unwrap();
+            }
+        }
+    }
+
     /// `off_curve_cast.deployment` is the output of `deploy` for this program on snarkVM v4.12.1, with its original keys
     /// and certificate. A circuit change that breaks existing deployments fails here, even when `deploy` and
     /// `verify_deployment` still agree with each other.
@@ -333,6 +352,361 @@ mod tests {
         for consensus_version in [ConsensusVersion::V22, ConsensusVersion::V23] {
             Process::load().unwrap().verify_deployment::<CurrentAleo, _>(consensus_version, &deployment, rng).unwrap();
         }
+    }
+
+    /// Returns a program that calls an external function, and then casts its field input to a group.
+    fn call_then_cast_programs() -> (Program<CurrentNetwork>, Program<CurrentNetwork>) {
+        let child = Program::from_str(
+            "program call_then_cast_child.aleo;\n\nfunction g:\n    input r0 as field.private;\n    add r0 r0 into r1;\n    output r1 as field.private;\n",
+        )
+        .unwrap();
+        let parent = Program::from_str(
+            "import call_then_cast_child.aleo;\n\nprogram call_then_cast.aleo;\n\nfunction f:\n    input r0 as field.private;\n    call call_then_cast_child.aleo/g r0 into r1;\n    cast r0 into r2 as group;\n    output r2 as group.private;\n",
+        )
+        .unwrap();
+        (child, parent)
+    }
+
+    /// Synthesis without values gives the circuits that the verifying keys of a deployment were made for,
+    /// including after a function call.
+    #[test]
+    fn test_verify_deployment_without_values_after_call() {
+        let rng = &mut TestRng::default();
+
+        let (child, parent) = call_then_cast_programs();
+        let process = Process::load().unwrap();
+        let deployment = process.deploy::<CurrentAleo, _>(&child, rng).unwrap();
+        let stack = Stack::new(&process, &child).unwrap();
+        stack.verify_deployment::<CurrentAleo, _>(ConsensusVersion::V23, &deployment, rng).unwrap();
+
+        process.lock().add_program(&child).unwrap();
+        let deployment = process.deploy::<CurrentAleo, _>(&parent, rng).unwrap();
+        let stack = Stack::new(&process, &parent).unwrap();
+        stack.verify_deployment::<CurrentAleo, _>(ConsensusVersion::V23, &deployment, rng).unwrap();
+    }
+
+    /// Key synthesis, which is without values, gives the verifying keys that `credits.aleo` ships with.
+    #[test]
+    fn test_synthesize_key_matches_credits_keys() {
+        let rng = &mut TestRng::default();
+        let shipped = shared_process().get_stack("credits.aleo").unwrap();
+        let process = Process::<CurrentNetwork>::setup::<CurrentAleo, _>(rng).unwrap();
+        let stack = process.get_stack("credits.aleo").unwrap();
+        let record_name = Identifier::from_str("credits").unwrap();
+        for name in stack.program().functions().keys().chain([&record_name]) {
+            // The two differ in `num_variables`, which is not part of the circuit verifying key.
+            assert_eq!(*stack.get_verifying_key(name).unwrap(), *shipped.get_verifying_key(name).unwrap(), "{name}");
+        }
+    }
+
+    /// The deployment check of a function gives the constraints of an execution, including after a function call. An
+    /// input that halts the execution does not affect the deployment check.
+    #[test]
+    fn test_check_deployment_without_values_after_call() {
+        let (child, parent) = call_then_cast_programs();
+        let process = Process::load().unwrap();
+        process.lock().add_program(&child).unwrap();
+        process.lock().add_program(&parent).unwrap();
+        let stack = process.get_stack(parent.id()).unwrap();
+        let f = Identifier::from_str("f").unwrap();
+
+        // `2` has a group element. This value has none, and is one where the off-curve witness panics.
+        let x = "796759711718485194403126097657075135760429205353416317620271785354282588780";
+        compare_with_execution(&stack, &f, &[&format!("{x}field")]).unwrap_err();
+        compare_with_execution(&stack, &f, &["2field"]).unwrap();
+    }
+
+    /// Executes a function on the given inputs, synthesizes its `CheckDeployment` circuit, and returns an error that
+    /// describes how the two differ. `{signer}` in an input stands for the address of the signer.
+    fn compare_with_execution(
+        stack: &Stack<CurrentNetwork>,
+        function_name: &Identifier<CurrentNetwork>,
+        inputs: &[&str],
+    ) -> Result<(), String> {
+        let rng = &mut TestRng::fixed(0);
+        let private_key = PrivateKey::new(rng).unwrap();
+        let signer = console::types::Address::<CurrentNetwork>::try_from(&private_key).unwrap().to_string();
+        let inputs = inputs
+            .iter()
+            .map(|input| Value::from_str(&input.replace("{signer}", &signer)).unwrap())
+            .collect::<Vec<_>>();
+        let expected = try_vm_runtime(|| {
+            execution_assignment::<_, CurrentAleo>(stack, &private_key, *function_name, &inputs, rng)
+        })
+        .map_err(|_| anyhow!("halted"))
+        .and_then(|result| result);
+        let candidate = try_vm_runtime(|| check_deployment_assignment::<_, CurrentAleo>(stack, *function_name))
+            .map_err(|_| anyhow!("halted"));
+        compare_outcomes(expected, candidate)
+            .map(|_| ())
+            .map_err(|error| format!("{}/{function_name}: {error}", stack.program_id()))
+    }
+
+    /// Compares the outcomes of a synthesis with and without values, and returns both assignments if both succeed with
+    /// the same constraints.
+    fn compare_outcomes(
+        expected: Result<circuit::Assignment<<CurrentNetwork as Environment>::Field>>,
+        candidate: Result<circuit::Assignment<<CurrentNetwork as Environment>::Field>>,
+    ) -> Result<[circuit::Assignment<<CurrentNetwork as Environment>::Field>; 2], String> {
+        match (expected, candidate) {
+            (Ok(expected), Ok(candidate)) => match circuit::environment::compare_constraints(&expected, &candidate) {
+                Ok(()) => Ok([expected, candidate]),
+                Err(error) => Err(error.to_string()),
+            },
+            (Ok(_), Err(error)) => Err(format!("only the synthesis without values fails: {error}")),
+            (Err(error), Ok(_)) => Err(format!("only the synthesis with values fails: {error}")),
+            (Err(error), Err(_)) => Err(format!("both syntheses fail: {error}")),
+        }
+    }
+
+    /// Synthesizes the translation circuit of a record on a sampled assignment, with and without values, and returns
+    /// both assignments, or an error that describes how they differ.
+    #[allow(clippy::type_complexity)]
+    fn compare_translation_modes(
+        stack: &Stack<CurrentNetwork>,
+        record_name: &Identifier<CurrentNetwork>,
+    ) -> Result<[circuit::Assignment<<CurrentNetwork as Environment>::Field>; 2], String> {
+        let error = |error: String| format!("{}/{record_name} (translation): {error}", stack.program_id());
+        let (translation_index, assignment) = stack
+            .sample_translation_assignment(record_name, &mut TestRng::fixed(0))
+            .map_err(|e| error(e.to_string()))?;
+        let [expected, candidate] =
+            [circuit::SynthesisMode::Full, circuit::SynthesisMode::WithoutValues].map(|synthesis_mode| {
+                try_vm_runtime(|| {
+                    assignment.to_circuit_assignment_with_mode::<CurrentAleo>(
+                        translation_index,
+                        None,
+                        None,
+                        None,
+                        synthesis_mode,
+                    )
+                })
+                .map_err(|_| anyhow!("halted"))
+                .and_then(|result| result)
+            });
+        compare_outcomes(expected, candidate).map_err(error)
+    }
+
+    /// Returns a program with records of several shapes.
+    fn records_program() -> Program<CurrentNetwork> {
+        Program::from_str(
+            "program translation_shapes.aleo;\n\nstruct point:\n    x as field;\n    y as [u8; 3u32];\n\nrecord fish:\n    owner as address.private;\n    age as u16.private;\n\nrecord mixed:\n    owner as address.public;\n    name as identifier.private;\n    at as point.private;\n    g as group.public;\n    s as scalar.private;\n    flags as [boolean; 2u32].public;\n\nfunction f:\n    input r0 as fish.record;\n    output r0.age as u16.private;\n",
+        )
+        .unwrap()
+    }
+
+    /// Without values, the translation circuit of a record has the same constraints as with values, and computes
+    /// no witness values.
+    #[test]
+    fn test_translation_without_values() {
+        let process = Process::load().unwrap();
+        process.lock().add_program(&records_program()).unwrap();
+        let mut records = vec![(ProgramID::credits(), Identifier::from_str("credits").unwrap())];
+        records.extend(records_program().records().keys().map(|name| (*records_program().id(), *name)));
+        for (program_id, record_name) in records {
+            let stack = process.get_stack(program_id).unwrap();
+            let [expected, candidate] = compare_translation_modes(&stack, &record_name).unwrap();
+            assert!(expected.private_inputs() != candidate.private_inputs(), "{program_id}/{record_name}");
+        }
+    }
+
+    /// Without values, translation circuits give the circuits that the translation verifying keys of a deployment
+    /// were made for.
+    #[test]
+    fn test_verify_deployment_without_values_translation() {
+        let rng = &mut TestRng::default();
+        let program = records_program();
+        let process = Process::load().unwrap();
+        let deployment = process.deploy::<CurrentAleo, _>(&program, rng).unwrap();
+        assert_eq!(deployment.translation_verifying_keys().map(|keys| keys.len()), Some(2));
+        let stack = Stack::new(&process, &program).unwrap();
+        stack.verify_deployment::<CurrentAleo, _>(ConsensusVersion::V23, &deployment, rng).unwrap();
+    }
+
+    /// Without values, a `call` whose input is an identifier derived from placeholder bits synthesizes as an execution.
+    #[test]
+    fn test_check_deployment_without_values_call_with_identifier() {
+        let child = Program::from_str(
+            "program identifier_child.aleo;\n\nfunction g:\n    input r0 as identifier.private;\n    output r0 as identifier.private;\n",
+        )
+        .unwrap();
+        let parent = Program::from_str(
+            "import identifier_child.aleo;\n\nprogram identifier_parent.aleo;\n\nfunction f:\n    input r0 as identifier.private;\n    cast r0 into r1 as field;\n    is.eq r1 r1 into r2;\n    ternary r2 r1 r1 into r3;\n    cast r3 into r4 as identifier;\n    call identifier_child.aleo/g r4 into r5;\n    output r5 as identifier.private;\n",
+        )
+        .unwrap();
+        let process = Process::load().unwrap();
+        process.lock().add_program(&child).unwrap();
+        process.lock().add_program(&parent).unwrap();
+        let stack = process.get_stack(parent.id()).unwrap();
+        compare_with_execution(&stack, &Identifier::from_str("f").unwrap(), &["'abc'"]).unwrap();
+    }
+
+    /// Without values, `get.record.dynamic` on a record cast to a dynamic record synthesizes as an execution.
+    #[test]
+    fn test_check_deployment_without_values_get_record_dynamic() {
+        let program = Program::from_str(
+            "program dynamic_fish.aleo;\n\nrecord fish:\n    owner as address.private;\n    age as u16.private;\n\nfunction f:\n    input r0 as fish.record;\n    cast r0 into r1 as dynamic.record;\n    get.record.dynamic r1.age into r2 as u16;\n    output r2 as u16.public;\n",
+        )
+        .unwrap();
+        let process = Process::load().unwrap();
+        process.lock().add_program(&program).unwrap();
+        let stack = process.get_stack(program.id()).unwrap();
+        let fish = "{ owner: {signer}.private, age: 3u16.private, _nonce: 0group.public, _version: 1u8.public }";
+        compare_with_execution(&stack, &Identifier::from_str("f").unwrap(), &[fish]).unwrap();
+    }
+
+    /// Without values, casting an identifier derived from a witness into a struct, an array and a record synthesizes
+    /// as an execution.
+    #[test]
+    fn test_check_deployment_without_values_cast_identifier() {
+        let program = Program::from_str(
+            "program cast_identifier.aleo;\n\nstruct named:\n    name as identifier;\n\nrecord tagged:\n    owner as address.private;\n    name as identifier.private;\n\nfunction f:\n    input r0 as identifier.private;\n    cast r0 into r1 as field;\n    is.eq r1 r1 into r2;\n    ternary r2 r1 r1 into r3;\n    cast r3 into r4 as identifier;\n    cast r4 into r5 as named;\n    cast r4 r4 into r6 as [identifier; 2u32];\n    cast self.signer r4 into r7 as tagged.record;\n    output r5 as named.private;\n    output r6 as [identifier; 2u32].private;\n    output r7 as tagged.record;\n",
+        )
+        .unwrap();
+        let process = Process::load().unwrap();
+        process.lock().add_program(&program).unwrap();
+        let stack = process.get_stack(program.id()).unwrap();
+        compare_with_execution(&stack, &Identifier::from_str("f").unwrap(), &["'abc'"]).unwrap();
+    }
+
+    /// Without values, casting a record whose identifier entry derives from a witness into a dynamic record
+    /// synthesizes as an execution.
+    #[test]
+    fn test_check_deployment_without_values_cast_identifier_record_to_dynamic() {
+        let program = Program::from_str(
+            "program dynamic_identifier.aleo;\n\nrecord tagged:\n    owner as address.private;\n    name as identifier.private;\n\nfunction f:\n    input r0 as identifier.private;\n    cast r0 into r1 as field;\n    is.eq r1 r1 into r2;\n    ternary r2 r1 r1 into r3;\n    cast r3 into r4 as identifier;\n    cast self.signer r4 into r5 as tagged.record;\n    cast r5 into r6 as dynamic.record;\n    get.record.dynamic r6.name into r7 as identifier;\n    output r6 as dynamic.record;\n    output r7 as identifier.private;\n",
+        )
+        .unwrap();
+        let process = Process::load().unwrap();
+        process.lock().add_program(&program).unwrap();
+        let stack = process.get_stack(program.id()).unwrap();
+        compare_with_execution(&stack, &Identifier::from_str("f").unwrap(), &["'abc'"]).unwrap();
+    }
+
+    /// The value of a constant entry of a record input does not change the circuit.
+    #[test]
+    fn test_check_deployment_without_values_constant_record_entry() {
+        let program = Program::from_str(
+            "program constant_entry.aleo;\n\nrecord token:\n    owner as address.private;\n    amount as u64.constant;\n\nfunction f:\n    input r0 as token.record;\n    add r0.amount 1u64 into r1;\n    is.eq r0.amount 5u64 into r2;\n    cast r0.owner r1 into r3 as token.record;\n    output r1 as u64.private;\n    output r2 as boolean.private;\n    output r3 as token.record;\n",
+        )
+        .unwrap();
+        let process = Process::load().unwrap();
+        process.lock().add_program(&program).unwrap();
+        let stack = process.get_stack(program.id()).unwrap();
+        for amount in [0u64, 5, 7] {
+            let token = format!(
+                "{{ owner: {{signer}}.private, amount: {amount}u64.constant, _nonce: 0group.public, _version: 1u8.public }}"
+            );
+            compare_with_execution(&stack, &Identifier::from_str("f").unwrap(), &[&token]).unwrap();
+        }
+    }
+
+    /// Returns a program whose function `f` dynamically calls the closure `c`. Its function name is `{name}`.
+    fn dynamic_closure_call_program(index: usize, name: &str) -> Program<CurrentNetwork> {
+        let program = format!("dynamic_closure_{index}.aleo");
+        let program_field =
+            Identifier::<CurrentNetwork>::from_str(&format!("dynamic_closure_{index}")).unwrap().to_field().unwrap();
+        let network_field = Identifier::<CurrentNetwork>::from_str("aleo").unwrap().to_field().unwrap();
+        Program::from_str(&format!(
+            "program {program};\n\nclosure c:\n    input r0 as u8;\n    add r0 r0 into r1;\n    output r1 as u8;\n\nfunction f:\n    input r0 as u8.private;\n    input r1 as field.private;\n    is.eq r1 r1 into r2;\n    ternary r2 {name} 0field into r3;\n    call.dynamic {program_field} {network_field} {name_operand} with r0 (as u8.private) into r4 (as u8.private);\n    output r4 as u8.private;\n",
+            name = Identifier::<CurrentNetwork>::from_str("c").unwrap().to_field().unwrap(),
+            name_operand = name,
+        ))
+        .unwrap()
+    }
+
+    /// A `call.dynamic` target from constant operands is resolved with and without values, so a closure target is
+    /// rejected in both. A target from non-constant operands is resolved only with values. Without values, the circuit
+    /// does not depend on the target, so the call synthesizes.
+    #[test]
+    fn test_check_deployment_without_values_dynamic_closure_target() {
+        let c = Identifier::<CurrentNetwork>::from_str("c").unwrap().to_field().unwrap().to_string();
+        for (index, (name_operand, rejected_without_values)) in
+            [(c.as_str(), true), ("r3", false)].into_iter().enumerate()
+        {
+            let program = dynamic_closure_call_program(index, name_operand);
+            let process = Process::load().unwrap();
+            process.lock().add_program(&program).unwrap();
+            let stack = process.get_stack(program.id()).unwrap();
+            let error =
+                compare_with_execution(&stack, &Identifier::from_str("f").unwrap(), &["1u8", "5field"]).unwrap_err();
+            let expected = match rejected_without_values {
+                true => "both syntheses fail",
+                false => "only the synthesis with values fails",
+            };
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    /// Verifies the deployment transactions of a corpus of programs, each at the consensus version of its block.
+    /// A transaction from a chain can hold keys that were made with values, and they match the circuits without values.
+    /// `DEPLOYMENTS_DIR/<program_id>.json` holds a deployment transaction, and
+    /// `CORPUS_DIR/programs/<program_id>/meta.json` gives its block height as `latest_deployment_height`. Run it with
+    /// `CORPUS_DIR=<dir> DEPLOYMENTS_DIR=<dir> cargo test --release -p snarkvm-synthesizer-process --lib -- --ignored --nocapture corpus`.
+    #[ignore]
+    #[test]
+    fn test_verify_deployment_corpus() {
+        use snarkvm_ledger_block::Transaction;
+        use std::collections::HashMap;
+
+        type Deployments = HashMap<ProgramID<CurrentNetwork>, (Deployment<CurrentNetwork>, u32)>;
+
+        let corpus = std::path::PathBuf::from(std::env::var("CORPUS_DIR").expect("Set CORPUS_DIR"));
+        let dir = std::path::PathBuf::from(std::env::var("DEPLOYMENTS_DIR").expect("Set DEPLOYMENTS_DIR"));
+        let mut deployments = Deployments::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let transaction: Transaction<CurrentNetwork> =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let deployment = transaction.deployment().expect("The transaction is a deployment").clone();
+            let id = *deployment.program_id();
+            let meta = corpus.join("programs").join(id.to_string()).join("meta.json");
+            let meta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(meta).unwrap()).unwrap();
+            let height = u32::try_from(meta["latest_deployment_height"].as_u64().unwrap()).unwrap();
+            deployments.insert(id, (deployment, height));
+        }
+
+        // Verifies a deployment after its imports, then adds its program to the process.
+        fn visit(
+            process: &Process<CurrentNetwork>,
+            id: &ProgramID<CurrentNetwork>,
+            deployments: &Deployments,
+            failures: &mut Vec<String>,
+        ) {
+            if process.contains_program(id) {
+                return;
+            }
+            let Some((deployment, height)) = deployments.get(id) else {
+                failures.push(format!("{id}: missing"));
+                return;
+            };
+            for import in deployment.program().imports().keys() {
+                visit(process, import, deployments, failures);
+            }
+            let version = CurrentNetwork::CONSENSUS_VERSION(*height).unwrap();
+            // `Process::verify_deployment` expects the earlier edition of an upgrade, so verify on a new stack.
+            match try_vm_runtime(|| {
+                let stack = Stack::new(process, deployment.program())?;
+                stack.verify_deployment::<CurrentAleo, _>(version, deployment, &mut TestRng::fixed(0))
+            }) {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => failures.push(format!("{id} ({version}, height {height}): {error}")),
+                Err(_) => failures.push(format!("{id} ({version}, height {height}): halted")),
+            }
+            // A program that fails to load shows up again as a failure of each program that imports it.
+            let _ = process.lock().add_program(deployment.program());
+        }
+
+        let process = Process::<CurrentNetwork>::load().unwrap();
+        let mut ids = deployments.keys().copied().collect::<Vec<_>>();
+        ids.sort();
+        let mut failures = Vec::new();
+        for id in &ids {
+            visit(&process, id, &deployments, &mut failures);
+        }
+
+        println!("{} deployments", deployments.len());
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// A halt in deployment synthesis on a rayon worker does not reach the host's panic hook.
