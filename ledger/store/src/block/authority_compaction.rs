@@ -414,6 +414,9 @@ pub(super) struct CompactionState {
     signal: Arc<Signal>,
     /// The last compaction started.
     last: Mutex<LastRun>,
+    /// Held by a stop across its join, so a concurrent stop waits for the join too. Only
+    /// [`Self::stop_and_join`] takes it, before `last`.
+    joining: Mutex<()>,
 }
 
 /// The last compaction's start time and thread handle.
@@ -431,13 +434,18 @@ impl LastRun {
 
 impl CompactionState {
     /// Stops the compaction, if one runs, and waits for it: the running authority slice or
-    /// certificate map compaction finishes, then the thread is joined.
+    /// certificate map compaction finishes, then the thread is joined. A concurrent call returns
+    /// only after that join.
     fn stop_and_join(&self) {
         self.signal.stop.store(true, Ordering::SeqCst);
+        let _joining = self.joining.lock();
         let Some(thread) = self.last.lock().thread.take() else {
             return;
         };
         let running = !thread.is_finished();
+        if running {
+            info!("Waiting for the background compaction to finish its step");
+        }
         let timer = Instant::now();
         // A failed join means the thread panicked, and the process is aborting.
         let _ = thread.join();
@@ -569,7 +577,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         }
     }
 
-    /// Stops the background compaction; see `CompactionState::stop_and_join`.
+    /// Stops the background compaction; see `CompactionState::stop_and_join`. The stop is permanent:
+    /// no later insert into this store or a clone of it starts a compaction.
     pub fn stop_background_work(&self) {
         self.authority_compaction.stop_and_join();
     }
@@ -859,6 +868,39 @@ mod tests {
             assert!(store.authority_compaction.last.lock().thread.is_none());
             clear_floor(&store);
             assert!(!store.start_compaction(None));
+        }
+
+        /// Ensures a stop requested while another stop joins the thread returns only after the
+        /// thread has ended.
+        #[test]
+        fn test_concurrent_stop_waits_for_the_join() {
+            let store = open(true);
+            // A compaction that runs until released, whatever the stop signal says.
+            let (release, ended) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let (released, end) = (release.clone(), ended.clone());
+            store.authority_compaction.last.lock().thread = Some(std::thread::spawn(move || {
+                while !released.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                end.store(true, Ordering::SeqCst);
+            }));
+            // Returns whether the thread had ended when the stop returned, and this thread's joins.
+            let stop = || {
+                let (store, ended) = (store.clone(), ended.clone());
+                std::thread::spawn(move || {
+                    store.stop_background_work();
+                    (ended.load(Ordering::SeqCst), running_joins())
+                })
+            };
+            let first = stop();
+            // The first stop has the handle, and joins.
+            wait_until(|| store.authority_compaction.last.lock().thread.is_none());
+            let second = stop();
+            // Time for the second stop to return, if it does not wait.
+            std::thread::sleep(Duration::from_millis(50));
+            release.store(true, Ordering::SeqCst);
+            assert_eq!(first.join().unwrap(), (true, 1));
+            assert_eq!(second.join().unwrap(), (true, 0));
         }
 
         /// Ensures dropping the last store, while the thread waits between slices, stops and joins
