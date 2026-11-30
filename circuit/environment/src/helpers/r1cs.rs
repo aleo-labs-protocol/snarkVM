@@ -15,7 +15,7 @@
 
 use crate::{
     SynthesisMode,
-    helpers::{Constraint, Counter},
+    helpers::{Constraint, Counter, constraint},
     prelude::*,
 };
 use snarkvm_fields::PrimeField;
@@ -70,6 +70,8 @@ pub struct R1CS<F: PrimeField> {
     pub(crate) num_variables: u64,
     nonzeros: (u64, u64, u64),
     synthesis_mode: SynthesisMode,
+    pub(crate) num_unstored_constraints: u64,
+    unstored_constraints_satisfied: bool,
 }
 
 impl<F: PrimeField> R1CS<F> {
@@ -84,6 +86,8 @@ impl<F: PrimeField> R1CS<F> {
             num_variables: 1u64,
             nonzeros: (0, 0, 0),
             synthesis_mode: SynthesisMode::Full,
+            num_unstored_constraints: 0,
+            unstored_constraints_satisfied: true,
         }
     }
 
@@ -94,6 +98,11 @@ impl<F: PrimeField> R1CS<F> {
 
     /// Sets the synthesis mode of the constraint system.
     pub(crate) fn set_synthesis_mode(&mut self, mode: SynthesisMode) {
+        // A constraint system that stores constraints after it counted some would check a density limit without them.
+        assert!(
+            self.num_constraints() == 0 || mode.stores_constraints() == self.stores_constraints(),
+            "A circuit with constraints cannot change whether it stores them"
+        );
         self.synthesis_mode = mode;
     }
 
@@ -146,11 +155,36 @@ impl<F: PrimeField> R1CS<F> {
         self.counter.add_constraint(constraint);
     }
 
+    /// Returns `true` if the constraint system stores its constraints.
+    pub(crate) fn stores_constraints(&self) -> bool {
+        self.synthesis_mode.stores_constraints()
+    }
+
+    /// Counts one constraint without storing it, and records whether it is satisfied.
+    pub(crate) fn enforce_unstored(
+        &mut self,
+        a: &LinearCombination<F>,
+        b: &LinearCombination<F>,
+        c: &LinearCombination<F>,
+    ) {
+        self.num_unstored_constraints += 1;
+        if !self.unstored_constraints_satisfied {
+            return;
+        }
+        let satisfied = constraint::is_satisfied(|| self.counter.scope(), a, b, c);
+        #[cfg(debug_assertions)]
+        let satisfied = satisfied && self.uses_declared_variables([a, b, c]);
+        self.unstored_constraints_satisfied = satisfied;
+    }
+
     /// Returns `true` if all of the constraints are satisfied.
     ///
     /// In addition, when in debug mode, this function also checks that
     /// all constraints use variables corresponding to the declared variables.
     pub fn is_satisfied(&self) -> bool {
+        if !self.unstored_constraints_satisfied {
+            return false;
+        }
         // Ensure all constraints are satisfied.
         let constraints_satisfied = self.constraints.iter().all(|constraint| constraint.is_satisfied());
         if !constraints_satisfied {
@@ -163,29 +197,35 @@ impl<F: PrimeField> R1CS<F> {
         #[cfg(debug_assertions)]
         self.constraints.iter().all(|constraint| {
             let (a, b, c) = constraint.to_terms();
-            [a, b, c].into_iter().all(|lc| {
-                lc.to_terms().iter().all(|(variable, _)| match variable {
-                    Variable::Constant(_value) => false, // terms should not contain Constants
-                    // `new_private` sets the index to a length of `self.private`, which is a `usize`.
-                    #[allow(clippy::cast_possible_truncation)]
-                    Variable::Private(private) => {
-                        let (index, value) = private.as_ref();
-                        self.private.get(*index as usize).map_or_else(|| false, |v| v.value() == *value)
-                    }
-                    // `new_public` sets the index to a length of `self.public`, which is a `usize`.
-                    #[allow(clippy::cast_possible_truncation)]
-                    Variable::Public(public) => {
-                        let (index, value) = public.as_ref();
-                        self.public.get(*index as usize).map_or_else(|| false, |v| v.value() == *value)
-                    }
-                })
+            self.uses_declared_variables([a, b, c])
+        })
+    }
+
+    /// Returns `true` if every term is a declared public or private variable with its declared value.
+    #[cfg(debug_assertions)]
+    fn uses_declared_variables(&self, lcs: [&LinearCombination<F>; 3]) -> bool {
+        lcs.into_iter().all(|lc| {
+            lc.to_terms().iter().all(|(variable, _)| match variable {
+                Variable::Constant(_value) => false, // terms should not contain Constants
+                // `new_private` sets the index to a length of `self.private`, which is a `usize`.
+                #[allow(clippy::cast_possible_truncation)]
+                Variable::Private(private) => {
+                    let (index, value) = private.as_ref();
+                    self.private.get(*index as usize).map_or_else(|| false, |v| v.value() == *value)
+                }
+                // `new_public` sets the index to a length of `self.public`, which is a `usize`.
+                #[allow(clippy::cast_possible_truncation)]
+                Variable::Public(public) => {
+                    let (index, value) = public.as_ref();
+                    self.public.get(*index as usize).map_or_else(|| false, |v| v.value() == *value)
+                }
             })
         })
     }
 
-    /// Returns `true` if all constraints in the current scope are satisfied.
+    /// Returns `true` if all constraints are stored and those in the current scope are satisfied.
     pub(crate) fn is_satisfied_in_scope(&self) -> bool {
-        self.counter.is_satisfied_in_scope()
+        self.num_unstored_constraints == 0 && self.counter.is_satisfied_in_scope()
     }
 
     /// Returns the current scope.
@@ -215,7 +255,7 @@ impl<F: PrimeField> R1CS<F> {
 
     /// Returns the number of constraints in the constraint system.
     pub fn num_constraints(&self) -> u64 {
-        self.constraints.len() as u64
+        self.constraints.len() as u64 + self.num_unstored_constraints
     }
 
     /// Returns the number of nonzeros in the constraint system.
@@ -280,6 +320,8 @@ impl<F: PrimeField> R1CS<F> {
     #[cfg(feature = "test-helpers")]
     #[doc(hidden)]
     pub fn structural_digest(&self, first_constraint: u64, first_public: u64, first_private: u64) -> [u8; 32] {
+        // `first_constraint` comes from `num_constraints`, which also counts unstored constraints.
+        assert_eq!(self.num_unstored_constraints, 0, "A system without its constraints has no structural digest");
         let mut hasher = Sha256::new();
         let skip = usize::try_from(first_constraint).unwrap_or(usize::MAX);
         let linear_combinations = self.constraints.iter().skip(skip).flat_map(|constraint| {
