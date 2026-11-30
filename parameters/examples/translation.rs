@@ -21,12 +21,11 @@ use snarkvm_console::{
     account::PrivateKey,
     network::{MainnetV0, Network, TestnetV0},
     prelude::ToBytes,
-    program::{DynamicRecord, Identifier, One, ProgramID, ToFields, Zero, compute_function_id},
+    program::{DynamicRecord, Identifier, One, Plaintext, ProgramID, Record, ToFields, Zero, compute_function_id},
     types::{Address, Field, Group, U16},
 };
 use snarkvm_synthesizer::{
     Process,
-    Stack,
     process::{TranslationAssignment, compute_console_dynamic_or_external_record_id},
     program::StackTrait,
 };
@@ -76,7 +75,6 @@ fn write_metadata(filename: &str, metadata: &Value) -> Result<()> {
 
 /// Returns a sample assignment for the translation circuit.
 pub fn sample_assignment<N: Network, A: Aleo<Network = N>>(
-    stack: &Stack<N>,
     credits_program_id: &ProgramID<N>,
     transfer_public_function_name: &Identifier<N>,
     credits_record_name: &Identifier<N>,
@@ -90,7 +88,10 @@ pub fn sample_assignment<N: Network, A: Aleo<Network = N>>(
 
     // Construct the random `TranslationAssignment`. We model the case
     // [Output static (at callee) -> dynamic (at caller)]
-    let record_static = stack.sample_record(&address, credits_record_name, nonce, rng)?;
+    let microcredits: u64 = Uniform::rand(rng);
+    let record_static = Record::<N, Plaintext<N>>::from_str(&format!(
+        "{{ owner: {address}.private, microcredits: {microcredits}u64.private, _nonce: {nonce}.public, _version: 1u8.public }}"
+    ))?;
     let record_dynamic = DynamicRecord::<N>::from_record(&record_static)?;
     let translation_index: u16 = Uniform::rand(rng);
     let tvk = Uniform::rand(rng);
@@ -153,13 +154,8 @@ pub fn translation<N: Network, A: Aleo<Network = N>>() -> Result<()> {
 
     // Sample a translation assignment for the credits record for the proving-
     // and verifying-key sanity check.
-    let (assignment, verifier_inputs) = sample_assignment::<N, A>(
-        &credits_stack,
-        credits_stack.program_id(),
-        &transfer_private_function_name,
-        &credits_record_name,
-        rng,
-    )?;
+    let (assignment, verifier_inputs) =
+        sample_assignment::<N, A>(credits_stack.program_id(), &transfer_private_function_name, &credits_record_name, rng)?;
 
     let debug_info_str = "credits_record_translation";
 

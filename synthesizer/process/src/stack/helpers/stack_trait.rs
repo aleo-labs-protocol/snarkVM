@@ -371,6 +371,7 @@ impl<N: Network> StackTrait<N> for Stack<N> {
     }
 
     /// Returns a value for the given register type.
+    #[allow(deprecated)]
     fn sample_value<R: Rng + CryptoRng>(
         &self,
         burner_address: &Address<N>,
