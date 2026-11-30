@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use crate::{
+    SynthesisMode,
     helpers::{Constraint, Counter},
     prelude::*,
 };
@@ -68,6 +69,7 @@ pub struct R1CS<F: PrimeField> {
     counter: Counter<F>,
     pub(crate) num_variables: u64,
     nonzeros: (u64, u64, u64),
+    synthesis_mode: SynthesisMode,
 }
 
 impl<F: PrimeField> R1CS<F> {
@@ -81,7 +83,18 @@ impl<F: PrimeField> R1CS<F> {
             counter: Default::default(),
             num_variables: 1u64,
             nonzeros: (0, 0, 0),
+            synthesis_mode: SynthesisMode::Full,
         }
+    }
+
+    /// Returns the synthesis mode of the constraint system.
+    pub(crate) fn synthesis_mode(&self) -> SynthesisMode {
+        self.synthesis_mode
+    }
+
+    /// Sets the synthesis mode of the constraint system.
+    pub(crate) fn set_synthesis_mode(&mut self, mode: SynthesisMode) {
+        self.synthesis_mode = mode;
     }
 
     /// Appends the given scope to the current environment.

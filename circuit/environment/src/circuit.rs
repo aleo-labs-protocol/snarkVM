@@ -315,6 +315,16 @@ impl Environment for Circuit {
         NON_ZERO_LIMIT.with(|current_limit| current_limit.replace(limit));
     }
 
+    /// Returns the synthesis mode of the circuit.
+    fn synthesis_mode() -> SynthesisMode {
+        CIRCUIT.with(|circuit| circuit.borrow().synthesis_mode())
+    }
+
+    /// Sets the synthesis mode of the circuit.
+    fn set_synthesis_mode(mode: SynthesisMode) {
+        CIRCUIT.with(|circuit| circuit.borrow_mut().set_synthesis_mode(mode));
+    }
+
     /// Halts the program from further synthesis, evaluation, and execution in the current environment.
     #[track_caller]
     fn halt<S: Into<String>, T>(message: S) -> T {

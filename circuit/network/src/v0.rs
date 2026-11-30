@@ -44,7 +44,7 @@ use snarkvm_circuit_types::{
     Field,
     Group,
     Scalar,
-    environment::{Assignment, Circuit, CircuitState, R1CS, prelude::*},
+    environment::{Assignment, Circuit, CircuitState, R1CS, SynthesisMode, prelude::*},
 };
 
 use core::fmt;
@@ -530,6 +530,16 @@ impl Environment for AleoV0 {
     /// Sets the density limit for the circuit.
     fn set_non_zero_limit(limit: Option<(u64, u64, u64)>) {
         E::set_non_zero_limit(limit)
+    }
+
+    /// Returns the synthesis mode of the circuit.
+    fn synthesis_mode() -> SynthesisMode {
+        E::synthesis_mode()
+    }
+
+    /// Sets the synthesis mode of the circuit.
+    fn set_synthesis_mode(mode: SynthesisMode) {
+        E::set_synthesis_mode(mode)
     }
 
     /// Sets the constraint limit for the circuit.

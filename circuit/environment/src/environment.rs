@@ -66,6 +66,8 @@ pub trait Environment:
     fn new_variable(mode: Mode, value: Self::BaseField) -> Variable<Self::BaseField>;
 
     /// Returns a new witness of the given mode and value.
+    ///
+    /// This runs `value` even when synthesis is without values. Use `witness!`, which injects a placeholder instead.
     fn new_witness<Fn: FnOnce() -> Output::Primitive, Output: Inject>(mode: Mode, value: Fn) -> Output;
 
     /// Enters a new scope for the environment.
@@ -192,6 +194,24 @@ pub trait Environment:
     /// Sets the density limit for the circuit.
     fn set_non_zero_limit(limit: Option<(u64, u64, u64)>);
 
+    /// Returns the synthesis mode of the circuit.
+    fn synthesis_mode() -> SynthesisMode;
+
+    /// Sets the synthesis mode of the circuit.
+    /// It is part of the R1CS, so `reset`, `eject_r1cs_and_reset` and `eject_assignment_and_reset` set it to
+    /// `SynthesisMode::Full`, and `inject_r1cs` restores the mode of the injected R1CS.
+    fn set_synthesis_mode(mode: SynthesisMode);
+
+    /// Returns `true` if synthesis is without values.
+    fn without_values() -> bool {
+        Self::synthesis_mode() == SynthesisMode::WithoutValues
+    }
+
+    /// Returns `true` if a witness of the given mode holds a computed value, and `false` if it holds a placeholder.
+    fn computes_values(mode: Mode) -> bool {
+        mode.is_constant() || !Self::without_values()
+    }
+
     /// Halts the program from further synthesis, evaluation, and execution in the current environment.
     #[track_caller]
     fn halt<S: Into<String>, T>(message: S) -> T {
@@ -225,6 +245,17 @@ pub trait Environment:
     }
 }
 
+/// How a circuit is synthesized.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SynthesisMode {
+    /// Each witness holds its computed value.
+    #[default]
+    Full,
+    /// `witness!` injects a placeholder for each non-constant witness instead of running its logic. The constraints and
+    /// constants are those of `Full`, but the values are meaningless, so the assignment can't be proven.
+    WithoutValues,
+}
+
 /// The thread-local state of a circuit.
 pub struct CircuitState<F: PrimeField> {
     pub(crate) r1cs: R1CS<F>,
@@ -235,7 +266,7 @@ pub struct CircuitState<F: PrimeField> {
 }
 
 impl<F: PrimeField> CircuitState<F> {
-    /// Returns an empty circuit state with no limits, outside of witness mode.
+    /// Returns an empty circuit state with no limits and outside of witness mode.
     pub(crate) fn fresh() -> Self {
         Self {
             r1cs: R1CS::new(),
@@ -264,12 +295,20 @@ impl<E: Environment> Drop for CircuitGuard<E> {
 pub(crate) mod fresh_circuit_tests {
     use super::*;
 
-    type Snapshot = ((u64, u64, u64, u64, (u64, u64, u64)), Option<u64>, Option<u64>, Option<(u64, u64, u64)>, bool);
+    type Snapshot =
+        ((u64, u64, u64, u64, (u64, u64, u64)), Option<u64>, Option<u64>, Option<(u64, u64, u64)>, bool, SynthesisMode);
 
-    const FRESH: Snapshot = ((0, 1, 0, 0, (0, 0, 0)), None, None, None, false);
+    const FRESH: Snapshot = ((0, 1, 0, 0, (0, 0, 0)), None, None, None, false, SynthesisMode::Full);
 
     fn snapshot<E: Environment>(in_witness: fn() -> bool) -> Snapshot {
-        (E::count(), E::get_variable_limit(), E::get_constraint_limit(), E::get_non_zero_limit(), in_witness())
+        (
+            E::count(),
+            E::get_variable_limit(),
+            E::get_constraint_limit(),
+            E::get_non_zero_limit(),
+            in_witness(),
+            E::synthesis_mode(),
+        )
     }
 
     fn enforce<E: Environment>(num_constraints: usize) {
@@ -285,6 +324,7 @@ pub(crate) mod fresh_circuit_tests {
         E::set_constraint_limit(Some(101));
         E::set_non_zero_limit(Some((102, 103, 104)));
         set_in_witness(true);
+        E::set_synthesis_mode(SynthesisMode::WithoutValues);
     }
 
     pub(crate) fn check_nested<E: Environment>(in_witness: fn() -> bool, set_in_witness: fn(bool)) {
@@ -298,6 +338,7 @@ pub(crate) mod fresh_circuit_tests {
                 E::set_constraint_limit(Some(8));
                 E::set_non_zero_limit(Some((9, 10, 11)));
                 set_in_witness(true);
+                E::set_synthesis_mode(SynthesisMode::WithoutValues);
             });
             assert_eq!(snapshot::<E>(in_witness), outer);
         });
