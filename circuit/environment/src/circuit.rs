@@ -413,6 +413,36 @@ mod tests {
     }
 
     #[test]
+    fn test_assert_neq_without_values() {
+        let count = |a: u64, b: u64, mode: SynthesisMode| {
+            Circuit::reset();
+            Circuit::set_synthesis_mode(mode);
+            let a = Field::<Circuit>::new(Mode::Private, snarkvm_console_types::Field::from_u64(a));
+            let b = Field::<Circuit>::new(Mode::Private, snarkvm_console_types::Field::from_u64(b));
+            Circuit::assert_neq(&a, &b).unwrap();
+            let count = Circuit::count();
+            Circuit::reset();
+            count
+        };
+
+        // Without values, the circuit is the one for `a != b`, whatever the values are.
+        let expected = count(1, 2, SynthesisMode::Full);
+        assert_eq!(expected, count(1, 2, SynthesisMode::WithoutValues));
+        assert_eq!(expected, count(1, 1, SynthesisMode::WithoutValues));
+        // With values, `a == b` gives a different circuit.
+        assert_ne!(expected, count(1, 1, SynthesisMode::Full));
+
+        // A constant `a - b` of zero is unsatisfiable in both modes.
+        for mode in [SynthesisMode::Full, SynthesisMode::WithoutValues] {
+            Circuit::reset();
+            Circuit::set_synthesis_mode(mode);
+            let a = Field::<Circuit>::new(Mode::Private, snarkvm_console_types::Field::from_u64(1));
+            assert!(Circuit::assert_neq(&a, &a).is_err());
+            Circuit::reset();
+        }
+    }
+
+    #[test]
     fn test_print_circuit() {
         let _candidate = create_example_circuit::<Circuit>();
         let output = format!("{Circuit}");

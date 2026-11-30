@@ -112,8 +112,12 @@ pub trait Environment:
         let a_minus_b = a - b;
 
         // Compute `multiplier` as `1 / (a - b)`.
+        // With values, a non-constant `a - b` of zero gives a constant multiplier, and so a different circuit.
         let multiplier = match a_minus_b.value().inverse() {
             Some(inverse) => Self::new_variable(mode, inverse).into(),
+            None if !Self::computes_values(a_minus_b.mode()) => {
+                Self::new_variable(mode, Self::BaseField::zero()).into()
+            }
             None => Self::zero(),
         };
 
