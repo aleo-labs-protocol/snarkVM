@@ -995,10 +995,10 @@ public:
             *bytes_out = npoints * sizeof(typename affine_t::mem_t);
             return RustError{cudaSuccess};
         } catch (const cuda_error& e) {
-            if (d) cudaFreeAsync(d, *bases_stream);
+            ReleaseBases(d);
             return RustError{e.code()};
         } catch (...) {
-            if (d) cudaFreeAsync(d, *bases_stream);
+            ReleaseBases(d);
             return RustError{cudaErrorUnknown};
         }
     }
@@ -1021,10 +1021,10 @@ public:
             *d_out = d;
             return RustError{cudaSuccess};
         } catch (const cuda_error& e) {
-            if (d) cudaFreeAsync(d, *bases_stream);
+            ReleaseBases(d);
             return RustError{e.code()};
         } catch (...) {
-            if (d) cudaFreeAsync(d, *bases_stream);
+            ReleaseBases(d);
             return RustError{cudaErrorUnknown};
         }
     }
@@ -1052,14 +1052,14 @@ public:
         }
     }
 
-    // Frees what `AllocBases` or `UploadResident` returned. Every call that
+    // Frees what `AllocBases` or `UploadResident` allocated. Every call that
     // read it has returned with its device work complete, so the free needs no
     // ordering against another stream.
     //
     // The sync hands the memory back: the pool's release threshold is 0, and a
     // pool trims at a synchronisation of its stream. It waits only for the
-    // free, not for other streams' kernels. Runs from a Rust `Drop`, so it must
-    // not throw.
+    // free, not for other streams' kernels. Runs from a Rust `Drop` and from
+    // the failure paths of both, so it must not throw.
     void ReleaseBases(void* d) noexcept
     {
         if (!d || !bases_stream)
