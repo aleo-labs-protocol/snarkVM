@@ -748,13 +748,15 @@ pub fn straus<G: AffineCurve, const WINDOW: usize>(
 }
 
 /// The default of `VariableBase::bucket_min_bases` where the CPU has the IFMA
-/// lanes. Below it, each window of the bucket method holds too few points to
-/// amortize its batched inversions, and the lanes are faster.
-const BUCKET_MIN_BASES_LANES: usize = 32;
+/// lanes. Below it, the lanes are faster than the bucket method on one thread
+/// and on a pool whose threads are all busy.
+const BUCKET_MIN_BASES_LANES: usize = 4096;
 
 /// The default of `VariableBase::bucket_min_bases` without the IFMA lanes,
-/// where Straus's method takes the smaller MSMs.
-const BUCKET_MIN_BASES_SCALAR: usize = 32;
+/// where Straus's method takes the smaller MSMs. Below it, Straus's method is
+/// faster than the bucket method on one thread and on a pool whose threads are
+/// all busy.
+const BUCKET_MIN_BASES_SCALAR: usize = 64;
 
 /// Returns the default of `VariableBase::bucket_min_bases` for this CPU.
 pub(super) fn default_bucket_min_bases() -> usize {
@@ -1350,7 +1352,7 @@ mod tests {
 
         for size in [32, 33, 48, 64, 65, 128, 256, 300, 301, 512, 601, 3001, 3601] {
             let expected = standard::msm(&bases[..size], &scalars[..size]).to_affine();
-            let got = msm(&bases[..size], &scalars[..size]).to_affine();
+            let got = msm_with_min_bases(&bases[..size], &scalars[..size], 1).to_affine();
             assert_eq!(got, expected, "size={size}");
         }
 
@@ -1367,12 +1369,14 @@ mod tests {
         collide_scalars.extend(std::iter::repeat_n((-Fr::from(4u64)).to_bigint(), 3200));
         collide_scalars.extend(std::iter::repeat_n((-Fr::from(6u64)).to_bigint(), 10));
         let expected_collide = standard::msm(&collide_bases, &collide_scalars).to_affine();
-        assert_eq!(msm(&collide_bases, &collide_scalars).to_affine(), expected_collide);
+        assert_eq!(msm_with_min_bases(&collide_bases, &collide_scalars, 1).to_affine(), expected_collide);
 
         for (num_bases, num_scalars) in [(64, 3), (64, 32), (64, 45)] {
             let expected = standard::msm(&bases[..num_scalars], &scalars[..num_scalars]).to_affine();
-            let got = msm(&bases[..num_bases], &scalars[..num_scalars]).to_affine();
-            assert_eq!(got, expected, "bases={num_bases}, scalars={num_scalars}");
+            for min_bases in [1, usize::MAX] {
+                let got = msm_with_min_bases(&bases[..num_bases], &scalars[..num_scalars], min_bases).to_affine();
+                assert_eq!(got, expected, "bases={num_bases}, scalars={num_scalars}, min_bases={min_bases}");
+            }
         }
     }
 
@@ -1410,7 +1414,7 @@ mod tests {
         let mut rng = TestRng::default();
         let bases = (0..32).map(|_| G1Affine::rand(&mut rng)).collect::<Vec<_>>();
         let scalars = (0..33).map(|_| Fr::rand(&mut rng).to_bigint()).collect::<Vec<_>>();
-        let _ = msm(&bases, &scalars);
+        let _ = msm_with_min_bases(&bases, &scalars, 1);
     }
 
     #[test]
@@ -1452,7 +1456,7 @@ mod tests {
         let bases = (0..32).map(|_| G1Affine::rand(&mut rng)).collect::<Vec<_>>();
         let mut scalars = (0..32).map(|_| Fr::rand(&mut rng).to_bigint()).collect::<Vec<_>>();
         scalars[31].0[3] |= 1u64 << 61;
-        let _ = msm(&bases, &scalars);
+        let _ = msm_with_min_bases(&bases, &scalars, 1);
     }
 
     /// Isolates singleton negative buckets, paired negative doublings,
