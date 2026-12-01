@@ -978,8 +978,18 @@ public:
                     // would also wait for the other call's queued work.
                     stream_t stream(dev);
                     dev_ptr_t<typename affine_t::mem_t> d_slots{sz, stream};
-                    upload_points(&d_slots[0], pts, sz, ffi_affine_size, stream);
-                    stream.sync();
+                    try {
+                        upload_points(&d_slots[0], pts, sz, ffi_affine_size, stream);
+                        stream.sync();
+                    } catch (...) {
+                        // After a fault the drain fails too, and its error must
+                        // not replace the cause.
+                        try {
+                            stream.sync();
+                        } catch (...) {
+                        }
+                        throw;
+                    }
 
                     // invoke() takes the window from the count passed to the
                     // constructor and sizes buckets from it, so a synthetic
