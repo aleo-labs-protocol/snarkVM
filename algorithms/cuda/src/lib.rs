@@ -377,6 +377,8 @@ pub fn fourth_round_chain<T: 'static>(
     let sizes = [domain, domain, domain - 1, q_len];
     let host = || sizes.map(Vec::<T>::with_capacity);
     if len == 0 {
+        // SAFETY: `T` is `Fr`, whose zero is all zero bytes.
+        unsafe { (f0_out as *mut T).write_bytes(0, 1) };
         let mut outs = host();
         for (out, n) in outs.iter_mut().zip(sizes) {
             // SAFETY: each output has capacity for `n` elements, all set to
@@ -760,13 +762,14 @@ mod argument_guards {
     #[test]
     fn fourth_round_chain_of_nothing_is_zeroes_at_the_host_lengths() {
         let z = Fr::default();
-        let mut f0 = z;
+        let mut f0 = Fr::from(7u128);
         let out = super::fourth_round_chain(7, &mut f0, &[], &[], &[], 4, 5, &z, &z, &z, &z, &z, &z)
             .map_err(|e| e.code)
             .expect("an empty input reaches no device")
             .expect_err("an empty input keeps nothing");
         assert_eq!(out.each_ref().map(Vec::len), [16, 16, 15, 7]);
         assert!(out.iter().flatten().all(|x| *x == z));
+        assert!(f0 == z, "f(0) of nothing is zero");
     }
 
     /// Zero passes the power-of-two test, so it has a check of its own.
