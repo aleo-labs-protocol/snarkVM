@@ -26,7 +26,7 @@
 use core::ffi::c_void;
 use std::{
     any::Any,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fmt,
     io::{Read, Write},
     marker::PhantomData,
@@ -387,16 +387,23 @@ impl CanonicalDeserialize for DeviceCopy {
 }
 
 thread_local! {
-    static LENT: RefCell<Vec<(DevicePoly, usize, usize)>> = const { RefCell::new(Vec::new()) };
+    /// Each loan's id, device copy, host address and length, oldest first.
+    static LENT: RefCell<Vec<(u64, DevicePoly, usize, usize)>> = const { RefCell::new(Vec::new()) };
+    static NEXT_LOAN: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Lends a device copy to the MSMs on this thread until dropped.
-pub struct Lend<'a>(bool, PhantomData<&'a ()>);
+/// Lends a device copy to the MSMs on this thread until dropped. It cannot
+/// leave the thread whose loan it ends.
+pub struct Lend<'a>(Option<u64>, PhantomData<(&'a (), *const ())>);
 
 impl Drop for Lend<'_> {
     fn drop(&mut self) {
-        if self.0 {
-            LENT.with_borrow_mut(|lent| lent.pop());
+        if let Some(id) = self.0 {
+            LENT.with_borrow_mut(|lent| {
+                if let Some(i) = lent.iter().position(|entry| entry.0 == id) {
+                    lent.remove(i);
+                }
+            });
         }
     }
 }
@@ -404,17 +411,18 @@ impl Drop for Lend<'_> {
 /// Until the guard drops, an MSM on this thread whose scalars lie in `host`
 /// reads them from `copy`'s device copy, if `copy` mirrors `host`.
 pub fn lend<'a, T>(copy: &DeviceCopy, host: &'a [T]) -> Lend<'a> {
-    let Some(device) = copy.get(host) else { return Lend(false, PhantomData) };
-    let entry = (device.clone(), host.as_ptr() as usize, host.len());
+    let Some(device) = copy.get(host) else { return Lend(None, PhantomData) };
+    let id = NEXT_LOAN.replace(NEXT_LOAN.get() + 1);
+    let entry = (id, device.clone(), host.as_ptr() as usize, host.len());
     LENT.with_borrow_mut(|lent| lent.push(entry));
-    Lend(true, PhantomData)
+    Lend(Some(id), PhantomData)
 }
 
 /// The device copy of `scalars` if a [`lend`] on this thread covers them.
 pub(crate) fn lent<T>(scalars: &[T]) -> *const c_void {
     let (start, size) = (scalars.as_ptr() as usize, size_of::<T>());
     LENT.with_borrow(|lent| {
-        lent.iter().rev().find_map(|(device, host, len)| {
+        lent.iter().rev().find_map(|(_, device, host, len)| {
             let inside = size == FR_BYTES
                 && start >= *host
                 && (start - host).is_multiple_of(size)
@@ -464,7 +472,7 @@ pub fn stats() -> Stats {
 /// hold `SERIAL`, so the counters and `fail_retains` move only with them.
 #[cfg(test)]
 mod tests {
-    use super::{DeviceCopy, DevicePoly, combine, evaluate, fail_retains, lend, stats};
+    use super::{DeviceCopy, DevicePoly, Lend, combine, evaluate, fail_retains, lend, lent, stats};
     use crate::{G1Affine, G1Projective, accumulate_open, fourth_round_chain, msm, msm_device};
     use snarkvm_curves::{ProjectiveCurve, bls12_377::Fr};
     use snarkvm_utilities::rand::{TestRng, Uniform};
@@ -763,6 +771,46 @@ mod tests {
         assert_eq!(run(&g, &only, 0), run(&g, &none, 0), "a device-only copy is never lent");
         assert_eq!((stats().device_reads, stats().host_fallbacks), (reads, fallbacks + 1));
     }
+
+    /// A guard dropped out of order ends its own loan, not the newest.
+    #[test]
+    fn a_lend_guard_ends_its_own_loan() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        if !one_gpu() {
+            return;
+        }
+        let ([.., g, lhs], [.., d_g, d_lhs]) = both(11, LG, 1 << LG);
+        let (copy_g, copy_lhs) = (DeviceCopy::new(d_g, &g), DeviceCopy::new(d_lhs, &lhs));
+        let older = lend(&copy_g, &g);
+        let newer = lend(&copy_lhs, &lhs);
+        assert!(!lent(&g).is_null() && !lent(&lhs).is_null(), "both are lent");
+        drop(older);
+        assert!(lent(&g).is_null(), "the older loan ended");
+        assert!(!lent(&lhs).is_null(), "the newer loan stands");
+        drop(newer);
+        assert!(lent(&lhs).is_null(), "the newer loan ended");
+    }
+
+    /// Resolves only for a type that is not `Send`: for any other, both impls
+    /// apply and the call is ambiguous.
+    trait AmbiguousIfSend<A> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+    impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+
+    /// As [`AmbiguousIfSend`], for `Sync`.
+    trait AmbiguousIfSync<A> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+    impl<T: ?Sized + Sync> AmbiguousIfSync<u8> for T {}
+
+    // A guard ends the loan on the thread that made it, so it never leaves it.
+    const _: fn() = || {
+        <Lend<'static> as AmbiguousIfSend<_>>::check();
+        <Lend<'static> as AmbiguousIfSync<_>>::check();
+    };
 
     /// `a` and `g` from the device, `b` uploaded, as the opening at gamma mixes
     /// them with host terms.
