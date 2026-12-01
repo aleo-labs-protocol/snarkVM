@@ -1041,6 +1041,26 @@ mod cuda_tests {
         assert!(bad.is_empty(), "{}", bad.join("; "));
     }
 
+    /// The commitment to `coeffs` without hiding, from the CPU's MSM.
+    /// `PC::commit` of a host polynomial runs `msm_field`, which goes to the
+    /// device above 1024 coefficients.
+    fn commit_on_cpu(
+        ck: &super::CommitterUnionKey<snarkvm_curves::bls12_377::Bls12_377>,
+        coeffs: &[Fr],
+        bound: Option<usize>,
+    ) -> crate::polycommit::kzg10::KZGCommitment<snarkvm_curves::bls12_377::Bls12_377> {
+        use crate::msm::variable_base::batched;
+        use snarkvm_curves::ProjectiveCurve;
+        use snarkvm_fields::PrimeField;
+
+        let powers = match bound {
+            Some(bound) => ck.shifted_powers_of_beta_g(bound).unwrap(),
+            None => ck.powers(),
+        };
+        let ints: Vec<_> = coeffs.iter().map(|c| c.to_bigint()).collect();
+        crate::polycommit::kzg10::KZGCommitment(batched::msm(&powers.powers_of_beta_g[..ints.len()], &ints).to_affine())
+    }
+
     /// The chain's outputs `[a, b, g, lhs]` on the device, and their
     /// coefficients downloaded. Retention needs exactly one GPU.
     fn chain(lg: u32) -> ([Vec<Fr>; 4], [snarkvm_algorithms_cuda::DevicePoly; 4]) {
@@ -1102,9 +1122,8 @@ mod cuda_tests {
         let ck = CommitterUnionKey::union(std::iter::once(&ck));
         let prover = UniversalProver::<Bls12_377> { max_degree: pp.max_degree(), _unused: None };
         let commit = |p: &LabeledPolynomial<Fr>| *PC::commit(&prover, &ck, [p.into()], None).unwrap().0[0].commitment();
-        let host = |g: &[Fr]| LabeledPolynomial::new("g", DensePolynomial::from_coefficients_slice(g), bound, None);
 
-        let want = commit(&host(&g));
+        let want = commit_on_cpu(&ck, &g, Some(bound));
         let mut p =
             LabeledPolynomial::new("g", DensePolynomial::from_coefficients_vec(g), bound, None).with_device(d_g);
         let reads = stats().device_reads;
@@ -1112,7 +1131,7 @@ mod cuda_tests {
         assert!(stats().device_reads > reads, "the MSM read the device copy");
         let coeffs = &mut p.polynomial_mut().as_dense_mut().unwrap().coeffs;
         coeffs[5] += Fr::rand(rng);
-        let changed = commit(&host(coeffs));
+        let changed = commit_on_cpu(&ck, coeffs, Some(bound));
         assert_ne!(changed, want, "the change moves the commitment");
         assert!(p.info().device().is_empty(), "the change left a stale device copy");
         assert_eq!(commit(&p), changed);
@@ -1178,7 +1197,8 @@ mod cuda_tests {
                 Polynomial::<'static, Fr>::from(DensePolynomial::zero())
             });
             assert!(!downloaded, "{label}: the evaluation downloaded");
-            assert_eq!(commit(&p), commit(&host), "{label}");
+            let coeffs = &host.polynomial().as_dense().unwrap().coeffs;
+            assert_eq!(commit(&p), commit_on_cpu(&ck, coeffs, bound), "{label}");
             let lc = LinearCombination::new(label.as_str(), [(Fr::one(), label.as_str())]);
             let polys = vec![p.clone()];
             assert!(polys.has_lc_eval(&lc, z), "{label}");
