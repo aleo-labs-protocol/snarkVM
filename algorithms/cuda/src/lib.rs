@@ -651,9 +651,8 @@ pub fn polymul<T: std::clone::Clone + 'static>(
 /// where `quotient` is `combined.divide_by_monic_linear(z).0`;
 /// `accumulate_open_matches_the_host_sequence` checks it.
 ///
-/// A term whose [`DeviceCopy`] mirrors its coefficients is read from the
-/// device instead of uploaded. A device-only term passes no host coefficients
-/// and is read from the device at its own length.
+/// A device-only term passes no host coefficients and is read from the device
+/// at its own length.
 ///
 /// # Panics
 ///
@@ -719,7 +718,7 @@ where
 ///
 /// `Fr` scalars are in Montgomery form, and the GPU kernel that extracts
 /// Pippenger digits reduces them. `BigInteger256` scalars were reduced on the
-/// CPU. `Fr` scalars inside a [`lend`] are read from its device copy.
+/// CPU.
 pub fn msm<Affine: 'static, Projective: 'static, Scalar: 'static>(
     points: &[Affine],
     scalars: &[Scalar],
@@ -733,8 +732,7 @@ pub fn msm<Affine: 'static, Projective: 'static, Scalar: 'static>(
         std::any::type_name::<Scalar>()
     );
 
-    let d_scalars = if mont { device_poly::lent(scalars) } else { std::ptr::null() };
-    msm_inner(points, scalars.as_ptr() as *const c_void, scalars.len(), mont, d_scalars)
+    msm_inner(points, scalars.as_ptr() as *const c_void, scalars.len(), mont, std::ptr::null())
 }
 
 /// [`msm`] with `Fr` scalars that are only on the device.
@@ -786,7 +784,7 @@ pub fn blst_platform_cap() -> i32 {
 }
 
 pub mod device_poly;
-pub use device_poly::{DeviceCopy, DevicePoly, lend};
+pub use device_poly::{DeviceCopy, DevicePoly};
 
 pub mod resident;
 

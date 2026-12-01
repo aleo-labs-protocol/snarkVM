@@ -225,15 +225,6 @@ impl<F: Field> LabeledPolynomial<F> {
         self.info.hiding_bound
     }
 
-    /// Attaches `device` as the device copy of this polynomial's coefficients.
-    #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
-    pub fn with_device(mut self, device: snarkvm_algorithms_cuda::DevicePoly) -> Self {
-        if let (Some(p), None) = (self.polynomial.as_dense(), self.info.device.device_only()) {
-            self.info.device = snarkvm_algorithms_cuda::DeviceCopy::new(device, &p.coeffs);
-        }
-        self
-    }
-
     /// A polynomial whose `device` coefficients have no host copy.
     #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
     pub fn device_only(
