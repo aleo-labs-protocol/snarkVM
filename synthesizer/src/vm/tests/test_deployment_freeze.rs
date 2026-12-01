@@ -336,7 +336,7 @@ impl Env {
             None => (ACTION_THAW, 0),
         };
         FreezeVote {
-            network: CurrentNetwork::ID,
+            network_id: CurrentNetwork::ID,
             action,
             duration,
             nonce: self.nonce(),
@@ -353,7 +353,7 @@ impl Env {
         signers: &[usize],
         literal: &str,
         rng: &mut TestRng,
-    ) -> (u128, Vec<Signature<CurrentNetwork>>) {
+    ) -> (u64, Vec<Signature<CurrentNetwork>>) {
         signed_slots(list, |member| {
             let index = signers.iter().find(|index| self.address(**index) == *member)?;
             Some(sign_literal(&self.keys[*index], literal, rng))
@@ -370,7 +370,7 @@ impl Env {
         submitter: &PrivateKey<CurrentNetwork>,
         members: &[Address<CurrentNetwork>],
         count: u32,
-        mask: u128,
+        mask: u64,
         signatures: &[Signature<CurrentNetwork>],
         literal: &str,
         rng: &mut TestRng,
@@ -384,14 +384,14 @@ impl Env {
     /// Builds a `submit_votes` transaction like `try_submit_raw`, but without proving the execution;
     /// the fee is proven. It serves for submissions that finalize rejects, in blocks built with
     /// `next_block_unverified`, and for those that `check_transaction` refuses before it verifies the
-    /// proof. It saves a proof of a 1.37M-constraint circuit, tens of seconds, each.
+    /// proof. It saves a proof of a 693K-constraint circuit, about 20 seconds, each.
     #[allow(clippy::too_many_arguments)]
     fn try_submit_unproven_raw(
         &self,
         submitter: &PrivateKey<CurrentNetwork>,
         members: &[Address<CurrentNetwork>],
         count: u32,
-        mask: u128,
+        mask: u64,
         signatures: &[Signature<CurrentNetwork>],
         literal: &str,
         rng: &mut TestRng,
@@ -1050,7 +1050,7 @@ impl SubmitVotes {
 
     /// The payload for this network.
     fn literal(&self, action: u8, duration: u32, nonce: u64, expires: u32) -> String {
-        FreezeVote { network: CurrentNetwork::ID, action, duration, nonce, expires }.literal()
+        FreezeVote { network_id: CurrentNetwork::ID, action, duration, nonce, expires }.literal()
     }
 
     /// A valid freeze payload on nonce 0.
@@ -1176,7 +1176,7 @@ fn test_deployment_freeze_submit_votes_signatures_and_vote() {
     // The wrong nonce, the wrong network, and a vote that expires at the block it is in.
     let next = height + 1;
     let wrong_network = FreezeVote {
-        network: CurrentNetwork::ID + 1,
+        network_id: CurrentNetwork::ID + 1,
         action: ACTION_FREEZE,
         duration: 200,
         nonce: 0,

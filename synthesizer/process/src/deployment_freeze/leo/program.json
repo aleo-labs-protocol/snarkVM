@@ -1,0 +1,7 @@
+{
+  "program": "deployment_freeze.aleo",
+  "version": "0.0.0",
+  "description": "The deployment freeze program (ARC-0048). See build.sh.",
+  "license": "Apache-2.0",
+  "dependencies": [{ "name": "credits.aleo", "location": "network" }]
+}
