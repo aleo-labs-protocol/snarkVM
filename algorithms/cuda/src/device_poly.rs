@@ -39,8 +39,7 @@ use snarkvm_utilities::{CanonicalDeserialize, CanonicalSerialize, Compress, Seri
 
 use super::{FR_BYTES, Fr, assert_type};
 
-// SAFETY: no arguments.
-static SUPPORTED: LazyLock<bool> = LazyLock::new(|| unsafe { super::snarkvm_bases_status() }.code == 0);
+static SUPPORTED: LazyLock<bool> = LazyLock::new(super::resident_supported);
 
 static RETAINED: AtomicU64 = AtomicU64::new(0);
 static RETAIN_FAILURES: AtomicU64 = AtomicU64::new(0);
@@ -396,7 +395,7 @@ mod tests {
     const LG: u32 = 10;
 
     fn one_gpu() -> bool {
-        crate::device_count() == 1
+        crate::resident_supported()
     }
 
     fn zero() -> Fr {

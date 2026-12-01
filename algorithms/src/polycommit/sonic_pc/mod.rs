@@ -1104,7 +1104,7 @@ mod cuda_tests {
         type PC = SonicKZG10<Bls12_377, PoseidonSponge<Fq, 2, 1>>;
         const LG: u32 = 11;
 
-        if snarkvm_algorithms_cuda::device_count() != 1 {
+        if !snarkvm_algorithms_cuda::resident_supported() {
             return;
         }
         let rng = &mut TestRng::default();
@@ -1149,7 +1149,7 @@ mod cuda_tests {
         type PC = SonicKZG10<Bls12_377, PoseidonSponge<Fq, 2, 1>>;
         const LG: u32 = 11;
 
-        if snarkvm_algorithms_cuda::device_count() != 1 {
+        if !snarkvm_algorithms_cuda::resident_supported() {
             return;
         }
         let rng = &mut TestRng::default();
@@ -1220,7 +1220,7 @@ mod cuda_tests {
         type PC = SonicKZG10<Bls12_377, FS>;
         const LG: u32 = 11;
 
-        if snarkvm_algorithms_cuda::device_count() != 1 {
+        if !snarkvm_algorithms_cuda::resident_supported() {
             return;
         }
         let rng = &mut TestRng::default();

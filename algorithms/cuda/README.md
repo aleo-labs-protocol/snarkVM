@@ -53,9 +53,9 @@ With more than one usable GPU:
 - Round four's `a`, `b`, `g` and selector quotient, and round five's `h_2`, are not kept on the device. They come back
   to the host, and the commitments and the opening upload them.
 
-This configuration is not tested. With more than one GPU, the tests of the resident evaluations return without
-running, and so do the tests of the polynomials kept on the device. The tests of the resident windows fail because
-the windows do not load.
+This configuration is not tested. The tests of the resident evaluations and of the polynomials kept on the device ask
+`resident_supported()`, which counts the usable GPUs as sppark does, and return without running unless it is exactly
+one. The tests of the resident windows fail because the windows do not load.
 
 With no usable GPU, proving and indexing a circuit fail as [GPU Failures](#gpu-failures) describes. Proof verification
 does not use the device.
