@@ -425,7 +425,7 @@ pub fn fourth_round_chain<T: 'static>(
         return Err(err);
     }
     if let Some(kept) = kept {
-        return Ok(Ok(device_poly::adopt(kept, kept_lens)));
+        return Ok(Ok(device_poly::adopt(kept, kept_lens, sizes)));
     }
     for (out, n) in outs.iter_mut().zip(sizes) {
         // SAFETY: with nothing kept, the C++ wrote all `n` of each output.

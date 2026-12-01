@@ -224,8 +224,10 @@ pub fn combine<T: Copy + 'static>(terms: &[(T, &DevicePoly)]) -> Result<Option<D
         RETAIN_FAILURES.fetch_add(1, Relaxed);
         return Ok(None);
     }
+    let buf = Buffer::adopt(keep, out_len * FR_BYTES);
+    assert!(trimmed <= out_len, "the device trimmed {out_len} coefficients to {trimmed}");
     RETAINED.fetch_add(1, Relaxed);
-    Ok(Some(DevicePoly { buf: Buffer::adopt(keep, out_len * FR_BYTES), offset: 0, len: trimmed }))
+    Ok(Some(DevicePoly { buf, offset: 0, len: trimmed }))
 }
 
 /// Four buffers of `domain` elements from the resident pool for
@@ -247,8 +249,11 @@ pub(crate) fn reserve(domain: usize) -> Option<[Arc<Buffer>; 4]> {
 }
 
 /// `FourthRoundChain`'s kept `a`, `b`, `g = f[1..]` and `lhs`, at the trimmed
-/// lengths `lens`.
-pub(crate) fn adopt(kept: [Arc<Buffer>; 4], lens: [usize; 4]) -> [DevicePoly; 4] {
+/// lengths `lens`, each at most its untrimmed length in `sizes`.
+pub(crate) fn adopt(kept: [Arc<Buffer>; 4], lens: [usize; 4], sizes: [usize; 4]) -> [DevicePoly; 4] {
+    for (i, (len, size)) in lens.into_iter().zip(sizes).enumerate() {
+        assert!(len <= size, "the device kept {len} coefficients of output {i}, which has {size}");
+    }
     RETAINED.fetch_add(1, Relaxed);
     let mut i = 0;
     kept.map(|buf| {
@@ -901,5 +906,15 @@ mod tests {
         assert_eq!(stats().retain_failures, failures + 1);
         let (after, _) = crate::device_memory().expect("the runtime reports memory");
         assert!(after + (64 << 20) >= free, "{} of {} MiB stayed in the pool", (free - after) >> 20, free >> 20);
+    }
+
+    /// A kept length past its output's untrimmed length is refused. A null
+    /// buffer frees nothing.
+    #[test]
+    #[should_panic(expected = "output 3")]
+    fn a_kept_length_past_its_output_is_refused() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = [(); 4].map(|_| super::Buffer::adopt(std::ptr::null_mut(), 0));
+        let _ = super::adopt(kept, [16, 16, 15, 8], [16, 16, 15, 7]);
     }
 }
