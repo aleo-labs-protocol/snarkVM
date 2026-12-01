@@ -70,6 +70,19 @@ pub enum CheckBlockError<N: Network> {
     PreviousSolutionNotFound { solution_id: SolutionID<N> },
     #[error("The previous block should contain solution '{transaction_id}', but it does not exist in the ledger")]
     PreviousTransactionNotFound { transaction_id: N::TransactionID },
+    /// The signers and author of a certificate in the subdag do not reach the quorum threshold of the committee
+    /// lookback for its round, which this node read without error.
+    #[error("Certificate '{certificate_id}' for round {round} does not meet quorum requirements")]
+    SubdagQuorumNotMet { certificate_id: Field<N>, round: u64 },
+    /// The block at the next height is not a quorum block.
+    #[error("The next block must be a quorum block")]
+    NotQuorumBlock,
+    /// The block passed speculation and [`Block::verify`], except that its timestamp is later than
+    /// `current_timestamp`, the clock reading of this node.
+    ///
+    /// The checks after [`Block::verify`] did not run, so the block may still fail them.
+    #[error("Timestamp is in the future (found '{timestamp}', expected before '{current_timestamp}')")]
+    TimestampInFuture { timestamp: i64, current_timestamp: i64 },
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
@@ -79,6 +92,33 @@ impl<N: Network> CheckBlockError<N> {
         match self {
             Self::Other(err) => err,
             _ => anyhow::anyhow!("{self:?}"),
+        }
+    }
+
+    /// Returns `true` if the error shows that the block is invalid on the chain of this ledger.
+    ///
+    /// A `true` error comes only from a comparison of the block with ledger state that this node read without error.
+    /// It does not depend on the clock of this node or on the outcome of a failed read.
+    /// The ledger state is this node's own, so a block from another chain also gives `true`.
+    ///
+    /// `false` does not mean that the block is valid. Some variants that give `false` can also come from an
+    /// invalid block.
+    pub fn is_block_fault(&self) -> bool {
+        match self {
+            Self::SubdagQuorumNotMet { .. } | Self::NotQuorumBlock => true,
+            Self::BlockAlreadyExists { .. }
+            | Self::InvalidHeight { .. }
+            | Self::InvalidRound { .. }
+            | Self::InvalidHash
+            | Self::InvalidPrefix { .. }
+            | Self::SolutionAlreadyExists { .. }
+            | Self::SpeculationFailed { .. }
+            | Self::VerificationFailed { .. }
+            | Self::SolutionLimitReached { .. }
+            | Self::PreviousSolutionNotFound { .. }
+            | Self::PreviousTransactionNotFound { .. }
+            | Self::TimestampInFuture { .. }
+            | Self::Other(_) => false,
         }
     }
 }
@@ -223,6 +263,11 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             return Err(CheckBlockError::InvalidRound { new: block.round(), previous: latest_block.round() });
         }
 
+        // Every block after genesis must be a quorum block.
+        if !block.authority().is_quorum() {
+            return Err(CheckBlockError::NotQuorumBlock);
+        }
+
         // Ensure the solutions do not already exist.
         for solution_id in block.solutions().solution_ids() {
             if self.contains_solution_id(solution_id)? {
@@ -250,6 +295,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             None => self.get_epoch_hash(latest_block.height())?,
         };
 
+        let current_timestamp = OffsetDateTime::now_utc().unix_timestamp();
+        // `Block::verify` compares the block timestamp with the clock as its last check. `i64::MAX` passes that check,
+        // so a block that fails only it reaches the comparison with `current_timestamp` below.
         let (expected_existing_solution_ids, expected_existing_transaction_ids) =
             match self.vm.check_block_content_inner(
                 block,
@@ -260,7 +308,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
                 &committee_lookback,
                 self.puzzle(),
                 latest_epoch_hash,
-                OffsetDateTime::now_utc().unix_timestamp(),
+                i64::MAX,
                 rng,
             ) {
                 Ok(ids) => ids,
@@ -271,6 +319,10 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
                     return Err(CheckBlockError::VerificationFailed { inner });
                 }
             };
+
+        if block.timestamp() > current_timestamp {
+            return Err(CheckBlockError::TimestampInFuture { timestamp: block.timestamp(), current_timestamp });
+        }
 
         // Ensure that the provers are within their stake bounds.
         if let Some(solutions) = block.solutions().deref() {
@@ -368,7 +420,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// Check that the certificates in the block subdag have met quorum requirements.
     ///
     /// Called by [`Self::check_block_subdag`]
-    fn check_block_subdag_quorum(&self, block: &Block<N>) -> Result<()> {
+    fn check_block_subdag_quorum(&self, block: &Block<N>) -> Result<(), CheckBlockError<N>> {
         // Check if the block has a subdag.
         let subdag = match block.authority() {
             Authority::Quorum(subdag) => subdag,
@@ -394,19 +446,16 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
                 signers.insert(certificate.author());
 
                 // Ensure that the signers of the certificate reach the quorum threshold.
-                ensure!(
-                    committee_lookback.is_quorum_threshold_reached(&signers),
-                    "Certificate '{}' for round {round} does not meet quorum requirements",
-                    certificate.id()
-                );
+                if !committee_lookback.is_quorum_threshold_reached(&signers) {
+                    return Err(CheckBlockError::SubdagQuorumNotMet {
+                        certificate_id: certificate.id(),
+                        round: *round,
+                    });
+                }
 
-                Ok::<_, Error>(())
-            })?;
-
-            Ok::<_, Error>(())
-        })?;
-
-        Ok(())
+                Ok(())
+            })
+        })
     }
 
     /// Checks that the block subdag can not be split into multiple valid subdags.
