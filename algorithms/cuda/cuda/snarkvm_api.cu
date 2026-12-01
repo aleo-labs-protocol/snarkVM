@@ -120,8 +120,12 @@ extern "C" int __blst_platform_cap;
 // sppark reports device failures by throwing, and an exception that crosses
 // `extern "C"` into Rust is undefined behaviour. Any other exception, such as
 // a `std::bad_alloc` from a host vector, keeps its message.
+//
+// A failed runtime call leaves its error as the thread's last error, and every
+// launch check reads that, so it is discarded before the call runs.
 template<class F> static RustError catch_all(F f) noexcept
 {
+    cudaGetLastError();
     try {
         return f();
     } catch (const cuda_error& e) {
