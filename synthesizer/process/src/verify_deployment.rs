@@ -555,6 +555,38 @@ mod tests {
         compare_with_execution(&stack, &Identifier::from_str("f").unwrap(), &[fish]).unwrap();
     }
 
+    /// Without values, a record cast to a dynamic record carries no data, so `get.record.dynamic` does not check its
+    /// entry against that record. Deployment verification accepts each such deployment, and an execution fails.
+    #[test]
+    fn test_verify_deployment_accepts_unchecked_dynamic_record_entry() {
+        let rng = &mut TestRng::default();
+        let fish = "{ owner: {signer}.private, age: 3u16.private, _nonce: 0group.public, _version: 1u8.public }";
+
+        // The record has no such entry, the entry has another type, and the entry has another visibility.
+        for (index, (entry, entry_type, visibility, expected_error)) in [
+            ("missing", "u16", "", "does not contain entry"),
+            ("age", "u64", "", "Type mismatch"),
+            ("age", "u16", ".public", "Visibility mismatch"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let program = Program::<CurrentNetwork>::from_str(&format!(
+                "program unchecked_entry_{index}.aleo;\n\nrecord fish:\n    owner as address.private;\n    age as u16.private;\n\nfunction f:\n    input r0 as fish.record;\n    cast r0 into r1 as dynamic.record;\n    get.record.dynamic r1.{entry} into r2 as {entry_type}{visibility};\n    output r2 as {entry_type}.private;\n\nconstructor:\n    assert.eq true true;\n"
+            ))
+            .unwrap();
+            let deployment = Process::load().unwrap().deploy::<CurrentAleo, _>(&program, rng).unwrap();
+            let process = Process::load().unwrap();
+            process.verify_deployment::<CurrentAleo, _>(ConsensusVersion::V23, &deployment, rng).unwrap();
+
+            process.lock().add_program(&program).unwrap();
+            let stack = process.get_stack(program.id()).unwrap();
+            let error = compare_with_execution(&stack, &Identifier::from_str("f").unwrap(), &[fish]).unwrap_err();
+            assert!(error.contains("only the synthesis with values fails"), "{error}");
+            assert!(error.contains(expected_error), "{error}");
+        }
+    }
+
     /// Without values, casting an identifier derived from a witness into a struct, an array and a record synthesizes
     /// as an execution.
     #[test]
