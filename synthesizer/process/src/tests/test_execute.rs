@@ -3854,3 +3854,196 @@ function call_caller_is_signer:
     }
     Ok(())
 }
+
+/// Executions that count their constraints without storing them.
+mod unstored_constraints {
+    use super::*;
+    use crate::Assignments;
+    use circuit::{Environment, Mode};
+    use console::network::ConsensusVersion;
+    use itertools::Itertools;
+
+    const INNER: &str = r"
+    program inner.aleo;
+
+    function self_mul:
+        input r0 as field.private;
+        mul r0 r0 into r1;
+        output r1 as field.private;";
+
+    const OUTER: &str = r"
+    import inner.aleo;
+
+    program outer.aleo;
+
+    function cubed:
+        input r0 as field.private;
+        call inner.aleo/self_mul r0 into r1;
+        mul r1 r0 into r2;
+        output r2 as field.private;";
+
+    fn id(name: &str) -> Identifier<CurrentNetwork> {
+        Identifier::from_str(name).unwrap()
+    }
+
+    fn pid(name: &str) -> ProgramID<CurrentNetwork> {
+        ProgramID::from_str(name).unwrap()
+    }
+
+    fn inner_outer_process() -> Process<CurrentNetwork> {
+        let process = crate::test_helpers::sample_process(&Program::from_str(INNER).unwrap());
+        process.lock().add_program(&Program::from_str(OUTER).unwrap()).unwrap();
+        process
+    }
+
+    fn authorize_cubed(process: &Process<CurrentNetwork>, rng: &mut TestRng) -> Authorization<CurrentNetwork> {
+        let private_key = PrivateKey::new(rng).unwrap();
+        let inputs = [Value::<CurrentNetwork>::from_str("3field").unwrap()];
+        process.authorize::<CurrentAleo, _>(&private_key, pid("outer.aleo"), id("cubed"), inputs.iter(), rng).unwrap()
+    }
+
+    fn execute_cubed(process: &Process<CurrentNetwork>, rng: &mut TestRng) -> Trace<CurrentNetwork> {
+        let authorization = authorize_cubed(process, rng);
+        let (response, trace) = process.execute::<CurrentAleo, _>(authorization, rng).unwrap();
+        assert_eq!(response.outputs(), &[Value::from_str("27field").unwrap()]);
+        trace
+    }
+
+    fn prove_and_verify(process: &Process<CurrentNetwork>, mut trace: Trace<CurrentNetwork>, rng: &mut TestRng) {
+        let block_store = BlockStore::<CurrentNetwork, BlockMemory<_>>::open(StorageMode::new_test(None)).unwrap();
+        trace.prepare(&Query::from(block_store)).unwrap();
+        let execution = trace.prove_execution::<CurrentAleo, _>("outer.aleo/cubed", VarunaVersion::V2, rng).unwrap();
+        Process::verify_execution(
+            ConsensusVersion::V10,
+            VarunaVersion::V2,
+            InclusionVersion::V1,
+            &execution,
+            &process.get_stacks(execution.transitions(), false).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// Returns `(name, stored constraints, (constraints, public, private, variables))` for each transition, by name.
+    fn shapes(trace: &Trace<CurrentNetwork>) -> Vec<(String, usize, (u64, u64, u64, u64))> {
+        let mut shapes = trace
+            .transition_tasks()
+            .iter()
+            .map(|(locator, (_, assignments))| {
+                assert_eq!(1, assignments.len());
+                let a = &assignments[0];
+                (
+                    locator.resource().to_string(),
+                    a.constraints().len(),
+                    (a.num_constraints(), a.num_public(), a.num_private(), a.num_variables()),
+                )
+            })
+            .collect::<Vec<_>>();
+        shapes.sort();
+        shapes
+    }
+
+    #[test]
+    fn test_execute_stores_constraints_only_without_a_key() {
+        let rng = &mut TestRng::default();
+
+        // The callee has a key and the caller does not.
+        let process = inner_outer_process();
+        process.synthesize_key::<CurrentAleo, _>(&pid("inner.aleo"), &id("self_mul"), rng).unwrap();
+        let trace = execute_cubed(&process, rng);
+        let first = shapes(&trace);
+        assert_eq!("cubed", first[0].0);
+        assert_eq!(first[0].1 as u64, first[0].2.0);
+        assert_eq!("self_mul", first[1].0);
+        assert_eq!(0, first[1].1);
+        prove_and_verify(&process, trace, rng);
+
+        // Both have keys now.
+        let trace = execute_cubed(&process, rng);
+        for (stored, unstored) in first.iter().zip_eq(&shapes(&trace)) {
+            assert_eq!(0, unstored.1);
+            assert_eq!((&stored.0, stored.2), (&unstored.0, unstored.2));
+        }
+        prove_and_verify(&process, trace, rng);
+
+        // The caller has a key and the callee does not.
+        process.remove_proving_key(&pid("inner.aleo"), &id("self_mul")).unwrap();
+        let trace = execute_cubed(&process, rng);
+        let mixed = shapes(&trace);
+        assert_eq!(0, mixed[0].1);
+        assert_eq!(mixed[1].1 as u64, mixed[1].2.0);
+        assert_eq!(first[0].2.0, mixed[0].2.0);
+        prove_and_verify(&process, trace, rng);
+    }
+
+    /// Executes `inner.aleo/self_mul` as the callee of `outer.aleo/cubed`, with a wrong root tvk, and returns the error.
+    /// Only the circuit checks the signer commitment against the root tvk, so a wrong one fails no console check.
+    fn execute_self_mul_with_a_wrong_root_tvk(process: &Process<CurrentNetwork>, rng: &mut TestRng) -> String {
+        let (inner, outer) = (pid("inner.aleo"), pid("outer.aleo"));
+        let authorization = authorize_cubed(process, rng);
+        let callee = authorization.to_vec_deque().into_iter().find(|r| *r.function_name() == id("self_mul")).unwrap();
+        let call_stack =
+            CallStack::execute(Authorization::new(callee), Arc::new(RwLock::new(Trace::new())), Default::default())
+                .unwrap();
+        let stack = process.get_stack(inner).unwrap();
+        let root_tvk = Some(console::types::Field::from_u64(1));
+        stack.execute_function::<CurrentAleo, _>(call_stack, Some(outer), root_tvk, rng).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn test_execute_rejects_an_unsatisfied_circuit_with_or_without_a_key() {
+        let rng = &mut TestRng::default();
+        let process = inner_outer_process();
+        let error = "'inner.aleo/self_mul' is not satisfied on the given inputs";
+        assert!(execute_self_mul_with_a_wrong_root_tvk(&process, rng).contains(error));
+        process.synthesize_key::<CurrentAleo, _>(&pid("inner.aleo"), &id("self_mul"), rng).unwrap();
+        assert!(execute_self_mul_with_a_wrong_root_tvk(&process, rng).contains(error));
+    }
+
+    #[test]
+    fn test_execute_failure_leaves_a_fresh_circuit() {
+        let rng = &mut TestRng::default();
+        let process = inner_outer_process();
+
+        let fails_and_leaves_a_fresh_circuit = |rng: &mut TestRng| {
+            execute_self_mul_with_a_wrong_root_tvk(&process, rng);
+
+            assert_eq!((0, 1, 0, 0, (0, 0, 0)), CurrentAleo::count());
+            let one = CurrentAleo::new_variable(Mode::Private, <CurrentAleo as Environment>::BaseField::one());
+            CurrentAleo::enforce(|| (&one, &one, &one)).unwrap();
+            assert_eq!(1, CurrentAleo::eject_assignment_and_reset().constraints().len());
+        };
+        // Without a key the execution stores its constraints, and with one it only counts them.
+        fails_and_leaves_a_fresh_circuit(rng);
+        process.synthesize_key::<CurrentAleo, _>(&pid("inner.aleo"), &id("self_mul"), rng).unwrap();
+        fails_and_leaves_a_fresh_circuit(rng);
+    }
+
+    #[test]
+    fn test_only_execute_skips_storing_constraints() {
+        let rng = &mut TestRng::default();
+        let process = inner_outer_process();
+        let inner = pid("inner.aleo");
+        process.synthesize_key::<CurrentAleo, _>(&inner, &id("self_mul"), rng).unwrap();
+        let stack = process.get_stack(inner).unwrap();
+
+        let private_key = PrivateKey::new(rng).unwrap();
+        let inputs = [Value::<CurrentNetwork>::from_str("3field").unwrap()];
+        let authorization =
+            process.authorize::<CurrentAleo, _>(&private_key, inner, id("self_mul"), inputs.iter(), rng).unwrap();
+        let request = || authorization.to_vec_deque()[0].clone();
+
+        let check_deployment = Assignments::<CurrentNetwork>::default();
+        let settings = crate::CheckDeploymentSettings::default();
+        let call_stack = CallStack::CheckDeployment(vec![request()], private_key, check_deployment.clone(), settings);
+        stack.execute_function::<CurrentAleo, _>(call_stack, None, None, rng).unwrap();
+        let package_run = Assignments::<CurrentNetwork>::default();
+        let call_stack = CallStack::PackageRun(vec![request()], private_key, package_run.clone());
+        stack.execute_function::<CurrentAleo, _>(call_stack, None, None, rng).unwrap();
+
+        for assignments in [check_deployment, package_run] {
+            let assignment = &assignments.read()[0].0;
+            assert_eq!(assignment.num_constraints(), assignment.constraints().len() as u64);
+            assert_ne!((0, 0, 0), assignment.num_nonzeros());
+        }
+    }
+}

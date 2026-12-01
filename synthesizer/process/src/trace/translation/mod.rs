@@ -19,7 +19,7 @@ pub use assignment::{TranslationAssignment, compute_console_dynamic_or_external_
 mod prepare;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use crate::Stack;
 

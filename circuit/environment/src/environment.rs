@@ -128,7 +128,7 @@ pub trait Environment:
     /// Returns `true` if all constraints in the environment are satisfied.
     fn is_satisfied() -> bool;
 
-    /// Returns `true` if all constraints in the current scope are satisfied.
+    /// Returns `true` if all constraints in the current scope are satisfied, and `false` if any constraint is unstored.
     fn is_satisfied_in_scope() -> bool;
 
     /// Returns the number of constants in the entire environment.
@@ -204,6 +204,7 @@ pub trait Environment:
     /// Sets the synthesis mode of the circuit.
     /// It is part of the R1CS, so `reset`, `eject_r1cs_and_reset` and `eject_assignment_and_reset` set it to
     /// `SynthesisMode::Full`, and `inject_r1cs` restores the mode of the injected R1CS.
+    /// A circuit with constraints cannot change whether it stores them.
     fn set_synthesis_mode(mode: SynthesisMode);
 
     /// Returns `true` if synthesis is without values.
@@ -258,6 +259,20 @@ pub enum SynthesisMode {
     /// `witness!` injects a placeholder for each non-constant witness instead of running its logic. The constraints and
     /// constants are those of `Full`, but the values are meaningless, so the assignment can't be proven.
     WithoutValues,
+    /// Each witness holds its computed value, and each constraint is counted and checked but not stored. The assignment
+    /// can be proven with a key indexed from the same circuit, but no key can be indexed from it. A circuit in this mode
+    /// cannot check a density limit.
+    WithoutStoredConstraints,
+}
+
+impl SynthesisMode {
+    /// Returns `true` if a circuit in this mode stores its constraints.
+    pub fn stores_constraints(self) -> bool {
+        match self {
+            Self::Full | Self::WithoutValues => true,
+            Self::WithoutStoredConstraints => false,
+        }
+    }
 }
 
 /// The thread-local state of a circuit.

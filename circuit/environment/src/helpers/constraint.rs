@@ -34,23 +34,31 @@ impl<F: PrimeField> Constraint<F> {
 
     /// Returns `true` if the constraint is satisfied.
     pub(crate) fn is_satisfied(&self) -> bool {
-        let a = self.1.value();
-        let b = self.2.value();
-        let c = self.3.value();
-
-        let satisfied = a * b == c;
-        if !satisfied {
-            debug!("Failed constraint at {scope}", scope = self.0);
-            // Uncomment to also log the values when debugging locally. They can be private, so keep it commented out.
-            // debug!("Failed constraint at {scope}:\n\t({a} * {b}) != {c}", scope = self.0);
-        }
-        satisfied
+        is_satisfied(|| self.0.clone(), &self.1, &self.2, &self.3)
     }
 
     /// Returns a reference to the terms `(a, b, c)`.
     pub fn to_terms(&self) -> (&LinearCombination<F>, &LinearCombination<F>, &LinearCombination<F>) {
         (&self.1, &self.2, &self.3)
     }
+}
+
+/// Returns `true` if `a * b == c` on the values, logging the scope of a failure.
+pub(crate) fn is_satisfied<F: PrimeField>(
+    scope: impl FnOnce() -> Scope,
+    a: &LinearCombination<F>,
+    b: &LinearCombination<F>,
+    c: &LinearCombination<F>,
+) -> bool {
+    let (a, b, c) = (a.value(), b.value(), c.value());
+    let satisfied = a * b == c;
+    if !satisfied {
+        let scope = scope();
+        debug!("Failed constraint at {scope}");
+        // Uncomment to also log the values when debugging locally. They can be private, so keep it commented out.
+        // debug!("Failed constraint at {scope}:\n\t({a} * {b}) != {c}");
+    }
+    satisfied
 }
 
 impl<F: PrimeField> Display for Constraint<F> {

@@ -22,7 +22,7 @@ pub use inclusion::*;
 mod translation;
 pub use translation::*;
 
-use circuit::Assignment;
+use circuit::{Assignment, SynthesisMode};
 use console::{
     network::prelude::*,
     program::{InputID, Locator},
@@ -406,14 +406,14 @@ impl<N: Network> Trace<N> {
                     if global_state_root != assignment_v0.state_path.global_state_root() {
                         bail!("Inclusion expected the global state root to be the same across iterations")
                     }
-                    assignment_v0.to_circuit_assignment::<A>()?
+                    assignment_v0.to_circuit_assignment_with_mode::<A>(SynthesisMode::WithoutStoredConstraints)?
                 }
                 InclusionAssignmentWrapper::V1(assignment_v1) => {
                     // Ensure the global state root is the same across iterations.
                     if global_state_root != assignment_v1.state_path.global_state_root() {
                         bail!("Inclusion expected the global state root to be the same across iterations")
                     }
-                    assignment_v1.to_circuit_assignment::<A>()?
+                    assignment_v1.to_circuit_assignment_with_mode::<A>(SynthesisMode::WithoutStoredConstraints)?
                 }
             };
             batch_inclusions.push(assignment);
@@ -445,7 +445,13 @@ impl<N: Network> Trace<N> {
             let circuit_assignments = assignments
                 .iter()
                 .map(|(assignment, translation_index)| {
-                    assignment.to_circuit_assignment::<A>(*translation_index, None, None, None)
+                    assignment.to_circuit_assignment_with_mode::<A>(
+                        *translation_index,
+                        None,
+                        None,
+                        None,
+                        SynthesisMode::WithoutStoredConstraints,
+                    )
                 })
                 .collect::<Result<Vec<Assignment<N::Field>>>>()?;
             // Note that the `ProvingKey` contains an `Arc` to the underlying proving key, so cloning is cheap.
@@ -506,5 +512,133 @@ impl<N: Network> Trace<N> {
         // Verify the proof.
         VerifyingKey::verify_batch(locator, varuna_version, verifier_inputs, proof)
             .map_err(|e| anyhow!("Failed to verify proof - {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::test_utils::{CurrentAleo, CurrentNetwork};
+    use console::{
+        program::{Plaintext, Record, StatePath, TransactionLeaf, TransactionTree, TransitionLeaf, TransitionTree},
+        types::{Field, Group},
+    };
+
+    /// Synthesizes the assignment with and without storing constraints, and checks that only the stored constraints differ.
+    fn assert_unstored_matches_stored(
+        synthesize: impl Fn(SynthesisMode) -> Result<Assignment<<CurrentNetwork as Environment>::Field>>,
+    ) -> Result<()> {
+        // Otherwise the first synthesis on this thread allocates the global constants and the second does not.
+        <CurrentAleo as circuit::Aleo>::initialize_global_constants();
+        <CurrentAleo as circuit::Environment>::reset();
+        let stored = synthesize(SynthesisMode::Full)?;
+        let unstored = synthesize(SynthesisMode::WithoutStoredConstraints)?;
+        assert!(!stored.constraints().is_empty());
+        assert!(unstored.constraints().is_empty());
+        assert_eq!(stored.num_public(), unstored.num_public());
+        assert_eq!(stored.num_private(), unstored.num_private());
+        assert_eq!(stored.num_constraints(), unstored.num_constraints());
+        assert_eq!(stored.num_variables(), unstored.num_variables());
+        let variables = |assignment: &Assignment<_>| {
+            assignment
+                .public_inputs()
+                .iter()
+                .chain(assignment.private_inputs().iter())
+                .map(|v| v.index_value())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(variables(&stored), variables(&unstored));
+        Ok(())
+    }
+
+    #[test]
+    fn test_unstored_inclusion_matches_stored() -> Result<()> {
+        type N = CurrentNetwork;
+        let rng = &mut TestRng::default();
+
+        let commitment = Field::<N>::rand(rng);
+        let gamma = Group::<N>::rand(rng);
+        let serial_number = Record::<N, Plaintext<N>>::serial_number_from_gamma(&gamma, commitment)?;
+        let tcm = Field::rand(rng);
+        let transition_leaf = TransitionLeaf::new(0, 3, commitment);
+        let transition_tree: TransitionTree<N> = N::merkle_tree_bhp(&[transition_leaf.to_bits_le()])?;
+        let transition_root = *transition_tree.root();
+        let transition_path = transition_tree.prove(0, &transition_leaf.to_bits_le())?;
+        let transition_id = N::hash_bhp512(&(transition_root, tcm).to_bits_le())?;
+        let transaction_leaf = TransactionLeaf::new_execution(0, transition_id);
+        let transaction_tree: TransactionTree<N> = N::merkle_tree_bhp(&[transaction_leaf.to_bits_le()])?;
+        let local_state_root = (*transaction_tree.root()).into();
+        let transaction_path = transaction_tree.prove(0, &transaction_leaf.to_bits_le())?;
+        let state_path = StatePath::new_local(
+            Field::<N>::rand(rng).into(),
+            local_state_root,
+            transaction_path,
+            transaction_leaf,
+            transition_root,
+            tcm,
+            transition_path,
+            transition_leaf,
+        )?;
+
+        for is_global in [false, true] {
+            let v0 = InclusionV0Assignment::new(
+                state_path.clone(),
+                commitment,
+                gamma,
+                serial_number,
+                local_state_root,
+                is_global,
+            );
+            assert_unstored_matches_stored(|mode| v0.to_circuit_assignment_with_mode::<CurrentAleo>(mode))?;
+            let v1 = InclusionAssignment::new(
+                state_path.clone(),
+                commitment,
+                gamma,
+                serial_number,
+                true,
+                0,
+                local_state_root,
+                is_global,
+            );
+            assert_unstored_matches_stored(|mode| v1.to_circuit_assignment_with_mode::<CurrentAleo>(mode))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_unstored_translation_matches_stored() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let record = r"{
+            owner: aleo1d5hg2z3ma00382pngntdp68e74zv54jdxy249qhaujhks9c72yrs33ddah.private,
+            location: 100field.public,
+            codes: [92u8.private, 3u8.private],
+            _nonce: 0group.public,
+            _version: 1u8.public
+        }";
+        for (is_to_static, is_external_record) in [(false, false), (true, false), (false, true)] {
+            let (assignment, index) = translation::tests::translation_assignment_from_record_str(
+                record,
+                is_to_static,
+                is_external_record,
+                None,
+                rng,
+            );
+            assert_unstored_matches_stored(|mode| {
+                assignment.to_circuit_assignment_with_mode::<CurrentAleo>(index, None, None, None, mode)
+            })?;
+            let density_limit = Some((u64::MAX, u64::MAX, u64::MAX));
+            assert!(
+                assignment
+                    .to_circuit_assignment_with_mode::<CurrentAleo>(
+                        index,
+                        None,
+                        None,
+                        density_limit,
+                        SynthesisMode::WithoutStoredConstraints,
+                    )
+                    .is_err()
+            );
+        }
+        Ok(())
     }
 }

@@ -141,6 +141,10 @@ impl<N: Network> TranslationAssignment<N> {
         non_zero_limit: Option<(u64, u64, u64)>,
         synthesis_mode: circuit::SynthesisMode,
     ) -> Result<()> {
+        ensure!(
+            synthesis_mode.stores_constraints() || non_zero_limit.is_none(),
+            "Cannot check the density limit without storing constraints"
+        );
         // Ensure (thread-local) global constants are initialised before we reset - otherwise the
         // use of Poseidon in the translation circuit will result in a different vk.num_constants()
         // depending on whether initialize_global_constants() has been called in the thread or not.
