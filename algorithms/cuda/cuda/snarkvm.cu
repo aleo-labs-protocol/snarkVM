@@ -961,12 +961,12 @@ public:
         // A throw leaves the flag unset, so the next upload retries. The stream
         // is made first so that a failure never leaves a pool behind.
         std::call_once(bases_once, [this] {
-            select_gpu(0);
+            auto& gpu = select_gpu(0);
             auto stream = std::make_unique<stream_t>(0);
             cudaMemPoolProps props = {};
             props.allocType = cudaMemAllocationTypePinned;
             props.location.type = cudaMemLocationTypeDevice;
-            props.location.id = 0;
+            props.location.id = gpu.cid();
             cudaMemPool_t pool;
             CUDA_OK(cudaMemPoolCreate(&pool, &props));
             bases_pool = pool;

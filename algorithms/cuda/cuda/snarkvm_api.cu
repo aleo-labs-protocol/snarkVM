@@ -164,11 +164,16 @@ extern "C" {
         }
     }
 
-    // Device 0's free and total bytes. False if the runtime cannot say.
+    // Free and total bytes of sppark's first device, which holds the resident
+    // copies. False if there is no such device or the runtime cannot say.
     bool snarkvm_cuda_device_memory(size_t* free_out, size_t* total_out)
     {
-        return cudaSetDevice(0) == cudaSuccess
-            && cudaMemGetInfo(free_out, total_out) == cudaSuccess;
+        try {
+            return cudaSetDevice(select_gpu(0).cid()) == cudaSuccess
+                && cudaMemGetInfo(free_out, total_out) == cudaSuccess;
+        } catch (...) {
+            return false;
+        }
     }
 
     // The resident windows' length: the pool's NTT bound, 2^(MAX_LG_DOMAIN+2),

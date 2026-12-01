@@ -207,8 +207,9 @@ pub fn device_count() -> usize {
     unsafe { snarkvm_cuda_device_count() }
 }
 
-/// Device 0's free and total memory in bytes, or `None` if the runtime cannot
-/// say.
+/// Free and total memory in bytes of the first device sppark uses, which holds
+/// the resident copies, or `None` if there is no such device or the runtime
+/// cannot say.
 pub fn device_memory() -> Option<(usize, usize)> {
     let (mut free, mut total) = (0, 0);
     // SAFETY: writes two `usize`s.
