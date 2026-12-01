@@ -395,6 +395,7 @@ finalize dummy:
                 };
 
                 // Sample the value.
+                #[allow(deprecated)]
                 let value = stack.sample_value(&Address::rand(rng), type_, rng).unwrap();
 
                 // Get the bits of the plaintext.

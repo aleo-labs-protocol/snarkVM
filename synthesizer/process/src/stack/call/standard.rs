@@ -296,8 +296,13 @@ impl<N: Network> CallTrait<N> for Call<N> {
             // Eject the existing circuit.
             let r1cs = A::eject_r1cs_and_reset();
             let (request, response) = {
+                // Without values, the inputs and the request are placeholders, as their values are meaningless.
+                let without_values = registers.call_stack_ref().without_values();
                 // Eject the circuit inputs.
-                let inputs = inputs.eject_value();
+                let inputs = match without_values {
+                    true => substack.placeholder_inputs(&function.input_types())?,
+                    false => inputs.eject_value(),
+                };
 
                 // Set the (console) caller.
                 let console_caller = Some(*stack.program_id());
@@ -348,19 +353,15 @@ impl<N: Network> CallTrait<N> for Call<N> {
                         return Err(anyhow!("Cannot 'execute' a function in 'authorize requests' mode.").into());
                     }
                     // If the proving key is missing, build real sub-circuit.
-                    CallStack::Synthesize(_, private_key, ..) if pk_missing => {
-                        // Compute the request.
-                        let request = Request::sign(
-                            private_key,
+                    CallStack::Synthesize(..) if pk_missing => {
+                        // Compute the request. Without values, its values do not affect the circuit.
+                        let request = Request::placeholder(
+                            Address::zero(),
                             *substack.program_id(),
                             *function.name(),
-                            inputs.iter(),
+                            inputs,
                             &function.input_types(),
-                            root_tvk,
-                            is_root,
-                            program_checksum,
                             false,
-                            rng,
                         )?;
 
                         // Retrieve the call stack.
@@ -382,20 +383,16 @@ impl<N: Network> CallTrait<N> for Call<N> {
                         // Return the request and response.
                         (request, None)
                     }
-                    // In Synthesize mode (with an existing proving key) or CheckDeployment mode, we generate dummy outputs to avoid building a full sub-circuit.
-                    CallStack::Synthesize(_, private_key, ..) | CallStack::CheckDeployment(_, private_key, ..) => {
-                        // Compute the request.
-                        let request = Request::sign(
-                            private_key,
+                    // In Synthesize mode (with an existing proving key) or CheckDeployment mode, the sub-circuit is not built.
+                    CallStack::Synthesize(..) | CallStack::CheckDeployment(..) => {
+                        // Compute the request. Without values, its values do not affect the circuit.
+                        let request = Request::placeholder(
+                            Address::zero(),
                             *substack.program_id(),
                             *function.name(),
-                            inputs.iter(),
+                            inputs,
                             &function.input_types(),
-                            root_tvk,
-                            is_root,
-                            program_checksum,
                             false,
-                            rng,
                         )?;
 
                         // Return the request and response.
@@ -507,8 +504,8 @@ impl<N: Network> CallTrait<N> for Call<N> {
             // Inject the existing circuit.
             A::inject_r1cs(r1cs);
 
-            // Restore the caller's synthesis limits, which the ejection cleared, if they hold after calls.
-            registers.call_stack_ref().set_synthesis_limits::<A>(true);
+            // Restore the caller's synthesis mode, and its limits if they hold after calls. The ejection cleared both.
+            registers.call_stack_ref().set_synthesis_settings::<A>(true);
 
             use circuit::Inject;
 
@@ -572,45 +569,19 @@ impl<N: Network> CallTrait<N> for Call<N> {
                 .collect::<Vec<_>>();
 
             let outputs = match registers.call_stack_ref() {
-                // In Synthesize and CheckDeployment modes, `response` is None at this point. Only its outputs
-                // are used in the remainder of this function, and only their types (and not specific values)
-                // are relevant, so we sample them instead.
-                // Hazard: a `.constant` output enters the caller's circuit by value, so the sampled value
-                // changes the circuit. `Process::verify_deployment` rejects such calls from `ConsensusVersion::V23`.
-                CallStack::Synthesize(_, private_key, ..) | CallStack::CheckDeployment(_, private_key, ..) => {
+                // In Synthesize and CheckDeployment modes, `response` is None, and the outputs are placeholders.
+                // Hazard: a `.constant` output enters the caller's circuit by value, so the placeholder would
+                // change the circuit. `Process::verify_deployment` rejects such calls from `ConsensusVersion::V23`.
+                CallStack::Synthesize(..) | CallStack::CheckDeployment(..) => {
                     if response.is_some() {
                         return Err(
                             anyhow!("Response should be empty in 'Synthesize' and 'CheckDeployment' modes.").into()
                         );
                     }
-
-                    let address = Address::try_from(private_key)?;
-
                     function
                         .outputs()
                         .iter()
-                        .map(|output| match output.value_type() {
-                            ValueType::Record(record_name) => {
-                                let index = match output.operand() {
-                                    Operand::Register(Register::Locator(index)) => Field::from_u64(*index),
-                                    _ => {
-                                        return Err(anyhow!(
-                                            "Expected a `Register::Locator` operand for a record output."
-                                        ));
-                                    }
-                                };
-                                // Sample the record.
-                                Ok(Value::Record(substack.sample_record_using_tvk(
-                                    &address,
-                                    record_name,
-                                    *request.tvk(),
-                                    index,
-                                    rng,
-                                )?))
-                            }
-                            // For non-record outputs, call sample_value.
-                            _ => substack.sample_value(&address, &output.value_type().into(), rng),
-                        })
+                        .map(|output| substack.placeholder_value(&output.value_type().into()))
                         .collect::<Result<Vec<_>>>()?
                 }
                 _ => {

@@ -289,4 +289,57 @@ impl<N: Network> Request<N> {
             is_dynamic,
         })
     }
+
+    /// Returns a `Request` with the given `signer`, `program_id`, `function_name` and `inputs`. The
+    /// fields `sk_tag`, `tvk`, `tcm`, `scm`, `signature` and `input_ids` are zero, but the size of
+    /// the `Request` is the same as if it were correctly produced from the given inputs and signed.
+    pub fn placeholder(
+        signer: Address<N>,
+        program_id: ProgramID<N>,
+        function_name: Identifier<N>,
+        inputs: Vec<Value<N>>,
+        input_types: &[ValueType<N>],
+        is_dynamic: bool,
+    ) -> Result<Self> {
+        // Ensure the number of inputs matches the number of input types.
+        if input_types.len() != inputs.len() {
+            bail!(
+                "'{program_id}/{function_name}' expects {} inputs, but {} were provided.",
+                input_types.len(),
+                inputs.len()
+            )
+        }
+
+        let zero = Field::zero();
+        let input_ids = input_types
+            .iter()
+            .map(|input_type| match input_type {
+                ValueType::Constant(..) => Ok(InputID::Constant(zero)),
+                ValueType::Public(..) => Ok(InputID::Public(zero)),
+                ValueType::Private(..) => Ok(InputID::Private(zero)),
+                ValueType::Record(..) => Ok(InputID::Record(zero, Group::zero(), zero, zero, zero)),
+                ValueType::ExternalRecord(..) => Ok(InputID::ExternalRecord(zero)),
+                ValueType::Future(..) => bail!("A future is not a valid input"),
+                ValueType::DynamicRecord => Ok(InputID::DynamicRecord(zero)),
+                ValueType::DynamicFuture => bail!("A dynamic future is not a valid input"),
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let compute_key = ComputeKey::<N>::try_from((Group::zero(), Group::zero()))?;
+
+        Ok(Self {
+            signer,
+            network_id: U16::new(N::ID),
+            program_id,
+            function_name,
+            input_ids,
+            inputs,
+            signature: Signature::from((Scalar::zero(), Scalar::zero(), compute_key)),
+            sk_tag: zero,
+            tvk: zero,
+            tcm: zero,
+            scm: zero,
+            is_dynamic,
+        })
+    }
 }

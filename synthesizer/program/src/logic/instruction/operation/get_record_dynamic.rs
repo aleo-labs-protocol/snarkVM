@@ -28,7 +28,6 @@ use console::{
     network::prelude::*,
     program::{
         Access,
-        Address,
         DynamicRecord,
         Entry,
         Field,
@@ -44,8 +43,6 @@ use console::{
         Value,
     },
 };
-use rand::SeedableRng;
-use rand_chacha::ChaChaRng;
 
 use indexmap::IndexMap;
 
@@ -239,14 +236,15 @@ impl<N: Network> GetRecordDynamic<N> {
         };
 
         // Compute the Merkle path for the entry.
-        // If the data is not present (for instance, during key synthesis), populate with arbitrary data first.
-        let (console_entry, console_path) = Self::compute_or_sample_path(
+        // If the data is not present (for instance, during key synthesis), populate with a placeholder entry first.
+        let (console_entry, console_path) = Self::compute_or_placeholder_path(
             circuit_dynamic_record.data(),
             &self.entry_identifier,
             stack,
             &self.plaintext_type,
             &circuit_dynamic_record.root().eject_value(),
             self.visibility.as_ref(),
+            A::without_values(),
         )?;
 
         // This verification is only a sanity check and not performed in-circuit.
@@ -349,21 +347,23 @@ impl<N: Network> GetRecordDynamic<N> {
 
 impl<N: Network> GetRecordDynamic<N> {
     // Internal auxiliary function which computes the console Merkle path to the given entry.
-    // If the record data is not present, it is populated with arbitrary values.
+    // If the record data is not present, it is populated with a placeholder entry.
     // This can happen:
     //  - during synthesis, where it is normal
     //  - during execution, where it is an error
     //
-    // In the case where the data is present, the root of the resulting tree is checked against the provided one.
+    // In the case where the data is present, the root of the resulting tree is checked against the provided one,
+    // unless synthesis is without values, where the provided root is meaningless.
     // An error is also returned if the data is present but does not contain the requested entry.
     #[allow(clippy::type_complexity)]
-    fn compute_or_sample_path(
+    fn compute_or_placeholder_path(
         opt_data: Option<&IndexMap<Identifier<N>, Entry<N, Plaintext<N>>>>,
         entry_identifier: &Identifier<N>,
         stack: &impl StackTrait<N>,
         plaintext_type: &PlaintextType<N>,
         root: &Field<N>,
         visibility: Option<&Visibility>,
+        without_values: bool,
     ) -> Result<(Entry<N, Plaintext<N>>, MerklePath<N, RECORD_DATA_TREE_DEPTH>)> {
         match opt_data {
             Some(data) => {
@@ -390,30 +390,15 @@ impl<N: Network> GetRecordDynamic<N> {
                 );
                 // Check that the root in the path matches the provided root.
                 ensure!(
-                    tree.root() == root,
+                    without_values || tree.root() == root,
                     "The root in the dynamic record does not match the one computed from its data"
                 );
 
                 Ok((entry.clone(), path.clone()))
             }
             None => {
-                // Sample an arbitrary value for the entry, consistent with the specified type.
-                // Note: This MUST be deterministic across all validators verifying the same deployment.
-                // The not-present branch is reached during `CheckDeployment` synthesis (a sampled dynamic
-                // record carries no data), and the sampled value is stored to a register that a program
-                // can feed into a `call.dynamic` target. Drawing it from the ambient `rand::rng()` would
-                // let the same deployment verify on some validators and fail on others. We therefore seed
-                // a deterministic RNG from the (deterministic) record root and entry identifier; the
-                // concrete value is a dummy witness used only for synthesis, so only its determinism matters.
-                let value = {
-                    let root_bytes = root.to_bytes_le()?;
-                    let entry_bytes = entry_identifier.to_field()?.to_bytes_le()?;
-                    let root_seed = u64::from_bytes_le(&root_bytes[..8])?;
-                    let entry_seed = u64::from_bytes_le(&entry_bytes[..8])?;
-                    let mut rng = ChaChaRng::seed_from_u64(root_seed ^ entry_seed);
-                    let address = Address::<N>::rand(&mut rng);
-                    stack.sample_value(&address, &RegisterType::Plaintext(plaintext_type.clone()), &mut rng)?
-                };
+                // The entry is a placeholder of the specified type. It is a dummy witness for synthesis.
+                let value = stack.placeholder_value(&RegisterType::Plaintext(plaintext_type.clone()))?;
 
                 let entry = match value {
                     // When visibility is specified, the visibility bits are injected as constants in the circuit.
@@ -425,7 +410,7 @@ impl<N: Network> GetRecordDynamic<N> {
                         Some(Visibility::Public) | None => Entry::Public(plaintext),
                     },
                     _ => {
-                        bail!("Expected plaintext value while sampling an entry for a dynamic record, found {value:?}")
+                        bail!("Expected a plaintext placeholder for an entry of a dynamic record, found {value:?}")
                     }
                 };
 

@@ -43,7 +43,7 @@ fn run_check_at_v20(program_text: &str) -> Result<()> {
 }
 
 /// A triply-nested 2048x2048x2048 bool array, the largest array type the element limit permits.
-/// It is rejected on the type AST, without sampling any leaf.
+/// It is rejected on the type AST, before a value of the type is built.
 #[test]
 #[ignore = "slow"]
 fn test_deeply_nested_array_input_rejected() {

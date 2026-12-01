@@ -89,9 +89,6 @@ workspace = true
 [dependencies.rand]
 workspace = true
 
-[dependencies.rand_chacha]
-workspace = true
-
 [dependencies.rayon]
 workspace = true
 

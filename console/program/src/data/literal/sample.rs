@@ -44,4 +44,33 @@ impl<N: Network> Literal<N> {
             LiteralType::Identifier => Literal::Identifier(Box::new(Uniform::rand(rng))),
         }
     }
+
+    /// Returns the placeholder literal of the given literal type: zero, `false`, the empty string,
+    /// the identifier `a`, or a signature of zeros.
+    pub fn placeholder(literal_type: LiteralType) -> Result<Self> {
+        Ok(match literal_type {
+            LiteralType::Address => Literal::Address(Address::zero()),
+            LiteralType::Boolean => Literal::Boolean(Boolean::new(false)),
+            LiteralType::Field => Literal::Field(Field::zero()),
+            LiteralType::Group => Literal::Group(Group::zero()),
+            LiteralType::I8 => Literal::I8(I8::zero()),
+            LiteralType::I16 => Literal::I16(I16::zero()),
+            LiteralType::I32 => Literal::I32(I32::zero()),
+            LiteralType::I64 => Literal::I64(I64::zero()),
+            LiteralType::I128 => Literal::I128(I128::zero()),
+            LiteralType::U8 => Literal::U8(U8::zero()),
+            LiteralType::U16 => Literal::U16(U16::zero()),
+            LiteralType::U32 => Literal::U32(U32::zero()),
+            LiteralType::U64 => Literal::U64(U64::zero()),
+            LiteralType::U128 => Literal::U128(U128::zero()),
+            LiteralType::Scalar => Literal::Scalar(Scalar::zero()),
+            LiteralType::Signature => Literal::Signature(Box::new(Signature::from((
+                Scalar::zero(),
+                Scalar::zero(),
+                ComputeKey::try_from((Group::zero(), Group::zero()))?,
+            )))),
+            LiteralType::String => Literal::String(StringType::new("")),
+            LiteralType::Identifier => Literal::Identifier(Box::new(IdentifierLiteral::new("a")?)),
+        })
+    }
 }

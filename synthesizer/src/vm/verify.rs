@@ -431,7 +431,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 }
                 if consensus_version >= ConsensusVersion::V20 {
                     // Bound the size in bits of every plaintext type declared in the program. This runs
-                    // before deployment verification samples values, since sampling walks the leaves of
+                    // before deployment verification builds placeholder values, which walks the leaves of
                     // the declared type.
                     let max_plaintext_type_bits =
                         consensus_config_value!(N, MAX_PLAINTEXT_TYPE_SIZE_IN_BITS, current_block_height).ok_or_else(

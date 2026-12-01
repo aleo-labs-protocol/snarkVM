@@ -89,7 +89,7 @@ use snarkvm_synthesizer_snark::{Certificate, ProvingKey, UniversalSRS, Verifying
 use snarkvm_utilities::{locks::RwLock, timing_event, timing_span};
 
 use indexmap::IndexMap;
-use rand::{CryptoRng, RngExt as Rng, SeedableRng, rngs::StdRng};
+use rand::{CryptoRng, RngExt as Rng};
 use std::{
     cell::OnceCell,
     collections::HashMap,
@@ -192,15 +192,27 @@ impl<N: Network> CallStack<N> {
 }
 
 impl<N: Network> CallStack<N> {
-    /// In `CheckDeployment` mode, sets the synthesis limits of the current circuit. After a `call`, sets them only if
-    /// the limits hold after calls.
-    pub(crate) fn set_synthesis_limits<A: circuit::Aleo<Network = N>>(&self, after_call: bool) {
+    /// Returns `true` if the call stack synthesizes its circuits without values.
+    pub(crate) fn without_values(&self) -> bool {
+        matches!(self, CallStack::Synthesize(..) | CallStack::CheckDeployment(..))
+    }
+
+    /// In `Synthesize` and `CheckDeployment` modes, sets the current circuit to synthesize without values. In
+    /// `CheckDeployment` mode, also applies the limits to the current circuit, and after a `call` only if they hold
+    /// after calls. The mode is part of the R1CS, so the caller's circuit brings it back after a `call`.
+    pub(crate) fn set_synthesis_settings<A: circuit::Aleo<Network = N>>(&self, after_call: bool) {
         if let CallStack::CheckDeployment(.., settings) = self
             && (!after_call || settings.limits_hold_after_calls)
         {
             A::set_constraint_limit(settings.constraint_limit);
             A::set_variable_limit(settings.variable_limit);
             A::set_non_zero_limit(settings.non_zero_limit);
+        }
+        if self.without_values() {
+            match after_call {
+                true => debug_assert_eq!(A::synthesis_mode(), circuit::SynthesisMode::WithoutValues),
+                false => A::set_synthesis_mode(circuit::SynthesisMode::WithoutValues),
+            }
         }
     }
 

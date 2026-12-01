@@ -80,23 +80,12 @@ fn test_static_call_to_constant_output_across_v23() -> Result<()> {
     let tx = vm.deploy(&caller_private_key, &Program::from_str(CALLEE)?, None, 0, None, rng)?;
     add_and_test_with_costs(&vm, &caller_private_key, None, &[tx], rng);
 
-    // Before V23, the caller's circuit depends on the value that synthesis samples for the constant output. The
-    // validators sample it with a seed derived from the deployment, which is fixed by the program and the owner. So
-    // only some programs with such a call can be deployed, and each attempt below uses a new program name.
+    // Before V23, the caller's circuit depends on the value of the constant output. Key synthesis and the deployment
+    // check both use a placeholder for it, so the deployment is accepted.
     assert_eq!(next_consensus_version(&vm)?, ConsensusVersion::V22);
-    let mut accepted = None;
-    for attempt in 0..32 {
-        let name = format!("calls_constant_{attempt}");
-        let tx = vm.deploy(&caller_private_key, &caller(&name, &calling("constant_output"))?, None, 0, None, rng)?;
-        match vm.check_transaction(&tx, None, rng) {
-            Ok(()) => {
-                accepted = Some((name, tx));
-                break;
-            }
-            Err(error) => assert!(!error.to_string().contains(REJECTION), "unexpected error: {error}"),
-        }
-    }
-    let (name, tx) = accepted.expect("a deployment of the caller must be accepted before V23");
+    let name = "calls_constant_before_v23";
+    let tx = vm.deploy(&caller_private_key, &caller(name, &calling("constant_output"))?, None, 0, None, rng)?;
+    vm.check_transaction(&tx, None, rng)?;
     let program_id = format!("{name}.aleo");
     add_and_test_with_costs(&vm, &caller_private_key, None, &[tx], rng);
 
@@ -118,11 +107,11 @@ fn test_static_call_to_constant_output_across_v23() -> Result<()> {
     assert_eq!(executions.len(), 1, "exactly one value of the constant output must be accepted");
     add_and_test_with_costs(&vm, &caller_private_key, None, &executions, rng);
 
-    let tx = vm.deploy(&caller_private_key, &caller(&name, &calling("constant_output"))?, None, 0, None, rng)?;
+    let tx = vm.deploy(&caller_private_key, &caller(name, &calling("constant_output"))?, None, 0, None, rng)?;
     let error = vm.check_transaction(&tx, None, rng).unwrap_err().to_string();
     assert!(error.contains(REJECTION), "unexpected error: {error}");
 
-    let upgrade = caller(&name, "    ternary r0 1u8 0u8 into r1;\n    output r1 as u8.private;\n")?;
+    let upgrade = caller(name, "    ternary r0 1u8 0u8 into r1;\n    output r1 as u8.private;\n")?;
     let tx = vm.deploy(&caller_private_key, &upgrade, None, 0, None, rng)?;
     add_and_test_with_costs(&vm, &caller_private_key, None, &[tx], rng);
     assert_eq!(*vm.process().get_stack(program_id.as_str())?.program_edition(), 1);
