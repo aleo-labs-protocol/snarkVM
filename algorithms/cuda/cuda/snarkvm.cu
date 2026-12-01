@@ -1130,6 +1130,9 @@ public:
         // already running still write this frame, so wait for them first.
         for (size_t i = 0; i < gpu_count; i++) {
             auto work = [&, i]() {
+                // This pool thread outlives the call, and a launch check would
+                // report an error a previous job left as its last error.
+                cudaGetLastError();
                 int dev = i;
                 size_t start = i * bases_per_gpu;
                 size_t sz = std::min(bases_per_gpu, npoints - start);
