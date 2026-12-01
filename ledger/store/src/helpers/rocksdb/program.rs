@@ -94,6 +94,11 @@ impl<N: Network> FinalizeStorage<N> for FinalizeDB<N> {
         })
     }
 
+    /// Stamps the database with the version that program history needs.
+    fn allow_program_history(&self) -> Result<()> {
+        self.program_history_map.raise_storage_version(rocksdb::StorageVersion::V2)
+    }
+
     /// Returns the committee store.
     fn committee_store(&self) -> &CommitteeStore<N, Self::CommitteeStorage> {
         &self.committee_store

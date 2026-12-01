@@ -143,6 +143,11 @@ pub trait FinalizeStorage<N: Network>: crate::sealed::Sealed + 'static + Clone +
     /// Returns the storage mode.
     fn storage_mode(&self) -> &StorageMode;
 
+    /// Ensures the backend can write the program history layout.
+    fn allow_program_history(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Starts an atomic batch write operation.
     fn start_atomic(&self) {
         self.committee_store().start_atomic();
@@ -730,6 +735,9 @@ impl<N: Network, P: FinalizeStorage<N>> FinalizeStore<N, P> {
         if let Some(previous) = &previous {
             ensure!(height >= previous.2, "History cursor exceeds the current ledger height");
         }
+        if archival || !selected.is_empty() {
+            self.storage.allow_program_history()?;
+        }
 
         // An active archival range stops at the last indexed block when recording changes or skips blocks.
         if previous.as_ref().is_some_and(|previous| previous.0 && (!archival || previous.2 != height)) {
@@ -933,6 +941,7 @@ impl<N: Network, P: FinalizeStorage<N>> FinalizeStore<N, P> {
             selected.iter().copied().collect()
         };
         ensure!(self.is_atomic_in_progress(), "Program history requires an atomic finalize batch");
+        self.storage.allow_program_history()?;
 
         if metadata.as_ref().is_some_and(|metadata| metadata.0 && !continuing_archival) {
             let previous_end = metadata.as_ref().map_or(0, |metadata| metadata.2);

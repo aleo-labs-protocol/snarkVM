@@ -1,6 +1,6 @@
 [package]
 name = "snarkvm-ledger-store"
-version = "4.13.1"
+version = "5.0.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "A data store for a decentralized virtual machine"
 homepage = "https://aleo.org"
@@ -40,6 +40,9 @@ workspace = true
 workspace = true
 
 [dependencies.snarkvm-ledger-narwhal-batch-certificate]
+workspace = true
+
+[dependencies.snarkvm-ledger-narwhal-batch-header]
 workspace = true
 
 [dependencies.snarkvm-ledger-puzzle]
@@ -88,6 +91,10 @@ optional = true
 
 [dependencies.tracing]
 workspace = true
+
+[dev-dependencies.snarkvm-ledger-authority]
+workspace = true
+features = [ "test-helpers" ]
 
 [dev-dependencies.snarkvm-ledger-block]
 workspace = true
