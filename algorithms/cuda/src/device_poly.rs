@@ -833,4 +833,25 @@ mod tests {
         assert!(clone.host::<Vec<Fr>>(|_| unreachable!("downloaded once")).expect("device-only") == &g);
         assert_eq!(stats().downloaded_bytes, before + 32 * g.len());
     }
+
+    /// A reservation that fails partway returns what it took to the device
+    /// before the host path runs.
+    #[test]
+    fn a_reservation_the_pool_cannot_hold_returns_its_memory() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        if !one_gpu() {
+            return;
+        }
+        // Builds the device pool and the resident pool, so neither is counted below.
+        assert!(crate::pool_elements() > 0);
+        drop(super::reserve(1).expect("a small reservation fits"));
+        let (free, _) = crate::device_memory().expect("the runtime reports memory");
+        // Each buffer is three eighths of the free memory: two fit, the third does not.
+        let domain = free / 8 * 3 / super::FR_BYTES;
+        let failures = stats().retain_failures;
+        assert!(super::reserve(domain).is_none(), "four buffers of {domain} elements fit in {free} bytes");
+        assert_eq!(stats().retain_failures, failures + 1);
+        let (after, _) = crate::device_memory().expect("the runtime reports memory");
+        assert!(after + (64 << 20) >= free, "{} of {} MiB stayed in the pool", (free - after) >> 20, free >> 20);
+    }
 }

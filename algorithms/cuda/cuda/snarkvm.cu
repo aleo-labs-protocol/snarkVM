@@ -1145,6 +1145,10 @@ public:
                         cudaFreeAsync(out[j].p, stream);
                     out[j].p = nullptr;
                 }
+                // The pool hands freed memory back to the device only at a
+                // sync of the stream the free was queued on.
+                if (i > 0 && cudaStreamSynchronize(stream) != cudaSuccess)
+                    cudaGetLastError();
                 return false;
             }
         }
