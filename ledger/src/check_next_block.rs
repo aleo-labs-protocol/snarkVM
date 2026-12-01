@@ -74,13 +74,10 @@ pub enum CheckBlockError<N: Network> {
     /// lookback for its round, which this node read without error.
     #[error("Certificate '{certificate_id}' for round {round} does not meet quorum requirements")]
     SubdagQuorumNotMet { certificate_id: Field<N>, round: u64 },
-    /// The block at the next height is not a quorum block.
     #[error("The next block must be a quorum block")]
     NotQuorumBlock,
-    /// The block passed speculation and [`Block::verify`], except that its timestamp is later than
-    /// `current_timestamp`, the clock reading of this node.
-    ///
-    /// The checks after [`Block::verify`] did not run, so the block may still fail them.
+    /// The block passed speculation and [`Block::verify`], but its timestamp is later than `current_timestamp`,
+    /// the clock of this node. The checks after [`Block::verify`] did not run.
     #[error("Timestamp is in the future (found '{timestamp}', expected before '{current_timestamp}')")]
     TimestampInFuture { timestamp: i64, current_timestamp: i64 },
     #[error(transparent)]
@@ -99,10 +96,9 @@ impl<N: Network> CheckBlockError<N> {
     ///
     /// A `true` error comes only from a comparison of the block with ledger state that this node read without error.
     /// It does not depend on the clock of this node or on the outcome of a failed read.
-    /// The ledger state is this node's own, so a block from another chain also gives `true`.
+    /// The ledger state is this node's own: an honest peer on another fork can send a block that gives `true`.
     ///
-    /// `false` does not mean that the block is valid. Some variants that give `false` can also come from an
-    /// invalid block.
+    /// `false` does not mean that the block is valid.
     pub fn is_block_fault(&self) -> bool {
         match self {
             Self::SubdagQuorumNotMet { .. } | Self::NotQuorumBlock => true,
@@ -191,6 +187,11 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             return Err(CheckBlockError::InvalidHeight { expected: expected_height, actual: block.height() });
         }
 
+        // Every block after genesis must be a quorum block.
+        if !block.authority().is_quorum() {
+            return Err(CheckBlockError::NotQuorumBlock);
+        }
+
         // Ensure the certificates in the block subdag have met quorum requirements.
         self.check_block_subdag_quorum(block)?;
 
@@ -263,11 +264,6 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             return Err(CheckBlockError::InvalidRound { new: block.round(), previous: latest_block.round() });
         }
 
-        // Every block after genesis must be a quorum block.
-        if !block.authority().is_quorum() {
-            return Err(CheckBlockError::NotQuorumBlock);
-        }
-
         // Ensure the solutions do not already exist.
         for solution_id in block.solutions().solution_ids() {
             if self.contains_solution_id(solution_id)? {
@@ -296,8 +292,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         };
 
         let current_timestamp = OffsetDateTime::now_utc().unix_timestamp();
-        // `Block::verify` compares the block timestamp with the clock as its last check. `i64::MAX` passes that check,
-        // so a block that fails only it reaches the comparison with `current_timestamp` below.
+        // `Block::verify` uses its current timestamp only to reject a block from the future. `i64::MAX` turns that
+        // check off, and the comparison with `current_timestamp` below replaces it.
         let (expected_existing_solution_ids, expected_existing_transaction_ids) =
             match self.vm.check_block_content_inner(
                 block,
