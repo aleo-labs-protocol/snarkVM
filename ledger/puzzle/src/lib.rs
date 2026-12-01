@@ -50,21 +50,16 @@ use console::{
     },
     types::U64,
 };
-use snarkvm_utilities::{ensure_equals, timing_event, timing_span};
+use snarkvm_utilities::{ensure_equals, locks::RwLock, timing_event, timing_span};
 
 use anyhow::Context;
 use core::num::NonZeroUsize;
 use indexmap::IndexMap;
-#[cfg(feature = "locktick")]
-use locktick::parking_lot::RwLock;
 use lru::LruCache;
-#[cfg(not(feature = "locktick"))]
-use parking_lot::RwLock;
 use rand::SeedableRng;
 use rand_chacha::ChaChaRng;
 use std::sync::Arc;
 
-#[cfg(not(feature = "serial"))]
 use rayon::prelude::*;
 
 /// The arity of the Merkle tree.
@@ -375,7 +370,7 @@ mod tests {
 
     use anyhow::Result;
     use core::marker::PhantomData;
-    use rand::{CryptoRng, RngExt, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     use rand_chacha::ChaChaRng;
 
     type CurrentNetwork = console::network::MainnetV0;
@@ -681,41 +676,5 @@ mod tests {
                 assert_eq!(puzzle.get_proof_target(solution).unwrap(), proof_target);
             }
         }
-    }
-
-    /// Use `cargo test profiler --features timer` to run this test.
-    #[ignore]
-    #[test]
-    fn test_profiler() -> Result<()> {
-        fn sample_address_and_counter(rng: &mut impl CryptoRng) -> (Address<CurrentNetwork>, u64) {
-            let private_key = PrivateKey::new(rng).unwrap();
-            let address = Address::try_from(private_key).unwrap();
-            let counter = rng.next_u64();
-            (address, counter)
-        }
-
-        let mut rng = rand::rng();
-
-        // Initialize a new puzzle.
-        let puzzle = sample_puzzle();
-
-        // Initialize an epoch hash.
-        let epoch_hash = rng.random();
-
-        for batch_size in [1, 2, <CurrentNetwork as Network>::MAX_SOLUTIONS] {
-            // Generate the solutions.
-            let solutions = (0..batch_size)
-                .map(|_| {
-                    let (address, counter) = sample_address_and_counter(&mut rng);
-                    puzzle.prove(epoch_hash, address, counter, None).unwrap()
-                })
-                .collect::<Vec<_>>();
-            // Construct the solutions.
-            let solutions = PuzzleSolutions::new(solutions).unwrap();
-            // Verify the solutions.
-            puzzle.check_solutions(&solutions, epoch_hash, 0u64).unwrap();
-        }
-
-        bail!("\n\nRemember to #[ignore] this test!\n\n")
     }
 }

@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use snarkvm_fields::One;
+
 use crate::{
     bls12_377::{
         Fq,
@@ -20,6 +22,7 @@ use crate::{
         Fq6Parameters,
         Fq12,
         Fq12Parameters,
+        FqParameters,
         g1::Bls12_377G1Parameters,
         g2::Bls12_377G2Parameters,
     },
@@ -40,6 +43,8 @@ use crate::{
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Bls12_377Parameters;
 
+impl crate::sealed::Sealed for Bls12_377Parameters {}
+
 impl Bls12Parameters for Bls12_377Parameters {
     type Fp = Fq;
     type Fp12Params = Fq12Parameters;
@@ -52,6 +57,19 @@ impl Bls12Parameters for Bls12_377Parameters {
     const X: &'static [u64] = &[0x8508c00000000001];
     /// `x` is positive.
     const X_IS_NEGATIVE: bool = false;
+
+    fn miller_loop_fp12(pairs: &[(&G1Prepared<Self>, &G2Prepared<Self>)]) -> Fq12 {
+        if snarkvm_fields::ifma::is_supported::<FqParameters>()
+            && let Some(scales) = Bls12::<Self>::g1_d_scales(pairs)
+        {
+            let lines: Vec<_> =
+                scales.iter().zip(pairs).map(|([s0, s1], (_, q))| ([s0, s1], q.ell_coeffs.as_slice())).collect();
+            if let Some(f) = snarkvm_fields::ifma::miller_loop_fp12(&Fq12::one(), Self::X, &lines) {
+                return f;
+            }
+        }
+        Bls12::<Self>::miller_loop_scalar(pairs)
+    }
 }
 
 pub type Bls12_377 = Bls12<Bls12_377Parameters>;

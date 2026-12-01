@@ -17,7 +17,7 @@
 //! `SERIAL` and are alone in their process, so the process-wide counters and
 //! `fail_retains` move only with them.
 
-#![cfg(all(feature = "cuda", feature = "test", target_arch = "x86_64"))]
+#![cfg(all(feature = "cuda", feature = "test-helpers", target_arch = "x86_64"))]
 
 use snarkvm_algorithms::{
     crypto_hash::PoseidonSponge,
