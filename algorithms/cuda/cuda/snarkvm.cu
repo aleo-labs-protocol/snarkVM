@@ -349,6 +349,11 @@ public:
         if (len == 0)
             return RustError{cudaSuccess};
 
+        // A one-element domain faults the interpolations, and sppark checks its
+        // NTT bound only with an `assert` that a release build drops.
+        if (lg_domain_size == 0 || lg_domain_size > MAX_LG_DOMAIN_SIZE
+            || lg_mul_domain > MAX_LG_DOMAIN_SIZE)
+            return RustError{cudaErrorInvalidValue};
         size_t domain_size = (size_t)1 << lg_domain_size;
         size_t mul_domain = (size_t)1 << lg_mul_domain;
         if (len > domain_size || mul_domain < 2 * domain_size)
@@ -483,6 +488,10 @@ public:
                                     const fr_t* assignment, size_t assignment_len,
                                     uint32_t lg_domain_size, uint32_t lg_mul_domain)
     {
+        // As in `FourthRoundChain`.
+        if (lg_domain_size == 0 || lg_domain_size > MAX_LG_DOMAIN_SIZE
+            || lg_mul_domain > MAX_LG_DOMAIN_SIZE)
+            return RustError{cudaErrorInvalidValue};
         size_t domain_size = (size_t)1 << lg_domain_size;
         size_t mul_domain = (size_t)1 << lg_mul_domain;
         // `Evaluations::from_vec_and_domain` requires the evaluations to fill
@@ -557,6 +566,9 @@ public:
         if (len == 0)
             return RustError{cudaSuccess};
 
+        // As in `FourthRoundChain`.
+        if (lg_domain_size == 0 || lg_domain_size > MAX_LG_DOMAIN_SIZE)
+            return RustError{cudaErrorInvalidValue};
         size_t domain_size = (size_t)1 << lg_domain_size;
         if (len > domain_size)
             return RustError{cudaErrorInvalidValue};

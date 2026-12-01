@@ -26,9 +26,10 @@
 // 2^MAX_LG_DOMAIN. `snarkvm_algorithms_cuda::max_domain()` gives the circuit
 // bound this implies.
 //
-// sppark also guards `lg_domain_size <= MAX_LG_DOMAIN_SIZE` (28) in
-// ntt/ntt.cuh with a plain `assert`, which a release build compiles out, so a
-// MAX_LG_DOMAIN above 26 claims an NTT bound sppark does not enforce.
+// sppark guards `lg_domain_size <= MAX_LG_DOMAIN_SIZE` (28) in ntt/ntt.cuh
+// only with a plain `assert`, which a release build compiles out, so the
+// `static_assert` below keeps the pool's NTT bound, MAX_LG_DOMAIN + 2, within
+// it.
 //
 // The pool costs `allocated_elements * FLIP_FLOP * sizeof(fr_t)` of device and
 // pinned host memory per GPU, which is 3 GiB of each at 23.
@@ -38,6 +39,8 @@
 #ifndef MAX_LG_DOMAIN
 #define MAX_LG_DOMAIN 23
 #endif
+static_assert(MAX_LG_DOMAIN + 2 <= MAX_LG_DOMAIN_SIZE,
+              "the pool admits NTTs of 2^(MAX_LG_DOMAIN + 2), above sppark's bound");
 
 // Why sppark lists no GPU: the runtime could not enumerate the devices, there
 // are none, or none is Volta or newer with cooperative launch.
@@ -146,6 +149,12 @@ extern "C" {
             return 0;
         }
         return (size_t)count;
+    }
+
+    /// sppark's NTT bound, as a log2 element count. It builds nothing.
+    uint32_t snarkvm_cuda_max_lg_domain_size() noexcept
+    {
+        return MAX_LG_DOMAIN_SIZE;
     }
 
     /// Elements the device pool reserves per device per stream slot.
