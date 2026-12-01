@@ -844,7 +844,7 @@ mod gpu_resident_evals {
     }
 
     fn one_gpu() -> bool {
-        snarkvm_algorithms_cuda::device_count() == 1
+        snarkvm_algorithms_cuda::resident_supported()
     }
 
     fn key(rng: &mut TestRng, len: usize) -> Arc<Key> {

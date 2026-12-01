@@ -50,8 +50,7 @@ pub trait Evals: Send + Sync + 'static {
 }
 
 /// Asked on the first upload, so an offer never initialises the device.
-// SAFETY: no arguments.
-static SUPPORTED: LazyLock<bool> = LazyLock::new(|| unsafe { super::snarkvm_bases_status() }.code == 0);
+static SUPPORTED: LazyLock<bool> = LazyLock::new(super::resident_supported);
 static REGISTRY: Mutex<Vec<Arc<Entry>>> = Mutex::new(Vec::new());
 
 static HITS: AtomicU64 = AtomicU64::new(0);
