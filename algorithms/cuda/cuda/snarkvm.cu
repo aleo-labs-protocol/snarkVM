@@ -179,16 +179,20 @@ static void accumulate_terms(const stream_t& stream, int sm_count, fr_t* d_out,
                              const std::vector<fr_t>& coeffs)
 {
     size_t n = srcs.size();
+    // With no terms the kernel still writes every coefficient, as zero.
+    if (n == 0) {
+        accumulate_device(stream, sm_count, d_out, out_len, nullptr, nullptr,
+                          nullptr, 0);
+        return;
+    }
     dev_ptr_t<const fr_t*> d_srcs{n, stream};
     dev_ptr_t<size_t> d_lens{n, stream};
     dev_ptr_t<fr_t> d_coeffs{n, stream};
-    if (n) {
-        stream.HtoD(&d_srcs[0], srcs.data(), n);
-        stream.HtoD(&d_lens[0], lens.data(), n);
-        stream.HtoD(&d_coeffs[0], coeffs.data(), n);
-    }
-    accumulate_device(stream, sm_count, d_out, out_len, n ? &d_srcs[0] : nullptr,
-                      n ? &d_lens[0] : nullptr, n ? &d_coeffs[0] : nullptr, n);
+    stream.HtoD(&d_srcs[0], srcs.data(), n);
+    stream.HtoD(&d_lens[0], lens.data(), n);
+    stream.HtoD(&d_coeffs[0], coeffs.data(), n);
+    accumulate_device(stream, sm_count, d_out, out_len, &d_srcs[0], &d_lens[0],
+                      &d_coeffs[0], n);
 }
 
 class snarkvm_t {
