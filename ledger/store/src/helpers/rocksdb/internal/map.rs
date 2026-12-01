@@ -575,6 +575,20 @@ impl<
     }
 
     ///
+    /// Visits confirmed entries, returning read, decode, or callback errors.
+    ///
+    fn try_for_each_confirmed<F>(&'a self, mut f: F) -> Result<()>
+    where
+        F: FnMut((Cow<'a, K>, Cow<'a, V>)) -> Result<()>,
+    {
+        for entry in self.database.prefix_iterator(&self.context) {
+            let (key, value) = entry?;
+            f((Cow::Owned(unchecked_deserialize(&key[PREFIX_LEN..])?), Cow::Owned(unchecked_deserialize(&value)?)))?;
+        }
+        Ok(())
+    }
+
+    ///
     /// Returns an iterator over each key in the map.
     ///
     fn keys_confirmed(&'a self) -> Self::Keys {
