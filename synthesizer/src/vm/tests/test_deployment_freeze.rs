@@ -19,13 +19,14 @@
 //! The test network has four validators with stakes `M+1, M+1, 2M+1, 2M` (where `M` is
 //! `MIN_VALIDATOR_STAKE`), so the total is `6M+3` and the threshold `total * 2 / 3 + 1` is `4M+3`.
 //! Validators 0, 1 and 3 together hold `4M+2`, one microcredit below it. Validators 0, 1 and 2
-//! together hold exactly `4M+3`. Blocks carry no reward ratifications, so stakes never change.
+//! together hold exactly `4M+3`. Blocks carry no reward ratifications, so stakes change only where a
+//! test bonds or unbonds.
 
 use super::*;
 
 use console::account::{Signature, ViewKey};
 use snarkvm_ledger_block::{Header, Metadata, Transactions};
-use snarkvm_ledger_committee::MIN_VALIDATOR_STAKE;
+use snarkvm_ledger_committee::{MIN_DELEGATOR_STAKE, MIN_VALIDATOR_STAKE};
 use snarkvm_synthesizer_process::{
     deployment_freeze::{
         ACTION_FREEZE,
@@ -62,29 +63,26 @@ fn stakes() -> [u64; 4] {
 /// Returns the validator keys and the genesis block of the test network, shared across tests.
 fn quorum_genesis(rng: &mut TestRng) -> (Vec<PrivateKey<CurrentNetwork>>, Block<CurrentNetwork>) {
     static INSTANCE: OnceLock<(Vec<PrivateKey<CurrentNetwork>>, Block<CurrentNetwork>)> = OnceLock::new();
-    INSTANCE
-        .get_or_init(|| {
-            let keys: Vec<_> = (0..4).map(|_| PrivateKey::<CurrentNetwork>::new(rng).unwrap()).collect();
-            let addresses: Vec<_> = keys.iter().map(|key| Address::try_from(key).unwrap()).collect();
-            let stakes = stakes();
-            let members: IndexMap<_, _> =
-                addresses.iter().zip_eq(stakes).map(|(address, stake)| (*address, (stake, true, 0u8))).collect();
-            let committee = Committee::<CurrentNetwork>::new_genesis(members).unwrap();
-            let bonded_balances: IndexMap<_, _> = addresses
-                .iter()
-                .zip_eq(stakes)
-                .map(|(address, stake)| (*address, (*address, *address, stake)))
-                .collect();
-            let remaining = CurrentNetwork::STARTING_SUPPLY - stakes.iter().sum::<u64>();
-            let mut public_balances: IndexMap<_, _> =
-                addresses.iter().map(|address| (*address, remaining / 4)).collect();
-            // Give the remainder to the first validator, so that the total supply matches.
-            *public_balances.get_mut(&addresses[0]).unwrap() += remaining % 4;
-            let genesis =
-                sample_vm().genesis_quorum(&keys[0], committee, public_balances, bonded_balances, rng).unwrap();
-            (keys, genesis)
-        })
-        .clone()
+    INSTANCE.get_or_init(|| genesis_with_stakes(&stakes(), rng)).clone()
+}
+
+/// Returns the keys of new validators with the given stakes, and a genesis block whose committee is
+/// those validators. Each validator bonds to itself, and they share the rest of the supply.
+fn genesis_with_stakes(stakes: &[u64], rng: &mut TestRng) -> (Vec<PrivateKey<CurrentNetwork>>, Block<CurrentNetwork>) {
+    let keys: Vec<_> = stakes.iter().map(|_| PrivateKey::<CurrentNetwork>::new(rng).unwrap()).collect();
+    let addresses: Vec<_> = keys.iter().map(|key| Address::try_from(key).unwrap()).collect();
+    let members: IndexMap<_, _> =
+        addresses.iter().zip_eq(stakes).map(|(address, stake)| (*address, (*stake, true, 0u8))).collect();
+    let committee = Committee::<CurrentNetwork>::new_genesis(members).unwrap();
+    let bonded_balances: IndexMap<_, _> =
+        addresses.iter().zip_eq(stakes).map(|(address, stake)| (*address, (*address, *address, *stake))).collect();
+    let remaining = CurrentNetwork::STARTING_SUPPLY - stakes.iter().sum::<u64>();
+    let share = remaining / stakes.len() as u64;
+    let mut public_balances: IndexMap<_, _> = addresses.iter().map(|address| (*address, share)).collect();
+    // Give the remainder to the first validator, so that the total supply matches.
+    *public_balances.get_mut(&addresses[0]).unwrap() += remaining % stakes.len() as u64;
+    let genesis = sample_vm().genesis_quorum(&keys[0], committee, public_balances, bonded_balances, rng).unwrap();
+    (keys, genesis)
 }
 
 /// A test network: a VM on the quorum genesis, and the validator keys.
@@ -96,8 +94,12 @@ struct Env {
 impl Env {
     fn new(rng: &mut TestRng) -> Self {
         let (keys, genesis) = quorum_genesis(rng);
+        Self::from_genesis(keys, &genesis)
+    }
+
+    fn from_genesis(keys: Vec<PrivateKey<CurrentNetwork>>, genesis: &Block<CurrentNetwork>) -> Self {
         let vm = sample_vm();
-        vm.add_next_block(&genesis).unwrap();
+        vm.add_next_block(genesis).unwrap();
         Self { vm, keys }
     }
 
@@ -297,11 +299,33 @@ impl Env {
             .unwrap();
     }
 
-    /// The committee members, sorted by field cast, without the padding.
+    /// The genesis committee members, sorted by field cast, without the padding.
     fn committee_list(&self) -> Vec<Address<CurrentNetwork>> {
-        let (mut list, count) = committee_list((0..4).map(|index| self.address(index))).unwrap();
+        self.list_of(&(0..self.keys.len()).collect::<Vec<_>>())
+    }
+
+    /// The given validators, sorted by field cast, without the padding.
+    fn list_of(&self, members: &[usize]) -> Vec<Address<CurrentNetwork>> {
+        let (mut list, count) = committee_list(members.iter().map(|index| self.address(*index))).unwrap();
         list.truncate(count as usize);
         list
+    }
+
+    /// Returns whether `address` is in the committee.
+    fn in_committee(&self, address: Address<CurrentNetwork>) -> bool {
+        self.mapping("credits.aleo", "committee", Plaintext::from(Literal::Address(address))).is_some()
+    }
+
+    /// Builds a `credits.aleo/{function}` transaction signed by `key`.
+    fn credits(
+        &self,
+        key: &PrivateKey<CurrentNetwork>,
+        function: &str,
+        inputs: &[String],
+        rng: &mut TestRng,
+    ) -> Transaction<CurrentNetwork> {
+        let inputs = inputs.iter().map(|input| Value::<CurrentNetwork>::from_str(input).unwrap());
+        self.vm.execute(key, ("credits.aleo", function), inputs, None, 0, None, rng).unwrap()
     }
 
     /// The payload of a vote on the current nonce that expires in 1,000 blocks. `action` is
@@ -1233,4 +1257,171 @@ fn test_deployment_freeze_submit_votes_count_and_members() {
     assert_ne!(mask & (1 << 4), 0);
     failing.push(env.try_submit_unproven_raw(&env.keys[0], &padded, 4, mask, &signatures, &good, rng).unwrap());
     setup.assert_rejected(&failing, rng);
+}
+
+/// Finalize tallies stake when the submission runs, not when the votes were signed. Two votes are
+/// signed: validators 0, 1 and 2, exactly at the threshold, and 0, 1 and 3, one microcredit below it.
+/// Then a delegator bonds to validator 3. The first now falls short of the higher threshold, and the
+/// second, which counts validator 3's new stake, passes.
+#[test]
+#[ignore = "slow"]
+fn test_deployment_freeze_submit_votes_stake_changes() {
+    let rng = &mut TestRng::default();
+    let env = env_at_activation(rng);
+    let list = env.committee_list();
+    let literal = env.vote_literal(Some(200));
+    let at_threshold = env.submit_unproven_with(&list, 4, &QUORUM, &literal, rng);
+    let below_threshold = env.submit_unproven_with(&list, 4, &[0, 1, 3], &literal, rng);
+
+    // A delegator bonds the minimum delegation to validator 3.
+    let delegator = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+    let delegator_address = Address::try_from(&delegator).unwrap();
+    let amount = MIN_DELEGATOR_STAKE;
+    let fund = env.credits(
+        &env.keys[0],
+        "transfer_public",
+        &[delegator_address.to_string(), format!("{}u64", amount + 10_000_000)],
+        rng,
+    );
+    let block = env.add_block(std::slice::from_ref(&fund), rng);
+    assert_eq!(outcome(&block, &fund), "accepted");
+    let bond = env.credits(
+        &delegator,
+        "bond_public",
+        &[env.address(3).to_string(), delegator_address.to_string(), format!("{amount}u64")],
+        rng,
+    );
+    let block = env.add_block(std::slice::from_ref(&bond), rng);
+    assert_eq!(outcome(&block, &bond), "accepted");
+
+    // The votes signed before the delegation are tallied against the stake after it.
+    let block = env.add_block_unchecked(&[at_threshold.clone(), below_threshold.clone()], rng);
+    assert_eq!(outcome(&block, &at_threshold), "rejected");
+    assert_eq!(outcome(&block, &below_threshold), "accepted");
+    let start = block.height() + FREEZE_DELAY;
+    assert_eq!(env.freeze_value(), Some(FreezeWindow { start, end: block.height() + 200 }));
+    assert_eq!(env.nonce(), 1);
+}
+
+/// The payload does not name the committee, so votes signed before a validator joins or leaves still
+/// count, against the committee at submission. A list from before the change fails in finalize; the
+/// list of the new committee, with the same votes, passes.
+#[test]
+#[ignore = "slow"]
+fn test_deployment_freeze_submit_votes_committee_joins_and_leaves() {
+    let rng = &mut TestRng::default();
+    let mut env = env_at_activation(rng);
+    let old_members = [0, 1, 2, 3];
+    let freeze = env.vote_literal(Some(200));
+
+    // Validator 4 joins with the minimum stake. The total is then 7M+3, and validators 0 to 3, with
+    // 6M+3, still reach the threshold.
+    env.keys.push(PrivateKey::new(rng).unwrap());
+    let newcomer = env.address(4);
+    let fund = env.credits(
+        &env.keys[1],
+        "transfer_public",
+        &[newcomer.to_string(), format!("{}u64", MIN_VALIDATOR_STAKE + 10_000_000)],
+        rng,
+    );
+    env.add_block(std::slice::from_ref(&fund), rng);
+    let withdrawal = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap();
+    let join = env.credits(
+        &env.keys[4].clone(),
+        "bond_validator",
+        &[withdrawal.to_string(), format!("{MIN_VALIDATOR_STAKE}u64"), "0u8".to_string()],
+        rng,
+    );
+    let block = env.add_block(std::slice::from_ref(&join), rng);
+    assert_eq!(outcome(&block, &join), "accepted");
+    assert!(env.in_committee(newcomer));
+
+    // The old list fails with either count; the new one passes with the same votes.
+    let stale = env.list_of(&old_members);
+    let fresh = env.list_of(&[0, 1, 2, 3, 4]);
+    let stale_count = env.submit_unproven_with(&stale, 4, &old_members, &freeze, rng);
+    let missing_member = env.submit_unproven_with(&stale, 5, &old_members, &freeze, rng);
+    let current = env.submit_unproven_with(&fresh, 5, &old_members, &freeze, rng);
+    let block = env.add_block_unchecked(&[stale_count.clone(), missing_member.clone(), current.clone()], rng);
+    assert_eq!(outcome(&block, &stale_count), "rejected");
+    assert_eq!(outcome(&block, &missing_member), "rejected");
+    assert_eq!(outcome(&block, &current), "accepted");
+    assert_eq!(env.nonce(), 1);
+
+    // A thaw is signed by validators 0, 1, 2 and 4. Then validator 3 unbonds its whole stake and
+    // leaves, so the signers hold all of the stake.
+    let thaw = env.vote_literal(None);
+    let signers = [0, 1, 2, 4];
+    let stale = env.submit_unproven_with(&fresh, 5, &signers, &thaw, rng);
+    let current = env.submit_unproven_with(&env.list_of(&signers), 4, &signers, &thaw, rng);
+    let leave = env.credits(
+        &env.keys[3].clone(),
+        "unbond_public",
+        &[env.address(3).to_string(), format!("{}u64", stakes()[3])],
+        rng,
+    );
+    let block = env.add_block(std::slice::from_ref(&leave), rng);
+    assert_eq!(outcome(&block, &leave), "accepted");
+    assert!(!env.in_committee(env.address(3)));
+    let block = env.add_block_unchecked(&[stale.clone(), current.clone()], rng);
+    assert_eq!(outcome(&block, &stale), "rejected");
+    assert_eq!(outcome(&block, &current), "accepted");
+    assert_eq!(env.freeze_value(), Some(FreezeWindow { start: 0, end: 0 }));
+    assert_eq!(env.nonce(), 2);
+}
+
+/// A committee of the largest size the network allows, so the slots past the four of the other tests
+/// are active in finalize. Genesis allows a smaller committee, so validators join until it is full.
+/// The signers sit at the end of the list, so the tally depends on the late slots: one signer short
+/// of the threshold fails, and the threshold passes.
+#[test]
+#[ignore = "slow"]
+fn test_deployment_freeze_submit_votes_full_committee() {
+    let rng = &mut TestRng::default();
+    let genesis_size = CurrentNetwork::MAX_CERTIFICATES.first().unwrap().1 as usize;
+    let size = Committee::<CurrentNetwork>::max_committee_size() as usize;
+    let (keys, genesis) = genesis_with_stakes(&vec![MIN_VALIDATOR_STAKE; genesis_size], rng);
+    let mut env = Env::from_genesis(keys, &genesis);
+    env.advance_to(CurrentNetwork::CONSENSUS_HEIGHT(DEPLOYMENT_FREEZE_CONSENSUS_VERSION).unwrap(), rng);
+
+    // Validators join, with the minimum stake, until the committee is full.
+    let joiners: Vec<_> = (genesis_size..size).map(|_| PrivateKey::<CurrentNetwork>::new(rng).unwrap()).collect();
+    let withdrawal = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap();
+    let funds: Vec<_> = joiners
+        .iter()
+        .enumerate()
+        .map(|(index, joiner)| {
+            let amount = format!("{}u64", MIN_VALIDATOR_STAKE + 10_000_000);
+            let address = Address::try_from(joiner).unwrap().to_string();
+            env.credits(&env.keys[index % genesis_size], "transfer_public", &[address, amount], rng)
+        })
+        .collect();
+    let block = env.add_block(&funds, rng);
+    assert!(funds.iter().all(|fund| outcome(&block, fund) == "accepted"));
+    let bonds: Vec<_> = joiners
+        .iter()
+        .map(|joiner| {
+            let inputs = [withdrawal.to_string(), format!("{MIN_VALIDATOR_STAKE}u64"), "0u8".to_string()];
+            env.credits(joiner, "bond_validator", &inputs, rng)
+        })
+        .collect();
+    let block = env.add_block(&bonds, rng);
+    assert!(bonds.iter().all(|bond| outcome(&block, bond) == "accepted"));
+    env.keys.extend(joiners);
+    assert!((0..size).all(|index| env.in_committee(env.address(index))));
+
+    // With equal stakes, the threshold is `size * 2 / 3 + 1` validators.
+    let list = env.committee_list();
+    let threshold = size * 2 / 3 + 1;
+    let at_slots = |slots: std::ops::Range<usize>| -> Vec<usize> {
+        slots.map(|slot| (0..size).find(|index| env.address(*index) == list[slot]).unwrap()).collect()
+    };
+    let literal = env.vote_literal(Some(200));
+    let count = u32::try_from(size).unwrap();
+    let short = env.submit_unproven_with(&list, count, &at_slots(size - threshold + 1..size), &literal, rng);
+    let enough = env.submit_unproven_with(&list, count, &at_slots(size - threshold..size), &literal, rng);
+    let block = env.add_block_unchecked(&[short.clone(), enough.clone()], rng);
+    assert_eq!(outcome(&block, &short), "rejected");
+    assert_eq!(outcome(&block, &enough), "accepted");
+    assert_eq!(env.nonce(), 1);
 }
