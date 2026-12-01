@@ -45,6 +45,8 @@ pub enum NTTType {
 unsafe extern "C" {
     fn snarkvm_cuda_device_count() -> usize;
 
+    fn snarkvm_cuda_max_lg_domain_size() -> u32;
+
     fn snarkvm_cuda_pool_elements() -> usize;
 
     fn snarkvm_cuda_device_memory(free: *mut usize, total: *mut usize) -> bool;
@@ -227,6 +229,14 @@ fn assert_type<T: 'static, Expected: 'static>() {
     );
 }
 
+/// Panics unless a domain of `2^lg` is within sppark's NTT bound, which sppark
+/// checks only with an `assert` that a release build drops.
+#[track_caller]
+fn assert_ntt_domain(lg: u32) {
+    let max = unsafe { snarkvm_cuda_max_lg_domain_size() };
+    assert!(lg <= max, "a domain of 2^{lg} exceeds the NTT's limit of 2^{max}");
+}
+
 /// Whether the build found nvcc and compiled the kernels. Without nvcc this
 /// crate still builds, so a workspace build, clippy and rust-analyzer need no
 /// nvcc, but nothing it declares links.
@@ -239,8 +249,9 @@ pub fn device_count() -> usize {
     unsafe { snarkvm_cuda_device_count() }
 }
 
-/// Device 0's free and total memory in bytes, or `None` if the runtime cannot
-/// say.
+/// Free and total memory in bytes of the first device sppark uses, which holds
+/// the resident copies, or `None` if there is no such device or the runtime
+/// cannot say.
 pub fn device_memory() -> Option<(usize, usize)> {
     let (mut free, mut total) = (0, 0);
     // SAFETY: writes two `usize`s.
@@ -292,6 +303,8 @@ pub fn lineval_interpolate_mul<T: 'static>(
     lg_mul_domain: u32,
 ) -> Result<(), cuda::Error> {
     assert_type::<T, Fr>();
+    assert_ntt_domain(lg_domain_size);
+    assert_ntt_domain(lg_mul_domain);
     assert!(lg_domain_size > 0, "the interpolation faults on a one-element domain");
     let domain = 1usize << lg_domain_size;
     let mul_domain = 1usize << lg_mul_domain;
@@ -391,6 +404,8 @@ pub fn fourth_round_chain<T: 'static>(
     selector_mult: &T,
 ) -> Result<Result<[DevicePoly; 4], [Vec<T>; 4]>, cuda::Error> {
     assert_type::<T, Fr>();
+    assert_ntt_domain(lg_domain_size);
+    assert_ntt_domain(lg_mul_domain);
     let len = row.len();
     assert_eq!(col.len(), len, "row and col are evaluations over the same domain");
     assert_eq!(rcv.len(), len, "row_col_val is over the same domain");
@@ -405,13 +420,18 @@ pub fn fourth_round_chain<T: 'static>(
     let sizes = [domain, domain, domain - 1, q_len];
     let host = || sizes.map(Vec::<T>::with_capacity);
     if len == 0 {
-        // SAFETY: each output has capacity for `n` elements, all set to the
-        // zero `Fr`, which is all zero bytes.
-        return Ok(Err(host().map(|mut out| unsafe {
-            out.as_mut_ptr().write_bytes(0, out.capacity());
-            out.set_len(out.capacity());
-            out
-        })));
+        // SAFETY: `T` is `Fr`, whose zero is all zero bytes.
+        unsafe { (f0_out as *mut T).write_bytes(0, 1) };
+        let mut outs = host();
+        for (out, n) in outs.iter_mut().zip(sizes) {
+            // SAFETY: each output has capacity for `n` elements, all set to
+            // the zero `Fr`, which is all zero bytes.
+            unsafe {
+                out.as_mut_ptr().write_bytes(0, n);
+                out.set_len(n);
+            }
+        }
+        return Ok(Err(outs));
     }
     // Below the early return: an empty input never reaches the transform.
     assert!(lg_domain_size > 0, "the interpolations fault on a one-element domain");
@@ -450,7 +470,7 @@ pub fn fourth_round_chain<T: 'static>(
         return Err(err);
     }
     if let Some(kept) = kept {
-        return Ok(Ok(device_poly::adopt(kept, kept_lens)));
+        return Ok(Ok(device_poly::adopt(kept, kept_lens, sizes)));
     }
     for (out, n) in outs.iter_mut().zip(sizes) {
         // SAFETY: with nothing kept, the C++ wrote all `n` of each output.
@@ -486,6 +506,7 @@ pub fn fourth_round_polys<T: 'static>(
     a_scale: &T,
 ) -> Result<(), cuda::Error> {
     assert_type::<T, Fr>();
+    assert_ntt_domain(lg_domain_size);
     let len = row.len();
     assert_eq!(col.len(), len, "row and col are evaluations over the same domain");
     assert_eq!(rcv.len(), len, "row_col_val is over the same domain");
@@ -779,6 +800,21 @@ pub mod resident_evals;
 mod argument_guards {
     use super::Fr;
 
+    /// An empty input returns zeroes at the lengths the host path returns,
+    /// without the device.
+    #[test]
+    fn fourth_round_chain_of_nothing_is_zeroes_at_the_host_lengths() {
+        let z = Fr::default();
+        let mut f0 = Fr::from(7u128);
+        let out = super::fourth_round_chain(7, &mut f0, &[], &[], &[], 4, 5, &z, &z, &z, &z, &z, &z)
+            .map_err(|e| e.code)
+            .expect("an empty input reaches no device")
+            .expect_err("an empty input keeps nothing");
+        assert_eq!(out.each_ref().map(Vec::len), [16, 16, 15, 7]);
+        assert!(out.iter().flatten().all(|x| *x == z));
+        assert!(f0 == z, "f(0) of nothing is zero");
+    }
+
     /// Zero passes the power-of-two test, so it has a check of its own.
     #[test]
     #[should_panic(expected = "non-zero power of 2")]
@@ -906,5 +942,123 @@ mod argument_guards {
         let (mut a, mut b, mut f) = (vec![Fr::default(); 1], vec![Fr::default(); 1], vec![Fr::default(); 1]);
         let z = Fr::default();
         let _ = super::fourth_round_polys(&mut a, &mut b, &mut f, &one, &one, &one, 0, &z, &z, &z, &z, &z);
+    }
+
+    fn above_the_bound() -> u32 {
+        unsafe { super::snarkvm_cuda_max_lg_domain_size() + 1 }
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds the NTT's limit")]
+    fn lineval_refuses_a_domain_above_the_ntt_bound() {
+        let mut out = vec![Fr::default(); 4];
+        let evals = [Fr::default(); 2];
+        let _ = super::lineval_interpolate_mul(&mut out, &evals, &evals[..1], above_the_bound(), 2);
+    }
+
+    /// In a release build a shift by 64 wraps to a one-element domain.
+    #[test]
+    #[should_panic(expected = "exceeds the NTT's limit")]
+    fn lineval_refuses_a_domain_exponent_of_64() {
+        let mut out = vec![Fr::default(); 4];
+        let evals = [Fr::default(); 2];
+        let _ = super::lineval_interpolate_mul(&mut out, &evals, &evals[..1], 64, 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds the NTT's limit")]
+    fn lineval_refuses_a_multiply_domain_above_the_ntt_bound() {
+        let mut out = vec![Fr::default(); 4];
+        let evals = [Fr::default(); 2];
+        let _ = super::lineval_interpolate_mul(&mut out, &evals, &evals[..1], 1, above_the_bound());
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds the NTT's limit")]
+    fn lineval_refuses_a_multiply_domain_exponent_of_64() {
+        let mut out = vec![Fr::default(); 4];
+        let evals = [Fr::default(); 2];
+        let _ = super::lineval_interpolate_mul(&mut out, &evals, &evals[..1], 1, 64);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds the NTT's limit")]
+    fn fourth_round_chain_refuses_a_domain_above_the_ntt_bound() {
+        let one = [Fr::default()];
+        let mut f0 = Fr::default();
+        let (z, lg) = (Fr::default(), above_the_bound());
+        let _ = super::fourth_round_chain(1, &mut f0, &one, &one, &one, lg, 2, &z, &z, &z, &z, &z, &z);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds the NTT's limit")]
+    fn fourth_round_chain_refuses_a_domain_exponent_of_64() {
+        let one = [Fr::default()];
+        let mut f0 = Fr::default();
+        let z = Fr::default();
+        let _ = super::fourth_round_chain(1, &mut f0, &one, &one, &one, 64, 2, &z, &z, &z, &z, &z, &z);
+    }
+
+    /// An empty input returns early, but not before the bound is checked.
+    #[test]
+    #[should_panic(expected = "exceeds the NTT's limit")]
+    fn fourth_round_chain_refuses_a_multiply_domain_above_the_ntt_bound() {
+        let none: [Fr; 0] = [];
+        let mut f0 = Fr::default();
+        let (z, lg) = (Fr::default(), above_the_bound());
+        let _ = super::fourth_round_chain(1, &mut f0, &none, &none, &none, 1, lg, &z, &z, &z, &z, &z, &z);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds the NTT's limit")]
+    fn fourth_round_chain_refuses_a_multiply_domain_exponent_of_64() {
+        let none: [Fr; 0] = [];
+        let mut f0 = Fr::default();
+        let z = Fr::default();
+        let _ = super::fourth_round_chain(1, &mut f0, &none, &none, &none, 1, 64, &z, &z, &z, &z, &z, &z);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds the NTT's limit")]
+    fn fourth_round_polys_refuses_a_domain_above_the_ntt_bound() {
+        let one = [Fr::default()];
+        let (mut a, mut b, mut f) = (vec![Fr::default(); 2], vec![Fr::default(); 2], vec![Fr::default(); 2]);
+        let (z, lg) = (Fr::default(), above_the_bound());
+        let _ = super::fourth_round_polys(&mut a, &mut b, &mut f, &one, &one, &one, lg, &z, &z, &z, &z, &z);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds the NTT's limit")]
+    fn fourth_round_polys_refuses_a_domain_exponent_of_64() {
+        let one = [Fr::default()];
+        let (mut a, mut b, mut f) = (vec![Fr::default(); 2], vec![Fr::default(); 2], vec![Fr::default(); 2]);
+        let z = Fr::default();
+        let _ = super::fourth_round_polys(&mut a, &mut b, &mut f, &one, &one, &one, 64, &z, &z, &z, &z, &z);
+    }
+}
+
+/// Calls that reach the device.
+#[cfg(all(test, have_nvcc))]
+mod device_calls {
+    use super::Fr;
+    use core::ffi::c_void;
+
+    /// The error of a failed runtime call stays as the thread's last error,
+    /// where the next call's launch checks would read it.
+    #[test]
+    fn a_failed_upload_does_not_fail_the_next_call_on_its_thread() {
+        if super::device_count() == 0 {
+            return;
+        }
+        let evals = [Fr::default(); 16];
+        let mut out = vec![Fr::default(); 32];
+        let mut lineval = || super::lineval_interpolate_mul(&mut out, &evals, &evals[..1], 4, 5).map_err(|e| e.code);
+        lineval().expect("the first call runs");
+        let srcs = [evals.as_ptr() as *const c_void];
+        let mut d: *mut c_void = std::ptr::null_mut();
+        // SAFETY: the allocation of 2^40 bytes fails before `srcs` is read.
+        let err = unsafe { super::snarkvm_resident_upload(&mut d, srcs.as_ptr(), 1, 1 << 40) };
+        assert_ne!(err.code, 0, "an upload of 2^40 bytes succeeded");
+        lineval().expect("the call after a failed upload runs");
     }
 }

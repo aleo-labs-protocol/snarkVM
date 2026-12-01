@@ -26,7 +26,7 @@
 use core::ffi::c_void;
 use std::{
     any::Any,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fmt,
     io::{Read, Write},
     marker::PhantomData,
@@ -224,8 +224,10 @@ pub fn combine<T: Copy + 'static>(terms: &[(T, &DevicePoly)]) -> Result<Option<D
         RETAIN_FAILURES.fetch_add(1, Relaxed);
         return Ok(None);
     }
+    let buf = Buffer::adopt(keep, out_len * FR_BYTES);
+    assert!(trimmed <= out_len, "the device trimmed {out_len} coefficients to {trimmed}");
     RETAINED.fetch_add(1, Relaxed);
-    Ok(Some(DevicePoly { buf: Buffer::adopt(keep, out_len * FR_BYTES), offset: 0, len: trimmed }))
+    Ok(Some(DevicePoly { buf, offset: 0, len: trimmed }))
 }
 
 /// Four buffers of `domain` elements from the resident pool for
@@ -247,8 +249,11 @@ pub(crate) fn reserve(domain: usize) -> Option<[Arc<Buffer>; 4]> {
 }
 
 /// `FourthRoundChain`'s kept `a`, `b`, `g = f[1..]` and `lhs`, at the trimmed
-/// lengths `lens`.
-pub(crate) fn adopt(kept: [Arc<Buffer>; 4], lens: [usize; 4]) -> [DevicePoly; 4] {
+/// lengths `lens`, each at most its untrimmed length in `sizes`.
+pub(crate) fn adopt(kept: [Arc<Buffer>; 4], lens: [usize; 4], sizes: [usize; 4]) -> [DevicePoly; 4] {
+    for (i, (len, size)) in lens.into_iter().zip(sizes).enumerate() {
+        assert!(len <= size, "the device kept {len} coefficients of output {i}, which has {size}");
+    }
     RETAINED.fetch_add(1, Relaxed);
     let mut i = 0;
     kept.map(|buf| {
@@ -387,16 +392,23 @@ impl CanonicalDeserialize for DeviceCopy {
 }
 
 thread_local! {
-    static LENT: RefCell<Vec<(DevicePoly, usize, usize)>> = const { RefCell::new(Vec::new()) };
+    /// Each loan's id, device copy, host address and length, oldest first.
+    static LENT: RefCell<Vec<(u64, DevicePoly, usize, usize)>> = const { RefCell::new(Vec::new()) };
+    static NEXT_LOAN: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Lends a device copy to the MSMs on this thread until dropped.
-pub struct Lend<'a>(bool, PhantomData<&'a ()>);
+/// Lends a device copy to the MSMs on this thread until dropped. It cannot
+/// leave the thread whose loan it ends.
+pub struct Lend<'a>(Option<u64>, PhantomData<(&'a (), *const ())>);
 
 impl Drop for Lend<'_> {
     fn drop(&mut self) {
-        if self.0 {
-            LENT.with_borrow_mut(|lent| lent.pop());
+        if let Some(id) = self.0 {
+            LENT.with_borrow_mut(|lent| {
+                if let Some(i) = lent.iter().position(|entry| entry.0 == id) {
+                    lent.remove(i);
+                }
+            });
         }
     }
 }
@@ -404,17 +416,18 @@ impl Drop for Lend<'_> {
 /// Until the guard drops, an MSM on this thread whose scalars lie in `host`
 /// reads them from `copy`'s device copy, if `copy` mirrors `host`.
 pub fn lend<'a, T>(copy: &DeviceCopy, host: &'a [T]) -> Lend<'a> {
-    let Some(device) = copy.get(host) else { return Lend(false, PhantomData) };
-    let entry = (device.clone(), host.as_ptr() as usize, host.len());
+    let Some(device) = copy.get(host) else { return Lend(None, PhantomData) };
+    let id = NEXT_LOAN.replace(NEXT_LOAN.get() + 1);
+    let entry = (id, device.clone(), host.as_ptr() as usize, host.len());
     LENT.with_borrow_mut(|lent| lent.push(entry));
-    Lend(true, PhantomData)
+    Lend(Some(id), PhantomData)
 }
 
 /// The device copy of `scalars` if a [`lend`] on this thread covers them.
 pub(crate) fn lent<T>(scalars: &[T]) -> *const c_void {
     let (start, size) = (scalars.as_ptr() as usize, size_of::<T>());
     LENT.with_borrow(|lent| {
-        lent.iter().rev().find_map(|(device, host, len)| {
+        lent.iter().rev().find_map(|(_, device, host, len)| {
             let inside = size == FR_BYTES
                 && start >= *host
                 && (start - host).is_multiple_of(size)
@@ -464,7 +477,7 @@ pub fn stats() -> Stats {
 /// hold `SERIAL`, so the counters and `fail_retains` move only with them.
 #[cfg(test)]
 mod tests {
-    use super::{DeviceCopy, DevicePoly, combine, evaluate, fail_retains, lend, stats};
+    use super::{DeviceCopy, DevicePoly, Lend, combine, evaluate, fail_retains, lend, lent, stats};
     use crate::{G1Affine, G1Projective, accumulate_open, fourth_round_chain, msm, msm_device};
     use snarkvm_curves::{ProjectiveCurve, bls12_377::Fr};
     use snarkvm_utilities::rand::{TestRng, Uniform};
@@ -764,6 +777,46 @@ mod tests {
         assert_eq!((stats().device_reads, stats().host_fallbacks), (reads, fallbacks + 1));
     }
 
+    /// A guard dropped out of order ends its own loan, not the newest.
+    #[test]
+    fn a_lend_guard_ends_its_own_loan() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        if !one_gpu() {
+            return;
+        }
+        let ([.., g, lhs], [.., d_g, d_lhs]) = both(11, LG, 1 << LG);
+        let (copy_g, copy_lhs) = (DeviceCopy::new(d_g, &g), DeviceCopy::new(d_lhs, &lhs));
+        let older = lend(&copy_g, &g);
+        let newer = lend(&copy_lhs, &lhs);
+        assert!(!lent(&g).is_null() && !lent(&lhs).is_null(), "both are lent");
+        drop(older);
+        assert!(lent(&g).is_null(), "the older loan ended");
+        assert!(!lent(&lhs).is_null(), "the newer loan stands");
+        drop(newer);
+        assert!(lent(&lhs).is_null(), "the newer loan ended");
+    }
+
+    /// Resolves only for a type that is not `Send`: for any other, both impls
+    /// apply and the call is ambiguous.
+    trait AmbiguousIfSend<A> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+    impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+
+    /// As [`AmbiguousIfSend`], for `Sync`.
+    trait AmbiguousIfSync<A> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+    impl<T: ?Sized + Sync> AmbiguousIfSync<u8> for T {}
+
+    // A guard ends the loan on the thread that made it, so it never leaves it.
+    const _: fn() = || {
+        <Lend<'static> as AmbiguousIfSend<_>>::check();
+        <Lend<'static> as AmbiguousIfSync<_>>::check();
+    };
+
     /// `a` and `g` from the device, `b` uploaded, as the opening at gamma mixes
     /// them with host terms.
     #[test]
@@ -832,5 +885,36 @@ mod tests {
         assert!(only.host(download).expect("device-only") == &g);
         assert!(clone.host::<Vec<Fr>>(|_| unreachable!("downloaded once")).expect("device-only") == &g);
         assert_eq!(stats().downloaded_bytes, before + 32 * g.len());
+    }
+
+    /// A reservation that fails partway returns what it took to the device
+    /// before the host path runs.
+    #[test]
+    fn a_reservation_the_pool_cannot_hold_returns_its_memory() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        if !one_gpu() {
+            return;
+        }
+        // Builds the device pool and the resident pool, so neither is counted below.
+        assert!(crate::pool_elements() > 0);
+        drop(super::reserve(1).expect("a small reservation fits"));
+        let (free, _) = crate::device_memory().expect("the runtime reports memory");
+        // Each buffer is three eighths of the free memory: two fit, the third does not.
+        let domain = free / 8 * 3 / super::FR_BYTES;
+        let failures = stats().retain_failures;
+        assert!(super::reserve(domain).is_none(), "four buffers of {domain} elements fit in {free} bytes");
+        assert_eq!(stats().retain_failures, failures + 1);
+        let (after, _) = crate::device_memory().expect("the runtime reports memory");
+        assert!(after + (64 << 20) >= free, "{} of {} MiB stayed in the pool", (free - after) >> 20, free >> 20);
+    }
+
+    /// A kept length past its output's untrimmed length is refused. A null
+    /// buffer frees nothing.
+    #[test]
+    #[should_panic(expected = "output 3")]
+    fn a_kept_length_past_its_output_is_refused() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = [(); 4].map(|_| super::Buffer::adopt(std::ptr::null_mut(), 0));
+        let _ = super::adopt(kept, [16, 16, 15, 8], [16, 16, 15, 7]);
     }
 }

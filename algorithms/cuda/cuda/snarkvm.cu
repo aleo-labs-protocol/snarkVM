@@ -182,16 +182,20 @@ static void accumulate_terms(const stream_t& stream, int sm_count, fr_t* d_out,
                              const std::vector<fr_t>& coeffs)
 {
     size_t n = srcs.size();
+    // With no terms the kernel still writes every coefficient, as zero.
+    if (n == 0) {
+        accumulate_device(stream, sm_count, d_out, out_len, nullptr, nullptr,
+                          nullptr, 0);
+        return;
+    }
     dev_ptr_t<const fr_t*> d_srcs{n, stream};
     dev_ptr_t<size_t> d_lens{n, stream};
     dev_ptr_t<fr_t> d_coeffs{n, stream};
-    if (n) {
-        stream.HtoD(&d_srcs[0], srcs.data(), n);
-        stream.HtoD(&d_lens[0], lens.data(), n);
-        stream.HtoD(&d_coeffs[0], coeffs.data(), n);
-    }
-    accumulate_device(stream, sm_count, d_out, out_len, n ? &d_srcs[0] : nullptr,
-                      n ? &d_lens[0] : nullptr, n ? &d_coeffs[0] : nullptr, n);
+    stream.HtoD(&d_srcs[0], srcs.data(), n);
+    stream.HtoD(&d_lens[0], lens.data(), n);
+    stream.HtoD(&d_coeffs[0], coeffs.data(), n);
+    accumulate_device(stream, sm_count, d_out, out_len, &d_srcs[0], &d_lens[0],
+                      &d_coeffs[0], n);
 }
 
 class snarkvm_t {
@@ -407,6 +411,11 @@ public:
             d_evals = nullptr;
         }
 
+        // A one-element domain faults the interpolations, and sppark checks its
+        // NTT bound only with an `assert` that a release build drops.
+        if (lg_domain_size == 0 || lg_domain_size > MAX_LG_DOMAIN_SIZE
+            || lg_mul_domain > MAX_LG_DOMAIN_SIZE)
+            return RustError{cudaErrorInvalidValue};
         size_t domain_size = (size_t)1 << lg_domain_size;
         size_t mul_domain = (size_t)1 << lg_mul_domain;
         const bool half = mul_domain == domain_size;
@@ -448,16 +457,18 @@ public:
                 // Scoped, so these buffers are freed before the multiply's
                 // `mul_domain` buffers are allocated.
                 {
-                    dev_ptr_t<fr_t> d_copy{d_evals ? 0 : 3 * len, stream};
+                    std::optional<dev_ptr_t<fr_t>> d_copy;
+                    if (!d_evals)
+                        d_copy.emplace(3 * len, stream);
                     dev_ptr_t<fr_t> d_scan{len, stream}, d_scan_rev{len, stream};
                     dev_ptr_t<fr_t> d_t{1, stream};
 
                     const fr_t* d_in = d_evals;
                     if (!d_in) {
-                        stream.HtoD(&d_copy[0], row, len);
-                        stream.HtoD(&d_copy[len], col, len);
-                        stream.HtoD(&d_copy[2 * len], rcv, len);
-                        d_in = &d_copy[0];
+                        stream.HtoD(&(*d_copy)[0], row, len);
+                        stream.HtoD(&(*d_copy)[len], col, len);
+                        stream.HtoD(&(*d_copy)[2 * len], rcv, len);
+                        d_in = &(*d_copy)[0];
                     }
 
                     fourth_round_evals_device(stream, gpu.sm_count(),
@@ -575,6 +586,10 @@ public:
                                     const fr_t* assignment, size_t assignment_len,
                                     uint32_t lg_domain_size, uint32_t lg_mul_domain)
     {
+        // As in `FourthRoundChain`.
+        if (lg_domain_size == 0 || lg_domain_size > MAX_LG_DOMAIN_SIZE
+            || lg_mul_domain > MAX_LG_DOMAIN_SIZE)
+            return RustError{cudaErrorInvalidValue};
         size_t domain_size = (size_t)1 << lg_domain_size;
         size_t mul_domain = (size_t)1 << lg_mul_domain;
         // `Evaluations::from_vec_and_domain` requires the evaluations to fill
@@ -711,6 +726,9 @@ public:
         if (len == 0)
             return RustError{cudaSuccess};
 
+        // As in `FourthRoundChain`.
+        if (lg_domain_size == 0 || lg_domain_size > MAX_LG_DOMAIN_SIZE)
+            return RustError{cudaErrorInvalidValue};
         size_t domain_size = (size_t)1 << lg_domain_size;
         if (len > domain_size)
             return RustError{cudaErrorInvalidValue};
@@ -1047,13 +1065,15 @@ public:
                 }
                 accumulate_terms(stream, gpu.sm_count(), &d_acc[0], out_len,
                                  srcs, dlens, dcoeffs);
-                dev_ptr_t<fr_t> d_buf{uploads ? out_len : 0, stream};
+                std::optional<dev_ptr_t<fr_t>> d_buf;
+                if (uploads)
+                    d_buf.emplace(out_len, stream);
                 for (size_t j = 0; j < nterms; j++) {
                     if (lens[j] == 0 || (d_polys && d_polys[j]))
                         continue;
-                    stream.HtoD(&d_buf[0], polys[j], lens[j]);
+                    stream.HtoD(&(*d_buf)[0], polys[j], lens[j]);
                     accumulate_axpy_device(stream, gpu.sm_count(),
-                                           &d_acc[0], &d_buf[0], coeffs[j], lens[j]);
+                                           &d_acc[0], &(*d_buf)[0], coeffs[j], lens[j]);
                 }
 
                 divide_by_x_minus_z_device(stream, &d_acc[0], out_len, *z);
@@ -1130,12 +1150,12 @@ public:
         // A throw leaves the flag unset, so the next upload retries. The stream
         // is made first so that a failure never leaves a pool behind.
         std::call_once(bases_once, [this] {
-            select_gpu(0);
+            auto& gpu = select_gpu(0);
             auto stream = std::make_unique<stream_t>(0);
             cudaMemPoolProps props = {};
             props.allocType = cudaMemAllocationTypePinned;
             props.location.type = cudaMemLocationTypeDevice;
-            props.location.id = 0;
+            props.location.id = gpu.cid();
             cudaMemPool_t pool;
             CUDA_OK(cudaMemPoolCreate(&pool, &props));
             bases_pool = pool;
@@ -1164,10 +1184,10 @@ public:
             *bytes_out = npoints * sizeof(typename affine_t::mem_t);
             return RustError{cudaSuccess};
         } catch (const cuda_error& e) {
-            if (d) cudaFreeAsync(d, *bases_stream);
+            ReleaseBases(d);
             return RustError{e.code()};
         } catch (...) {
-            if (d) cudaFreeAsync(d, *bases_stream);
+            ReleaseBases(d);
             return RustError{cudaErrorUnknown};
         }
     }
@@ -1190,10 +1210,10 @@ public:
             *d_out = d;
             return RustError{cudaSuccess};
         } catch (const cuda_error& e) {
-            if (d) cudaFreeAsync(d, *bases_stream);
+            ReleaseBases(d);
             return RustError{e.code()};
         } catch (...) {
-            if (d) cudaFreeAsync(d, *bases_stream);
+            ReleaseBases(d);
             return RustError{cudaErrorUnknown};
         }
     }
@@ -1226,6 +1246,10 @@ public:
                         cudaFreeAsync(out[j].p, stream);
                     out[j].p = nullptr;
                 }
+                // The pool hands freed memory back to the device only at a
+                // sync of the stream the free was queued on.
+                if (i > 0 && cudaStreamSynchronize(stream) != cudaSuccess)
+                    cudaGetLastError();
                 return false;
             }
         }
@@ -1293,8 +1317,8 @@ public:
             try {
                 // `z`, then the value. `evaluate_device` needs two
                 // coefficients; one is its own value.
-                dev_ptr_t<fr_t> d_io{len >= 2 ? 2u : 0u, stream};
                 if (len >= 2) {
+                    dev_ptr_t<fr_t> d_io{2, stream};
                     stream.HtoD(&d_io[0], z, 1);
                     evaluate_device(stream, &d_io[1], &d_io[0], d, len);
                     stream.DtoH(out, &d_io[1], 1);
@@ -1390,13 +1414,13 @@ public:
     }
 
     // Frees what `AllocBases`, `UploadResident` or `FourthRoundChain`'s `keep`
-    // returned. Every call that read it has returned with its device work
+    // allocated. Every call that read it has returned with its device work
     // complete, so the free needs no ordering against another stream.
     //
     // The sync hands the memory back: the pool's release threshold is 0, and a
     // pool trims at a synchronisation of its stream. It waits only for the
-    // free, not for other streams' kernels. Runs from a Rust `Drop`, so it must
-    // not throw.
+    // free, not for other streams' kernels. Runs from a Rust `Drop` and from
+    // the failure paths of the first two, so it must not throw.
     void ReleaseBases(void* d) noexcept
     {
         if (!d || !bases_stream)
@@ -1447,10 +1471,12 @@ public:
         // One worker per share, so no worker starts past the last point.
         size_t gpu_count = (npoints + bases_per_gpu - 1) / bases_per_gpu;
         // A failed worker leaves its sum unwritten, and the reduction below
-        // reads every one.
+        // reads every coordinate of every one.
         point_t partial_sums[gpu_count];
         for (size_t i = 0; i < gpu_count; i++) {
-            partial_sums[i].inf();
+            fp_t zero;
+            zero.zero();
+            partial_sums[i] = point_t{zero, fp_t::one(), zero};
         }
         channel_t<size_t> ch;
         RustError error = RustError{cudaSuccess};
@@ -1460,6 +1486,9 @@ public:
         // already running still write this frame, so wait for them first.
         for (size_t i = 0; i < gpu_count; i++) {
             auto work = [&, i]() {
+                // This pool thread outlives the call, and a launch check would
+                // report an error a previous job left as its last error.
+                cudaGetLastError();
                 int dev = i;
                 size_t start = i * bases_per_gpu;
                 size_t sz = std::min(bases_per_gpu, npoints - start);
@@ -1482,8 +1511,18 @@ public:
                         stream.emplace(dev);
                         d_owned.emplace(sz, *stream);
                         d_slots = &(*d_owned)[0];
-                        upload_points(d_slots, pts, sz, ffi_affine_size, *stream);
-                        stream->sync();
+                        try {
+                            upload_points(d_slots, pts, sz, ffi_affine_size, *stream);
+                            stream->sync();
+                        } catch (...) {
+                            // After a fault the drain fails too, and its error
+                            // must not replace the cause.
+                            try {
+                                stream->sync();
+                            } catch (...) {
+                            }
+                            throw;
+                        }
                     }
 
                     // invoke() takes the window from the count passed to the
@@ -1540,6 +1579,13 @@ public:
         for (size_t i = 0; i < gpu_count - 1; i++) {
             dev = ch.recv();
             point_t::dadd(*out, *out, partial_sums[dev]);
+        }
+        // At infinity sppark leaves X and Y unset, or as computed by the
+        // addition that cancelled. Rust reads all three, as with no points.
+        if (out->is_inf()) {
+            fp_t zero;
+            zero.zero();
+            *out = point_t{zero, fp_t::one(), zero};
         }
 
         return error;

@@ -153,7 +153,7 @@ __global__ void d_vanishing_scaled(T* q, unsigned* nonzero, const T* p,
                 q[i] = hi * mult;
             }
             if (!r.is_zero())
-                *nonzero = 1;
+                atomicExch(nonzero, 1u);
         } else if (i >= n + q_len) {
             // Above the quotient. A non-zero coefficient here means the true
             // quotient has terms above `q_len`, which a short `lhs` would drop.
@@ -161,7 +161,7 @@ __global__ void d_vanishing_scaled(T* q, unsigned* nonzero, const T* p,
             // remainder and its only witness here, as
             // `a_truncated_quotient_is_refused` shows.
             if (!p[i].is_zero())
-                *nonzero = 1;
+                atomicExch(nonzero, 1u);
         }
     }
 }

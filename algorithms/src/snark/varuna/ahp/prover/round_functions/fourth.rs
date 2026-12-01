@@ -316,9 +316,12 @@ impl<F: PrimeField, SM: SNARKMode> AHPForR1CS<F, SM> {
 /// `fourth_round_polys` against the host sequence it fuses: the cross
 /// products, the batch inversion, the multiply by `row_col_val`, the scalings
 /// and the three interpolations.
+///
+/// `interpolate_with_pc` runs on the device under `cuda`, so the reference
+/// uses `in_order_ifft_in_place_with_pc_on_host`.
 #[cfg(all(test, feature = "cuda", target_arch = "x86_64"))]
 mod gpu_fourth_round_polys_contract {
-    use crate::fft::{EvaluationDomain, Evaluations as EvaluationsOnDomain};
+    use crate::fft::{DensePolynomial, EvaluationDomain};
     use snarkvm_curves::bls12_377::Fr;
     use snarkvm_fields::{One, Zero, batch_inversion_and_mul};
     use snarkvm_utilities::rand::{TestRng, Uniform};
@@ -349,9 +352,14 @@ mod gpu_fourth_round_polys_contract {
         want_f_evals.iter_mut().zip(rcv).for_each(|(inv, v)| *inv *= v);
         let want_a_evals: Vec<Fr> = rcv.iter().map(|v| a_scale * v).collect();
 
-        let want_a = EvaluationsOnDomain::from_vec_and_domain(want_a_evals, domain).interpolate_with_pc(&pc);
-        let want_b = EvaluationsOnDomain::from_vec_and_domain(want_b_evals, domain).interpolate_with_pc(&pc);
-        let want_f = EvaluationsOnDomain::from_vec_and_domain(want_f_evals, domain).interpolate_with_pc(&pc);
+        let interpolate = |mut evals: Vec<Fr>| {
+            evals.resize(domain.size(), Fr::zero());
+            domain.in_order_ifft_in_place_with_pc_on_host(&mut evals, &pc);
+            DensePolynomial::from_coefficients_vec(evals)
+        };
+        let want_a = interpolate(want_a_evals);
+        let want_b = interpolate(want_b_evals);
+        let want_f = interpolate(want_f_evals);
 
         let domain_size = 1usize << lg;
         let mut got_a = vec![Fr::zero(); domain_size];
@@ -972,6 +980,27 @@ mod gpu_resident_evals {
         key.0.write().unwrap()[0][0].iter_mut().for_each(|r| *r += Fr::one());
         assert!(chain(LG, &key.arrays()[0].clone()) != want, "the change moves the host path");
         assert!(chain(LG, &key.arrays()[0]) == want, "the chain read the host arrays");
+    }
+
+    /// After the upload, the host arrays are replaced by longer and by shorter
+    /// ones, and the chain reads the new arrays, not the old copy.
+    #[test]
+    fn replaced_arrays_are_not_served_the_old_copy() {
+        if !one_gpu() {
+            return;
+        }
+        let rng = &mut TestRng::default();
+        let len = (1 << LG) / 2;
+        for new_len in [1 << LG, len / 2] {
+            let key = key(rng, len);
+            chain(LG, &key.arrays()[0]);
+            let bytes = resident_evals::resident_bytes_of(&key);
+            assert_eq!(bytes, 3 * len * 32, "new len {new_len}: the matrix was resident");
+            key.0.write().unwrap()[0] = [(); 3].map(|_| (0..new_len).map(|_| Fr::rand(rng)).collect());
+            let want = chain(LG, &key.arrays()[0].clone());
+            assert!(chain(LG, &key.arrays()[0]) == want, "new len {new_len}: the chain read the old copy");
+            assert_eq!(resident_evals::resident_bytes_of(&key), bytes, "new len {new_len}: the old copy was replaced");
+        }
     }
 
     #[test]

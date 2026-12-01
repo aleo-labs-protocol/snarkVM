@@ -26,9 +26,10 @@
 // 2^MAX_LG_DOMAIN. `snarkvm_algorithms_cuda::max_domain()` gives the circuit
 // bound this implies.
 //
-// sppark also guards `lg_domain_size <= MAX_LG_DOMAIN_SIZE` (28) in
-// ntt/ntt.cuh with a plain `assert`, which a release build compiles out, so a
-// MAX_LG_DOMAIN above 26 claims an NTT bound sppark does not enforce.
+// sppark guards `lg_domain_size <= MAX_LG_DOMAIN_SIZE` (28) in ntt/ntt.cuh
+// only with a plain `assert`, which a release build compiles out, so the
+// `static_assert` below keeps the pool's NTT bound, MAX_LG_DOMAIN + 2, within
+// it.
 //
 // The pool costs `allocated_elements * FLIP_FLOP * sizeof(fr_t)` of device and
 // pinned host memory per GPU, which is 3 GiB of each at 23.
@@ -38,6 +39,8 @@
 #ifndef MAX_LG_DOMAIN
 #define MAX_LG_DOMAIN 23
 #endif
+static_assert(MAX_LG_DOMAIN + 2 <= MAX_LG_DOMAIN_SIZE,
+              "the pool admits NTTs of 2^(MAX_LG_DOMAIN + 2), above sppark's bound");
 
 // Why sppark lists no GPU: the runtime could not enumerate the devices, there
 // are none, or none is Volta or newer with cooperative launch.
@@ -117,8 +120,12 @@ extern "C" int __blst_platform_cap;
 // sppark reports device failures by throwing, and an exception that crosses
 // `extern "C"` into Rust is undefined behaviour. Any other exception, such as
 // a `std::bad_alloc` from a host vector, keeps its message.
+//
+// A failed runtime call leaves its error as the thread's last error, and every
+// launch check reads that, so it is discarded before the call runs.
 template<class F> static RustError catch_all(F f) noexcept
 {
+    cudaGetLastError();
     try {
         return f();
     } catch (const cuda_error& e) {
@@ -148,6 +155,12 @@ extern "C" {
         return (size_t)count;
     }
 
+    /// sppark's NTT bound, as a log2 element count. It builds nothing.
+    uint32_t snarkvm_cuda_max_lg_domain_size() noexcept
+    {
+        return MAX_LG_DOMAIN_SIZE;
+    }
+
     /// Elements the device pool reserves per device per stream slot.
     ///
     /// `NTT` admits a domain up to this, `PolyMul` up to a quarter of it.
@@ -164,11 +177,16 @@ extern "C" {
         }
     }
 
-    // Device 0's free and total bytes. False if the runtime cannot say.
+    // Free and total bytes of sppark's first device, which holds the resident
+    // copies. False if there is no such device or the runtime cannot say.
     bool snarkvm_cuda_device_memory(size_t* free_out, size_t* total_out)
     {
-        return cudaSetDevice(0) == cudaSuccess
-            && cudaMemGetInfo(free_out, total_out) == cudaSuccess;
+        try {
+            return cudaSetDevice(select_gpu(0).cid()) == cudaSuccess
+                && cudaMemGetInfo(free_out, total_out) == cudaSuccess;
+        } catch (...) {
+            return false;
+        }
     }
 
     // The resident windows' length: the pool's NTT bound, 2^(MAX_LG_DOMAIN+2),
