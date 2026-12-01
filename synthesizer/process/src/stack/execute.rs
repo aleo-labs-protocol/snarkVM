@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use super::*;
+use snarkvm_utilities::{VmHalt, try_vm_runtime};
 
 impl<N: Network> Stack<N> {
     /// Executes a program closure on the given inputs.
@@ -197,6 +198,17 @@ impl<N: Network> Stack<N> {
     /// This method will halt if the given inputs are not the same length as the input statements.
     pub fn execute_function<A: circuit::Aleo<Network = N>, R: CryptoRng + Rng>(
         &self,
+        call_stack: CallStack<N>,
+        console_caller: Option<ProgramID<N>>,
+        console_root_tvk: Option<Field<N>>,
+        rng: &mut R,
+    ) -> Result<Option<Response<N>>, StackExecError> {
+        A::with_fresh_circuit(|| self.execute_function_inner::<A, R>(call_stack, console_caller, console_root_tvk, rng))
+    }
+
+    /// Executes a program function on the given inputs, in the current circuit state.
+    fn execute_function_inner<A: circuit::Aleo<Network = N>, R: CryptoRng + Rng>(
+        &self,
         mut call_stack: CallStack<N>,
         console_caller: Option<ProgramID<N>>,
         console_root_tvk: Option<Field<N>>,
@@ -206,16 +218,12 @@ impl<N: Network> Stack<N> {
 
         // Ensure the global constants for the Aleo environment are initialized.
         A::initialize_global_constants();
-        // Ensure the circuit environment is clean.
+        // Discard the constants that the first initialization on a thread adds to the circuit.
         A::reset();
 
-        // If in 'CheckDeployment' mode, set the constraint limit and variable limit.
-        // We do not have to reset it after function calls because `CheckDeployment` mode does not execute those.
-        if let CallStack::CheckDeployment(_, _, _, constraint_limit, variable_limit, non_zero_limit) = &call_stack {
-            A::set_constraint_limit(*constraint_limit);
-            A::set_variable_limit(*variable_limit);
-            A::set_non_zero_limit(*non_zero_limit);
-        }
+        // If in 'CheckDeployment' mode, set the synthesis limits. A `call` ejects the circuit, which clears them, and
+        // restores them if the call stack says that the limits hold after calls.
+        call_stack.set_synthesis_limits::<A>(false);
 
         // Retrieve the next request.
         let console_request = call_stack.pop()?;
@@ -550,41 +558,51 @@ impl<N: Network> Stack<N> {
 
         Self::log_circuit::<A>("Complete", &call_stack_type);
 
-        // Eject the response.
-        let console_response =
-            if matches!(registers.call_stack_ref(), CallStack::Synthesize(..) | CallStack::CheckDeployment(..)) {
-                // When synthesizing proving/verifying keys or checking the latter, the values in
-                // the Response object are not relevant, and neither is its console counterpart.
-                None
-            } else {
-                let console_response = response.eject_value();
+        // When synthesizing proving/verifying keys or checking the latter, the values in the Response
+        // object are not relevant, and neither is its console counterpart.
+        let eject_response =
+            !matches!(registers.call_stack_ref(), CallStack::Synthesize(..) | CallStack::CheckDeployment(..));
 
-                if console_response.outputs().len() != output_types.len() {
-                    return Err(anyhow!("Number of outputs does not match number of output types").into());
-                }
-
-                // Ensure the outputs matches the expected value types.
-                console_response.outputs().iter().zip_eq(&output_types).try_for_each(|(output, output_type)| {
-                    // Ensure the output matches its expected type.
-                    self.matches_value_type(output, output_type)
-                })?;
-
-                Some(console_response)
-            };
-
-        // If the circuit is in `Execute` or `PackageRun` mode, then ensure the circuit is satisfied.
-        if matches!(registers.call_stack_ref(), CallStack::Execute(..) | CallStack::PackageRun(..)) {
-            // If the circuit is empty or not satisfied, then throw an error.
-            if A::num_constraints() == 0 || !A::is_satisfied() {
-                return Err(anyhow!(
-                    "'{}/{}' is not satisfied on the given inputs ({} constraints).",
-                    self.program.id(),
-                    function.name(),
-                    A::num_constraints()
-                )
-                .into());
+        // Ensure the circuit is satisfied before ejecting the response. An unsatisfied circuit can hold
+        // values that `eject_value` halts on, e.g. a scalar that is not less than the scalar modulus.
+        if eject_response && (A::num_constraints() == 0 || !A::is_satisfied()) {
+            let unsatisfied = format!(
+                "'{}/{}' is not satisfied on the given inputs ({} constraints)",
+                self.program.id(),
+                function.name(),
+                A::num_constraints()
+            );
+            return Err(match self.explain_unsatisfied::<A, R>(
+                registers.call_stack_ref(),
+                &console_request,
+                console_caller,
+                console_root_tvk,
+                rng,
+            ) {
+                Some(reason) => anyhow!("{unsatisfied}: {reason}"),
+                None => anyhow!("{unsatisfied}."),
             }
+            .into());
         }
+
+        // Eject the response.
+        let console_response = if eject_response {
+            let console_response = response.eject_value();
+
+            if console_response.outputs().len() != output_types.len() {
+                return Err(anyhow!("Number of outputs does not match number of output types").into());
+            }
+
+            // Ensure the outputs matches the expected value types.
+            console_response.outputs().iter().zip_eq(&output_types).try_for_each(|(output, output_type)| {
+                // Ensure the output matches its expected type.
+                self.matches_value_type(output, output_type)
+            })?;
+
+            Some(console_response)
+        } else {
+            None
+        };
 
         // Eject the circuit assignment and reset the circuit.
         let assignment = A::eject_assignment_and_reset();
@@ -617,7 +635,7 @@ impl<N: Network> Stack<N> {
             timing_event!("Save the transition");
         }
         // If the circuit is in `CheckDeployment` mode, then save the assignment.
-        else if let CallStack::CheckDeployment(_, _, assignments, _, _, _) = registers.call_stack_ref() {
+        else if let CallStack::CheckDeployment(_, _, assignments, ..) = registers.call_stack_ref() {
             // Construct the call metrics.
             let metrics = CallMetrics {
                 program_id: *self.program_id(),
@@ -694,6 +712,40 @@ impl<N: Network> Stack<N> {
         // Return the response.
         Ok(console_response)
     }
+
+    /// Evaluates `request` in the console, after its circuit in `Authorize` or `PackageRun` mode is unsatisfied, and
+    /// describes how the evaluation fails. Returns `None` in other modes, where panics abort, if the evaluation
+    /// succeeds, or if it panics without a VM halt.
+    fn explain_unsatisfied<A: circuit::Aleo<Network = N>, R: CryptoRng + Rng>(
+        &self,
+        call_stack: &CallStack<N>,
+        request: &Request<N>,
+        caller: Option<ProgramID<N>>,
+        root_tvk: Field<N>,
+        rng: &mut R,
+    ) -> Option<String> {
+        // Where panics abort, e.g. on `wasm32-unknown-unknown`, a halt in the evaluation would end the process.
+        if !cfg!(panic = "unwind") {
+            return None;
+        }
+        let private_key = match call_stack {
+            CallStack::Authorize(_, private_key, _) => *private_key,
+            CallStack::PackageRun(_, private_key, _) => Some(*private_key),
+            // `Execute` mode evaluates each instruction in the console before it synthesizes it, so its evaluation
+            // has already passed.
+            _ => return None,
+        };
+        // A fresh authorization keeps the evaluation's requests and transitions out of the caller's authorization.
+        let call_stack = CallStack::Authorize(vec![request.clone()], private_key, Authorization::new(request.clone()));
+        // A `call` in the evaluation signs its child request with fresh randomness, so the child's `tvk` differs from
+        // the circuit's, and a failure that depends on a value derived from it may not recur.
+        match try_vm_runtime(|| self.evaluate_function::<A, R>(call_stack, caller, Some(root_tvk), rng)) {
+            Ok(Ok(_)) => None,
+            Ok(Err(error)) => Some(format!("{error:#}")),
+            // A halt message can hold operand values, which can be private inputs.
+            Err(payload) => payload.is::<VmHalt>().then(|| "the console evaluation halted".to_string()),
+        }
+    }
 }
 
 impl<N: Network> Stack<N> {
@@ -704,8 +756,8 @@ impl<N: Network> Stack<N> {
         call_stack_type: impl std::fmt::Display,
     ) {
         #[cfg(debug_assertions)]
-        {
-            use snarkvm_utilities::dev_println;
+        if snarkvm_utilities::tracing::enabled!(snarkvm_utilities::tracing::Level::TRACE) {
+            use snarkvm_utilities::tracing::trace;
 
             use colored::Colorize as _;
 
@@ -717,7 +769,7 @@ impl<N: Network> Stack<N> {
             let scope = scope.to_string().bold();
 
             // Print the log.
-            dev_println!(
+            trace!(
                 "{is_satisfied} {call_stack_type:width$} {scope:width$} (Constant: {num_constant}, Public: {num_public}, Private: {num_private}, Constraints: {num_constraints}, NonZeros: {num_nonzeros:?})",
                 width = 20
             );

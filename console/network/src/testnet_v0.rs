@@ -37,6 +37,8 @@ use snarkvm_console_algorithms::{
 lazy_static! {
     /// The group bases for the Aleo signature and encryption schemes.
     static ref GENERATOR_G: Vec<Group<TestnetV0 >> = TestnetV0::new_bases("AleoAccountEncryptionAndSignatureScheme0");
+    /// The 6-bit window table of `G`, for scalar multiplication by public scalars.
+    static ref GENERATOR_G_TABLE: GroupWindowTable<TestnetV0, 6> = GroupWindowTable::new(&GENERATOR_G[0]);
 
     /// The Varuna sponge parameters.
     static ref VARUNA_FS_PARAMETERS: FiatShamirParameters<TestnetV0> = FiatShamir::<TestnetV0>::sample_parameters();
@@ -118,6 +120,8 @@ impl TestnetV0 {
     }
 }
 
+impl snarkvm_console_network_environment::sealed_console_environment::Sealed for TestnetV0 {}
+
 impl Environment for TestnetV0 {
     type Affine = <Console as Environment>::Affine;
     type BigInteger = <Console as Environment>::BigInteger;
@@ -139,6 +143,8 @@ impl Environment for TestnetV0 {
 /// The inclusion proving key, read from the shipped bytes or loaded against an SRS.
 static INCLUSION_PROVING_KEY: OnceLock<Arc<VarunaProvingKey<Console>>> = OnceLock::new();
 
+impl crate::sealed::Sealed for TestnetV0 {}
+
 impl Network for TestnetV0 {
     /// The block hash type.
     type BlockHash = AleoID<Field<Self>, { hrp2!("ab") }>;
@@ -154,14 +160,14 @@ impl Network for TestnetV0 {
     type TransmissionChecksum = u128;
 
     /// The genesis block coinbase target.
-    #[cfg(not(feature = "test_targets"))]
+    #[cfg(not(feature = "dev-network"))]
     const GENESIS_COINBASE_TARGET: u64 = (1u64 << 29).saturating_sub(1);
-    #[cfg(feature = "test_targets")]
+    #[cfg(feature = "dev-network")]
     const GENESIS_COINBASE_TARGET: u64 = (1u64 << 5).saturating_sub(1);
     /// The genesis block proof target.
-    #[cfg(not(feature = "test_targets"))]
+    #[cfg(not(feature = "dev-network"))]
     const GENESIS_PROOF_TARGET: u64 = 1u64 << 27;
-    #[cfg(feature = "test_targets")]
+    #[cfg(feature = "dev-network")]
     const GENESIS_PROOF_TARGET: u64 = 1u64 << 3;
     /// The fixed timestamp of the genesis block.
     const GENESIS_TIMESTAMP: i64 = 1715776496 /* 2024-05-15 12:34:56 UTC */;
@@ -170,7 +176,6 @@ impl Network for TestnetV0 {
     /// The function name for the inclusion circuit.
     const INCLUSION_FUNCTION_NAME: &'static str = snarkvm_parameters::testnet::NETWORK_INCLUSION_FUNCTION_NAME;
     /// A list of (consensus_version, size) pairs indicating the maximum number of certificates in a batch.
-    #[cfg(not(any(test, feature = "test")))]
     const MAX_CERTIFICATES: [(ConsensusVersion, u16); 6] = [
         (ConsensusVersion::V1, 100),
         (ConsensusVersion::V3, 100),
@@ -178,16 +183,6 @@ impl Network for TestnetV0 {
         (ConsensusVersion::V6, 100),
         (ConsensusVersion::V9, 100),
         (ConsensusVersion::V22, 40),
-    ];
-    /// A list of (consensus_version, size) pairs indicating the maximum number of certificates in a batch.
-    #[cfg(any(test, feature = "test"))]
-    const MAX_CERTIFICATES: [(ConsensusVersion, u16); 6] = [
-        (ConsensusVersion::V1, 25),
-        (ConsensusVersion::V3, 25),
-        (ConsensusVersion::V5, 25),
-        (ConsensusVersion::V6, 25),
-        (ConsensusVersion::V9, 25),
-        (ConsensusVersion::V20, 25),
     ];
     /// The (long) network name.
     const NAME: &'static str = "Aleo Testnet (v0)";
@@ -416,6 +411,11 @@ impl Network for TestnetV0 {
                 false => None,
             })
             .sum()
+    }
+
+    /// Returns the scalar multiplication on the generator `G`, for a public `scalar`.
+    fn g_scalar_multiply_public(scalar: &Scalar<Self>) -> Group<Self> {
+        GENERATOR_G_TABLE.mul(scalar)
     }
 
     /// Returns the Varuna universal prover.
@@ -722,5 +722,16 @@ mod tests {
         let scalar = Scalar::rand(&mut TestRng::default());
         let group = CurrentNetwork::g_scalar_multiply(&scalar);
         assert_eq!(group, CurrentNetwork::g_powers()[0] * scalar);
+    }
+
+    #[test]
+    fn test_g_scalar_multiply_public() {
+        let rng = &mut TestRng::default();
+
+        for scalar in
+            [Scalar::zero(), Scalar::one(), -Scalar::one()].into_iter().chain((0..100).map(|_| Scalar::rand(rng)))
+        {
+            assert_eq!(CurrentNetwork::g_scalar_multiply_public(&scalar), CurrentNetwork::g_scalar_multiply(&scalar));
+        }
     }
 }

@@ -73,6 +73,7 @@ const SLOWEST_TESTS: &[&str] = &["many_input_and_output", "interleave_async_and_
 
 #[test]
 fn test_vm_execute_and_finalize() {
+    initialize_logger();
     // Load the tests.
     let mut tests =
         load_tests::<_, ProgramTest>("./tests/vm/execute_and_finalize", "./expectations/vm/execute_and_finalize");
@@ -135,11 +136,7 @@ fn run_and_check(test: &ProgramTest, genesis: &OnceLock<Genesis>) -> Result<(), 
     }));
     match result {
         Ok(result) => result.map_err(|error| format!("{error:#}")),
-        Err(panic) => {
-            let message =
-                panic.downcast_ref::<&str>().copied().or_else(|| panic.downcast_ref::<String>().map(String::as_str));
-            Err(format!("panicked: {}", message.unwrap_or("<unknown>")))
-        }
+        Err(panic) => Err(format!("panicked: {}", snarkvm_utilities::panic_message(&*panic).unwrap_or("<unknown>"))),
     }
 }
 
