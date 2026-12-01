@@ -137,24 +137,8 @@ impl VariableBase {
         msms: &[&[(G, G::ScalarField)]],
         min_bases: usize,
     ) -> Vec<G::Projective> {
-        let unzip = |terms: &[(G, G::ScalarField)]| -> (Vec<_>, Vec<_>) {
-            terms.iter().map(|(base, scalar)| (*base, scalar.to_bigint())).unzip()
-        };
-        if TypeId::of::<G>() != TypeId::of::<G1Affine>() {
-            return msms
-                .iter()
-                .map(|terms| {
-                    let (bases, scalars) = unzip(terms);
-                    Self::msm_on_cpu(&bases, &scalars)
-                })
-                .collect();
-        }
-        let msm = |terms: &[(G, G::ScalarField)]| {
-            let (bases, scalars) = unzip(terms);
-            batched::msm_with_min_bases(&bases, &scalars, min_bases)
-        };
-        // The bucket method takes no MSM without a base.
-        let is_small = |terms: &[(G, G::ScalarField)]| terms.len() < min_bases.max(1);
+        let is_g1 = TypeId::of::<G>() == TypeId::of::<G1Affine>();
+        let is_small = |terms: &[(G, G::ScalarField)]| is_g1 && batched::is_small(terms.len(), min_bases);
         let small: Vec<_> = msms.iter().copied().filter(|terms| is_small(terms)).collect();
         let mut small_sums = batched::msm_small_many(&small).into_iter();
         msms.iter()
@@ -164,7 +148,12 @@ impl VariableBase {
                     // small MSM in order.
                     small_sums.next().unwrap()
                 } else {
-                    msm(terms)
+                    let (bases, scalars) = batched::unzip_terms(terms);
+                    if is_g1 {
+                        batched::msm_with_min_bases(&bases, &scalars, min_bases)
+                    } else {
+                        Self::msm_on_cpu(&bases, &scalars)
+                    }
                 }
             })
             .collect()
@@ -195,7 +184,7 @@ mod tests {
     use super::*;
     use snarkvm_curves::bls12_377::{Fr, G1Affine};
     use snarkvm_fields::PrimeField;
-    use snarkvm_utilities::rand::TestRng;
+    use snarkvm_utilities::{Uniform, rand::TestRng};
 
     #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
     use snarkvm_curves::ProjectiveCurve;
@@ -207,6 +196,11 @@ mod tests {
         let bases = (0..size).map(|_| G::rand(rng)).collect::<Vec<_>>();
         let scalars = (0..size).map(|_| F::rand(rng).to_bigint()).collect::<Vec<_>>();
         (bases, scalars)
+    }
+
+    /// Returns one MSM of random G1 terms for each of `sizes`.
+    fn random_msms(rng: &mut TestRng, sizes: &[usize]) -> Vec<Vec<(G1Affine, Fr)>> {
+        sizes.iter().map(|n| (0..*n).map(|_| (G1Affine::rand(rng), Fr::rand(rng))).collect()).collect()
     }
 
     #[test]
@@ -330,7 +324,6 @@ mod tests {
     fn test_msm_small_zero_and_unit_scalars() {
         use snarkvm_curves::ProjectiveCurve;
         use snarkvm_fields::{One, Zero};
-        use snarkvm_utilities::Uniform;
 
         let mut rng = TestRng::default();
         let (bases, _) = create_scalar_bases::<G1Affine, Fr>(&mut rng, 6);
@@ -355,21 +348,16 @@ mod tests {
         use itertools::Itertools;
         use snarkvm_curves::ProjectiveCurve;
         use snarkvm_fields::Zero;
-        use snarkvm_utilities::Uniform;
 
         let mut rng = TestRng::default();
-        let mut msms: Vec<Vec<(G1Affine, Fr)>> = [0, 1, 2, 5, 31, 32, 64]
-            .into_iter()
-            .map(|n| (0..n).map(|_| (G1Affine::rand(&mut rng), Fr::rand(&mut rng))).collect())
-            .collect();
+        let mut msms = random_msms(&mut rng, &[0, 1, 2, 5, 31, 32, 64]);
         msms[3][2].0 = G1Affine::zero();
         msms[5][7].1 = Fr::zero();
         let slices: Vec<&[_]> = msms.iter().map(Vec::as_slice).collect();
         let sums = VariableBase::msm_many(&slices);
         assert_eq!(sums.len(), msms.len());
         for (msm, sum) in msms.iter().zip_eq(&sums) {
-            let (bases, scalars): (Vec<_>, Vec<_>) =
-                msm.iter().map(|(base, scalar)| (*base, scalar.to_bigint())).unzip();
+            let (bases, scalars) = batched::unzip_terms(msm);
             assert_eq!(sum.to_affine(), VariableBase::msm(&bases, &scalars).to_affine(), "{} bases", msm.len());
         }
     }
@@ -411,18 +399,12 @@ mod tests {
         use itertools::Itertools;
         use snarkvm_curves::ProjectiveCurve;
         use snarkvm_fields::Zero;
-        use snarkvm_utilities::Uniform;
 
         let mut rng = TestRng::default();
-        let sizes = [0, 1, 2, 3, 31, 32, 33, 64, 299, 300, 301];
-        let mut msms: Vec<Vec<(G1Affine, Fr)>> = sizes
-            .into_iter()
-            .map(|n| (0..n).map(|_| (G1Affine::rand(&mut rng), Fr::rand(&mut rng))).collect())
-            .collect();
+        let mut msms = random_msms(&mut rng, &[0, 1, 2, 3, 31, 32, 33, 64, 299, 300, 301]);
         msms[4][3].0 = G1Affine::zero();
         msms[8][9].1 = Fr::zero();
-        let unzipped: Vec<(Vec<_>, Vec<_>)> =
-            msms.iter().map(|msm| msm.iter().map(|(base, scalar)| (*base, scalar.to_bigint())).unzip()).collect();
+        let unzipped: Vec<_> = msms.iter().map(|msm| batched::unzip_terms(msm)).collect();
         let naive: Vec<_> =
             unzipped.iter().map(|(bases, scalars)| VariableBase::msm_naive(bases, scalars).to_affine()).collect();
         let slices: Vec<&[_]> = msms.iter().map(Vec::as_slice).collect();
@@ -453,13 +435,9 @@ mod tests {
         use itertools::Itertools;
         use snarkvm_curves::ProjectiveCurve;
         use snarkvm_fields::{One, Zero};
-        use snarkvm_utilities::Uniform;
 
         let mut rng = TestRng::default();
-        let mut msms: Vec<Vec<(G1Affine, Fr)>> = [0, 1, 300, 2, 1, 0, 100, 31, 64, 5]
-            .into_iter()
-            .map(|n| (0..n).map(|_| (G1Affine::rand(&mut rng), Fr::rand(&mut rng))).collect())
-            .collect();
+        let mut msms = random_msms(&mut rng, &[0, 1, 300, 2, 1, 0, 100, 31, 64, 5]);
         for (_, scalar) in &mut msms[2][1..299] {
             *scalar = Fr::zero();
         }
@@ -470,8 +448,7 @@ mod tests {
         let naive: Vec<_> = msms
             .iter()
             .map(|msm| {
-                let (bases, scalars): (Vec<_>, Vec<_>) =
-                    msm.iter().map(|(base, scalar)| (*base, scalar.to_bigint())).unzip();
+                let (bases, scalars) = batched::unzip_terms(msm);
                 VariableBase::msm_naive(&bases, &scalars).to_affine()
             })
             .collect();

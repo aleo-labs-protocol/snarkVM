@@ -21,7 +21,7 @@ use snarkvm_curves::{
     bls12_377::{FqParameters, G1Affine},
 };
 use snarkvm_fields::{Field, One, PrimeField, Zero, ifma};
-use snarkvm_utilities::{BigInteger, cfg_into_iter, parallel::max_available_threads};
+use snarkvm_utilities::{BigInteger, cfg_into_iter, cfg_iter, parallel::max_available_threads};
 
 use itertools::Itertools;
 
@@ -760,7 +760,7 @@ const BUCKET_MIN_BASES_SCALAR: usize = 64;
 
 /// Returns the default of `VariableBase::bucket_min_bases` for this CPU.
 pub(super) fn default_bucket_min_bases() -> usize {
-    if ifma::is_supported::<FqParameters>() { BUCKET_MIN_BASES_LANES } else { BUCKET_MIN_BASES_SCALAR }
+    if has_lanes::<G1Affine>() { BUCKET_MIN_BASES_LANES } else { BUCKET_MIN_BASES_SCALAR }
 }
 
 /// The fewest terms of a job of `msm_small_many` where the curve has lanes. A
@@ -809,19 +809,17 @@ fn small_jobs<'a, T>(msms: &[&'a [T]], min_terms: usize, max_jobs: usize) -> Vec
 /// Returns the index and the sum of each part of `job`: through
 /// `AffineCurve::msm_lanes` for the whole job, or else through `msm_scalar` for
 /// each part.
-fn sum_job<G: AffineCurve>(job: &[(usize, &[(G, G::ScalarField)])]) -> Vec<(usize, G::Projective)> {
+fn sum_job<G: AffineCurve>(job: &[(usize, &[(G, G::ScalarField)])]) -> Vec<G::Projective> {
     let parts: Vec<_> = job.iter().map(|(_, terms)| *terms).collect();
-    let sums = G::msm_lanes(&parts).unwrap_or_else(|| {
+    G::msm_lanes(&parts).unwrap_or_else(|| {
         parts
             .iter()
             .map(|terms| {
-                let (bases, scalars): (Vec<_>, Vec<_>) =
-                    terms.iter().map(|(base, scalar)| (*base, scalar.to_bigint())).unzip();
+                let (bases, scalars) = unzip_terms(terms);
                 msm_scalar(&bases, &scalars)
             })
             .collect()
-    });
-    job.iter().map(|(index, _)| *index).zip_eq(sums).collect()
+    })
 }
 
 /// Returns the sum of each MSM of `msms`. Their terms are split into jobs that
@@ -829,12 +827,28 @@ fn sum_job<G: AffineCurve>(job: &[(usize, &[(G, G::ScalarField)])]) -> Vec<(usiz
 pub(super) fn msm_small_many<G: AffineCurve>(msms: &[&[(G, G::ScalarField)]]) -> Vec<G::Projective> {
     let min_terms = if has_lanes::<G>() { LANE_JOB_MIN_TERMS } else { STRAUS_JOB_MIN_TERMS };
     let jobs = small_jobs(msms, min_terms, max_available_threads());
-    let job_sums: Vec<_> = cfg_into_iter!(jobs).map(|job| sum_job(&job)).collect();
+    let job_sums: Vec<_> = cfg_iter!(jobs).map(|job| sum_job(job)).collect();
     let mut sums = vec![G::Projective::zero(); msms.len()];
-    for (index, sum) in job_sums.into_iter().flatten() {
-        sums[index] += sum;
+    for (job, job_sums) in jobs.iter().zip_eq(job_sums) {
+        for ((index, _), sum) in job.iter().zip_eq(job_sums) {
+            sums[*index] += sum;
+        }
     }
     sums
+}
+
+/// Whether `msm_with_min_bases` and `VariableBase::msm_many` send an MSM of `n`
+/// terms to `msm_small_many` at the cutoff `min_bases`. The bucket method takes
+/// no MSM without a term.
+pub(super) fn is_small(n: usize, min_bases: usize) -> bool {
+    n < min_bases.max(1)
+}
+
+/// Returns the bases of `terms` and their scalars as integers.
+pub(super) fn unzip_terms<G: AffineCurve>(
+    terms: &[(G, G::ScalarField)],
+) -> (Vec<G>, Vec<<G::ScalarField as PrimeField>::BigInteger>) {
+    terms.iter().map(|(base, scalar)| (*base, scalar.to_bigint())).unzip()
 }
 
 /// Returns the sum of `bases[i] * scalars[i]` without the lanes: GLV for one
@@ -902,8 +916,7 @@ pub fn msm_with_min_bases<G: AffineCurve>(
         "MSM scalars must be below 2^size_in_bits()",
     );
 
-    // The bucket method takes no MSM without a term.
-    if n < min_bases.max(1) {
+    if is_small(n, min_bases) {
         // The jobs take field elements, and a scalar at or above the modulus is not
         // one.
         let terms = bases
@@ -983,7 +996,10 @@ mod tests {
                     assert_eq!(concatenated, terms[..total], "{case}");
                     for (index, part) in &flat {
                         let first = part[0];
-                        assert!(msms[*index].contains(&first) && msms[*index].contains(part.last().unwrap()), "{case}");
+                        assert!(
+                            msms[*index].contains(&first) && msms[*index].contains(&part[part.len() - 1]),
+                            "{case}"
+                        );
                     }
                     // Bounds on the number and the size of the jobs.
                     assert!(jobs.len() <= max_jobs.max(1), "{case}");
