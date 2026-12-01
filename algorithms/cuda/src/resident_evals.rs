@@ -20,9 +20,8 @@
 //! copy is freed at the first sweep after the key's last strong reference goes
 //! and never while a call reads it. A lookup matches against the arrays of the
 //! live key it upgraded, so the freed host memory of a dead key is never
-//! matched, and `Arc::get_mut` fails while a `Weak` exists, so a live key's
-//! arrays cannot change. A miss, a failed upload or more than one GPU uploads
-//! the arrays for that call.
+//! matched. A live key's arrays must not change (see [`Evals`]). A miss, a
+//! failed upload or more than one GPU uploads the arrays for that call.
 
 use core::ffi::c_void;
 use std::sync::{
@@ -35,6 +34,10 @@ use std::sync::{
 };
 
 /// Where a key's round-four evaluations live on the host.
+///
+/// A matrix is uploaded once and its device copy is read while the key lives,
+/// so for that long `evals` must return the same addresses and lengths, and
+/// the arrays' contents must not change.
 pub trait Evals: Send + Sync + 'static {
     /// `row`, `col` and `row_col_val` on K for each of A, B and C, as
     /// (address, bytes).
