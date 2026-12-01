@@ -916,3 +916,29 @@ mod argument_guards {
         let _ = super::fourth_round_polys(&mut a, &mut b, &mut f, &one, &one, &one, 64, &z, &z, &z, &z, &z);
     }
 }
+
+/// Calls that reach the device.
+#[cfg(all(test, have_nvcc))]
+mod device_calls {
+    use super::Fr;
+    use core::ffi::c_void;
+
+    /// The error of a failed runtime call stays as the thread's last error,
+    /// where the next call's launch checks would read it.
+    #[test]
+    fn a_failed_upload_does_not_fail_the_next_call_on_its_thread() {
+        if super::device_count() == 0 {
+            return;
+        }
+        let evals = [Fr::default(); 16];
+        let mut out = vec![Fr::default(); 32];
+        let mut lineval = || super::lineval_interpolate_mul(&mut out, &evals, &evals[..1], 4, 5).map_err(|e| e.code);
+        lineval().expect("the first call runs");
+        let srcs = [evals.as_ptr() as *const c_void];
+        let mut d: *mut c_void = std::ptr::null_mut();
+        // SAFETY: the allocation of 2^40 bytes fails before `srcs` is read.
+        let err = unsafe { super::snarkvm_resident_upload(&mut d, srcs.as_ptr(), 1, 1 << 40) };
+        assert_ne!(err.code, 0, "an upload of 2^40 bytes succeeded");
+        lineval().expect("the call after a failed upload runs");
+    }
+}
