@@ -1212,6 +1212,16 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             return ShouldAbortResult::Abort("Fee transactions are not allowed in speculate".to_string());
         }
 
+        // Before the deployment freeze version, abort a transaction that uses the built-in freeze program,
+        // as a node without the program would. `check_transaction` refuses it too, but `check_speculate`
+        // reconstructs a rejected execution or deployment without calling it. Like `check_transaction`,
+        // this uses the version at the current tip.
+        if let Err(error) = N::CONSENSUS_VERSION(self.block_store().current_block_height())
+            .and_then(|tip_version| Self::ensure_deployment_freeze_program_is_active(transaction, tip_version))
+        {
+            return ShouldAbortResult::Abort(error.to_string());
+        }
+
         // Ensure that:
         //  - the transaction is not producing a duplicate transition.
         //  - the programs in the component transitions haven't been deployed or upgraded in this block.

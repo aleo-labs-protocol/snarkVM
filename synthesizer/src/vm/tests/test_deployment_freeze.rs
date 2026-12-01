@@ -944,7 +944,7 @@ fn test_deployment_freeze_per_block_rules() {
 
 /// The built-in program before and at activation. Every process loads it, but before the freeze version a
 /// node behaves as one without it: a transaction that executes it, or a deployment that imports it, is
-/// refused, and its mappings do not exist. The activation block initializes the mappings, and the
+/// refused and aborted, and its mappings do not exist. The activation block initializes the mappings, and the
 /// program is usable from the next block. It can never be deployed, upgraded or amended.
 #[test]
 #[ignore = "slow"]
@@ -986,6 +986,15 @@ fn test_deployment_freeze_activation() {
     let importer = env.vm.deploy(&env.keys[1], &importing_program("freeze_test_importer"), None, 0, None, rng).unwrap();
     let error = env.vm.check_transaction(&importer, None, rng).unwrap_err();
     assert!(error.to_string().contains("cannot be imported before it is active"), "{error}");
+    // Speculation aborts them too, as a node without the program would. `check_speculate` re-runs
+    // speculation without `check_transaction`, as `next_block_unverified` does, so a block that lists
+    // either as rejected or accepted does not match it.
+    let aborted_before_activation = |env: &Env, rng: &mut TestRng| {
+        let (block, _) = env.next_block_unverified(&[submission.clone(), importer.clone()], rng);
+        assert_eq!(outcome(&block, &submission), "aborted");
+        assert_eq!(outcome(&block, &importer), "aborted");
+    };
+    aborted_before_activation(&env, rng);
 
     // Block 26, the last block before the freeze version, and block 27, the activation block: the
     // transaction checks use the version at the previous tip, so a submission is refused until the
@@ -993,6 +1002,7 @@ fn test_deployment_freeze_activation() {
     env.advance_to(26, rng);
     assert_eq!(mappings_exist(&env), [false, false]);
     assert!(env.vm.check_transaction(&submission, None, rng).is_err());
+    aborted_before_activation(&env, rng);
     assert_eq!(env.vm.deployment_freeze(27).unwrap(), None);
     let block = env.add_block(&[], rng);
     assert_eq!(block.height(), 27);
