@@ -385,16 +385,18 @@ public:
                 // Scoped, so these buffers are freed before the multiply's
                 // `mul_domain` buffers are allocated.
                 {
-                    dev_ptr_t<fr_t> d_copy{d_evals ? 0 : 3 * len, stream};
+                    std::optional<dev_ptr_t<fr_t>> d_copy;
+                    if (!d_evals)
+                        d_copy.emplace(3 * len, stream);
                     dev_ptr_t<fr_t> d_scan{len, stream}, d_scan_rev{len, stream};
                     dev_ptr_t<fr_t> d_t{1, stream};
 
                     const fr_t* d_in = d_evals;
                     if (!d_in) {
-                        stream.HtoD(&d_copy[0], row, len);
-                        stream.HtoD(&d_copy[len], col, len);
-                        stream.HtoD(&d_copy[2 * len], rcv, len);
-                        d_in = &d_copy[0];
+                        stream.HtoD(&(*d_copy)[0], row, len);
+                        stream.HtoD(&(*d_copy)[len], col, len);
+                        stream.HtoD(&(*d_copy)[2 * len], rcv, len);
+                        d_in = &(*d_copy)[0];
                     }
 
                     fourth_round_evals_device(stream, gpu.sm_count(),
