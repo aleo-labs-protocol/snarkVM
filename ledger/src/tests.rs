@@ -4064,12 +4064,17 @@ mod check_block_errors {
             panic!("Expected TimestampInFuture, found {error:?}")
         };
         assert_eq!(timestamp, now + 120);
-        assert!((now..now + 120).contains(&current_timestamp), "{current_timestamp}");
+        assert!(current_timestamp < timestamp, "{current_timestamp}");
         assert!(!error.is_block_fault());
         assert!(error.to_string().starts_with("Timestamp is in the future"), "{error}");
 
-        // The same block at the current time is valid.
-        let block = prepare_quorum_block_at(&ledger, &validators, vec![], vec![], now, rng).unwrap();
+        // A block is valid once the clock reaches its timestamp. The check runs in the first second that
+        // the clock shows `timestamp`, unless the block took more than two seconds to build.
+        let timestamp = OffsetDateTime::now_utc().unix_timestamp() + 2;
+        let block = prepare_quorum_block_at(&ledger, &validators, vec![], vec![], timestamp, rng).unwrap();
+        while OffsetDateTime::now_utc().unix_timestamp() < timestamp {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(check_error(&ledger, block, rng).is_none());
     }
 
@@ -4111,5 +4116,15 @@ mod check_block_errors {
             assert!(error.is_block_fault());
             assert_eq!(error.to_string(), "The next block must be a quorum block");
         }
+
+        // A beacon block that the ledger holds, or that is not at the next height, keeps its error.
+        let error = check_error(&ledger, ledger.get_block(0).unwrap(), rng).unwrap();
+        assert!(matches!(error, CheckBlockError::BlockAlreadyExists { .. }), "{error:?}");
+        assert!(!error.is_block_fault());
+        let TestEnv { ledger: other, private_key, .. } = sample_test_env(rng);
+        let block = other.prepare_advance_to_next_beacon_block(&private_key, vec![], vec![], vec![], rng).unwrap();
+        let error = check_error(&ledger, block, rng).unwrap();
+        assert!(matches!(error, CheckBlockError::InvalidHeight { expected: 5, actual: 1 }), "{error:?}");
+        assert!(!error.is_block_fault());
     }
 }

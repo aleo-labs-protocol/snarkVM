@@ -96,7 +96,8 @@ impl<N: Network> CheckBlockError<N> {
     ///
     /// A `true` error comes only from a comparison of the block with ledger state that this node read without error.
     /// It does not depend on the clock of this node or on the outcome of a failed read.
-    /// The ledger state is this node's own: an honest peer on another fork can send a block that gives `true`.
+    /// The ledger state is this node's own: an honest peer on another fork, or with another
+    /// `dev-committee-override`, can send a block that gives `true`.
     ///
     /// `false` does not mean that the block is valid.
     pub fn is_block_fault(&self) -> bool {
@@ -293,7 +294,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 
         let current_timestamp = OffsetDateTime::now_utc().unix_timestamp();
         // `Block::verify` uses its current timestamp only to reject a block from the future. `i64::MAX` turns that
-        // check off, and the comparison with `current_timestamp` below replaces it.
+        // check off, and the comparison with `current_timestamp` below makes it.
         let (expected_existing_solution_ids, expected_existing_transaction_ids) =
             match self.vm.check_block_content_inner(
                 block,
