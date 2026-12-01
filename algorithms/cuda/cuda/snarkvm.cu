@@ -949,10 +949,12 @@ public:
         // One worker per share, so no worker starts past the last point.
         size_t gpu_count = (npoints + bases_per_gpu - 1) / bases_per_gpu;
         // A failed worker leaves its sum unwritten, and the reduction below
-        // reads every one.
+        // reads every coordinate of every one.
         point_t partial_sums[gpu_count];
         for (size_t i = 0; i < gpu_count; i++) {
-            partial_sums[i].inf();
+            fp_t zero;
+            zero.zero();
+            partial_sums[i] = point_t{zero, fp_t::one(), zero};
         }
         channel_t<size_t> ch;
         RustError error = RustError{cudaSuccess};
