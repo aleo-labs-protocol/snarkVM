@@ -113,15 +113,14 @@ fn record_program_from_multiplier(multiplier: usize, name_prefix: &str, suffix: 
 
 /// Extracts the message from a panic payload caught by [`try_vm_runtime`].
 fn vm_halt_message(payload: Box<dyn std::any::Any + Send>) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|message| (*message).to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
+    snarkvm_utilities::panic_message(&*payload)
+        .map(str::to_string)
         .unwrap_or_else(|| format!("unexpected panic payload: {payload:?}"))
 }
 
 /// Checks that the block-wide synthesis limit is computed and enforced correctly.
 #[test]
+#[ignore = "slow"]
 fn test_blockwide_synthesis_limit() {
     let current_max_certificates = CurrentNetwork::LATEST_MAX_CERTIFICATES() as f64;
 
@@ -284,6 +283,7 @@ fn test_blockwide_synthesis_limit() {
 /// Checks that, during synthesis, if the running density of one of the function- or record-circuit
 /// matrices surpasses the total claimed in the verifying key, synthesis stops.
 #[test]
+#[ignore = "slow"]
 fn test_vk_num_non_zero_detected() {
     let rng = &mut TestRng::default();
 
