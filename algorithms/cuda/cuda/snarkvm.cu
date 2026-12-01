@@ -357,6 +357,11 @@ public:
         if (ngpus() != 1)
             d_evals = nullptr;
 
+        // A one-element domain faults the interpolations, and sppark checks its
+        // NTT bound only with an `assert` that a release build drops.
+        if (lg_domain_size == 0 || lg_domain_size > MAX_LG_DOMAIN_SIZE
+            || lg_mul_domain > MAX_LG_DOMAIN_SIZE)
+            return RustError{cudaErrorInvalidValue};
         size_t domain_size = (size_t)1 << lg_domain_size;
         size_t mul_domain = (size_t)1 << lg_mul_domain;
         if (len > domain_size || mul_domain < 2 * domain_size)
@@ -497,6 +502,10 @@ public:
                                     const fr_t* assignment, size_t assignment_len,
                                     uint32_t lg_domain_size, uint32_t lg_mul_domain)
     {
+        // As in `FourthRoundChain`.
+        if (lg_domain_size == 0 || lg_domain_size > MAX_LG_DOMAIN_SIZE
+            || lg_mul_domain > MAX_LG_DOMAIN_SIZE)
+            return RustError{cudaErrorInvalidValue};
         size_t domain_size = (size_t)1 << lg_domain_size;
         size_t mul_domain = (size_t)1 << lg_mul_domain;
         // `Evaluations::from_vec_and_domain` requires the evaluations to fill
@@ -571,6 +580,9 @@ public:
         if (len == 0)
             return RustError{cudaSuccess};
 
+        // As in `FourthRoundChain`.
+        if (lg_domain_size == 0 || lg_domain_size > MAX_LG_DOMAIN_SIZE)
+            return RustError{cudaErrorInvalidValue};
         size_t domain_size = (size_t)1 << lg_domain_size;
         if (len > domain_size)
             return RustError{cudaErrorInvalidValue};
@@ -1103,10 +1115,12 @@ public:
         // One worker per share, so no worker starts past the last point.
         size_t gpu_count = (npoints + bases_per_gpu - 1) / bases_per_gpu;
         // A failed worker leaves its sum unwritten, and the reduction below
-        // reads every one.
+        // reads every coordinate of every one.
         point_t partial_sums[gpu_count];
         for (size_t i = 0; i < gpu_count; i++) {
-            partial_sums[i].inf();
+            fp_t zero;
+            zero.zero();
+            partial_sums[i] = point_t{zero, fp_t::one(), zero};
         }
         channel_t<size_t> ch;
         RustError error = RustError{cudaSuccess};
@@ -1138,8 +1152,18 @@ public:
                         stream.emplace(dev);
                         d_owned.emplace(sz, *stream);
                         d_slots = &(*d_owned)[0];
-                        upload_points(d_slots, pts, sz, ffi_affine_size, *stream);
-                        stream->sync();
+                        try {
+                            upload_points(d_slots, pts, sz, ffi_affine_size, *stream);
+                            stream->sync();
+                        } catch (...) {
+                            // After a fault the drain fails too, and its error
+                            // must not replace the cause.
+                            try {
+                                stream->sync();
+                            } catch (...) {
+                            }
+                            throw;
+                        }
                     }
 
                     // invoke() takes the window from the count passed to the

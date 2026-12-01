@@ -45,6 +45,8 @@ pub enum NTTType {
 unsafe extern "C" {
     fn snarkvm_cuda_device_count() -> usize;
 
+    fn snarkvm_cuda_max_lg_domain_size() -> u32;
+
     fn snarkvm_cuda_pool_elements() -> usize;
 
     fn snarkvm_cuda_device_memory(free: *mut usize, total: *mut usize) -> bool;
@@ -195,6 +197,14 @@ fn assert_type<T: 'static, Expected: 'static>() {
     );
 }
 
+/// Panics unless a domain of `2^lg` is within sppark's NTT bound, which sppark
+/// checks only with an `assert` that a release build drops.
+#[track_caller]
+fn assert_ntt_domain(lg: u32) {
+    let max = unsafe { snarkvm_cuda_max_lg_domain_size() };
+    assert!(lg <= max, "a domain of 2^{lg} exceeds the NTT's limit of 2^{max}");
+}
+
 /// Whether the build found nvcc and compiled the kernels. Without nvcc this
 /// crate still builds, so a workspace build, clippy and rust-analyzer need no
 /// nvcc, but nothing it declares links.
@@ -264,6 +274,8 @@ pub fn lineval_interpolate_mul<T: 'static>(
     lg_mul_domain: u32,
 ) -> Result<(), cuda::Error> {
     assert_type::<T, Fr>();
+    assert_ntt_domain(lg_domain_size);
+    assert_ntt_domain(lg_mul_domain);
     assert!(lg_domain_size > 0, "the interpolation faults on a one-element domain");
     let domain = 1usize << lg_domain_size;
     let mul_domain = 1usize << lg_mul_domain;
@@ -329,6 +341,8 @@ pub fn fourth_round_chain<T: 'static>(
     selector_mult: &T,
 ) -> Result<(), cuda::Error> {
     assert_type::<T, Fr>();
+    assert_ntt_domain(lg_domain_size);
+    assert_ntt_domain(lg_mul_domain);
     let len = row.len();
     assert_eq!(col.len(), len, "row and col are evaluations over the same domain");
     assert_eq!(rcv.len(), len, "row_col_val is over the same domain");
@@ -399,6 +413,7 @@ pub fn fourth_round_polys<T: 'static>(
     a_scale: &T,
 ) -> Result<(), cuda::Error> {
     assert_type::<T, Fr>();
+    assert_ntt_domain(lg_domain_size);
     let len = row.len();
     assert_eq!(col.len(), len, "row and col are evaluations over the same domain");
     assert_eq!(rcv.len(), len, "row_col_val is over the same domain");
@@ -791,5 +806,113 @@ mod argument_guards {
         let (mut a, mut b, mut f) = (vec![Fr::default(); 1], vec![Fr::default(); 1], vec![Fr::default(); 1]);
         let z = Fr::default();
         let _ = super::fourth_round_polys(&mut a, &mut b, &mut f, &one, &one, &one, 0, &z, &z, &z, &z, &z);
+    }
+
+    fn above_the_bound() -> u32 {
+        unsafe { super::snarkvm_cuda_max_lg_domain_size() + 1 }
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds the NTT's limit")]
+    fn lineval_refuses_a_domain_above_the_ntt_bound() {
+        let mut out = vec![Fr::default(); 4];
+        let evals = [Fr::default(); 2];
+        let _ = super::lineval_interpolate_mul(&mut out, &evals, &evals[..1], above_the_bound(), 2);
+    }
+
+    /// In a release build a shift by 64 wraps to a one-element domain.
+    #[test]
+    #[should_panic(expected = "exceeds the NTT's limit")]
+    fn lineval_refuses_a_domain_exponent_of_64() {
+        let mut out = vec![Fr::default(); 4];
+        let evals = [Fr::default(); 2];
+        let _ = super::lineval_interpolate_mul(&mut out, &evals, &evals[..1], 64, 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds the NTT's limit")]
+    fn lineval_refuses_a_multiply_domain_above_the_ntt_bound() {
+        let mut out = vec![Fr::default(); 4];
+        let evals = [Fr::default(); 2];
+        let _ = super::lineval_interpolate_mul(&mut out, &evals, &evals[..1], 1, above_the_bound());
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds the NTT's limit")]
+    fn lineval_refuses_a_multiply_domain_exponent_of_64() {
+        let mut out = vec![Fr::default(); 4];
+        let evals = [Fr::default(); 2];
+        let _ = super::lineval_interpolate_mul(&mut out, &evals, &evals[..1], 1, 64);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds the NTT's limit")]
+    fn fourth_round_chain_refuses_a_domain_above_the_ntt_bound() {
+        let one = [Fr::default()];
+        let (mut a, mut b) = (vec![Fr::default(); 2], vec![Fr::default(); 2]);
+        let (mut g, mut lhs) = (vec![Fr::default(); 1], vec![Fr::default(); 1]);
+        let mut f0 = Fr::default();
+        let (z, lg) = (Fr::default(), above_the_bound());
+        let _ = super::fourth_round_chain(
+            &mut a, &mut b, &mut g, &mut lhs, &mut f0, &one, &one, &one, lg, 2, &z, &z, &z, &z, &z, &z,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds the NTT's limit")]
+    fn fourth_round_chain_refuses_a_domain_exponent_of_64() {
+        let one = [Fr::default()];
+        let (mut a, mut b) = (vec![Fr::default(); 2], vec![Fr::default(); 2]);
+        let (mut g, mut lhs) = (vec![Fr::default(); 1], vec![Fr::default(); 1]);
+        let mut f0 = Fr::default();
+        let z = Fr::default();
+        let _ = super::fourth_round_chain(
+            &mut a, &mut b, &mut g, &mut lhs, &mut f0, &one, &one, &one, 64, 2, &z, &z, &z, &z, &z, &z,
+        );
+    }
+
+    /// An empty input returns early, but not before the bound is checked.
+    #[test]
+    #[should_panic(expected = "exceeds the NTT's limit")]
+    fn fourth_round_chain_refuses_a_multiply_domain_above_the_ntt_bound() {
+        let none: [Fr; 0] = [];
+        let (mut a, mut b) = (vec![Fr::default(); 2], vec![Fr::default(); 2]);
+        let (mut g, mut lhs) = (vec![Fr::default(); 1], vec![Fr::default(); 1]);
+        let mut f0 = Fr::default();
+        let (z, lg) = (Fr::default(), above_the_bound());
+        let _ = super::fourth_round_chain(
+            &mut a, &mut b, &mut g, &mut lhs, &mut f0, &none, &none, &none, 1, lg, &z, &z, &z, &z, &z, &z,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds the NTT's limit")]
+    fn fourth_round_chain_refuses_a_multiply_domain_exponent_of_64() {
+        let none: [Fr; 0] = [];
+        let (mut a, mut b) = (vec![Fr::default(); 2], vec![Fr::default(); 2]);
+        let (mut g, mut lhs) = (vec![Fr::default(); 1], vec![Fr::default(); 1]);
+        let mut f0 = Fr::default();
+        let z = Fr::default();
+        let _ = super::fourth_round_chain(
+            &mut a, &mut b, &mut g, &mut lhs, &mut f0, &none, &none, &none, 1, 64, &z, &z, &z, &z, &z, &z,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds the NTT's limit")]
+    fn fourth_round_polys_refuses_a_domain_above_the_ntt_bound() {
+        let one = [Fr::default()];
+        let (mut a, mut b, mut f) = (vec![Fr::default(); 2], vec![Fr::default(); 2], vec![Fr::default(); 2]);
+        let (z, lg) = (Fr::default(), above_the_bound());
+        let _ = super::fourth_round_polys(&mut a, &mut b, &mut f, &one, &one, &one, lg, &z, &z, &z, &z, &z);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds the NTT's limit")]
+    fn fourth_round_polys_refuses_a_domain_exponent_of_64() {
+        let one = [Fr::default()];
+        let (mut a, mut b, mut f) = (vec![Fr::default(); 2], vec![Fr::default(); 2], vec![Fr::default(); 2]);
+        let z = Fr::default();
+        let _ = super::fourth_round_polys(&mut a, &mut b, &mut f, &one, &one, &one, 64, &z, &z, &z, &z, &z);
     }
 }
