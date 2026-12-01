@@ -1123,6 +1123,7 @@ mod cuda_tests {
         use super::{CommitterUnionKey, LabeledPolynomial, LabeledPolynomialWithBasis, SonicKZG10};
         use crate::{
             crypto_hash::PoseidonSponge,
+            fft::Polynomial,
             polycommit::sonic_pc::LinearCombination,
             snark::varuna::EvaluationsProvider,
             srs::UniversalProver,
@@ -1166,6 +1167,15 @@ mod cuda_tests {
             let with_basis = LabeledPolynomialWithBasis::from(&p);
             assert_eq!(with_basis.degree(), host.degree(), "{label}");
             assert_eq!(with_basis.evaluate(z), host.evaluate(z), "{label}");
+            // `host` runs its closure only if nothing was downloaded before.
+            let fresh = LabeledPolynomial::device_only(label.as_str(), d.clone(), bound);
+            assert_eq!(LabeledPolynomialWithBasis::from(&fresh).evaluate(z), host.evaluate(z), "{label}");
+            let mut downloaded = true;
+            fresh.info().device().host(|_| {
+                downloaded = false;
+                Polynomial::<'static, Fr>::from(DensePolynomial::zero())
+            });
+            assert!(!downloaded, "{label}: the evaluation downloaded");
             assert_eq!(commit(&p), commit(&host), "{label}");
             let lc = LinearCombination::new(label.as_str(), [(Fr::one(), label.as_str())]);
             let polys = vec![p.clone()];

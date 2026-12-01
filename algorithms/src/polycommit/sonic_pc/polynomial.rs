@@ -301,8 +301,8 @@ impl<'a, F: PrimeField> LabeledPolynomialWithBasis<'a, F> {
     /// Evaluate the polynomial in `self`.
     pub fn evaluate(&self, point: F) -> F {
         #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
-        if let Some(p) = host_of::<F>(&self.info) {
-            return p.evaluate(point);
+        if let Some(d) = self.info.device.device_only() {
+            return evaluate_on_device(d, point);
         }
         self.polynomial.evaluate(point)
     }
