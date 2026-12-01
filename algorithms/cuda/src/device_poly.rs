@@ -17,19 +17,15 @@
 //! them, for later calls to read in place of uploading a host copy.
 //!
 //! A [`DevicePoly`] owns its memory through an `Arc`, from the resident pool on
-//! device 0, and the last clone to drop frees it. A [`DeviceCopy`] either pairs
-//! one with the host coefficients it mirrors, and a consumer reads the device
-//! copy only for those same host coefficients, or holds a polynomial that has
-//! no host coefficients, which a host reader downloads. Device copies exist
-//! only on one GPU.
+//! device 0, and the last clone to drop frees it. A [`DeviceCopy`] holds a
+//! polynomial that has no host coefficients, which a host reader downloads.
+//! Device copies exist only on one GPU.
 
 use core::ffi::c_void;
 use std::{
     any::Any,
-    cell::{Cell, RefCell},
     fmt,
     io::{Read, Write},
-    marker::PhantomData,
     sync::{
         Arc,
         LazyLock,
@@ -49,7 +45,6 @@ static SUPPORTED: LazyLock<bool> = LazyLock::new(|| unsafe { super::snarkvm_base
 static RETAINED: AtomicU64 = AtomicU64::new(0);
 static RETAIN_FAILURES: AtomicU64 = AtomicU64::new(0);
 static DEVICE_READS: AtomicU64 = AtomicU64::new(0);
-static HOST_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static DEVICE_EVALS: AtomicU64 = AtomicU64::new(0);
 static DOWNLOADED_BYTES: AtomicUsize = AtomicUsize::new(0);
 static HELD_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -263,34 +258,20 @@ pub(crate) fn adopt(kept: [Arc<Buffer>; 4], lens: [usize; 4], sizes: [usize; 4])
     })
 }
 
-/// The host side of a [`DeviceCopy`].
-#[derive(Clone)]
-enum Host {
-    /// The address and length of the host coefficients the device mirrors.
-    Mirror(usize, usize),
-    /// No host coefficients, and the download a host reader made, if any.
-    Only(Arc<OnceLock<Box<dyn Any + Send + Sync>>>),
-}
+/// The download a host reader made of a [`DeviceCopy`], if any.
+type HostForm = Arc<OnceLock<Box<dyn Any + Send + Sync>>>;
 
-/// A [`DevicePoly`] and the host coefficients it mirrors, a [`DevicePoly`]
-/// with no host coefficients, or nothing.
+/// A [`DevicePoly`] with no host coefficients, or nothing.
 ///
 /// Serializes as nothing and compares equal to any other, so a polynomial's
 /// bytes and equality do not depend on it.
 #[derive(Clone, Default)]
-pub struct DeviceCopy(Option<(DevicePoly, Host)>);
+pub struct DeviceCopy(Option<(DevicePoly, HostForm)>);
 
 impl DeviceCopy {
-    /// `device` as the copy of `host`, which must be a prefix of it.
-    pub fn new<T: 'static>(device: DevicePoly, host: &[T]) -> Self {
-        assert_type::<T, Fr>();
-        assert!(host.len() <= device.len, "{} host coefficients for a device copy of {}", host.len(), device.len);
-        Self(Some((device, Host::Mirror(host.as_ptr() as usize, host.len()))))
-    }
-
     /// `device` as the only copy of the coefficients.
     pub fn only(device: DevicePoly) -> Self {
-        Self(Some((device, Host::Only(Default::default()))))
+        Self(Some((device, Default::default())))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -299,10 +280,7 @@ impl DeviceCopy {
 
     /// The coefficients, if they are only on the device.
     pub fn device_only(&self) -> Option<&DevicePoly> {
-        match &self.0 {
-            Some((device, Host::Only(_))) => Some(device),
-            _ => None,
-        }
+        self.0.as_ref().map(|(device, _)| device)
     }
 
     /// For a device-only copy, the host form `download` makes of it, made once
@@ -312,21 +290,9 @@ impl DeviceCopy {
     ///
     /// If an earlier call made a different type.
     pub fn host<P: Any + Send + Sync>(&self, download: impl FnOnce(&DevicePoly) -> P) -> Option<&P> {
-        let Some((device, Host::Only(host))) = &self.0 else { return None };
+        let (device, host) = self.0.as_ref()?;
         let host = host.get_or_init(|| Box::new(download(device)));
         Some(host.downcast_ref().expect("every caller makes the same host form"))
-    }
-
-    /// The device copy if this mirrors `host`, counting the read or, for a copy
-    /// of other coefficients, the fallback.
-    fn get<T>(&self, host: &[T]) -> Option<&DevicePoly> {
-        let (device, Host::Mirror(ptr, len)) = self.0.as_ref()? else { return None };
-        if host.as_ptr() as usize == *ptr && host.len() == *len {
-            Some(device)
-        } else {
-            HOST_FALLBACKS.fetch_add(1, Relaxed);
-            None
-        }
     }
 
     /// The number of coefficients of a term whose host coefficients are
@@ -336,26 +302,21 @@ impl DeviceCopy {
     }
 
     /// An opening term's host pointer, length and device pointer. A
-    /// device-only copy has no host pointer; otherwise a null device pointer
-    /// means the host path.
+    /// device-only copy has no host pointer, and any other term no device
+    /// pointer.
     pub(crate) fn term<T>(&self, host: &[T]) -> (*const c_void, usize, *const c_void) {
         if let Some(device) = self.device_only() {
             assert!(host.is_empty(), "a device-only term has no host coefficients");
             return (std::ptr::null(), device.len, if device.is_empty() { std::ptr::null() } else { device.read() });
         }
-        let d = match self.get(host) {
-            Some(device) if !host.is_empty() => device.read(),
-            _ => std::ptr::null(),
-        };
-        (host.as_ptr() as *const c_void, host.len(), d)
+        (host.as_ptr() as *const c_void, host.len(), std::ptr::null())
     }
 }
 
 impl fmt::Debug for DeviceCopy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0 {
-            Some((device, Host::Mirror(..))) => device.fmt(f),
-            Some((device, Host::Only(_))) => write!(f, "DeviceOnly({})", device.len),
+            Some((device, _)) => write!(f, "DeviceOnly({})", device.len),
             None => f.write_str("None"),
         }
     }
@@ -391,56 +352,6 @@ impl CanonicalDeserialize for DeviceCopy {
     }
 }
 
-thread_local! {
-    /// Each loan's id, device copy, host address and length, oldest first.
-    static LENT: RefCell<Vec<(u64, DevicePoly, usize, usize)>> = const { RefCell::new(Vec::new()) };
-    static NEXT_LOAN: Cell<u64> = const { Cell::new(0) };
-}
-
-/// Lends a device copy to the MSMs on this thread until dropped. It cannot
-/// leave the thread whose loan it ends.
-pub struct Lend<'a>(Option<u64>, PhantomData<(&'a (), *const ())>);
-
-impl Drop for Lend<'_> {
-    fn drop(&mut self) {
-        if let Some(id) = self.0 {
-            LENT.with_borrow_mut(|lent| {
-                if let Some(i) = lent.iter().position(|entry| entry.0 == id) {
-                    lent.remove(i);
-                }
-            });
-        }
-    }
-}
-
-/// Until the guard drops, an MSM on this thread whose scalars lie in `host`
-/// reads them from `copy`'s device copy, if `copy` mirrors `host`.
-pub fn lend<'a, T>(copy: &DeviceCopy, host: &'a [T]) -> Lend<'a> {
-    let Some(device) = copy.get(host) else { return Lend(None, PhantomData) };
-    let id = NEXT_LOAN.replace(NEXT_LOAN.get() + 1);
-    let entry = (id, device.clone(), host.as_ptr() as usize, host.len());
-    LENT.with_borrow_mut(|lent| lent.push(entry));
-    Lend(Some(id), PhantomData)
-}
-
-/// The device copy of `scalars` if a [`lend`] on this thread covers them.
-pub(crate) fn lent<T>(scalars: &[T]) -> *const c_void {
-    let (start, size) = (scalars.as_ptr() as usize, size_of::<T>());
-    LENT.with_borrow(|lent| {
-        lent.iter().rev().find_map(|(_, device, host, len)| {
-            let inside = size == FR_BYTES
-                && start >= *host
-                && (start - host).is_multiple_of(size)
-                && (start - host) / size + scalars.len() <= *len;
-            inside.then(|| {
-                DEVICE_READS.fetch_add(1, Relaxed);
-                (device.ptr() as usize + (start - host)) as *const c_void
-            })
-        })
-    })
-    .unwrap_or(std::ptr::null())
-}
-
 /// Counters since the process started.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
@@ -450,8 +361,6 @@ pub struct Stats {
     pub retain_failures: u64,
     /// MSMs, opening terms and combinations that read a device copy.
     pub device_reads: u64,
-    /// Reads that had a device copy of other coefficients and uploaded.
-    pub host_fallbacks: u64,
     /// Evaluations of a device-only polynomial.
     pub device_evals: u64,
     /// Bytes of round four's outputs and of device copies brought to the host.
@@ -465,7 +374,6 @@ pub fn stats() -> Stats {
         retained: RETAINED.load(Relaxed),
         retain_failures: RETAIN_FAILURES.load(Relaxed),
         device_reads: DEVICE_READS.load(Relaxed),
-        host_fallbacks: HOST_FALLBACKS.load(Relaxed),
         device_evals: DEVICE_EVALS.load(Relaxed),
         downloaded_bytes: DOWNLOADED_BYTES.load(Relaxed),
         held_bytes: HELD_BYTES.load(Relaxed),
@@ -477,7 +385,7 @@ pub fn stats() -> Stats {
 /// hold `SERIAL`, so the counters and `fail_retains` move only with them.
 #[cfg(test)]
 mod tests {
-    use super::{DeviceCopy, DevicePoly, Lend, combine, evaluate, fail_retains, lend, lent, stats};
+    use super::{DeviceCopy, DevicePoly, combine, evaluate, fail_retains, stats};
     use crate::{G1Affine, G1Projective, accumulate_open, fourth_round_chain, msm, msm_device};
     use snarkvm_curves::{ProjectiveCurve, bls12_377::Fr};
     use snarkvm_utilities::rand::{TestRng, Uniform};
@@ -737,119 +645,6 @@ mod tests {
         assert_eq!(stats().device_reads, reads + 2, "both device-only terms were read");
     }
 
-    /// `g` from a leading offset, as `skip_leading_zeros` slices it.
-    #[test]
-    fn a_lent_msm_reads_the_device_copy() {
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        if !one_gpu() {
-            return;
-        }
-        let rng = &mut TestRng::default();
-        let ([.., mut g, _], [.., d_g, _]) = both(7, LG, 1 << LG);
-        let bases = bases(rng, g.len());
-        let delta = Fr::rand(rng);
-        let run = |g: &[Fr], copy: &DeviceCopy, k: usize| {
-            let _lend = lend(copy, g);
-            msm::<G1Affine, G1Projective, Fr>(&bases[k..], &g[k..])
-                .map_err(|e| e.code)
-                .expect("the MSM runs")
-                .to_affine()
-        };
-        let none = DeviceCopy::default();
-        for k in [0, 5] {
-            let want = run(&g, &none, k);
-            let copy = DeviceCopy::new(d_g.clone(), &g);
-            let reads = stats().device_reads;
-            assert_eq!(run(&g, &copy, k), want, "k {k}");
-            assert_eq!(stats().device_reads, reads + 1, "k {k}: the MSM read the device copy");
-            g[k] += delta;
-            assert_ne!(run(&g, &none, k), want, "k {k}: the change moves the host path");
-            assert_eq!(run(&g, &copy, k), want, "k {k}: the MSM read the host scalars");
-            g[k] -= delta;
-        }
-        let other = g.clone();
-        let copy = DeviceCopy::new(d_g.clone(), &g);
-        let fallbacks = stats().host_fallbacks;
-        assert_eq!(run(&other, &copy, 0), run(&g, &none, 0), "a copy of other coefficients is not read");
-        assert_eq!(stats().host_fallbacks, fallbacks + 1);
-        let (only, reads) = (DeviceCopy::only(d_g), stats().device_reads);
-        assert_eq!(run(&g, &only, 0), run(&g, &none, 0), "a device-only copy is never lent");
-        assert_eq!((stats().device_reads, stats().host_fallbacks), (reads, fallbacks + 1));
-    }
-
-    /// A guard dropped out of order ends its own loan, not the newest.
-    #[test]
-    fn a_lend_guard_ends_its_own_loan() {
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        if !one_gpu() {
-            return;
-        }
-        let ([.., g, lhs], [.., d_g, d_lhs]) = both(11, LG, 1 << LG);
-        let (copy_g, copy_lhs) = (DeviceCopy::new(d_g, &g), DeviceCopy::new(d_lhs, &lhs));
-        let older = lend(&copy_g, &g);
-        let newer = lend(&copy_lhs, &lhs);
-        assert!(!lent(&g).is_null() && !lent(&lhs).is_null(), "both are lent");
-        drop(older);
-        assert!(lent(&g).is_null(), "the older loan ended");
-        assert!(!lent(&lhs).is_null(), "the newer loan stands");
-        drop(newer);
-        assert!(lent(&lhs).is_null(), "the newer loan ended");
-    }
-
-    /// Resolves only for a type that is not `Send`: for any other, both impls
-    /// apply and the call is ambiguous.
-    trait AmbiguousIfSend<A> {
-        fn check() {}
-    }
-    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
-    impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
-
-    /// As [`AmbiguousIfSend`], for `Sync`.
-    trait AmbiguousIfSync<A> {
-        fn check() {}
-    }
-    impl<T: ?Sized> AmbiguousIfSync<()> for T {}
-    impl<T: ?Sized + Sync> AmbiguousIfSync<u8> for T {}
-
-    // A guard ends the loan on the thread that made it, so it never leaves it.
-    const _: fn() = || {
-        <Lend<'static> as AmbiguousIfSend<_>>::check();
-        <Lend<'static> as AmbiguousIfSync<_>>::check();
-    };
-
-    /// `a` and `g` from the device, `b` uploaded, as the opening at gamma mixes
-    /// them with host terms.
-    #[test]
-    fn accumulate_open_reads_device_terms() {
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        if !one_gpu() {
-            return;
-        }
-        let rng = &mut TestRng::default();
-        let ([mut a, b, mut g, _], [d_a, _, d_g, _]) = both(8, LG, 1 << LG);
-        let out_len = a.len();
-        let bases = bases(rng, out_len - 1);
-        let (z, coeffs) = (Fr::rand(rng), [Fr::rand(rng), Fr::rand(rng), Fr::rand(rng)]);
-        let none = DeviceCopy::default();
-        let delta = Fr::rand(rng);
-        let open = |a: &[Fr], g: &[Fr], copies: [&DeviceCopy; 2]| {
-            let terms = [(coeffs[0], a, copies[0]), (coeffs[1], &b[..], &none), (coeffs[2], g, copies[1])];
-            accumulate_open::<G1Affine, G1Projective, Fr>(out_len, &terms, &z, &bases)
-                .map_err(|e| e.code)
-                .expect("the opening runs")
-                .to_affine()
-        };
-        let want = open(&a, &g, [&none, &none]);
-        let (copy_a, copy_g) = (DeviceCopy::new(d_a, &a), DeviceCopy::new(d_g, &g));
-        let reads = stats().device_reads;
-        assert_eq!(open(&a, &g, [&copy_a, &copy_g]), want);
-        assert_eq!(stats().device_reads, reads + 2, "both device terms were read");
-        a[3] += delta;
-        g[7] += delta;
-        assert_ne!(open(&a, &g, [&none, &none]), want, "the change moves the host path");
-        assert_eq!(open(&a, &g, [&copy_a, &copy_g]), want, "the opening read the host terms");
-    }
-
     #[test]
     fn a_device_copy_serializes_as_nothing() {
         use snarkvm_utilities::{CanonicalDeserialize, CanonicalSerialize, Compress};
@@ -858,16 +653,12 @@ mod tests {
             return;
         }
         let ([.., g, _], [.., d_g, _]) = both(9, LG, 1 << LG);
-        for (copy, debug) in [
-            (DeviceCopy::new(d_g.clone(), &g), format!("DevicePoly({})", g.len())),
-            (DeviceCopy::only(d_g), format!("DeviceOnly({})", g.len())),
-        ] {
-            let mut bytes = Vec::new();
-            copy.serialize_with_mode(&mut bytes, Compress::Yes).unwrap();
-            assert!(bytes.is_empty() && copy.serialized_size(Compress::No) == 0);
-            assert!(DeviceCopy::deserialize_compressed(&[][..]).unwrap() == copy, "any two compare equal");
-            assert_eq!(format!("{copy:?}"), debug);
-        }
+        let copy = DeviceCopy::only(d_g);
+        let mut bytes = Vec::new();
+        copy.serialize_with_mode(&mut bytes, Compress::Yes).unwrap();
+        assert!(bytes.is_empty() && copy.serialized_size(Compress::No) == 0);
+        assert!(DeviceCopy::deserialize_compressed(&[][..]).unwrap() == copy, "any two compare equal");
+        assert_eq!(format!("{copy:?}"), format!("DeviceOnly({})", g.len()));
     }
 
     /// The host form of a device-only copy is downloaded once, for every clone.
@@ -878,7 +669,6 @@ mod tests {
             return;
         }
         let ([.., g, _], [.., d_g, _]) = both(10, LG, 1 << LG);
-        assert!(DeviceCopy::new(d_g.clone(), &g).host(download).is_none(), "a mirror has host coefficients");
         let only = DeviceCopy::only(d_g);
         let clone = only.clone();
         let before = stats().downloaded_bytes;

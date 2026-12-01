@@ -305,10 +305,6 @@ impl<E: PairingEngine, S: AlgebraicSponge<E::Fq, 2>> SonicKZG10<E, S> {
                                 }
                                 _ => self::polynomial::host_of(&p.info).map_or(polynomial, std::borrow::Cow::Borrowed),
                             };
-                            #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
-                            let _lend = polynomial
-                                .as_dense()
-                                .map(|d| snarkvm_algorithms_cuda::lend(p.info.device(), &d.coeffs));
                             kzg10::KZG10::commit(&powers, &polynomial, hiding_bound, rng_ref)?
                         }
                     }
@@ -1096,8 +1092,8 @@ mod cuda_tests {
         (host, kept)
     }
 
-    /// `commit` reads a degree-bounded polynomial's device copy, from past its
-    /// leading zeros, and `polynomial_mut` drops the copy.
+    /// `commit` reads a degree-bounded device-only polynomial from the device,
+    /// and after `polynomial_mut` commits to the changed host coefficients.
     #[test]
     fn commit_reads_the_device_copy() {
         use super::{CommitterUnionKey, LabeledPolynomial, SonicKZG10};
@@ -1113,8 +1109,7 @@ mod cuda_tests {
         }
         let rng = &mut TestRng::default();
         let n = 1usize << LG;
-        let ([.., mut g, _], [.., d_g, _]) = chain(LG);
-        g[..2].fill(Fr::zero());
+        let ([.., g, _], [.., d_g, _]) = chain(LG);
 
         let pp = PC::load_srs(n).unwrap();
         let bound = n - 2;
@@ -1124,8 +1119,7 @@ mod cuda_tests {
         let commit = |p: &LabeledPolynomial<Fr>| *PC::commit(&prover, &ck, [p.into()], None).unwrap().0[0].commitment();
 
         let want = commit_on_cpu(&ck, &g, Some(bound));
-        let mut p =
-            LabeledPolynomial::new("g", DensePolynomial::from_coefficients_vec(g), bound, None).with_device(d_g);
+        let mut p = LabeledPolynomial::device_only("g", d_g, bound);
         let reads = stats().device_reads;
         assert_eq!(commit(&p), want);
         assert!(stats().device_reads > reads, "the MSM read the device copy");
@@ -1207,10 +1201,9 @@ mod cuda_tests {
             assert!(*p == *host, "{label}: deref");
             assert!(p == host, "{label}: eq");
             assert_eq!(bytes(&p), bytes(&host), "{label}: serialization");
-            let mut q = LabeledPolynomial::device_only(label.as_str(), d.clone(), bound);
+            let mut q = LabeledPolynomial::device_only(label.as_str(), d, bound);
             assert!(*q.polynomial_mut() == *host.polynomial(), "{label}: polynomial_mut");
             assert!(q.info().device().is_empty(), "{label}: a mutable borrow left the device copy");
-            assert!(q.with_device(d).info().device().device_only().is_none(), "{label}: re-attached as device-only");
         }
     }
 

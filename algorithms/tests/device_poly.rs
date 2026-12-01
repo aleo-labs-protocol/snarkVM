@@ -68,7 +68,6 @@ fn prove(s: &Setup, version: VarunaVersion) -> (Vec<u8>, Stats) {
         retained: after.retained - before.retained,
         retain_failures: after.retain_failures - before.retain_failures,
         device_reads: after.device_reads - before.device_reads,
-        host_fallbacks: after.host_fallbacks - before.host_fallbacks,
         device_evals: after.device_evals - before.device_evals,
         downloaded_bytes: after.downloaded_bytes - before.downloaded_bytes,
         held_bytes: 0,
@@ -98,7 +97,6 @@ fn a_proof_keeps_round_four_on_the_device() {
                 // opening terms: the three g and matrix_sumcheck's six a and b
                 // and h_2.
                 device_reads: 3 + 3 + 1 + 10,
-                host_fallbacks: 0,
                 device_evals: evals,
                 downloaded_bytes: 0,
                 held_bytes: 0,
@@ -127,7 +125,6 @@ fn every_fallback_proves_the_same_bytes() {
             assert!(got == want, "{version:?} ({skip}, {n}): the proof differs");
             assert_eq!((moved.retained, moved.retain_failures), (retained, failures), "{version:?} ({skip}, {n})");
             assert!(moved.downloaded_bytes > 0, "{version:?} ({skip}, {n}): the host path downloads");
-            assert_eq!(moved.host_fallbacks, 0, "{version:?} ({skip}, {n})");
         }
     }
 }
