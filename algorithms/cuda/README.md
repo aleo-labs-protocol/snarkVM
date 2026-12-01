@@ -51,8 +51,9 @@ With more than one usable GPU:
 - `resident::load_windows` returns `LoadError::Unsupported`, so every MSM uploads its bases.
 - The circuit evaluations are not kept on the device, so every fourth-round call uploads them.
 
-This configuration is not tested. With more than one GPU, the tests of the resident evaluations return without
-running, and the tests of the resident windows fail because the windows do not load.
+This configuration is not tested. The tests of the resident evaluations ask `resident_supported()`, which counts the
+usable GPUs as sppark does, and return without running unless it is exactly one. The tests of the resident windows fail
+because the windows do not load.
 
 With no usable GPU, proving and indexing a circuit fail as [GPU Failures](#gpu-failures) describes. Proof verification
 does not use the device.

@@ -217,6 +217,14 @@ pub fn device_count() -> usize {
     unsafe { snarkvm_cuda_device_count() }
 }
 
+/// Whether copies can be kept on the device: sppark uses exactly one GPU, and
+/// the device is set up. This sets the device up if it is not, and a failed
+/// setup is never retried.
+pub fn resident_supported() -> bool {
+    // SAFETY: no arguments.
+    unsafe { snarkvm_bases_status() }.code == 0
+}
+
 /// Free and total memory in bytes of the first device sppark uses, which holds
 /// the resident copies, or `None` if there is no such device or the runtime
 /// cannot say.
@@ -927,7 +935,7 @@ mod device_calls {
     /// where the next call's launch checks would read it.
     #[test]
     fn a_failed_upload_does_not_fail_the_next_call_on_its_thread() {
-        if super::device_count() == 0 {
+        if !super::resident_supported() {
             return;
         }
         let evals = [Fr::default(); 16];
