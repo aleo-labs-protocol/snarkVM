@@ -974,7 +974,7 @@ mod cuda_tests {
     /// division by `X - z`, and the commitment to the quotient.
     #[test]
     fn accumulate_open_matches_the_host_sequence() {
-        use crate::msm::variable_base::VariableBase;
+        use crate::msm::variable_base::batched;
         use snarkvm_curves::{ProjectiveCurve, bls12_377::G1Projective};
         use snarkvm_fields::PrimeField;
 
@@ -1015,9 +1015,11 @@ mod cuda_tests {
                 combined += (*c, p);
             }
             let (quotient, _) = combined.divide_by_monic_linear(z);
+            // `VariableBase::msm` runs on the device above 1024 scalars, so the
+            // reference is the CPU's MSM.
             let want = {
                 let ints: Vec<_> = quotient.coeffs.iter().map(|c| c.to_bigint()).collect();
-                VariableBase::msm(&bases[..ints.len()], &ints)
+                batched::msm(&bases[..ints.len()], &ints)
             };
 
             let none = snarkvm_algorithms_cuda::DeviceCopy::default();
