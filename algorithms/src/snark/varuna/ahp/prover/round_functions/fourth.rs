@@ -918,6 +918,27 @@ mod gpu_resident_evals {
         assert!(chain(LG, &key.arrays()[0]) == want, "the chain read the host arrays");
     }
 
+    /// After the upload, the host arrays are replaced by longer and by shorter
+    /// ones, and the chain reads the new arrays, not the old copy.
+    #[test]
+    fn replaced_arrays_are_not_served_the_old_copy() {
+        if !one_gpu() {
+            return;
+        }
+        let rng = &mut TestRng::default();
+        let len = (1 << LG) / 2;
+        for new_len in [1 << LG, len / 2] {
+            let key = key(rng, len);
+            chain(LG, &key.arrays()[0]);
+            let bytes = resident_evals::resident_bytes_of(&key);
+            assert_eq!(bytes, 3 * len * 32, "new len {new_len}: the matrix was resident");
+            key.0.write().unwrap()[0] = [(); 3].map(|_| (0..new_len).map(|_| Fr::rand(rng)).collect());
+            let want = chain(LG, &key.arrays()[0].clone());
+            assert!(chain(LG, &key.arrays()[0]) == want, "new len {new_len}: the chain read the old copy");
+            assert_eq!(resident_evals::resident_bytes_of(&key), bytes, "new len {new_len}: the old copy was replaced");
+        }
+    }
+
     #[test]
     fn a_key_is_freed_after_its_last_reference() {
         if !one_gpu() {

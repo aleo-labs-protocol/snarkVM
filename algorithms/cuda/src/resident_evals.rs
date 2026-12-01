@@ -20,8 +20,10 @@
 //! copy is freed at the first sweep after the key's last strong reference goes
 //! and never while a call reads it. A lookup matches against the arrays of the
 //! live key it upgraded, so the freed host memory of a dead key is never
-//! matched. A live key's arrays must not change (see [`Evals`]). A miss, a
-//! failed upload or more than one GPU uploads the arrays for that call.
+//! matched, and serves a copy only for the addresses and lengths it was
+//! uploaded from. The contents at those addresses must not change while the
+//! key lives (see [`Evals`]). A miss, a failed upload or more than one GPU
+//! uploads the arrays for that call.
 
 use core::ffi::c_void;
 use std::sync::{
@@ -35,9 +37,12 @@ use std::sync::{
 
 /// Where a key's round-four evaluations live on the host.
 ///
-/// A matrix is uploaded once and its device copy is read while the key lives,
-/// so for that long `evals` must return the same addresses and lengths, and
-/// the arrays' contents must not change.
+/// A matrix is uploaded once, and while the key lives its device copy is read
+/// by every call that passes exactly the addresses and lengths it was
+/// uploaded from. Any other call uploads its arrays for itself, and the copy
+/// is held until the key is freed. So the contents at those addresses must
+/// not change while the key lives, including by freeing the arrays and
+/// allocating new ones there.
 pub trait Evals: Send + Sync + 'static {
     /// `row`, `col` and `row_col_val` on K for each of A, B and C, as
     /// (address, bytes).
@@ -59,6 +64,8 @@ static RESIDENT_BYTES: AtomicUsize = AtomicUsize::new(0);
 struct DeviceEvals {
     ptr: usize,
     bytes: usize,
+    /// The host arrays it was uploaded from, as (address, bytes).
+    from: [(usize, usize); 3],
 }
 
 impl Drop for DeviceEvals {
@@ -145,7 +152,10 @@ pub(crate) fn lookup<T>(arrays: [&[T]; 3]) -> Hit {
     if slot.is_none() {
         *slot = upload(want);
     }
-    let Some(dev) = slot.as_ref() else { return miss() };
+    // A copy of other arrays is kept, not replaced: a call may be reading it.
+    let Some(dev) = slot.as_ref().filter(|dev| dev.from == want.map(|(ptr, bytes)| (ptr as usize, bytes))) else {
+        return miss();
+    };
     let ptr = dev.ptr as *const c_void;
     drop(slot);
     HITS.fetch_add(1, Relaxed);
@@ -172,7 +182,7 @@ fn upload(arrays: [(*const u8, usize); 3]) -> Option<DeviceEvals> {
     }
     RESIDENT_BYTES.fetch_add(3 * bytes, Relaxed);
     UPLOADS.fetch_add(1, Relaxed);
-    Some(DeviceEvals { ptr: d as usize, bytes: 3 * bytes })
+    Some(DeviceEvals { ptr: d as usize, bytes: 3 * bytes, from: arrays.map(|(ptr, bytes)| (ptr as usize, bytes)) })
 }
 
 /// Counters since the process started.
