@@ -81,7 +81,7 @@ fn prove(s: &Setup, version: VarunaVersion) -> (Vec<u8>, Stats) {
 #[test]
 fn a_proof_keeps_round_four_on_the_device() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    if snarkvm_algorithms_cuda::device_count() != 1 {
+    if !snarkvm_algorithms_cuda::resident_supported() {
         return;
     }
     let s = setup();
@@ -111,7 +111,7 @@ fn a_proof_keeps_round_four_on_the_device() {
 #[test]
 fn every_fallback_proves_the_same_bytes() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    if snarkvm_algorithms_cuda::device_count() != 1 {
+    if !snarkvm_algorithms_cuda::resident_supported() {
         return;
     }
     let s = setup();

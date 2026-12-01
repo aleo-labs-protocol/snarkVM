@@ -1709,7 +1709,7 @@ mod proof_vector {
             "proving did not keep the key's round-four evaluations on the device"
         );
         #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
-        if snarkvm_algorithms_cuda::device_count() == 1 {
+        if snarkvm_algorithms_cuda::resident_supported() {
             let after = snarkvm_algorithms_cuda::device_poly::stats();
             assert!(after.retained >= before.retained + 8, "each proof keeps its three matrices' outputs and h_2");
             assert!(
