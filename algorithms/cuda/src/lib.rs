@@ -362,13 +362,16 @@ pub fn fourth_round_chain<T: 'static>(
     let sizes = [domain, domain, domain - 1, q_len];
     let host = || sizes.map(Vec::<T>::with_capacity);
     if len == 0 {
-        // SAFETY: each output has capacity for `n` elements, all set to the
-        // zero `Fr`, which is all zero bytes.
-        return Ok(Err(host().map(|mut out| unsafe {
-            out.as_mut_ptr().write_bytes(0, out.capacity());
-            out.set_len(out.capacity());
-            out
-        })));
+        let mut outs = host();
+        for (out, n) in outs.iter_mut().zip(sizes) {
+            // SAFETY: each output has capacity for `n` elements, all set to
+            // the zero `Fr`, which is all zero bytes.
+            unsafe {
+                out.as_mut_ptr().write_bytes(0, n);
+                out.set_len(n);
+            }
+        }
+        return Ok(Err(outs));
     }
     // Below the early return: an empty input never reaches the transform.
     assert!(lg_domain_size > 0, "the interpolations fault on a one-element domain");
@@ -735,6 +738,20 @@ pub mod resident_evals;
 #[cfg(all(test, have_nvcc))]
 mod argument_guards {
     use super::Fr;
+
+    /// An empty input returns zeroes at the lengths the host path returns,
+    /// without the device.
+    #[test]
+    fn fourth_round_chain_of_nothing_is_zeroes_at_the_host_lengths() {
+        let z = Fr::default();
+        let mut f0 = z;
+        let out = super::fourth_round_chain(7, &mut f0, &[], &[], &[], 4, 5, &z, &z, &z, &z, &z, &z)
+            .map_err(|e| e.code)
+            .expect("an empty input reaches no device")
+            .expect_err("an empty input keeps nothing");
+        assert_eq!(out.each_ref().map(Vec::len), [16, 16, 15, 7]);
+        assert!(out.iter().flatten().all(|x| *x == z));
+    }
 
     /// Zero passes the power-of-two test, so it has a check of its own.
     #[test]
