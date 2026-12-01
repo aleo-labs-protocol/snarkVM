@@ -966,13 +966,15 @@ public:
                 }
                 accumulate_terms(stream, gpu.sm_count(), &d_acc[0], out_len,
                                  srcs, dlens, dcoeffs);
-                dev_ptr_t<fr_t> d_buf{uploads ? out_len : 0, stream};
+                std::optional<dev_ptr_t<fr_t>> d_buf;
+                if (uploads)
+                    d_buf.emplace(out_len, stream);
                 for (size_t j = 0; j < nterms; j++) {
                     if (lens[j] == 0 || (d_polys && d_polys[j]))
                         continue;
-                    stream.HtoD(&d_buf[0], polys[j], lens[j]);
+                    stream.HtoD(&(*d_buf)[0], polys[j], lens[j]);
                     accumulate_axpy_device(stream, gpu.sm_count(),
-                                           &d_acc[0], &d_buf[0], coeffs[j], lens[j]);
+                                           &d_acc[0], &(*d_buf)[0], coeffs[j], lens[j]);
                 }
 
                 divide_by_x_minus_z_device(stream, &d_acc[0], out_len, *z);
@@ -1216,8 +1218,8 @@ public:
             try {
                 // `z`, then the value. `evaluate_device` needs two
                 // coefficients; one is its own value.
-                dev_ptr_t<fr_t> d_io{len >= 2 ? 2u : 0u, stream};
                 if (len >= 2) {
+                    dev_ptr_t<fr_t> d_io{2, stream};
                     stream.HtoD(&d_io[0], z, 1);
                     evaluate_device(stream, &d_io[1], &d_io[0], d, len);
                     stream.DtoH(out, &d_io[1], 1);

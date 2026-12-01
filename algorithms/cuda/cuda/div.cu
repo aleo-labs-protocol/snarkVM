@@ -37,6 +37,7 @@
 #include <polynomial/evaluate.cuh>
 
 #include <algorithm>
+#include <optional>
 
 // The kernel's parameters, shared by the instantiation and the launch below:
 // the two must name the same kernel.
@@ -114,10 +115,12 @@ void evaluate_device(const stream_t& stream, fr_t* d_ret, const fr_t* d_z,
     if (top_row == len)
         top_row -= gridSz;
 
-    dev_ptr_t<fr_t> d_scratch{gridDim > 1 ? (size_t)gridDim : 0, stream};
+    std::optional<dev_ptr_t<fr_t>> d_scratch;
+    if (gridDim > 1)
+        d_scratch.emplace((size_t)gridDim, stream);
     stream.launch_coop(d_evaluate<1, fr_t>, {gridDim, blockDim, sizeof(fr_t) * WARP_SZ},
                        d_ret, d_z, 1, d_coeffs, len, top_row,
-                       gridDim > 1 ? &d_scratch[0] : nullptr);
+                       d_scratch ? &(*d_scratch)[0] : nullptr);
 }
 
 #endif
