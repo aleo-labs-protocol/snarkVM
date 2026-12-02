@@ -109,7 +109,7 @@ fn small_variable_base_bls12_377(c: &mut Criterion) {
     group.finish();
 }
 
-/// The scalar path of `batched::msm` below 32 bases: GLV `mul` for one base,
+/// The scalar path of `batched::msm` below its cutoff: GLV `mul` for one base,
 /// Straus otherwise.
 fn scalar_msm(terms: &[(G1Affine, Fr)]) -> G1Projective {
     if let [(base, scalar)] = terms {

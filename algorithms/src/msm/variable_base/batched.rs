@@ -13,11 +13,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::borrow::Cow;
+use std::{any::TypeId, borrow::Cow};
 
-use snarkvm_curves::{AffineCurve, ProjectiveCurve};
-use snarkvm_fields::{Field, One, PrimeField, Zero};
-use snarkvm_utilities::{BigInteger, cfg_into_iter};
+use snarkvm_curves::{
+    AffineCurve,
+    ProjectiveCurve,
+    bls12_377::{FqParameters, G1Affine},
+};
+use snarkvm_fields::{Field, One, PrimeField, Zero, ifma};
+use snarkvm_utilities::{BigInteger, cfg_into_iter, cfg_iter, parallel::max_available_threads};
 
 use itertools::Itertools;
 
@@ -743,38 +747,176 @@ pub fn straus<G: AffineCurve, const WINDOW: usize>(
     sum
 }
 
-/// The fewest bases that `msm` sums by the bucket method. Below it, each window
-/// holds too few points to amortize its batched inversions, and the curve's
-/// lanes and Straus's method are several times faster.
-pub(super) const BUCKET_MIN_BASES: usize = 32;
+/// The default of `VariableBase::bucket_min_bases` where the CPU has the IFMA
+/// lanes. Below it, the lanes are faster than the bucket method on one thread
+/// and on a pool whose threads are all busy.
+const BUCKET_MIN_BASES_LANES: usize = 4096;
 
-/// Returns the sum of `base * scalar` through `AffineCurve::msm_lanes`, over
-/// the shorter of `bases` and `scalars`, or `None` if the curve has no lane
-/// path for them or a scalar is not below the modulus.
-fn msm_in_lanes<G: AffineCurve>(
-    bases: &[G],
-    scalars: &[<G::ScalarField as PrimeField>::BigInteger],
-) -> Option<G::Projective> {
-    let terms = bases
-        .iter()
-        .zip(scalars)
-        .map(|(base, scalar)| Some((*base, G::ScalarField::from_bigint(*scalar)?)))
-        .collect::<Option<Vec<_>>>()?;
-    G::msm_lanes(&[&terms])?.into_iter().next()
+/// The default of `VariableBase::bucket_min_bases` without the IFMA lanes,
+/// where Straus's method takes the smaller MSMs. Below it, Straus's method is
+/// faster than the bucket method on one thread and on a pool whose threads are
+/// all busy.
+const BUCKET_MIN_BASES_SCALAR: usize = 64;
+
+/// The cutoff of `msm` on curves other than BLS12-377 G1.
+const BUCKET_MIN_BASES_OTHER_CURVES: usize = 32;
+
+/// Returns the default of `VariableBase::bucket_min_bases` for this CPU.
+pub(super) fn default_bucket_min_bases() -> usize {
+    if has_lanes::<G1Affine>() { BUCKET_MIN_BASES_LANES } else { BUCKET_MIN_BASES_SCALAR }
 }
 
-/// Returns the sum of `bases[i] * scalars[i]` over `0..scalars.len()`.
+/// The fewest terms of a job of `msm_small_many` where the curve has lanes. A
+/// call of the lanes costs the same doublings for one term of an MSM as for 64,
+/// so a smaller job wastes most of them.
+const LANE_JOB_MIN_TERMS: usize = 32;
+
+/// The fewest terms of a job of `msm_small_many` without lanes. Straus's method
+/// spends more on its tables than on its doublings from a few terms up.
+const STRAUS_JOB_MIN_TERMS: usize = 16;
+
+/// Whether `AffineCurve::msm_lanes` runs for `G` on this CPU. The size of a job
+/// and the default cutoff depend on it, so a wrong answer costs time but not
+/// correctness.
+fn has_lanes<G: AffineCurve>() -> bool {
+    TypeId::of::<G>() == TypeId::of::<G1Affine>() && ifma::is_supported::<FqParameters>()
+}
+
+/// Splits the terms of `msms` into at most `max_jobs` jobs whose sizes differ
+/// by at most one, each of at least `min_terms` terms unless there is only one
+/// job. A job is a list of parts, and a part is the index of its MSM and a run
+/// of that MSM's terms. Every term is in exactly one part, and the parts keep
+/// the order of the terms.
+fn small_jobs<'a, T>(msms: &[&'a [T]], min_terms: usize, max_jobs: usize) -> Vec<Vec<(usize, &'a [T])>> {
+    let total: usize = msms.iter().map(|terms| terms.len()).sum();
+    let num_jobs = (total / min_terms.max(1)).clamp(1, max_jobs.max(1));
+    // The first `total % num_jobs` jobs take one term more than the others.
+    let job_len = |job: usize| total / num_jobs + usize::from(job < total % num_jobs);
+    let mut jobs = Vec::with_capacity(num_jobs);
+    let mut job = Vec::new();
+    let mut room = job_len(0);
+    for (index, mut terms) in msms.iter().copied().enumerate() {
+        while !terms.is_empty() {
+            let (part, rest) = terms.split_at(terms.len().min(room));
+            job.push((index, part));
+            room -= part.len();
+            terms = rest;
+            if room == 0 {
+                jobs.push(std::mem::take(&mut job));
+                room = job_len(jobs.len());
+            }
+        }
+    }
+    jobs
+}
+
+/// Returns the index and the sum of each part of `job`: through
+/// `AffineCurve::msm_lanes` for the whole job, or else through `msm_scalar` for
+/// each part.
+fn sum_job<G: AffineCurve>(job: &[(usize, &[(G, G::ScalarField)])]) -> Vec<G::Projective> {
+    let parts: Vec<_> = job.iter().map(|(_, terms)| *terms).collect();
+    G::msm_lanes(&parts).unwrap_or_else(|| {
+        parts
+            .iter()
+            .map(|terms| {
+                let (bases, scalars) = unzip_terms(terms);
+                msm_scalar(&bases, &scalars)
+            })
+            .collect()
+    })
+}
+
+/// Returns the sum of each MSM of `msms`. Their terms are split into jobs that
+/// run in parallel, so one MSM can use every thread of the pool.
+pub(super) fn msm_small_many<G: AffineCurve>(msms: &[&[(G, G::ScalarField)]]) -> Vec<G::Projective> {
+    let min_terms = if has_lanes::<G>() { LANE_JOB_MIN_TERMS } else { STRAUS_JOB_MIN_TERMS };
+    let jobs = small_jobs(msms, min_terms, max_available_threads());
+    let job_sums: Vec<_> = cfg_iter!(jobs).map(|job| sum_job(job)).collect();
+    let mut sums = vec![G::Projective::zero(); msms.len()];
+    for (job, job_sums) in jobs.iter().zip_eq(job_sums) {
+        for ((index, _), sum) in job.iter().zip_eq(job_sums) {
+            sums[*index] += sum;
+        }
+    }
+    sums
+}
+
+/// Whether `msm_with_min_bases` and `VariableBase::msm_many` send an MSM of `n`
+/// terms to `msm_small_many` at the cutoff `min_bases`. The bucket method takes
+/// no MSM without a term.
+pub(super) fn is_small(n: usize, min_bases: usize) -> bool {
+    n < min_bases.max(1)
+}
+
+/// Returns the bases of `terms` and their scalars as integers.
+pub(super) fn unzip_terms<G: AffineCurve>(
+    terms: &[(G, G::ScalarField)],
+) -> (Vec<G>, Vec<<G::ScalarField as PrimeField>::BigInteger>) {
+    terms.iter().map(|(base, scalar)| (*base, scalar.to_bigint())).unzip()
+}
+
+/// Returns the sum of `bases[i] * scalars[i]` without the lanes: GLV for one
+/// base, Straus's method for more. `bases` and `scalars` have the same length.
+fn msm_scalar<G: AffineCurve>(bases: &[G], scalars: &[<G::ScalarField as PrimeField>::BigInteger]) -> G::Projective {
+    // A zero scalar adds nothing and a unit scalar adds its base, so
+    // neither needs a table or a scalar multiplication.
+    let one = <G::ScalarField as PrimeField>::BigInteger::from(1u64);
+    let mut sum = G::Projective::zero();
+    let (bases, scalars) = if scalars.iter().any(|scalar| scalar.is_zero() || *scalar == one) {
+        let mut rest = (Vec::with_capacity(scalars.len()), Vec::with_capacity(scalars.len()));
+        for (base, scalar) in bases.iter().zip_eq(scalars) {
+            if *scalar == one {
+                sum.add_assign_mixed(base);
+            } else if !scalar.is_zero() {
+                rest.0.push(*base);
+                rest.1.push(*scalar);
+            }
+        }
+        (Cow::Owned(rest.0), Cow::Owned(rest.1))
+    } else {
+        (Cow::Borrowed(bases), Cow::Borrowed(scalars))
+    };
+    // One base shares no doublings, so it goes through the curve's own
+    // scalar multiplication, GLV on BLS12-377, which halves the doublings.
+    if let ([base], [scalar]) = (&*bases, &*scalars)
+        && let Some(scalar) = G::ScalarField::from_bigint(*scalar)
+    {
+        return sum + base.to_projective() * scalar;
+    }
+    sum + straus::<G, STRAUS_WINDOW>(&bases, &scalars)
+}
+
+/// Returns the sum of `bases[i] * scalars[i]` over `0..scalars.len()`, by the
+/// bucket method from `VariableBase::bucket_min_bases` terms up on BLS12-377
+/// G1, and from 32 terms up on other curves.
 ///
 /// Panics if `scalars.len() > bases.len()`. Each scalar must be below
 /// `2^G::ScalarField::size_in_bits()`; bits at or above `size_in_bits()` are
 /// ignored.
 ///
 /// Hazard: for a base outside the prime-order subgroup, the curve's GLV
-/// multiplication and its lanes can return another sum than Straus's method,
-/// which differs by a point whose order divides the cofactor. So the sum
-/// depends on the CPU. A pairing maps that point to one, so a pairing check on
-/// the sum does not.
+/// multiplication and its lanes can return another sum than Straus's method
+/// and the bucket method, which differs by a point whose order divides the
+/// cofactor. So the sum depends on the CPU, on `SNARKVM_MSM_BUCKET_MIN_BASES`
+/// and on how `msm_small_many` splits the terms across the threads. A pairing
+/// maps that point to one, so a pairing check on the sum does not.
 pub fn msm<G: AffineCurve>(bases: &[G], scalars: &[<G::ScalarField as PrimeField>::BigInteger]) -> G::Projective {
+    let min_bases = if TypeId::of::<G>() == TypeId::of::<G1Affine>() {
+        super::VariableBase::bucket_min_bases().0
+    } else {
+        BUCKET_MIN_BASES_OTHER_CURVES
+    };
+    msm_with_min_bases(bases, scalars, min_bases)
+}
+
+/// `msm` with the cutoff `min_bases` in place of
+/// `VariableBase::bucket_min_bases`.
+#[doc(hidden)]
+pub fn msm_with_min_bases<G: AffineCurve>(
+    bases: &[G],
+    scalars: &[<G::ScalarField as PrimeField>::BigInteger],
+    min_bases: usize,
+) -> G::Projective {
     assert!(scalars.len() <= bases.len());
     let n = scalars.len();
     let bases = &bases[..n];
@@ -784,36 +926,19 @@ pub fn msm<G: AffineCurve>(bases: &[G], scalars: &[<G::ScalarField as PrimeField
         "MSM scalars must be below 2^size_in_bits()",
     );
 
-    if n < BUCKET_MIN_BASES {
-        // A zero scalar adds nothing and a unit scalar adds its base, so
-        // neither needs a table or a scalar multiplication.
-        let one = <G::ScalarField as PrimeField>::BigInteger::from(1u64);
-        let mut sum = G::Projective::zero();
-        let (bases, scalars) = if scalars.iter().any(|scalar| scalar.is_zero() || *scalar == one) {
-            let mut rest = (Vec::with_capacity(n), Vec::with_capacity(n));
-            for (base, scalar) in bases.iter().zip_eq(scalars) {
-                if *scalar == one {
-                    sum.add_assign_mixed(base);
-                } else if !scalar.is_zero() {
-                    rest.0.push(*base);
-                    rest.1.push(*scalar);
-                }
-            }
-            (Cow::Owned(rest.0), Cow::Owned(rest.1))
-        } else {
-            (Cow::Borrowed(bases), Cow::Borrowed(scalars))
-        };
-        // One base shares no doublings, so it goes through the curve's own
-        // scalar multiplication, GLV on BLS12-377, which halves the doublings.
-        if let ([base], [scalar]) = (&*bases, &*scalars)
-            && let Some(scalar) = G::ScalarField::from_bigint(*scalar)
-        {
-            return sum + base.to_projective() * scalar;
+    if is_small(n, min_bases) {
+        // The jobs take field elements, and a scalar at or above the modulus is not
+        // one.
+        let terms = bases
+            .iter()
+            .zip_eq(scalars)
+            .map(|(base, scalar)| Some((*base, G::ScalarField::from_bigint(*scalar)?)))
+            .collect::<Option<Vec<_>>>();
+        match terms {
+            // `msm_small_many` returns one sum per MSM.
+            Some(terms) => msm_small_many(&[&terms]).pop().unwrap(),
+            None => msm_scalar(bases, scalars),
         }
-        if let Some(in_lanes) = msm_in_lanes(&bases, &scalars) {
-            return sum + in_lanes;
-        }
-        sum + straus::<G, STRAUS_WINDOW>(&bases, &scalars)
     } else {
         let c = best_window_size(n, num_bits);
         bucket_msm_with_window(bases, scalars, c)
@@ -853,6 +978,53 @@ mod tests {
             .map(|(base, scalar)| base.mul_bits(BitIteratorBE::new(*scalar).skip(256 - num_bits)))
             .sum::<snarkvm_curves::bls12_377::G1Projective>()
             .to_affine()
+    }
+
+    /// `small_jobs` puts every term in one part, in order, and makes jobs of
+    /// nearly equal size within its bounds.
+    #[test]
+    fn test_small_jobs() {
+        let terms: Vec<usize> = (0..1000).collect();
+        for sizes in [&[][..], &[0], &[1], &[0, 0, 3], &[31, 1, 0, 2, 64], &[500, 1, 1, 1, 300, 0, 197], &[7; 40]] {
+            let mut start = 0;
+            let msms: Vec<&[usize]> = sizes
+                .iter()
+                .map(|n| {
+                    start += n;
+                    &terms[start - n..start]
+                })
+                .collect();
+            let total: usize = sizes.iter().sum();
+            for min_terms in [0, 1, 16, 32, 100] {
+                for max_jobs in [0, 1, 3, 16] {
+                    let case = format!("sizes {sizes:?}, min_terms {min_terms}, max_jobs {max_jobs}");
+                    let jobs = small_jobs(&msms, min_terms, max_jobs);
+                    // Every term once, in order, each part within its MSM.
+                    let flat: Vec<_> = jobs.iter().flatten().collect();
+                    assert!(flat.iter().all(|(_, part)| !part.is_empty()), "{case}");
+                    let concatenated: Vec<usize> = flat.iter().flat_map(|(_, part)| part.iter().copied()).collect();
+                    assert_eq!(concatenated, terms[..total], "{case}");
+                    for (index, part) in &flat {
+                        let first = part[0];
+                        assert!(
+                            msms[*index].contains(&first) && msms[*index].contains(&part[part.len() - 1]),
+                            "{case}"
+                        );
+                    }
+                    // Bounds on the number and the size of the jobs.
+                    assert!(jobs.len() <= max_jobs.max(1), "{case}");
+                    assert_eq!(jobs.is_empty(), total == 0, "{case}");
+                    let lens: Vec<usize> =
+                        jobs.iter().map(|job| job.iter().map(|(_, part)| part.len()).sum()).collect();
+                    if jobs.len() > 1 {
+                        assert!(lens.iter().all(|len| *len >= min_terms), "{case}: {lens:?}");
+                        // `jobs.len() > 1`, so `lens` is not empty.
+                        let (most, least) = (lens.iter().max().unwrap(), lens.iter().min().unwrap());
+                        assert!(most - least <= 1, "{case}: {lens:?}");
+                    }
+                }
+            }
+        }
     }
 
     /// Every digit is zero or odd and below `2^(window - 1)` in magnitude, two
@@ -1186,7 +1358,7 @@ mod tests {
         }
     }
 
-    /// Exercises `batched::msm` across the Straus/bucket cutoff, mid-loop batch
+    /// Exercises the bucket method at every size, mid-loop batch
     /// flushes on both `x86_64` (`batch_size = 300`, `batch_size / 2 = 150`)
     /// and other targets such as ARM (`batch_size = 3000`, `batch_size / 2
     /// = 1500`), and unequal `(bases.len() > scalars.len())` slices.
@@ -1207,7 +1379,7 @@ mod tests {
 
         for size in [32, 33, 48, 64, 65, 128, 256, 300, 301, 512, 601, 3001, 3601] {
             let expected = standard::msm(&bases[..size], &scalars[..size]).to_affine();
-            let got = msm(&bases[..size], &scalars[..size]).to_affine();
+            let got = msm_with_min_bases(&bases[..size], &scalars[..size], 1).to_affine();
             assert_eq!(got, expected, "size={size}");
         }
 
@@ -1224,12 +1396,14 @@ mod tests {
         collide_scalars.extend(std::iter::repeat_n((-Fr::from(4u64)).to_bigint(), 3200));
         collide_scalars.extend(std::iter::repeat_n((-Fr::from(6u64)).to_bigint(), 10));
         let expected_collide = standard::msm(&collide_bases, &collide_scalars).to_affine();
-        assert_eq!(msm(&collide_bases, &collide_scalars).to_affine(), expected_collide);
+        assert_eq!(msm_with_min_bases(&collide_bases, &collide_scalars, 1).to_affine(), expected_collide);
 
         for (num_bases, num_scalars) in [(64, 3), (64, 32), (64, 45)] {
             let expected = standard::msm(&bases[..num_scalars], &scalars[..num_scalars]).to_affine();
-            let got = msm(&bases[..num_bases], &scalars[..num_scalars]).to_affine();
-            assert_eq!(got, expected, "bases={num_bases}, scalars={num_scalars}");
+            for min_bases in [1, usize::MAX] {
+                let got = msm_with_min_bases(&bases[..num_bases], &scalars[..num_scalars], min_bases).to_affine();
+                assert_eq!(got, expected, "bases={num_bases}, scalars={num_scalars}, min_bases={min_bases}");
+            }
         }
     }
 
@@ -1267,7 +1441,7 @@ mod tests {
         let mut rng = TestRng::default();
         let bases = (0..32).map(|_| G1Affine::rand(&mut rng)).collect::<Vec<_>>();
         let scalars = (0..33).map(|_| Fr::rand(&mut rng).to_bigint()).collect::<Vec<_>>();
-        let _ = msm(&bases, &scalars);
+        let _ = msm_with_min_bases(&bases, &scalars, 1);
     }
 
     #[test]
@@ -1309,7 +1483,7 @@ mod tests {
         let bases = (0..32).map(|_| G1Affine::rand(&mut rng)).collect::<Vec<_>>();
         let mut scalars = (0..32).map(|_| Fr::rand(&mut rng).to_bigint()).collect::<Vec<_>>();
         scalars[31].0[3] |= 1u64 << 61;
-        let _ = msm(&bases, &scalars);
+        let _ = msm_with_min_bases(&bases, &scalars, 1);
     }
 
     /// Isolates singleton negative buckets, paired negative doublings,

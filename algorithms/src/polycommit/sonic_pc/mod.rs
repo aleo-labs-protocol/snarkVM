@@ -1437,13 +1437,18 @@ mod tests {
     /// `deserialize_compressed_unchecked`. Over such a base, the curve's lanes
     /// and Straus's method return different sums. The pairing maps their
     /// difference to one, so `batch_check` reaches the same verdict with
-    /// the lanes on and with `SNARKVM_NO_IFMA` set. The lanes-off run is a
-    /// child process with the parent's `TEST_SEED`, so both runs check the
-    /// same commitments, proofs and shifts.
+    /// the lanes on and with `SNARKVM_NO_IFMA` set, and with every MSM on the
+    /// bucket method or on the small path by `SNARKVM_MSM_BUCKET_MIN_BASES`.
+    /// Each other setting is a child process with the parent's `TEST_SEED`, so
+    /// every run checks the same commitments, proofs and shifts.
     #[test]
     fn batch_check_verdict_outside_g1_does_not_depend_on_the_lanes() {
         use super::{Commitment, LabeledCommitment};
-        use crate::{AlgebraicSponge, polycommit::kzg10::KZGCommitment};
+        use crate::{
+            AlgebraicSponge,
+            msm::{BUCKET_MIN_BASES_VAR, BucketMinBasesSource, VariableBase},
+            polycommit::kzg10::KZGCommitment,
+        };
         use snarkvm_curves::{
             AffineCurve,
             ProjectiveCurve,
@@ -1454,17 +1459,24 @@ mod tests {
         use snarkvm_utilities::{BitIteratorBE, CanonicalDeserialize, CanonicalSerialize, Uniform};
 
         const NO_IFMA: &str = "SNARKVM_NO_IFMA";
+        const CHILD: &str = "SNARKVM_TEST_VERDICT_CHILD";
         const TEST_NAME: &str =
             "polycommit::sonic_pc::tests::batch_check_verdict_outside_g1_does_not_depend_on_the_lanes";
-        let lanes_off = std::env::var_os(NO_IFMA).is_some_and(|value| !value.is_empty());
+        let is_set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+        let lanes_off = is_set(NO_IFMA);
         if lanes_off {
             assert!(!ifma::is_supported::<FqParameters>(), "{NO_IFMA} did not turn the lanes off");
         }
-        let run_child = |name: &str, value: String, mode: &str| {
+        let min_bases_set = is_set(BUCKET_MIN_BASES_VAR);
+        if min_bases_set {
+            let (_, source) = VariableBase::bucket_min_bases();
+            assert_eq!(source, BucketMinBasesSource::Environment, "{BUCKET_MIN_BASES_VAR} did not set the cutoff");
+        }
+        let run_child = |envs: &[(&str, &str)], mode: &str| {
             let output =
                 std::process::Command::new(std::env::current_exe().expect("Failed to locate the test executable"))
                     .args([TEST_NAME, "--exact", "--nocapture"])
-                    .env(name, value)
+                    .envs(envs.iter().copied())
                     .output()
                     .expect("Failed to launch the child test process");
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1476,9 +1488,9 @@ mod tests {
         };
         // Without `TEST_SEED`, each `TestRng::default()` draws a fresh seed, here and
         // in `full_end_to_end_test`. So the test reruns itself with one, which
-        // its lanes-off child inherits.
+        // its children inherit.
         if std::env::var_os("TEST_SEED").is_none() {
-            run_child("TEST_SEED", rand::random::<u64>().to_string(), "with a fixed TEST_SEED");
+            run_child(&[("TEST_SEED", &rand::random::<u64>().to_string())], "with a fixed TEST_SEED");
             return;
         }
 
@@ -1527,15 +1539,33 @@ mod tests {
                 )
                 .unwrap()
             };
-            assert!(check(&evaluations), "a commitment shifted out of G1 failed, lanes off: {lanes_off}");
+            let mode = format!("lanes off: {lanes_off}, cutoff: {:?}", VariableBase::bucket_min_bases());
+            assert!(check(&evaluations), "a commitment shifted out of G1 failed, {mode}");
             let mut wrong = evaluations.clone();
             // `test_template` queries every polynomial at least once.
             *wrong.values_mut().next().unwrap() += Fr::one();
-            assert!(!check(&wrong), "a wrong evaluation passed, lanes off: {lanes_off}");
+            assert!(!check(&wrong), "a wrong evaluation passed, {mode}");
         }
 
-        if !lanes_off {
-            run_child(NO_IFMA, "1".to_string(), "with the lanes off");
+        // The first run with `TEST_SEED` runs every other setting of the lanes and
+        // the cutoff that its own variables leave open, each in a child.
+        if std::env::var_os(CHILD).is_none() {
+            let max = usize::MAX.to_string();
+            let cutoffs: &[Option<&str>] = if min_bases_set { &[None] } else { &[None, Some("1"), Some(&max)] };
+            let turn_lanes_off: &[bool] = if lanes_off { &[false] } else { &[false, true] };
+            for (&turn_off, &cutoff) in turn_lanes_off.iter().cartesian_product(cutoffs) {
+                if !turn_off && cutoff.is_none() {
+                    continue;
+                }
+                let mut envs = vec![(CHILD, "1")];
+                if turn_off {
+                    envs.push((NO_IFMA, "1"));
+                }
+                if let Some(cutoff) = cutoff {
+                    envs.push((BUCKET_MIN_BASES_VAR, cutoff));
+                }
+                run_child(&envs, &format!("with lanes off: {}, cutoff: {cutoff:?}", lanes_off || turn_off));
+            }
         }
     }
 }
