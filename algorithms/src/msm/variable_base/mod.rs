@@ -28,28 +28,47 @@ use std::{ffi::OsStr, sync::OnceLock};
 /// The environment variable that sets [`VariableBase::bucket_min_bases`].
 pub const BUCKET_MIN_BASES_VAR: &str = "SNARKVM_MSM_BUCKET_MIN_BASES";
 
-/// Where [`VariableBase::bucket_min_bases`] took its value from.
+/// The environment variable that sets [`VariableBase::cuda_min_bases`].
+pub const CUDA_MIN_BASES_VAR: &str = "SNARKVM_MSM_CUDA_MIN_BASES";
+
+/// The default of [`VariableBase::cuda_min_bases`].
+const DEFAULT_CUDA_MIN_BASES: usize = 4096;
+
+/// Where [`VariableBase::bucket_min_bases`] or [`VariableBase::cuda_min_bases`]
+/// took its value from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BucketMinBasesSource {
-    /// The default for this CPU, with or without the IFMA lanes.
+pub enum MinBasesConfigSource {
+    /// The built-in default. For [`VariableBase::bucket_min_bases`], it
+    /// depends on whether the CPU has the IFMA lanes.
     Default,
-    /// `SNARKVM_MSM_BUCKET_MIN_BASES`.
+    /// The environment variable.
     Environment,
-    /// The default, because `SNARKVM_MSM_BUCKET_MIN_BASES` is set to a value
-    /// that is not a decimal number.
+    /// The default, because the environment variable is set to a value that
+    /// is not a decimal number.
     InvalidEnvironment,
 }
 
-/// Returns the cutoff that `value` of `SNARKVM_MSM_BUCKET_MIN_BASES` sets, or
-/// `default` if it is unset, empty or not a decimal number, and its source.
-fn resolve_bucket_min_bases(value: Option<&OsStr>, default: usize) -> (usize, BucketMinBasesSource) {
+/// Where [`VariableBase::bucket_min_bases`] took its value from.
+pub type BucketMinBasesSource = MinBasesConfigSource;
+
+/// Returns the number of bases that `value` of an environment variable sets,
+/// or `default` if it is unset, empty or not a decimal number, and its source.
+fn resolve_min_bases(value: Option<&OsStr>, default: usize) -> (usize, MinBasesConfigSource) {
     let Some(value) = value.filter(|value| !value.is_empty()) else {
-        return (default, BucketMinBasesSource::Default);
+        return (default, MinBasesConfigSource::Default);
     };
     match value.to_str().and_then(|value| value.parse().ok()) {
-        Some(min_bases) => (min_bases, BucketMinBasesSource::Environment),
-        None => (default, BucketMinBasesSource::InvalidEnvironment),
+        Some(min_bases) => (min_bases, MinBasesConfigSource::Environment),
+        None => (default, MinBasesConfigSource::InvalidEnvironment),
     }
+}
+
+/// Whether `VariableBase::msm` sends a BLS12-377 G1 MSM of `n` terms to the
+/// CUDA device at the cutoff `min_bases`. The device takes no MSM without a
+/// term.
+#[cfg(any(all(feature = "cuda", target_arch = "x86_64"), test))]
+fn uses_cuda(n: usize, min_bases: usize) -> bool {
+    n >= min_bases.max(1)
 }
 
 pub struct VariableBase;
@@ -68,11 +87,30 @@ impl VariableBase {
     /// outside the prime-order subgroup. A value far above the default makes
     /// large MSMs much slower, and without the lanes it also costs memory in
     /// proportion to the size of the MSM.
-    pub fn bucket_min_bases() -> (usize, BucketMinBasesSource) {
-        static RESOLVED: OnceLock<(usize, BucketMinBasesSource)> = OnceLock::new();
+    pub fn bucket_min_bases() -> (usize, MinBasesConfigSource) {
+        static RESOLVED: OnceLock<(usize, MinBasesConfigSource)> = OnceLock::new();
         *RESOLVED.get_or_init(|| {
             let value = std::env::var_os(BUCKET_MIN_BASES_VAR);
-            resolve_bucket_min_bases(value.as_deref(), batched::default_bucket_min_bases())
+            resolve_min_bases(value.as_deref(), batched::default_bucket_min_bases())
+        })
+    }
+
+    /// Returns the fewest bases of a BLS12-377 G1 MSM that [`Self::msm`] sends
+    /// to the CUDA device in a `cuda` build, and where the value came from. The
+    /// count is of all bases together, which the device splits evenly across
+    /// its GPUs. A smaller MSM runs on the CPU.
+    ///
+    /// `SNARKVM_MSM_CUDA_MIN_BASES` sets it to a decimal number; `0` and `1`
+    /// send every MSM with a scalar to the device. Unset, empty or any other
+    /// value gives the default, 4096. The variable is read once, at the first
+    /// call. For bases in the prime-order subgroup, the device and the CPU
+    /// give the same sum. [`Self::msm_many`] always runs on the CPU. Without
+    /// the `cuda` feature, the value has no effect.
+    pub fn cuda_min_bases() -> (usize, MinBasesConfigSource) {
+        static RESOLVED: OnceLock<(usize, MinBasesConfigSource)> = OnceLock::new();
+        *RESOLVED.get_or_init(|| {
+            let value = std::env::var_os(CUDA_MIN_BASES_VAR);
+            resolve_min_bases(value.as_deref(), DEFAULT_CUDA_MIN_BASES)
         })
     }
 
@@ -82,14 +120,24 @@ impl VariableBase {
     /// `2^G::ScalarField::size_in_bits()`. See `batched::msm` for bases outside
     /// the prime-order subgroup.
     pub fn msm<G: AffineCurve>(bases: &[G], scalars: &[<G::ScalarField as PrimeField>::BigInteger]) -> G::Projective {
+        Self::msm_with_cuda_min_bases(bases, scalars, Self::cuda_min_bases().0)
+    }
+
+    /// `msm` with the cutoff `cuda_min_bases` in place of
+    /// [`Self::cuda_min_bases`].
+    #[cfg_attr(not(all(feature = "cuda", target_arch = "x86_64")), allow(unused_variables))]
+    fn msm_with_cuda_min_bases<G: AffineCurve>(
+        bases: &[G],
+        scalars: &[<G::ScalarField as PrimeField>::BigInteger],
+        cuda_min_bases: usize,
+    ) -> G::Projective {
         assert!(scalars.len() <= bases.len());
         debug_assert!(
             scalars.iter().all(|s| batched::scalar_fits_in_bits(s, G::ScalarField::size_in_bits())),
             "MSM scalars must be below 2^size_in_bits()",
         );
         #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
-        // TODO SNP: where to set the threshold
-        if TypeId::of::<G>() == TypeId::of::<G1Affine>() && scalars.len() > 1024 {
+        if TypeId::of::<G>() == TypeId::of::<G1Affine>() && uses_cuda(scalars.len(), cuda_min_bases) {
             let result = snarkvm_algorithms_cuda::msm::<G, G::Projective, <G::ScalarField as PrimeField>::BigInteger>(
                 bases, scalars,
             );
@@ -187,6 +235,19 @@ mod tests {
     use snarkvm_curves::bls12_377::{Fr, G1Affine};
     use snarkvm_fields::PrimeField;
     use snarkvm_utilities::{Uniform, rand::TestRng};
+
+    /// The device takes an MSM from `min_bases` terms up, and never one
+    /// without a term.
+    #[test]
+    fn test_uses_cuda() {
+        assert!(!uses_cuda(4095, DEFAULT_CUDA_MIN_BASES));
+        assert!(uses_cuda(4096, DEFAULT_CUDA_MIN_BASES));
+        for min_bases in [0, 1] {
+            assert!(!uses_cuda(0, min_bases));
+            assert!(uses_cuda(1, min_bases));
+        }
+        assert!(!uses_cuda(usize::MAX - 1, usize::MAX));
+    }
 
     #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
     use snarkvm_curves::ProjectiveCurve;
@@ -364,33 +425,30 @@ mod tests {
         }
     }
 
-    /// `SNARKVM_MSM_BUCKET_MIN_BASES` sets the cutoff to a decimal number, and
-    /// any other value leaves the default.
+    /// An environment variable sets the number of bases to a decimal number,
+    /// and any other value leaves the default.
     #[test]
-    fn test_resolve_bucket_min_bases() {
+    fn test_resolve_min_bases() {
         use std::ffi::OsStr;
 
         const DEFAULT: usize = 77;
-        let resolve = |value: Option<&str>| resolve_bucket_min_bases(value.map(OsStr::new), DEFAULT);
-        assert_eq!(resolve(None), (DEFAULT, BucketMinBasesSource::Default));
-        assert_eq!(resolve(Some("")), (DEFAULT, BucketMinBasesSource::Default));
+        let resolve = |value: Option<&str>| resolve_min_bases(value.map(OsStr::new), DEFAULT);
+        assert_eq!(resolve(None), (DEFAULT, MinBasesConfigSource::Default));
+        assert_eq!(resolve(Some("")), (DEFAULT, MinBasesConfigSource::Default));
         for (value, min_bases) in [("0", 0), ("1", 1), ("768", 768), ("+5", 5), ("0032", 32)] {
-            assert_eq!(resolve(Some(value)), (min_bases, BucketMinBasesSource::Environment), "{value:?}");
+            assert_eq!(resolve(Some(value)), (min_bases, MinBasesConfigSource::Environment), "{value:?}");
         }
         let max = usize::MAX.to_string();
-        assert_eq!(resolve(Some(&max)), (usize::MAX, BucketMinBasesSource::Environment));
+        assert_eq!(resolve(Some(&max)), (usize::MAX, MinBasesConfigSource::Environment));
         let above_max = format!("{max}0");
         for value in ["abc", "-1", " 7", "7 ", "1e3", "0x20", "3.5", above_max.as_str()] {
-            assert_eq!(resolve(Some(value)), (DEFAULT, BucketMinBasesSource::InvalidEnvironment), "{value:?}");
+            assert_eq!(resolve(Some(value)), (DEFAULT, MinBasesConfigSource::InvalidEnvironment), "{value:?}");
         }
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
             let not_utf8 = OsStr::from_bytes(&[b'3', 0xff]);
-            assert_eq!(
-                resolve_bucket_min_bases(Some(not_utf8), DEFAULT),
-                (DEFAULT, BucketMinBasesSource::InvalidEnvironment)
-            );
+            assert_eq!(resolve_min_bases(Some(not_utf8), DEFAULT), (DEFAULT, MinBasesConfigSource::InvalidEnvironment));
         }
     }
 
@@ -553,11 +611,13 @@ mod tests {
                 *base = G1Affine::zero();
             }
             let rust = standard::msm(bases.as_slice(), scalars.as_slice());
-            let cuda = VariableBase::msm::<G1Affine>(bases.as_slice(), scalars.as_slice());
+            let cuda = VariableBase::msm_with_cuda_min_bases::<G1Affine>(&bases, &scalars, 1025);
             assert_eq!(rust.to_affine(), cuda.to_affine(), "size {}", 1 << i);
         }
     }
 
+    /// At the cutoff 1025, the MSMs from 2^11 bases up run on the device and
+    /// the smaller ones on the CPU.
     #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
     #[test]
     fn test_msm_cuda() {
@@ -565,7 +625,7 @@ mod tests {
         for i in 2..17 {
             let (bases, scalars) = create_scalar_bases::<G1Affine, Fr>(&mut rng, 1 << i);
             let rust = standard::msm(bases.as_slice(), scalars.as_slice());
-            let cuda = VariableBase::msm::<G1Affine>(bases.as_slice(), scalars.as_slice());
+            let cuda = VariableBase::msm_with_cuda_min_bases::<G1Affine>(&bases, &scalars, 1025);
             assert_eq!(rust.to_affine(), cuda.to_affine());
         }
     }
