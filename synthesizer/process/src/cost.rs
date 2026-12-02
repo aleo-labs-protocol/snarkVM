@@ -331,7 +331,7 @@ fn inner_deployment_cost_v3_v5<N: Network>(
     consensus_version: Option<ConsensusVersion>,
 ) -> Result<(MinimumCost, DeployCostDetails)> {
     // Compute the storage, synthesis and namespace costs in microcredits.
-    let (storage_cost, synthesis_cost, namespace_cost) = deployment_cost_terms_v3_v5(deployment)?;
+    let (storage_cost, synthesis_cost, namespace_cost) = deployment_cost_terms_v3_and_v5(deployment)?;
 
     // Compute a Stack for the deployment.
     let stack = Stack::new(process, deployment.program())?;
@@ -376,7 +376,7 @@ fn inner_deployment_cost_v3_v5<N: Network>(
 /// Returns the `(storage, synthesis, namespace)` costs in microcredits of a deployment, as priced by
 /// deployment costs V3 and V5. These are the terms that need no stack: each comes from the deployment's
 /// bytes, the circuit sizes recorded in its verifying keys, or its program name.
-fn deployment_cost_terms_v3_v5<N: Network>(deployment: &Deployment<N>) -> Result<(u64, u64, u64)> {
+fn deployment_cost_terms_v3_and_v5<N: Network>(deployment: &Deployment<N>) -> Result<(u64, u64, u64)> {
     deployment_cost_terms_from_sizes(
         deployment.size_in_bytes()?,
         deployment.program_id(),
@@ -385,7 +385,7 @@ fn deployment_cost_terms_v3_v5<N: Network>(deployment: &Deployment<N>) -> Result
     )
 }
 
-/// Returns the `(storage, synthesis, namespace)` costs of `deployment_cost_terms_v3_v5`, from the
+/// Returns the `(storage, synthesis, namespace)` costs of `deployment_cost_terms_v3_and_v5`, from the
 /// deployment's size in bytes, its program ID, and its combined circuit sizes.
 fn deployment_cost_terms_from_sizes<N: Network>(
     size_in_bytes: u64,

@@ -22,6 +22,11 @@
 //! deployment in a block at height `H` with `start <= H < end`, charging its fee and never
 //! verifying it.
 //!
+//! Quorum is evaluated when a submission is finalized, against the committee and delegated stake at
+//! that time. Once a freeze passes, it stays in effect until its recorded `end` or a thaw: later
+//! changes to committee membership or stake do not revoke or recalculate it. A renewal or a thaw
+//! needs a quorum under the committee and stake when it is finalized.
+//!
 //! The program, `aleo_protocol_controls.aleo`, holds protocol controls that validators vote on. The
 //! deployment freeze is its only control today; it is named generally so that other freezes can be
 //! added to it in a later network upgrade. It is compiled from the Leo source in `leo/src/main.leo`

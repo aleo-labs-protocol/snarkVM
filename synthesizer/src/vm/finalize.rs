@@ -171,7 +171,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let is_genesis =
             self.block_store().find_block_height_from_state_root(self.block_store().current_state_root())?.is_none();
         // Read the deployment freeze once for this block, from committed state, and pass it to every check.
-        let deployments_frozen = !is_genesis && self.deployments_frozen_at(state.block_height())?;
+        let deployments_frozen = !is_genesis && self.is_deployment_frozen_at(state.block_height())?;
         // If the transactions are not part of the genesis block, ensure each transaction is well-formed and unique. Abort any transactions that are not.
         let (verified_transactions, verification_aborted_transactions) = match is_genesis {
             // If the current state root does not exist in the block store, then the genesis block has not been introduced yet.
@@ -241,7 +241,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let timer = timing_span!("VM::check_speculate").entered();
 
         // Read the deployment freeze once for this block, from committed state, and pass it to every check.
-        let deployments_frozen = self.deployments_frozen_at(state.block_height())?;
+        let deployments_frozen = self.is_deployment_frozen_at(state.block_height())?;
         // While deployments are frozen, a block may not accept a deployment. This is checked before
         // `check_transactions`, so that a frozen deployment is never verified.
         // A frozen deployment that is rejected needs no new check here: `check_transactions` verifies only

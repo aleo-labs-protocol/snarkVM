@@ -38,7 +38,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     }
 
     /// Returns `true` if every deployment in the block at `block_height` is frozen (the consensus rule).
-    pub fn deployments_frozen_at(&self, block_height: u32) -> Result<bool> {
+    pub fn is_deployment_frozen_at(&self, block_height: u32) -> Result<bool> {
         Ok(self.deployment_freeze(block_height)?.is_some_and(|freeze| freeze.is_frozen_at(block_height)))
     }
 

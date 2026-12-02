@@ -147,7 +147,7 @@ impl Env {
         let (ratifications, transactions, aborted_transaction_ids, ratified_finalize_operations) = if verify {
             vm.speculate(state, time_since_last_block, None, vec![], &None.into(), transactions.iter(), rng).unwrap()
         } else {
-            let deployments_frozen = vm.deployments_frozen_at(height).unwrap();
+            let deployments_frozen = vm.is_deployment_frozen_at(height).unwrap();
             let (ratifications, confirmed, aborted, operations) = vm
                 .atomic_speculate(
                     state,
@@ -700,9 +700,9 @@ fn test_deployment_freeze_consensus() {
     assert_eq!(env.nonce(), 1);
     // Node policy applies from the next block, though consensus freezes only from `start`.
     assert_eq!(env.vm.deployment_freeze_policy_at(env.height() + 1).unwrap(), Some(freeze));
-    assert!(!env.vm.deployments_frozen_at(29).unwrap());
-    assert!(!env.vm.deployments_frozen_at(start - 1).unwrap());
-    assert!(env.vm.deployments_frozen_at(start).unwrap());
+    assert!(!env.vm.is_deployment_frozen_at(29).unwrap());
+    assert!(!env.vm.is_deployment_frozen_at(start - 1).unwrap());
+    assert!(env.vm.is_deployment_frozen_at(start).unwrap());
 
     // Block 29 (not frozen): the deployments that cannot be verified are aborted, as usual.
     let unverifiable = deployment_with_swapped_certificates("freeze_test_badcert_a", rng);
