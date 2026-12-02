@@ -1,9 +1,10 @@
-// The program behind the deployment freeze (ARC-0048). Consensus reads only `freeze[0u8]`: from the
-// deployment freeze ConsensusVersion, deployments are frozen in every block with
-// `start <= height < end`.
+// Protocol controls voted by validators. It holds the deployment freeze (ARC-0048), and is named
+// generally so that other freezes can be added to it in a later network upgrade. Consensus reads
+// only `freeze[0u8]`: from the deployment freeze ConsensusVersion, deployments are frozen in every
+// block with `start <= height < end`.
 //
 // Built into the protocol like credits.aleo: nodes load the compiled program, and it is never
-// deployed. `build.sh` compiles this source into `../aleo_deployment_freeze.aleo`. The constants
+// deployed. `build.sh` compiles this source into `../aleo_protocol_controls.aleo`. The constants
 // below must match `deployment_freeze/mod.rs`, which `test_leo_constants_match` checks.
 //
 // Validators vote by signing a `freeze_vote` payload offline, for example with
@@ -34,12 +35,13 @@ struct freeze_window {
 }
 
 // The payload a validator signs, for example
-// `{ aleo_deployment_freeze: true, network_id: 0u16, action: 1u8, duration: 28800u32, nonce: 0u64, expires: 23500000u32 }`.
-// The member names are signed, so `aleo_deployment_freeze` (always true) ties the signature to this
-// payload. `action` is ACTION_FREEZE (freeze for `duration` blocks) or ACTION_THAW (thaw, `duration`
-// 0). `nonce` is `nonce[0u8]`. The vote counts while `block.height < expires`.
+// `{ aleo_protocol_controls: true, network_id: 0u16, action: 1u8, duration: 28800u32, nonce: 0u64, expires: 23500000u32 }`.
+// The member names are signed, so `aleo_protocol_controls` (always true) ties the signature to this
+// payload. `action` is ACTION_FREEZE (freeze until `duration` blocks after the vote passes) or
+// ACTION_THAW (thaw, `duration` 0). `nonce` is `nonce[0u8]`. The vote counts while
+// `block.height < expires`.
 struct freeze_vote {
-    aleo_deployment_freeze: bool,
+    aleo_protocol_controls: bool,
     network_id: u16,
     action: u8,
     duration: u32,
@@ -47,7 +49,7 @@ struct freeze_vote {
     expires: u32,
 }
 
-program deployment_freeze.aleo {
+program protocol_controls.aleo {
     // Deployments are frozen in every block with `start <= height < end`. Absent, or `end = 0`,
     // means not frozen.
     mapping freeze: u8 => freeze_window;
@@ -66,7 +68,7 @@ program deployment_freeze.aleo {
         public vote: freeze_vote,
     ) -> Final {
         // The payload is a deployment freeze vote.
-        assert(vote.aleo_deployment_freeze);
+        assert(vote.aleo_protocol_controls);
         // If bit i of the mask is set, signatures[i] is members[i]'s signature over the vote. Unset
         // slots carry any valid signature, which is checked and ignored.
         for i: u32 in 0u32..COMMITTEE_LIST_LENGTH {

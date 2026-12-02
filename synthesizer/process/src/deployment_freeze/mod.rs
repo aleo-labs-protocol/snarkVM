@@ -16,13 +16,15 @@
 //! The deployment freeze (ARC-0048, "Deployment Freeze by Validator Vote").
 //!
 //! Validators vote by signing a `freeze_vote` payload offline (see [`FreezeVote`]); anyone
-//! submits signatures from a quorum of stake to `aleo_deployment_freeze.aleo/submit_votes`. From
+//! submits signatures from a quorum of stake to `aleo_protocol_controls.aleo/submit_votes`. From
 //! [`DEPLOYMENT_FREEZE_CONSENSUS_VERSION`],
-//! consensus reads one committed value, `aleo_deployment_freeze.aleo/freeze[0u8]`, and rejects every
+//! consensus reads one committed value, `aleo_protocol_controls.aleo/freeze[0u8]`, and rejects every
 //! deployment in a block at height `H` with `start <= H < end`, charging its fee and never
 //! verifying it.
 //!
-//! The program (`aleo_deployment_freeze.aleo`) is compiled from the Leo source in `leo/src/main.leo`
+//! The program, `aleo_protocol_controls.aleo`, holds protocol controls that validators vote on. The
+//! deployment freeze is its only control today; it is named generally so that other freezes can be
+//! added to it in a later network upgrade. It is compiled from the Leo source in `leo/src/main.leo`
 //! by `leo/build.sh`, with a pinned Leo release, and committed. `test_leo_constants_match` checks the
 //! source's constants against the ones here.
 //! The program is built into the protocol, like `credits.aleo`: every [`Process`] loads it at edition
@@ -55,10 +57,10 @@ use crate::{Process, Stack};
 /// constant and the version table in `console/network/src/consensus_heights.rs`.
 pub const DEPLOYMENT_FREEZE_CONSENSUS_VERSION: ConsensusVersion = ConsensusVersion::V24;
 
-/// The program ID of the freeze program.
-pub const DEPLOYMENT_FREEZE_PROGRAM_ID: &str = "aleo_deployment_freeze.aleo";
-/// The freeze program, as compiled from `leo/src/main.leo` by `leo/build.sh`.
-pub const DEPLOYMENT_FREEZE_PROGRAM_SOURCE: &str = include_str!("aleo_deployment_freeze.aleo");
+/// The program ID of the protocol controls program, which holds the deployment freeze.
+pub const PROTOCOL_CONTROLS_PROGRAM_ID: &str = "aleo_protocol_controls.aleo";
+/// The protocol controls program, as compiled from `leo/src/main.leo` by `leo/build.sh`.
+pub const PROTOCOL_CONTROLS_PROGRAM_SOURCE: &str = include_str!("aleo_protocol_controls.aleo");
 /// The name of the program's only function.
 pub const SUBMIT_VOTES_FUNCTION: &str = "submit_votes";
 /// The verifying key of `submit_votes` on each network (`VerifyingKey::to_bytes_le`), indexed by
@@ -124,13 +126,13 @@ impl FreezeVote {
     /// The members of the program's `freeze_vote` struct, in order. The first is a tag that is always
     /// `true`; it ties a signature to this payload.
     pub const MEMBERS: [&'static str; 6] =
-        ["aleo_deployment_freeze", "network_id", "action", "duration", "nonce", "expires"];
+        ["aleo_protocol_controls", "network_id", "action", "duration", "nonce", "expires"];
 
     /// Returns the payload as the one-line literal validators sign, with the members in the program's order.
     pub fn literal(&self) -> String {
         let Self { network_id, action, duration, nonce, expires } = self;
         format!(
-            "{{ aleo_deployment_freeze: true, network_id: {network_id}u16, action: {action}u8, duration: {duration}u32, nonce: {nonce}u64, expires: {expires}u32 }}"
+            "{{ aleo_protocol_controls: true, network_id: {network_id}u16, action: {action}u8, duration: {duration}u32, nonce: {nonce}u64, expires: {expires}u32 }}"
         )
     }
 
@@ -159,8 +161,8 @@ impl FreezeVote {
             }
         };
         ensure!(
-            matches!(get("aleo_deployment_freeze")?, Literal::Boolean(tag) if **tag),
-            "The payload member 'aleo_deployment_freeze' must be true"
+            matches!(get("aleo_protocol_controls")?, Literal::Boolean(tag) if **tag),
+            "The payload member 'aleo_protocol_controls' must be true"
         );
         match (get("network_id")?, get("action")?, get("duration")?, get("nonce")?, get("expires")?) {
             (
@@ -280,26 +282,26 @@ fn array_literal<T: Display>(elements: impl IntoIterator<Item = T>) -> String {
 }
 
 /// Returns the program ID of the freeze program.
-pub fn deployment_freeze_program_id<N: Network>() -> ProgramID<N> {
+pub fn protocol_controls_program_id<N: Network>() -> ProgramID<N> {
     // This is a well-formed program ID, so parsing cannot fail.
-    ProgramID::from_str(DEPLOYMENT_FREEZE_PROGRAM_ID).expect("aleo_deployment_freeze.aleo is a valid program ID")
+    ProgramID::from_str(PROTOCOL_CONTROLS_PROGRAM_ID).expect("aleo_protocol_controls.aleo is a valid program ID")
 }
 
 /// Returns the freeze program.
 pub fn deployment_freeze_program<N: Network>() -> Result<Program<N>> {
-    Program::from_str(DEPLOYMENT_FREEZE_PROGRAM_SOURCE)
+    Program::from_str(PROTOCOL_CONTROLS_PROGRAM_SOURCE)
 }
 
 /// Returns `true` if the program is built into the protocol: `credits.aleo` or the freeze program.
 /// A built-in program is loaded by every [`Process`] and can never be deployed, upgraded or amended.
 pub fn is_built_in_program<N: Network>(program_id: &ProgramID<N>) -> bool {
-    *program_id == ProgramID::credits() || *program_id == deployment_freeze_program_id::<N>()
+    *program_id == ProgramID::credits() || *program_id == protocol_controls_program_id::<N>()
 }
 
 /// Returns the committed verifying key of `submit_votes` for the network `N`.
 pub fn submit_votes_verifying_key<N: Network>() -> Result<VerifyingKey<N>> {
     let Some(bytes) = SUBMIT_VOTES_VERIFYING_KEYS.get(usize::from(N::ID)) else {
-        bail!("There is no {DEPLOYMENT_FREEZE_PROGRAM_ID} verifying key for network {}", N::ID);
+        bail!("There is no {PROTOCOL_CONTROLS_PROGRAM_ID} verifying key for network {}", N::ID);
     };
     VerifyingKey::from_bytes_le(bytes)
 }
@@ -322,7 +324,7 @@ pub fn is_deployment_freeze_enforced<N: Network>(block_height: u32) -> bool {
     N::CONSENSUS_VERSION(block_height).is_ok_and(|version| version >= DEPLOYMENT_FREEZE_CONSENSUS_VERSION)
 }
 
-/// The value of `aleo_deployment_freeze.aleo/freeze[0u8]`.
+/// The value of `aleo_protocol_controls.aleo/freeze[0u8]`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FreezeWindow {
     /// The first frozen height.
@@ -381,7 +383,7 @@ pub fn read_deployment_freeze<N: Network, P: FinalizeStorage<N>>(
     if !is_deployment_freeze_enforced::<N>(block_height) {
         return Ok(None);
     }
-    let program_id = deployment_freeze_program_id::<N>();
+    let program_id = protocol_controls_program_id::<N>();
     // Read the committed freeze value.
     let key = Plaintext::from(Literal::U8(console::types::U8::new(0)));
     match store.get_value_confirmed(program_id, Identifier::from_str(FREEZE_MAPPING)?, &key)? {
@@ -399,7 +401,7 @@ mod tests {
     type CurrentNetwork = MainnetV0;
 
     fn program() -> Program<CurrentNetwork> {
-        Program::from_str(DEPLOYMENT_FREEZE_PROGRAM_SOURCE).unwrap()
+        Program::from_str(PROTOCOL_CONTROLS_PROGRAM_SOURCE).unwrap()
     }
 
     /// Synthesizes the verifying key of `submit_votes` for the network of `A`, from a process that
@@ -484,7 +486,7 @@ mod tests {
     #[test]
     fn test_process_loads_built_in_program() {
         let process = Process::<CurrentNetwork>::load().unwrap();
-        let program_id = deployment_freeze_program_id::<CurrentNetwork>();
+        let program_id = protocol_controls_program_id::<CurrentNetwork>();
         assert!(is_built_in_program(&program_id));
         assert!(is_built_in_program::<CurrentNetwork>(&ProgramID::credits()));
         assert!(!is_built_in_program::<CurrentNetwork>(&ProgramID::from_str("other.aleo").unwrap()));
@@ -505,7 +507,7 @@ mod tests {
     /// parses back.
     #[test]
     fn test_freeze_vote_matches_program() {
-        let source = DEPLOYMENT_FREEZE_PROGRAM_SOURCE;
+        let source = PROTOCOL_CONTROLS_PROGRAM_SOURCE;
         let vote = FreezeVote { network_id: 0, action: ACTION_FREEZE, duration: 1, nonce: 2, expires: 3 };
         assert_eq!(FreezeVote::parse::<CurrentNetwork>(&vote.literal()).unwrap(), vote);
         let members = FreezeVote::MEMBERS.to_vec();
@@ -539,8 +541,8 @@ mod tests {
         assert_eq!(constant("ACTION_THAW"), format!("{ACTION_THAW}u8"));
         // The mask has a bit for each slot of the list.
         assert_eq!(COMMITTEE_LIST_LENGTH, u64::BITS as usize);
-        assert!(DEPLOYMENT_FREEZE_PROGRAM_SOURCE.contains("input r2 as u64.public;"));
-        assert!(DEPLOYMENT_FREEZE_PROGRAM_SOURCE.contains(&format!("[address; {COMMITTEE_LIST_LENGTH}u32]")));
+        assert!(PROTOCOL_CONTROLS_PROGRAM_SOURCE.contains("input r2 as u64.public;"));
+        assert!(PROTOCOL_CONTROLS_PROGRAM_SOURCE.contains(&format!("[address; {COMMITTEE_LIST_LENGTH}u32]")));
     }
 
     /// The program loads into a process, and `submit_votes`'s finalize fits under the
@@ -551,7 +553,7 @@ mod tests {
     fn test_submit_votes_finalize_cost_fits_spend_limit() {
         let program = program();
         let process = Process::<CurrentNetwork>::load().unwrap();
-        let stack = process.get_stack(deployment_freeze_program_id::<CurrentNetwork>()).unwrap();
+        let stack = process.get_stack(protocol_controls_program_id::<CurrentNetwork>()).unwrap();
         let limit = CurrentNetwork::TRANSACTION_SPEND_LIMIT.last().unwrap().1;
         let name = Identifier::from_str("submit_votes").unwrap();
         let cost = minimum_cost_in_microcredits_v3(&*stack, &name, Some(ConsensusVersion::latest())).unwrap();
@@ -585,7 +587,7 @@ mod tests {
 program freeze_vote_check.aleo;
 
 struct freeze_vote:
-    aleo_deployment_freeze as boolean;
+    aleo_protocol_controls as boolean;
     network_id as u16;
     action as u8;
     duration as u32;
@@ -604,7 +606,7 @@ function check:
         let process = Process::<CurrentNetwork>::load().unwrap();
         process.lock().add_program(&program).unwrap();
 
-        let literal = "{ aleo_deployment_freeze: true, network_id: 0u16, action: 1u8, duration: 28800u32, nonce: 0u64, expires: 23500000u32 }";
+        let literal = "{ aleo_protocol_controls: true, network_id: 0u16, action: 1u8, duration: 28800u32, nonce: 0u64, expires: 23500000u32 }";
         // Exactly what `snarkos account sign` does for a non-raw message.
         let sign = |private_key: &PrivateKey<CurrentNetwork>, message: &str, rng: &mut TestRng| {
             let fields = Value::<CurrentNetwork>::from_str(message).unwrap().to_fields().unwrap();
@@ -644,7 +646,7 @@ function check:
         assert!(!check(sign(&signer, &other_value, rng), signer_address, rng));
         // A signature over the same members in another order does not: struct fields include the
         // member names and their order.
-        let reordered = "{ network_id: 0u16, aleo_deployment_freeze: true, action: 1u8, duration: 28800u32, nonce: 0u64, expires: 23500000u32 }";
+        let reordered = "{ network_id: 0u16, aleo_protocol_controls: true, action: 1u8, duration: 28800u32, nonce: 0u64, expires: 23500000u32 }";
         assert!(!check(sign(&signer, reordered, rng), signer_address, rng));
     }
 
@@ -657,7 +659,7 @@ function check:
         // Reordered members, a false tag, a missing member or a wrong type are refused.
         let reordered = literal.replace("network_id: 0u16, action: 1u8", "action: 1u8, network_id: 0u16");
         assert!(FreezeVote::parse::<CurrentNetwork>(&reordered).is_err());
-        let untagged = literal.replace("aleo_deployment_freeze: true", "aleo_deployment_freeze: false");
+        let untagged = literal.replace("aleo_protocol_controls: true", "aleo_protocol_controls: false");
         assert!(FreezeVote::parse::<CurrentNetwork>(&untagged).is_err());
         let missing = literal.replace(", expires: 1000000u32", "");
         assert!(FreezeVote::parse::<CurrentNetwork>(&missing).is_err());

@@ -2,14 +2,14 @@
 // edit the Leo source, rebuild, and regenerate the verifying keys.
 
 import credits.aleo;
-program aleo_deployment_freeze.aleo;
+program aleo_protocol_controls.aleo;
 
 struct freeze_window:
     start as u32;
     end as u32;
 
 struct freeze_vote:
-    aleo_deployment_freeze as boolean;
+    aleo_protocol_controls as boolean;
     network_id as u16;
     action as u8;
     duration as u32;
@@ -30,7 +30,7 @@ function submit_votes:
     input r2 as u64.public;
     input r3 as [signature; 64u32].public;
     input r4 as freeze_vote.public;
-    assert.eq r4.aleo_deployment_freeze true;
+    assert.eq r4.aleo_protocol_controls true;
     shr r2 0u32 into r5;
     and r5 1u64 into r6;
     is.eq r6 0u64 into r7;
@@ -416,7 +416,7 @@ function submit_votes:
     or r322 r323 into r324;
     assert.eq r324 true;
     async submit_votes r0 r1 r2 r4 into r325;
-    output r325 as aleo_deployment_freeze.aleo/submit_votes.future;
+    output r325 as aleo_protocol_controls.aleo/submit_votes.future;
 
 finalize submit_votes:
     input r0 as [address; 64u32].public;

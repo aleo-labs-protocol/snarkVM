@@ -16,9 +16,9 @@
 use console::network::varuna_version_from_consensus;
 use snarkvm_synthesizer_process::deployment_freeze::{
     DEPLOYMENT_FREEZE_CONSENSUS_VERSION,
-    DEPLOYMENT_FREEZE_PROGRAM_ID,
-    deployment_freeze_program_id,
+    PROTOCOL_CONTROLS_PROGRAM_ID,
     is_built_in_program,
+    protocol_controls_program_id,
 };
 
 use super::*;
@@ -123,16 +123,16 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         if consensus_version >= DEPLOYMENT_FREEZE_CONSENSUS_VERSION {
             return Ok(());
         }
-        let program_id = deployment_freeze_program_id::<N>();
+        let program_id = protocol_controls_program_id::<N>();
         ensure!(
             transaction.transitions().all(|transition| transition.program_id() != &program_id),
-            "Transaction '{}' executes '{DEPLOYMENT_FREEZE_PROGRAM_ID}' before it is active",
+            "Transaction '{}' executes '{PROTOCOL_CONTROLS_PROGRAM_ID}' before it is active",
             transaction.id()
         );
         if let Transaction::Deploy(id, _, _, deployment, _) = transaction {
             ensure!(
                 !deployment.program().imports().contains_key(&program_id),
-                "Invalid deployment transaction '{id}' - '{DEPLOYMENT_FREEZE_PROGRAM_ID}' cannot be imported before it is active"
+                "Invalid deployment transaction '{id}' - '{PROTOCOL_CONTROLS_PROGRAM_ID}' cannot be imported before it is active"
             );
         }
         Ok(())
@@ -268,8 +268,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 // The built-in freeze program, like `credits.aleo`, cannot be deployed, upgraded or amended.
                 // Its name contains "aleo", so a deployment of it at edition 0 is refused anyway.
                 ensure!(
-                    deployment.program_id() != &deployment_freeze_program_id::<N>(),
-                    "Cannot deploy, upgrade or amend '{DEPLOYMENT_FREEZE_PROGRAM_ID}'"
+                    deployment.program_id() != &protocol_controls_program_id::<N>(),
+                    "Cannot deploy, upgrade or amend '{PROTOCOL_CONTROLS_PROGRAM_ID}'"
                 );
                 // Verify the signature corresponds to the transaction ID.
                 ensure!(owner.verify(*deployment_id), "Invalid owner signature for deployment transaction '{id}'");

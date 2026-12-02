@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Tests for the deployment freeze (`aleo_deployment_freeze.aleo` and the consensus rule from
+//! Tests for the deployment freeze (`aleo_protocol_controls.aleo` and the consensus rule from
 //! `DEPLOYMENT_FREEZE_CONSENSUS_VERSION`).
 //!
 //! The test network has four validators with stakes `M+1, M+1, 2M+1, 2M` (where `M` is
@@ -32,7 +32,6 @@ use snarkvm_synthesizer_process::{
         ACTION_FREEZE,
         ACTION_THAW,
         DEPLOYMENT_FREEZE_CONSENSUS_VERSION,
-        DEPLOYMENT_FREEZE_PROGRAM_ID,
         FREEZE_DELAY,
         FREEZE_MAPPING,
         FreezeVote,
@@ -40,10 +39,11 @@ use snarkvm_synthesizer_process::{
         MAX_FREEZE_BLOCKS,
         MAX_FROZEN_DEPLOYMENTS_PER_BLOCK,
         NONCE_MAPPING,
+        PROTOCOL_CONTROLS_PROGRAM_ID,
         SUBMIT_VOTES_FUNCTION,
         committee_list,
         deployment_freeze_program,
-        deployment_freeze_program_id,
+        protocol_controls_program_id,
         signed_slots,
         submit_votes_inputs,
         submit_votes_verifying_key,
@@ -271,13 +271,13 @@ impl Env {
 
     /// Returns the raw committed value of `freeze[0u8]`.
     fn freeze_value(&self) -> Option<FreezeWindow> {
-        self.mapping(DEPLOYMENT_FREEZE_PROGRAM_ID, FREEZE_MAPPING, key_0u8())
+        self.mapping(PROTOCOL_CONTROLS_PROGRAM_ID, FREEZE_MAPPING, key_0u8())
             .map(|value| FreezeWindow::from_value(&value).unwrap())
     }
 
     /// Returns `nonce[0u8]`, which is 0 until a vote passes.
     fn nonce(&self) -> u64 {
-        match self.mapping(DEPLOYMENT_FREEZE_PROGRAM_ID, NONCE_MAPPING, key_0u8()) {
+        match self.mapping(PROTOCOL_CONTROLS_PROGRAM_ID, NONCE_MAPPING, key_0u8()) {
             Some(Value::Plaintext(Plaintext::Literal(Literal::U64(nonce), _))) => *nonce,
             None => 0,
             value => panic!("Unexpected nonce {value:?}"),
@@ -291,7 +291,7 @@ impl Env {
         self.vm
             .finalize_store()
             .insert_key_value(
-                deployment_freeze_program_id::<CurrentNetwork>(),
+                protocol_controls_program_id::<CurrentNetwork>(),
                 Identifier::from_str(FREEZE_MAPPING).unwrap(),
                 key_0u8(),
                 value,
@@ -377,7 +377,7 @@ impl Env {
     ) -> Result<Transaction<CurrentNetwork>> {
         let inputs = submit_votes_inputs(members, count, mask, signatures, literal)?;
         self.vm
-            .execute(submitter, (DEPLOYMENT_FREEZE_PROGRAM_ID, "submit_votes"), inputs.into_iter(), None, 0, None, rng)
+            .execute(submitter, (PROTOCOL_CONTROLS_PROGRAM_ID, "submit_votes"), inputs.into_iter(), None, 0, None, rng)
             .map_err(|error| anyhow!("{error}"))
     }
 
@@ -398,7 +398,7 @@ impl Env {
     ) -> Result<Transaction<CurrentNetwork>> {
         let inputs = submit_votes_inputs(members, count, mask, signatures, literal)?;
         let authorization =
-            self.vm.authorize(submitter, DEPLOYMENT_FREEZE_PROGRAM_ID, SUBMIT_VOTES_FUNCTION, inputs.iter(), rng)?;
+            self.vm.authorize(submitter, PROTOCOL_CONTROLS_PROGRAM_ID, SUBMIT_VOTES_FUNCTION, inputs.iter(), rng)?;
         let execution = Execution::from(
             authorization.transitions().into_values(),
             self.vm.block_store().current_state_root(),
@@ -603,7 +603,7 @@ fn freeze_program_deployment(edition: u16, rng: &mut TestRng) -> Deployment<Curr
 fn importing_program(name: &str) -> Program<CurrentNetwork> {
     Program::from_str(&format!(
         r"
-import {DEPLOYMENT_FREEZE_PROGRAM_ID};
+import {PROTOCOL_CONTROLS_PROGRAM_ID};
 
 program {name}.aleo;
 
@@ -951,7 +951,7 @@ fn test_deployment_freeze_per_block_rules() {
 fn test_deployment_freeze_activation() {
     let rng = &mut TestRng::default();
     let env = Env::new(rng);
-    let program_id = deployment_freeze_program_id::<CurrentNetwork>();
+    let program_id = protocol_controls_program_id::<CurrentNetwork>();
     let mappings = [FREEZE_MAPPING, NONCE_MAPPING].map(|name| Identifier::<CurrentNetwork>::from_str(name).unwrap());
     let mappings_exist = |env: &Env| {
         mappings
@@ -969,7 +969,7 @@ fn test_deployment_freeze_activation() {
             let deployment_id = deployment.to_deployment_id().unwrap();
             let transaction = env.deploy_transaction(0, deployment, 1_000_000_000, deployment_id, rng);
             let error = env.vm.check_transaction(&transaction, None, rng).unwrap_err();
-            assert!(error.to_string().contains(DEPLOYMENT_FREEZE_PROGRAM_ID), "{error}");
+            assert!(error.to_string().contains(PROTOCOL_CONTROLS_PROGRAM_ID), "{error}");
         }
     };
     lock(&env, rng);
@@ -1163,7 +1163,7 @@ fn test_deployment_freeze_submit_votes_signatures_and_vote() {
     let other_payload = setup.literal(ACTION_FREEZE, 201, 0, height + 1_000);
     signatures[slot] = sign_literal(&env.keys[2], &other_payload, rng);
     assert!(env.try_submit_raw(&env.keys[0], list, 4, mask, &signatures, &good, rng).is_err());
-    let untagged = good.replace("aleo_deployment_freeze: true", "aleo_deployment_freeze: false");
+    let untagged = good.replace("aleo_protocol_controls: true", "aleo_protocol_controls: false");
     let (mask, signatures) = env.sign_list(list, &QUORUM, &untagged, rng);
     assert!(env.try_submit_raw(&env.keys[0], list, 4, mask, &signatures, &untagged, rng).is_err());
 
