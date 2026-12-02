@@ -608,8 +608,11 @@ fn test_append_matches_new() -> Result<()> {
     for old in 0..=17 {
         for k in 0..=17 {
             let mut tree = new(old)?;
+            let root = tree.append_root(&leaves[old..old + k])?;
+            assert_same(&tree, &new(old)?);
             tree.append(&leaves[old..old + k])?;
             assert_same(&tree, &new(old + k)?);
+            assert_eq!(&root, tree.root());
         }
     }
 
@@ -646,9 +649,12 @@ fn test_append_fills_a_shallow_tree() -> Result<()> {
 
     let mut tree = new(0)?;
     for n in 1..=32 {
+        let root = tree.append_root(&leaves[n - 1..n])?;
         tree.append(&leaves[n - 1..n])?;
         assert_same(&tree, &new(n)?);
+        assert_eq!(&root, tree.root(), "n={n}");
     }
+    assert!(tree.append_root(&leaves[32..33]).is_err());
     assert!(tree.append(&leaves[32..33]).is_err());
     Ok(())
 }
@@ -700,6 +706,24 @@ fn test_append_that_fails_leaves_the_tree() -> Result<()> {
 }
 
 #[test]
+fn test_append_adding_a_level_hashes_only_the_new_path() -> Result<()> {
+    let rng = &mut TestRng::default();
+    let (lh, ph, _) = poseidon_setup(rng)?;
+    let leaves = (0..1025).map(|_| vec![Uniform::rand(rng)]).collect::<Vec<PoseidonLeaf>>();
+    let budget = Arc::new(AtomicIsize::new(isize::MAX));
+    let ph = FailingPathHasher(ph, budget.clone());
+
+    let mut tree = MerkleTree::<_, _, _, 32>::new(&lh, &ph, &leaves[..1024])?;
+    // Hashing the whole empty right half would take about 1,024 hashes.
+    budget.store(100, Ordering::Relaxed);
+    tree.append(&leaves[1024..])?;
+    budget.store(isize::MAX, Ordering::Relaxed);
+    let expected = MerkleTree::<_, _, _, 32>::new(&lh, &ph, &leaves)?;
+    assert_eq!((tree.tree(), tree.root()), (expected.tree(), expected.root()));
+    Ok(())
+}
+
+#[test]
 fn test_append_within_power_of_two_keeps_allocation() -> Result<()> {
     let (lh, ph, leaves) = poseidon_setup(&mut TestRng::default())?;
     let mut tree = PoseidonTree::new(&lh, &ph, &leaves[..17])?;
@@ -710,40 +734,6 @@ fn test_append_within_power_of_two_keeps_allocation() -> Result<()> {
         assert_eq!(tree.tree().as_ptr(), allocation);
     }
     Ok(())
-}
-
-/// Use `cargo test profiler --features timer` to run this test.
-#[ignore]
-#[test]
-fn test_profiler() -> Result<()> {
-    const DEPTH: u8 = 32;
-    const NUM_LEAVES: &[usize] = &[1000, 10000];
-
-    /// Generates the specified number of random Merkle tree leaves.
-    macro_rules! generate_leaves {
-        ($num_leaves:expr, $rng:expr) => {{ (0..$num_leaves).map(|_| Field::<CurrentEnvironment>::rand($rng).to_bits_le()).collect::<Vec<_>>() }};
-    }
-
-    type LH = BHP1024<CurrentEnvironment>;
-    type PH = BHP512<CurrentEnvironment>;
-
-    let leaf_hasher = LH::setup("AleoMerkleTreeTest0")?;
-    let path_hasher = PH::setup("AleoMerkleTreeTest1")?;
-
-    let mut rng = TestRng::default();
-
-    for num_leaves in NUM_LEAVES {
-        // New
-        let leaves = generate_leaves!(*num_leaves, &mut rng);
-        let mut merkle_tree =
-            MerkleTree::<CurrentEnvironment, LH, PH, DEPTH>::new(&leaf_hasher, &path_hasher, &leaves)?;
-
-        // Append
-        let new_leaf = generate_leaves!(1, &mut rng);
-        merkle_tree.append(&new_leaf)?;
-    }
-
-    bail!("\n\nRemember to #[ignore] this test!\n\n")
 }
 
 // fn merkle_path_serialization_test<P: MerkleParameters, L: ToBytes + Send + Sync + Clone + Eq>(

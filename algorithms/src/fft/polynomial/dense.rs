@@ -30,7 +30,6 @@ use std::{
 
 use itertools::Itertools;
 
-#[cfg(not(feature = "serial"))]
 use rayon::prelude::*;
 
 /// Stores a polynomial in coefficient form.
@@ -61,9 +60,7 @@ impl<F: Field> DensePolynomial<F> {
     ///
     /// `degree()` asserts that the last coefficient is non-zero, and
     /// `apply_randomized_selector` divides by degree, so a polynomial that
-    /// skips this is a live panic rather than an untidy one. The loop was
-    /// written out seven times in this file and once in `second.rs`; naming it
-    /// means the next person changing one changes all of them.
+    /// skips this is a live panic rather than an untidy one.
     ///
     /// `from_coefficients_vec` still writes the loop out, and has to: it trims
     /// a bare `Vec<F>` before there is a `Self` to call this on.
@@ -812,6 +809,14 @@ mod tests {
         let mut multiplier = PolyMultiplier::new();
         multiplier.add_polynomial(a.clone(), "a");
         assert_eq!(multiplier.multiply().unwrap(), a);
+
+        // A constant, which gives the smallest domain, of size one.
+        println!("Test a single constant");
+        let c = DensePolynomial::from_coefficients_vec(vec![Fr::rand(rng)]);
+        assert_eq!(c.degree(), 0);
+        let mut multiplier = PolyMultiplier::new();
+        multiplier.add_polynomial(c.clone(), "c");
+        assert_eq!(multiplier.multiply().unwrap(), c);
 
         // Note PolyMultiplier doesn't support evaluations with no polynomials
     }

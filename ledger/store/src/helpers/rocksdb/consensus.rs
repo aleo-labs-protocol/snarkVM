@@ -20,8 +20,7 @@ use crate::{
     helpers::rocksdb::{BlockDB, FinalizeDB, TransactionDB, TransitionDB},
 };
 use console::prelude::*;
-
-use aleo_std_storage::StorageMode;
+use snarkvm_utilities::StorageMode;
 
 /// An RocksDB consensus storage.
 #[derive(Clone)]
@@ -32,6 +31,8 @@ pub struct ConsensusDB<N: Network> {
     block_store: BlockStore<N, BlockDB<N>>,
 }
 
+impl<N: Network> crate::sealed::Sealed for ConsensusDB<N> {}
+
 #[rustfmt::skip]
 impl<N: Network> ConsensusStorage<N> for ConsensusDB<N> {
     type FinalizeStorage = FinalizeDB<N>;
@@ -39,13 +40,13 @@ impl<N: Network> ConsensusStorage<N> for ConsensusDB<N> {
     type TransactionStorage = TransactionDB<N>;
     type TransitionStorage = TransitionDB<N>;
 
-    /// Initializes the consensus storage.
-    fn open<S: Into<StorageMode>>(storage: S) -> Result<Self> {
+    /// Initializes the consensus storage, pruning authority data older than `authority_retention` blocks if it is set.
+    fn open_with_authority_retention<S: Into<StorageMode>>(storage: S, authority_retention: Option<u32>) -> Result<Self> {
         let storage = storage.into();
         // Initialize the finalize store.
         let finalize_store = FinalizeStore::<N, FinalizeDB<N>>::open(storage.clone())?;
         // Initialize the block store.
-        let block_store = BlockStore::<N, BlockDB<N>>::open(storage)?;
+        let block_store = BlockStore::<N, BlockDB<N>>::open_with_authority_retention(storage, authority_retention)?;
         // Return the consensus storage.
         Ok(Self {
             finalize_store,

@@ -35,8 +35,8 @@ use console::{
 use snarkvm_ledger_block::{Deployment, Execution, Transaction};
 use snarkvm_synthesizer_program::Program;
 use snarkvm_synthesizer_snark::{Certificate, VerifyingKey};
+use snarkvm_utilities::StorageMode;
 
-use aleo_std_storage::StorageMode;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -52,7 +52,9 @@ pub enum TransactionType {
 }
 
 /// A trait for transaction storage.
-pub trait TransactionStorage<N: Network>: Clone + Send + Sync {
+///
+/// This trait is sealed. Only snarkVM implements it.
+pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + Sync {
     /// The mapping of `transaction ID` to `transaction type`.
     type IDMap: for<'a> Map<'a, N::TransactionID, TransactionType>;
     /// The deployment storage.
@@ -783,16 +785,8 @@ mod tests {
             // See test_v14.rs and deployment.rs tests for amendment coverage.
             snarkvm_ledger_test_helpers::sample_execution_transaction_with_fee(true, rng, 0),
             snarkvm_ledger_test_helpers::sample_execution_transaction_with_fee(true, rng, 1),
-            Transaction::from_fee(snarkvm_ledger_test_helpers::sample_fee_private(
-                snarkvm_console::types::Field::rand(rng),
-                rng,
-            ))
-            .unwrap(),
-            Transaction::from_fee(snarkvm_ledger_test_helpers::sample_fee_public(
-                snarkvm_console::types::Field::rand(rng),
-                rng,
-            ))
-            .unwrap(),
+            snarkvm_ledger_test_helpers::sample_fee_private_transaction(rng),
+            snarkvm_ledger_test_helpers::sample_fee_public_transaction(rng),
         ] {
             let transaction_id = transaction.id();
             let transition_ids = transaction.transition_ids();

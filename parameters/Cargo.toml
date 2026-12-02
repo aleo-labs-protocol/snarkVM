@@ -1,6 +1,6 @@
 [package]
 name = "snarkvm-parameters"
-version = "4.12.0"
+version = "5.0.0"
 authors = ["The Aleo Team <hello@aleo.org>"]
 description = "Parameters for a decentralized virtual machine"
 homepage = "https://aleo.org"
@@ -23,17 +23,30 @@ include = ["Cargo.toml", "src", "README.md", "LICENSE.md"]
 license = "Apache-2.0"
 edition = "2024"
 
+[[example]]
+name = "inclusion"
+required-features = ["filesystem"]
+
+[[example]]
+name = "setup"
+required-features = ["filesystem"]
+
+[[example]]
+name = "srs_shared_keys"
+required-features = ["filesystem"]
+
+[[example]]
+name = "translation"
+required-features = ["filesystem"]
+
 [features]
 # On native builds, `filesystem` controls the whole default loader: the cache in
 # `~/.aleo/resources` and the remote fetch. Without it, the crate does no I/O.
-filesystem = ["aleo-std/storage", "dep:ureq"]
+filesystem = ["snarkvm-utilities/storage", "dep:ureq"]
 large_params = []
-locktick = ["dep:locktick"]
-no_std_out = []
 rocks = ["snarkvm-ledger-store/rocks"]
 no-embedded-srs = []
-wasm = ["encoding", "js-sys", "web-sys"]
-dev-print = ["snarkvm-utilities/dev-print"]
+wasm = ["dep:encoding", "dep:js-sys", "dep:web-sys"]
 
 [dependencies.snarkvm-curves]
 workspace = true
@@ -41,16 +54,10 @@ workspace = true
 [dependencies.snarkvm-utilities]
 workspace = true
 
-[dependencies.aleo-std]
-workspace = true
-
 [dependencies.anyhow]
 workspace = true
 
 [dependencies.cfg-if]
-workspace = true
-
-[dependencies.colored]
 workspace = true
 
 [dependencies.encoding]
@@ -65,14 +72,6 @@ version = "0.3.64"
 optional = true
 
 [dependencies.lazy_static]
-workspace = true
-
-[dependencies.locktick]
-workspace = true
-features = ["parking_lot"]
-optional = true
-
-[dependencies.parking_lot]
 workspace = true
 
 [dependencies.paste]
@@ -106,7 +105,7 @@ workspace = true
 features = ["rustls"]
 optional = true
 
-[dev-dependencies.aleo-std]
+[dev-dependencies.snarkvm-utilities]
 workspace = true
 features = ["storage"]
 
@@ -121,9 +120,6 @@ path = "../circuit"
 path = "../console"
 default-features = false
 features = ["account", "algorithms", "collections", "network", "program", "types"]
-
-[dev-dependencies.snarkvm-ledger-block]
-path = "../ledger/block"
 
 [dev-dependencies.snarkvm-ledger-store]
 path = "../ledger/store"
@@ -144,3 +140,6 @@ workspace = true
 ignored = [
   "js-sys", # needed for wasm feature
 ]
+
+[dev-dependencies.tempfile]
+workspace = true

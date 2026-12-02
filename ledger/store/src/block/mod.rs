@@ -44,22 +44,23 @@ use snarkvm_ledger_block::{
     Transactions,
 };
 use snarkvm_ledger_narwhal_batch_certificate::BatchCertificate;
+use snarkvm_ledger_narwhal_batch_header::BatchHeader;
 use snarkvm_ledger_puzzle::{Solution, SolutionID};
 use snarkvm_synthesizer_program::{FinalizeOperation, Program};
-
-use aleo_std_storage::StorageMode;
 #[cfg(feature = "rocks")]
-use aleo_std_storage::{aleo_ledger_dir, aleo_secondary_ledger_dir};
+use snarkvm_utilities::aleo_ledger_dir;
+use snarkvm_utilities::{
+    StorageMode,
+    aleo_secondary_ledger_dir,
+    locks::{Mutex, RwLock, RwLockReadGuard},
+};
+
 use anyhow::{Context, Result};
-#[cfg(feature = "locktick")]
-use locktick::{LockGuard, parking_lot::RwLock};
-#[cfg(not(feature = "locktick"))]
-use parking_lot::RwLock;
 use std::{borrow::Cow, sync::Arc};
 #[cfg(feature = "rocks")]
 use std::{fs, io::BufWriter};
+use tracing::{debug, info};
 
-#[cfg(not(feature = "serial"))]
 use rayon::prelude::*;
 
 /// Separates the confirmed transaction into a tuple.
@@ -154,8 +155,325 @@ fn missing_block_in_tree_error(height: u32, block_tree_cache_path: Option<&std::
     }
 }
 
+/// The network's standard authority retention window: the number of recent blocks whose authority data
+/// a pruning node keeps.
+///
+/// At the ideal block time of 2.5 seconds, the network produces `60 * 60 * 24 / 2.5 = 34,560` blocks
+/// per day, so retaining 500,000 blocks keeps roughly two weeks of authority data before pruning.
+pub const AUTHORITY_RETENTION_BLOCKS: u32 = 500_000;
+
+/// Returns the smallest allowed retention window, in blocks.
+///
+/// Recent authorities are read back by the block cache at open (the last `BLOCK_CACHE_SIZE` blocks), by
+/// `check_next_block` (certificates up to `MAX_GC_ROUNDS - 1` rounds back) and by snarkOS when it rebuilds
+/// the BFT DAG at startup (the last `MAX_GC_ROUNDS / 2` blocks). A block's anchor round is even and above
+/// the previous block's, so `MAX_GC_ROUNDS` rounds span at most `MAX_GC_ROUNDS / 2` blocks. A window of
+/// `MAX_GC_ROUNDS` blocks keeps twice that.
+pub fn min_authority_retention_blocks<N: Network>() -> u32 {
+    u32::try_from(BatchHeader::<N>::MAX_GC_ROUNDS).unwrap_or(u32::MAX)
+}
+
+/// The context of a failed startup pruning in [`BlockStore::open_with_authority_retention`]. After an
+/// I/O failure the next open resumes from the watermark. A cause that reports an inconsistent store
+/// says to resync it.
+pub const AUTHORITY_PRUNING_FAILED: &str = "Failed to prune expired authority data";
+
+/// Fails if `retention_blocks` is below [`min_authority_retention_blocks`].
+pub fn check_authority_retention_blocks<N: Network>(retention_blocks: u32) -> Result<()> {
+    let min = min_authority_retention_blocks::<N>();
+    ensure!(
+        retention_blocks >= min,
+        "The authority retention window must be at least {min} blocks (got {retention_blocks})"
+    );
+    Ok(())
+}
+
+/// The keys of the block metadata map. Each key's value is raw bytes whose encoding is owned by
+/// that key's getter and setter on [`BlockStorage`].
+// The stored key is the variant's index, so variants may only be appended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum BlockMetadataKey {
+    /// The authority-pruning watermark. See [`BlockStore::authority_pruned_below`].
+    AuthorityPruned,
+}
+
+/// Returns the lowest block height whose authority data a node pruning with `retention_blocks` retains
+/// when the chain is at `latest_height`. What a given store has actually pruned is its watermark, see
+/// [`BlockStore::authority_pruned_below`].
+///
+/// This assumes no rollback. After `BlockStore::remove_last_n(n)`, the stored watermark can be up to `n`
+/// heights above the result, and those heights cannot be served. This is accepted: production rolls back
+/// only one block, on a failed finalize with the memory backend, and BFT never rolls back committed blocks.
+/// Rolling back below the watermark is not supported. A rollback that leaves fewer than `BLOCK_CACHE_SIZE`
+/// blocks at or above the watermark leaves a store that fails to open, because opening reads that many of
+/// the latest blocks.
+pub fn oldest_retained_authority_height(latest_height: u32, retention_blocks: u32) -> u32 {
+    latest_height.saturating_sub(retention_blocks.saturating_sub(1))
+}
+
+/// The number of heights pruned in one startup batch, one authority deletion each. Unit tests use a
+/// small chunk, so several chunks fit in a short chain.
+const AUTHORITY_PRUNING_CHUNK_HEIGHTS: u32 = if cfg!(test) { 16 } else { 10_000 };
+
+/// Insert-time pruning logs progress at debug level once per this many blocks.
+const AUTHORITY_PRUNING_LOG_INTERVAL: u32 = 10_000;
+
+/// The number of certificate index deletions in a startup pass at which the certificate map is
+/// compacted afterwards. RocksDB's own scheduling leaves most of a large deletion as tombstones that
+/// every later startup pass reads past.
+const AUTHORITY_PRUNING_COMPACTION_THRESHOLD: usize = if cfg!(test) { 5 } else { 1_000_000 };
+
+/// The certificate pass logs progress about this often.
+const CERTIFICATE_PRUNING_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The certificate pass reads the clock once per this many rows.
+const CERTIFICATE_PRUNING_CLOCK_ROWS: usize = 100_000;
+
+/// The number of certificate index deletions in one startup batch. Unit tests use a small batch, so
+/// the pass flushes while its iterator is open.
+const CERTIFICATE_PRUNING_BATCH_SIZE: usize = if cfg!(test) { 3 } else { 10_000 };
+
+/// A block's authority, or why it is absent.
+#[derive(Clone, Debug)]
+pub enum BlockAuthority<N: Network> {
+    /// The authority is stored.
+    Present(Authority<N>),
+    /// The authority has been pruned.
+    Pruned,
+    /// The authority is missing although it was not pruned: storage is corrupt.
+    Missing,
+}
+
+/// Returns `true` if `height` is below the watermark `below`. Genesis is never pruned.
+fn is_pruned_height(below: u32, height: u32) -> bool {
+    (1..below).contains(&height)
+}
+
+/// Decodes the authority-pruning watermark, a little-endian `u32`.
+fn decode_watermark(bytes: &[u8]) -> Result<u32> {
+    let Ok(bytes) = <[u8; 4]>::try_from(bytes) else {
+        bail!("Malformed authority-pruning watermark: the block store is inconsistent. Resync the store.");
+    };
+    Ok(u32::from_le_bytes(bytes))
+}
+
+/// The components of a block other than its authority.
+struct BlockParts<N: Network> {
+    previous_hash: N::BlockHash,
+    header: Header<N>,
+    ratifications: Ratifications<N>,
+    solutions: Solutions<N>,
+    aborted_solution_ids: Vec<SolutionID<N>>,
+    transactions: Transactions<N>,
+    aborted_transaction_ids: Vec<N::TransactionID>,
+}
+
+/// Reads every component of the block at `height` except its authority, failing on the first one that
+/// is missing or inconsistent.
+fn read_block_parts<N: Network, B: BlockStorage<N>>(
+    storage: &B,
+    block_hash: &N::BlockHash,
+    height: u32,
+) -> Result<BlockParts<N>> {
+    let Some(header) = storage.get_block_header(block_hash)? else {
+        bail!("Missing block header for block {height} ('{block_hash}')");
+    };
+    ensure!(header.height() == height, "Mismatching block height for block {height} ('{block_hash}')");
+    let Some(previous_hash) = storage.get_previous_block_hash(height)? else {
+        bail!("Missing previous block hash for block {height} ('{block_hash}')");
+    };
+    let Some(ratifications) = storage.get_block_ratifications(block_hash)? else {
+        bail!("Missing ratifications for block {height} ('{block_hash}')");
+    };
+    let Ok(solutions) = storage.get_block_solutions(block_hash) else {
+        bail!("Missing solutions for block {height} ('{block_hash}')");
+    };
+    let Some(aborted_solution_ids) = storage.get_block_aborted_solution_ids(block_hash)? else {
+        bail!("Missing aborted solution IDs for block {height} ('{block_hash}')");
+    };
+    let Some(transactions) = storage.get_block_transactions(block_hash)? else {
+        bail!("Missing transactions for block {height} ('{block_hash}')");
+    };
+    let Some(aborted_transaction_ids) = storage.get_block_aborted_transaction_ids(block_hash)? else {
+        bail!("Missing aborted transaction IDs for block {height} ('{block_hash}')");
+    };
+    Ok(BlockParts {
+        previous_hash,
+        header,
+        ratifications,
+        solutions,
+        aborted_solution_ids,
+        transactions,
+        aborted_transaction_ids,
+    })
+}
+
+/// Returns the IDs of the certificates committed by an authority.
+fn certificate_ids<N: Network>(authority: &Authority<N>) -> Vec<Field<N>> {
+    match authority {
+        Authority::Beacon(_) => Vec::new(),
+        Authority::Quorum(subdag) => subdag.certificate_ids().collect(),
+    }
+}
+
+/// Removes the authorities of the blocks in `heights` without reading them, and advances the
+/// watermark to `heights.end`. Call it inside an atomic batch scope. While atomic writes are paused,
+/// the watermark it writes is not visible to later scopes in the same pause, so a later scope must
+/// start from the watermark it reads, as `BlockStorage::insert` does. Genesis is skipped; certificate
+/// indexes are left to the startup pass.
+fn prune_authority_heights<N: Network, B: BlockStorage<N>>(storage: &B, heights: core::ops::Range<u32>) -> Result<()> {
+    for height in heights.start.max(1)..heights.end {
+        let Some(block_hash) = storage.id_map().get_speculative(&height)? else {
+            bail!(
+                "Cannot prune the authority of block {height}: the block store has no block hash recorded at that \
+                 height, so it is inconsistent. Resync the store."
+            );
+        };
+        storage.authority_map().remove(&block_hash)?;
+    }
+    set_authority_pruned_below(storage, heights.end)
+}
+
+/// Returns the authority-pruning watermark, including one queued in the pending batch, so only the
+/// pruning code uses it; readers use [`BlockStorage::confirmed_authority_pruned_below`].
+fn speculative_authority_pruned_below<N: Network, B: BlockStorage<N>>(storage: &B) -> Result<Option<u32>> {
+    storage
+        .block_metadata_map()
+        .get_speculative(&BlockMetadataKey::AuthorityPruned)?
+        .map(|b| decode_watermark(&b))
+        .transpose()
+}
+
+/// Records that the authority data of every height in `1..below` has been pruned. Call it in
+/// the batch that deletes the data. The watermark never moves backwards.
+fn set_authority_pruned_below<N: Network, B: BlockStorage<N>>(storage: &B, below: u32) -> Result<()> {
+    debug_assert!(storage.is_atomic_in_progress(), "The watermark must share the batch of the deletes");
+    if speculative_authority_pruned_below(storage)?.is_some_and(|current| current >= below) {
+        return Ok(());
+    }
+    storage.block_metadata_map().insert(BlockMetadataKey::AuthorityPruned, below.to_le_bytes().to_vec())
+}
+
+/// Prunes, when opening storage, the authorities between the watermark and the retained window,
+/// then the certificate indexes of every pruned block.
+fn prune_expired_authorities<N: Network, B: BlockStorage<N>>(
+    storage: &B,
+    latest_height: u32,
+    retention_blocks: u32,
+) -> Result<()> {
+    let watermark = speculative_authority_pruned_below(storage)?;
+    let floor = oldest_retained_authority_height(latest_height, retention_blocks);
+    if let Some(below) = prune_authority_range(storage, watermark, floor)? {
+        prune_certificate_indexes(storage, below)?;
+    }
+    Ok(())
+}
+
+/// Prunes the authorities from the `watermark` up to `floor` in chunks, one batch each, logging
+/// progress, and returns the new watermark. Each chunk advances the watermark, so an interrupted run
+/// resumes where it stopped.
+fn prune_authority_range<N: Network, B: BlockStorage<N>>(
+    storage: &B,
+    watermark: Option<u32>,
+    floor: u32,
+) -> Result<Option<u32>> {
+    let start = watermark.unwrap_or(1);
+    if start >= floor {
+        return Ok(watermark);
+    }
+    let total = floor - start;
+    info!("Pruning the authority data of {total} blocks below block {floor}");
+
+    let timer = std::time::Instant::now();
+    let report_every = (total / 100).max(AUTHORITY_PRUNING_CHUNK_HEIGHTS);
+    let mut next_report = report_every;
+    for chunk_start in (start..floor).step_by(AUTHORITY_PRUNING_CHUNK_HEIGHTS as usize) {
+        let chunk_end = chunk_start.saturating_add(AUTHORITY_PRUNING_CHUNK_HEIGHTS).min(floor);
+        atomic_batch_scope!(storage, { prune_authority_heights(storage, chunk_start..chunk_end) })?;
+
+        let done = chunk_end - start;
+        if done >= next_report && done < total {
+            let rate = f64::from(done) / timer.elapsed().as_secs_f64().max(f64::EPSILON);
+            let percent = 100.0 * f64::from(done) / f64::from(total);
+            let remaining = f64::from(total - done) / rate;
+            info!("Pruned {done} of {total} blocks ({percent:.0}%), {rate:.0} blocks/s, about {remaining:.0} s left");
+            next_report = done + report_every;
+        }
+    }
+    info!("Pruned the authority data below block {floor} in {:.1} s", timer.elapsed().as_secs_f64());
+    Ok(Some(floor))
+}
+
+/// Removes the certificate indexes of blocks below `below`, in one pass over the small index rows.
+/// It runs on every startup that prunes, since inserts leave these rows behind.
+fn prune_certificate_indexes<N: Network, B: BlockStorage<N>>(storage: &B, below: u32) -> Result<()> {
+    let flush = |batch: &[Field<N>]| -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        atomic_batch_scope!(storage, {
+            for certificate_id in batch {
+                storage.certificate_map().remove(certificate_id)?;
+            }
+            Ok(())
+        })
+    };
+
+    info!("Removing certificate indexes of pruned blocks below block {below}");
+    let timer = std::time::Instant::now();
+    let mut next_report = CERTIFICATE_PRUNING_REPORT_INTERVAL;
+    let mut removed = 0;
+    let mut batch = Vec::with_capacity(CERTIFICATE_PRUNING_BATCH_SIZE);
+    // Keep one forward iterator to avoid rescanning RocksDB tombstones. Each batch removes only keys
+    // already yielded.
+    for (scanned, (certificate_id, index)) in storage.certificate_map().iter_confirmed().enumerate() {
+        if scanned.is_multiple_of(CERTIFICATE_PRUNING_CLOCK_ROWS) && timer.elapsed() >= next_report {
+            info!(
+                "Scanned {scanned} certificate indexes, removed {removed}, in {:.0} s",
+                timer.elapsed().as_secs_f64()
+            );
+            next_report += CERTIFICATE_PRUNING_REPORT_INTERVAL;
+        }
+        if is_pruned_height(below, index.0) {
+            batch.push(certificate_id.into_owned());
+            removed += 1;
+            if batch.len() == CERTIFICATE_PRUNING_BATCH_SIZE {
+                flush(&batch)?;
+                batch.clear();
+            }
+        }
+    }
+    flush(&batch)?;
+
+    if removed > 0 {
+        info!("Removed {removed} certificate indexes of pruned blocks in {:.1} s", timer.elapsed().as_secs_f64());
+    } else {
+        debug!("No certificate indexes of pruned blocks to remove ({:.1} s)", timer.elapsed().as_secs_f64());
+    }
+
+    // Compact after a large deletion, so later startups do not read past its tombstones.
+    if removed < AUTHORITY_PRUNING_COMPACTION_THRESHOLD {
+        return Ok(());
+    }
+    #[cfg(test)]
+    CERTIFICATE_COMPACTIONS.with(|count| count.set(count.get() + 1));
+    info!("Compacting the certificate map; this can take a while");
+    let timer = std::time::Instant::now();
+    storage.compact_certificate_map()?;
+    info!("Compacted the certificate map in {:.1} s", timer.elapsed().as_secs_f64());
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The number of compactions the certificate pass has started on this thread.
+    static CERTIFICATE_COMPACTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A trait for block storage.
-pub trait BlockStorage<N: Network>: 'static + Clone + Send + Sync {
+///
+/// This trait is sealed. Only snarkVM implements it.
+pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Send + Sync {
     /// The mapping of `block height` to `state root`.
     type StateRootMap: for<'a> Map<'a, u32, N::StateRoot>;
     /// The mapping of `state root` to `block height`.
@@ -190,6 +508,9 @@ pub trait BlockStorage<N: Network>: 'static + Clone + Send + Sync {
     type ConfirmedTransactionsMap: for<'a> Map<'a, N::TransactionID, (N::BlockHash, ConfirmedTxType<N>, Vec<FinalizeOperation<N>>)>;
     /// The rejected deployment or execution map.
     type RejectedDeploymentOrExecutionMap: for<'a> Map<'a, Field<N>, Rejected<N>>;
+    /// The block metadata map: block-store state that shares the block store's atomic batches. Values
+    /// are raw bytes so that later keys can hold other types than the watermark's `u32`.
+    type BlockMetadataMap: for<'a> Map<'a, BlockMetadataKey, Vec<u8>>;
     /// The transaction storage.
     type TransactionStorage: TransactionStorage<N, TransitionStorage = Self::TransitionStorage>;
     /// The transition storage.
@@ -232,6 +553,39 @@ pub trait BlockStorage<N: Network>: 'static + Clone + Send + Sync {
     fn confirmed_transactions_map(&self) -> &Self::ConfirmedTransactionsMap;
     /// Returns the rejected deployment or execution map.
     fn rejected_deployment_or_execution_map(&self) -> &Self::RejectedDeploymentOrExecutionMap;
+    /// Returns the block metadata map.
+    fn block_metadata_map(&self) -> &Self::BlockMetadataMap;
+
+    /// Compacts the certificate map's storage, so its deleted rows stop costing reads. Storage
+    /// without deferred compaction does nothing.
+    fn compact_certificate_map(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Returns the committed authority-pruning watermark `W`: the authority data of every height in
+    /// `1..W` has been pruned. `None` if nothing has been pruned.
+    fn confirmed_authority_pruned_below(&self) -> Result<Option<u32>> {
+        self.block_metadata_map()
+            .get_confirmed(&BlockMetadataKey::AuthorityPruned)?
+            .map(|b| decode_watermark(&b))
+            .transpose()
+    }
+
+    /// Returns `true` if the authority of the block at `height` has been pruned, by the committed watermark.
+    fn is_authority_pruned_at(&self, height: u32) -> Result<bool> {
+        Ok(self.confirmed_authority_pruned_below()?.is_some_and(|below| is_pruned_height(below, height)))
+    }
+
+    /// Returns the authority of the block `block_hash` at `height`, or why it is absent.
+    fn read_block_authority(&self, block_hash: &N::BlockHash, height: u32) -> Result<BlockAuthority<N>> {
+        if let Some(authority) = self.get_block_authority(block_hash)? {
+            return Ok(BlockAuthority::Present(authority));
+        }
+        // Read the watermark after the authority, so a block pruned meanwhile reads as pruned (RocksDB
+        // commits the removal and the watermark together).
+        Ok(if self.is_authority_pruned_at(height)? { BlockAuthority::Pruned } else { BlockAuthority::Missing })
+    }
+
     /// Returns the transaction store.
     fn transaction_store(&self) -> &TransactionStore<N, Self::TransactionStorage>;
 
@@ -243,6 +597,13 @@ pub trait BlockStorage<N: Network>: 'static + Clone + Send + Sync {
     fn storage_mode(&self) -> &StorageMode {
         debug_assert!(self.transaction_store().storage_mode() == self.transition_store().storage_mode());
         self.transition_store().storage_mode()
+    }
+
+    /// Marks the storage as one that may hold pruned authority data, so that builds which would
+    /// read that data as missing refuse to open it. Call it before the first pruning. Storage
+    /// without a schema version does nothing.
+    fn allow_authority_pruning(&self) -> Result<()> {
+        Ok(())
     }
 
     /// Starts an atomic batch write operation.
@@ -264,6 +625,7 @@ pub trait BlockStorage<N: Network>: 'static + Clone + Send + Sync {
         self.rejected_or_aborted_transaction_id_map().start_atomic();
         self.confirmed_transactions_map().start_atomic();
         self.rejected_deployment_or_execution_map().start_atomic();
+        self.block_metadata_map().start_atomic();
         self.transaction_store().start_atomic();
     }
 
@@ -286,6 +648,7 @@ pub trait BlockStorage<N: Network>: 'static + Clone + Send + Sync {
             || self.rejected_or_aborted_transaction_id_map().is_atomic_in_progress()
             || self.confirmed_transactions_map().is_atomic_in_progress()
             || self.rejected_deployment_or_execution_map().is_atomic_in_progress()
+            || self.block_metadata_map().is_atomic_in_progress()
             || self.transaction_store().is_atomic_in_progress()
     }
 
@@ -308,6 +671,7 @@ pub trait BlockStorage<N: Network>: 'static + Clone + Send + Sync {
         self.rejected_or_aborted_transaction_id_map().atomic_checkpoint();
         self.confirmed_transactions_map().atomic_checkpoint();
         self.rejected_deployment_or_execution_map().atomic_checkpoint();
+        self.block_metadata_map().atomic_checkpoint();
         self.transaction_store().atomic_checkpoint();
     }
 
@@ -330,6 +694,7 @@ pub trait BlockStorage<N: Network>: 'static + Clone + Send + Sync {
         self.rejected_or_aborted_transaction_id_map().clear_latest_checkpoint();
         self.confirmed_transactions_map().clear_latest_checkpoint();
         self.rejected_deployment_or_execution_map().clear_latest_checkpoint();
+        self.block_metadata_map().clear_latest_checkpoint();
         self.transaction_store().clear_latest_checkpoint();
     }
 
@@ -352,6 +717,7 @@ pub trait BlockStorage<N: Network>: 'static + Clone + Send + Sync {
         self.rejected_or_aborted_transaction_id_map().atomic_rewind();
         self.confirmed_transactions_map().atomic_rewind();
         self.rejected_deployment_or_execution_map().atomic_rewind();
+        self.block_metadata_map().atomic_rewind();
         self.transaction_store().atomic_rewind();
     }
 
@@ -374,6 +740,7 @@ pub trait BlockStorage<N: Network>: 'static + Clone + Send + Sync {
         self.rejected_or_aborted_transaction_id_map().abort_atomic();
         self.confirmed_transactions_map().abort_atomic();
         self.rejected_deployment_or_execution_map().abort_atomic();
+        self.block_metadata_map().abort_atomic();
         self.transaction_store().abort_atomic();
     }
 
@@ -384,6 +751,9 @@ pub trait BlockStorage<N: Network>: 'static + Clone + Send + Sync {
         self.id_map().finish_atomic()?;
         self.reverse_id_map().finish_atomic()?;
         self.header_map().finish_atomic()?;
+        // The in-memory maps commit one by one. The watermark goes before the authorities, so a reader
+        // that finds a pruned authority gone also finds the watermark.
+        self.block_metadata_map().finish_atomic()?;
         self.authority_map().finish_atomic()?;
         self.certificate_map().finish_atomic()?;
         self.ratifications_map().finish_atomic()?;
@@ -413,8 +783,9 @@ pub trait BlockStorage<N: Network>: 'static + Clone + Send + Sync {
         self.state_root_map().unpause_atomic_writes::<DISCARD_BATCH>()
     }
 
-    /// Stores the given `(state root, block)` pair into storage.
-    fn insert(&self, state_root: N::StateRoot, block: &Block<N>) -> Result<()> {
+    /// Stores the given `(state root, block)` pair into storage. With `authority_retention`, also prunes
+    /// the authority that expires with this block.
+    fn insert(&self, state_root: N::StateRoot, block: &Block<N>, authority_retention: Option<u32>) -> Result<()> {
         // Prepare the confirmed transactions.
         let confirmed = block
             .transactions()
@@ -440,6 +811,20 @@ pub trait BlockStorage<N: Network>: 'static + Clone + Send + Sync {
             .collect::<Result<Vec<_>>>()?;
 
         atomic_batch_scope!(self, {
+            // Prune from the watermark through the height that expires with this block: one height, unless
+            // the watermark fell behind. A watermark ahead of that height, after blocks were removed or a
+            // restart with a larger window, prunes nothing.
+            if let Some(retention_blocks) = authority_retention
+                && let Some(expired_height) = block.height().checked_sub(retention_blocks)
+                && let watermark = speculative_authority_pruned_below(self)?.unwrap_or(1)
+                && watermark <= expired_height
+            {
+                prune_authority_heights(self, watermark..expired_height + 1)?;
+                if expired_height.is_multiple_of(AUTHORITY_PRUNING_LOG_INTERVAL) {
+                    debug!("Pruned authority data up to block {expired_height}");
+                }
+            }
+
             // Store the (block height, state root) pair.
             self.state_root_map().insert(block.height(), state_root)?;
             // Store the (state root, block height) pair.
@@ -548,14 +933,14 @@ pub trait BlockStorage<N: Network>: 'static + Clone + Send + Sync {
         };
 
         // Determine the certificate IDs to remove.
-        let certificate_ids_to_remove = match self.authority_map().get_confirmed(block_hash)? {
-            Some(authority) => match &authority {
-                Cow::Owned(Authority::Beacon(_)) | Cow::Borrowed(Authority::Beacon(_)) => Vec::new(),
-                Cow::Owned(Authority::Quorum(subdag)) | Cow::Borrowed(Authority::Quorum(subdag)) => {
-                    subdag.values().flatten().map(|c| c.id()).collect()
-                }
-            },
-            None => bail!("Failed to remove block: missing authority for block '{block_height}' ('{block_hash}')"),
+        let certificate_ids_to_remove = match self.read_block_authority(block_hash, block_height)? {
+            BlockAuthority::Present(authority) => certificate_ids(&authority),
+            BlockAuthority::Pruned => {
+                bail!("Failed to remove block {block_height} ('{block_hash}'): its authority has been pruned")
+            }
+            BlockAuthority::Missing => {
+                bail!("Failed to remove block: missing authority for block '{block_height}' ('{block_hash}')")
+            }
         };
 
         atomic_batch_scope!(self, {
@@ -700,14 +1085,30 @@ pub trait BlockStorage<N: Network>: 'static + Clone + Send + Sync {
         let Some(transition) = self.transition_store().get_transition(&transition_id)? else {
             bail!("The transition '{transition_id}' for commitment '{commitment}' is missing in storage");
         };
-        // Retrieve the block.
-        let Some(block) = self.get_block(&block_hash)? else {
-            bail!("The block '{block_hash}' for commitment '{commitment}' is missing in storage");
+        // Retrieve the block height.
+        let Some(block_height) = self.get_block_height(&block_hash)? else {
+            bail!("The block height for commitment '{commitment}' is missing in storage");
+        };
+        // Retrieve the previous block hash.
+        let Some(previous_hash) = self.get_previous_block_hash(block_height)? else {
+            bail!("The previous block hash for commitment '{commitment}' is missing in storage");
+        };
+        // Retrieve the block header.
+        let Some(block_header) = self.get_block_header(&block_hash)? else {
+            bail!("The block header for commitment '{commitment}' is missing in storage");
+        };
+        // Ensure the block height matches.
+        if block_header.height() != block_height {
+            bail!("Mismatching block height for block {block_height} ('{block_hash}')")
+        }
+        // Retrieve the block transactions.
+        let Some(transactions) = self.get_block_transactions(&block_hash)? else {
+            bail!("The block transactions for commitment '{commitment}' are missing in storage");
         };
 
         // Construct the global state root and block path.
         let global_state_root = *block_tree.root();
-        let block_path = block_tree.prove(block.height() as usize, &block.hash().to_bits_le())?;
+        let block_path = block_tree.prove(block_height as usize, &block_hash.to_bits_le())?;
 
         // Ensure the global state root exists in storage.
         // A block tree that contains only genesis uses the `Field::one()` stored at height 0.
@@ -730,7 +1131,6 @@ pub trait BlockStorage<N: Network>: 'static + Clone + Send + Sync {
         let transition_path = transition.to_path(&transition_leaf)?;
 
         // Construct the transactions path.
-        let transactions = block.transactions();
         let Ok(transactions_path) = transactions.to_path(transaction_id) else {
             bail!("The transaction '{transaction_id}' for commitment '{commitment}' is not in the block");
         };
@@ -743,7 +1143,6 @@ pub trait BlockStorage<N: Network>: 'static + Clone + Send + Sync {
         let transaction_path = transaction.to_path(&transaction_leaf)?;
 
         // Construct the block header path.
-        let block_header = block.header();
         let header_root = block_header.to_root()?;
         let header_leaf = HeaderLeaf::<N>::new(1, block_header.transactions_root());
         let header_path = block_header.to_path(&header_leaf)?;
@@ -751,8 +1150,8 @@ pub trait BlockStorage<N: Network>: 'static + Clone + Send + Sync {
         Ok(StatePath::from(
             global_state_root.into(),
             block_path,
-            block.hash(),
-            block.previous_hash(),
+            block_hash,
+            previous_hash,
             header_root,
             header_path,
             header_leaf,
@@ -809,15 +1208,28 @@ pub trait BlockStorage<N: Network>: 'static + Clone + Send + Sync {
         Ok(self.authority_map().get_confirmed(block_hash)?.map(|x| x.into_owned()))
     }
 
+    /// Returns the (block height, round) of a certificate, or `None` if it is unknown. The index of a
+    /// block whose authority has been pruned can remain until the next startup that prunes removes it; it reads
+    /// as absent.
+    fn get_certificate_index(&self, certificate_id: &Field<N>) -> Result<Option<(u32, u64)>> {
+        let Some(index) = self.certificate_map().get_confirmed(certificate_id)?.map(|x| *x) else {
+            return Ok(None);
+        };
+        if self.is_authority_pruned_at(index.0)? {
+            return Ok(None);
+        }
+        Ok(Some(index))
+    }
+
     /// Returns true if there is a block that contains the specified certificate.
     fn contains_block_for_certificate(&self, certificate_id: &Field<N>) -> Result<bool> {
-        self.certificate_map().contains_key_confirmed(certificate_id)
+        Ok(self.get_certificate_index(certificate_id)?.is_some())
     }
 
     /// Returns the batch certificate for the given `certificate ID`.
     fn get_batch_certificate(&self, certificate_id: &Field<N>) -> Result<Option<BatchCertificate<N>>> {
         // Retrieve the height and round for the given certificate ID.
-        let Some((block_height, round)) = self.certificate_map().get_confirmed(certificate_id)?.map(|x| *x) else {
+        let Some((block_height, round)) = self.get_certificate_index(certificate_id)? else {
             return Ok(None);
         };
         // Retrieve the block hash.
@@ -825,12 +1237,15 @@ pub trait BlockStorage<N: Network>: 'static + Clone + Send + Sync {
             bail!("The block hash for block '{block_height}' is missing in block storage")
         };
         // Retrieve the authority for the given block hash.
-        let Some(authority) = self.authority_map().get_confirmed(&block_hash)? else {
-            bail!("The authority for '{block_hash}' is missing in block storage")
+        let authority = match self.read_block_authority(&block_hash, block_height)? {
+            BlockAuthority::Present(authority) => authority,
+            // Pruning may have removed the authority after the index was read.
+            BlockAuthority::Pruned => return Ok(None),
+            BlockAuthority::Missing => bail!("The authority for '{block_hash}' is missing in block storage"),
         };
         // Retrieve the certificate for the given certificate ID.
         match &authority {
-            Cow::Owned(Authority::Quorum(subdag)) | Cow::Borrowed(Authority::Quorum(subdag)) => {
+            Authority::Quorum(subdag) => {
                 match subdag.get(&round) {
                     Some(certificates) => {
                         // Retrieve the certificate for the given certificate ID.
@@ -1014,56 +1429,29 @@ pub trait BlockStorage<N: Network>: 'static + Clone + Send + Sync {
     fn get_block(&self, block_hash: &N::BlockHash) -> Result<Option<Block<N>>> {
         // Retrieve the block height.
         let Some(height) = self.get_block_height(block_hash)? else { return Ok(None) };
-
-        // Retrieve the block header.
-        let Some(header) = self.get_block_header(block_hash)? else {
-            bail!("Missing block header for block {height} ('{block_hash}')");
+        // Retrieve the block authority. It is read before the other components, so a pruned block
+        // fails here without reading them.
+        let authority = match self.read_block_authority(block_hash, height)? {
+            BlockAuthority::Present(authority) => authority,
+            BlockAuthority::Pruned => {
+                bail!("Block {height} ('{block_hash}') cannot be reconstructed: its authority has been pruned")
+            }
+            BlockAuthority::Missing => bail!("Missing authority for block {height} ('{block_hash}')"),
         };
-        // Ensure the block height matches.
-        if header.height() != height {
-            bail!("Mismatching block height for block {height} ('{block_hash}')")
-        }
-
-        // Retrieve the previous block hash.
-        let Some(previous_hash) = self.get_previous_block_hash(height)? else {
-            bail!("Missing previous block hash for block {height} ('{block_hash}')");
-        };
-        // Retrieve the block authority.
-        let Some(authority) = self.get_block_authority(block_hash)? else {
-            bail!("Missing authority for block {height} ('{block_hash}')");
-        };
-        // Retrieve the block ratifications.
-        let Some(ratifications) = self.get_block_ratifications(block_hash)? else {
-            bail!("Missing ratifications for block {height} ('{block_hash}')");
-        };
-        // Retrieve the block solutions.
-        let Ok(solutions) = self.get_block_solutions(block_hash) else {
-            bail!("Missing solutions for block {height} ('{block_hash}')");
-        };
-        // Retrieve the block aborted solution IDs.
-        let Some(aborted_solution_ids) = self.get_block_aborted_solution_ids(block_hash)? else {
-            bail!("Missing aborted solutions IDs for block {height} ('{block_hash}')");
-        };
-        // Retrieve the block transactions.
-        let Some(transactions) = self.get_block_transactions(block_hash)? else {
-            bail!("Missing transactions for block {height} ('{block_hash}')");
-        };
-        // Retrieve the block aborted transaction IDs.
-        let Some(aborted_transaction_ids) = self.get_block_aborted_transaction_ids(block_hash)? else {
-            bail!("Missing aborted transaction IDs for block {height} ('{block_hash}')");
-        };
+        // Retrieve the remaining components.
+        let parts = read_block_parts(self, block_hash, height)?;
 
         // Return the block.
         Ok(Some(Block::from_unchecked(
             *block_hash,
-            previous_hash,
-            header,
+            parts.previous_hash,
+            parts.header,
             authority,
-            ratifications,
-            solutions,
-            aborted_solution_ids,
-            transactions,
-            aborted_transaction_ids,
+            parts.ratifications,
+            parts.solutions,
+            parts.aborted_solution_ids,
+            parts.transactions,
+            parts.aborted_transaction_ids,
         )?))
     }
 
@@ -1077,6 +1465,29 @@ pub trait BlockStorage<N: Network>: 'static + Clone + Send + Sync {
     fn create_block_tree(&self) -> Result<BlockTree<N>>;
 }
 
+/// Returns the state root stored for a block at `block_height` whose block tree root is `root`.
+///
+/// A fixed genesis state root facilitates deterministic creation of transactions for easier testing.
+///
+/// At height 0 the stored state root is `Field::one()`. `contains_state_root` accepts that
+/// value and rejects the block tree root. `current_state_root` and `Query::VM` return the fixed
+/// root while the tree contains only genesis, so a transaction built from `current_state_root`
+/// verifies at height 0.
+/// `get_state_path_for_commitment` still embeds the block tree root. That root is not stored at
+/// height 0, so spending a genesis record fails with `global state root does not exist (yet)`
+/// until block 1 stores the tree root.
+/// Never enable this feature on a real network. Start the ledger from genesis with the feature
+/// already on. Turning it on or off against a store still at height 0 fails the state-root check
+/// in `Ledger::load`.
+#[cfg_attr(not(feature = "dev_genesis_state_root"), allow(unused_variables))]
+fn stored_state_root<N: Network>(block_height: u32, root: Field<N>) -> N::StateRoot {
+    #[cfg(feature = "dev_genesis_state_root")]
+    if block_height == 0 {
+        return Field::<N>::one().into();
+    }
+    root.into()
+}
+
 /// The `BlockStore` is the user facing API that either uses `BlockMemory` or `BlockDB` as its storae backend.
 #[derive(Clone)]
 pub struct BlockStore<N: Network, B: BlockStorage<N>> {
@@ -1084,13 +1495,32 @@ pub struct BlockStore<N: Network, B: BlockStorage<N>> {
     storage: B,
     /// The block tree.
     tree: Arc<RwLock<BlockTree<N>>>,
+    /// The block tree root after the block stored by `insert_deferring_block_tree`, not yet installed.
+    prepared_block_tree_root: Arc<Mutex<Option<Field<N>>>>,
     /// Cache of the most recent blocks.
     block_cache: Arc<Option<RwLock<BlockCache<N>>>>,
+    /// The authority retention window in blocks if this store prunes authority data.
+    authority_retention: Option<u32>,
 }
 
 impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     /// Initializes the block storage and its cache.
     pub fn open<S: Into<StorageMode>>(storage: S) -> Result<Self> {
+        Self::open_with_authority_retention(storage, None)
+    }
+
+    /// Initializes the block storage and its cache. With `authority_retention`, prunes the authority data
+    /// older than that many blocks, and keeps pruning as blocks are inserted. A secondary instance does
+    /// not prune: its primary does, and the secondary sees the result when it catches up.
+    ///
+    /// Whether this store prunes or not, reads report the authorities below its watermark as pruned.
+    pub fn open_with_authority_retention<S: Into<StorageMode>>(
+        storage: S,
+        authority_retention: Option<u32>,
+    ) -> Result<Self> {
+        if let Some(retention_blocks) = authority_retention {
+            check_authority_retention_blocks::<N>(retention_blocks)?;
+        }
         let storage = B::open(storage)?;
 
         let tree = storage.create_block_tree()?;
@@ -1118,47 +1548,120 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         }
 
         let block_cache = RwLock::new(BlockCache::new(initial_cache)?);
-        Ok(Self { storage, tree: Arc::new(RwLock::new(tree)), block_cache: Arc::new(Some(block_cache)) })
+
+        let authority_retention =
+            authority_retention.filter(|_| aleo_secondary_ledger_dir(N::ID, storage.storage_mode()).is_none());
+        // Mark the storage before the startup pruning or an insert can write a watermark.
+        if authority_retention.is_some() {
+            storage.allow_authority_pruning().context(AUTHORITY_PRUNING_FAILED)?;
+        }
+        if let Some(retention_blocks) = authority_retention
+            // Block heights start at zero, so the latest height is one less than the number of leaves.
+            && let Some(latest_height) = cache_end_height.checked_sub(1)
+        {
+            // Catch up the watermark in chunks, so that an insert does not prune a long range in one batch.
+            prune_expired_authorities(&storage, latest_height, retention_blocks).context(AUTHORITY_PRUNING_FAILED)?;
+        }
+
+        Ok(Self {
+            storage,
+            tree: Arc::new(RwLock::new(tree)),
+            prepared_block_tree_root: Arc::new(Mutex::new(None)),
+            block_cache: Arc::new(Some(block_cache)),
+            authority_retention,
+        })
     }
 
     /// Stores the given block into storage.
     pub fn insert(&self, block: &Block<N>) -> Result<()> {
+        let prepared = self.prepared_block_tree_root.lock();
+        ensure!(prepared.is_none(), "Cannot insert a block while a block tree root is waiting to be installed");
         // Acquire the write lock on the block tree.
         let mut tree = self.tree.write();
-        // Prepare an updated Merkle tree containing the new block hash.
-        let updated_tree = tree.prepare_append(&[block.hash().to_bits_le()])?;
-        // Ensure the next block height is correct.
-        if block.height() != u32::try_from(updated_tree.number_of_leaves())? - 1 {
+        Self::ensure_next_height(&tree, block)?;
+        // Append the block hash to the block tree in place.
+        tree.append(&[block.hash().to_bits_le()])?;
+        // Insert the (state root, block height) pair, removing the block hash again if that fails.
+        self.storage
+            .insert(stored_state_root(block.height(), *tree.root()), block, self.authority_retention)
+            .or_else(|error| Self::undo_append(&mut tree, error))?;
+        // Add the block to the block cache.
+        self.cache_block(block)
+    }
+
+    /// Stores `block` and retains the block tree root that contains it.
+    ///
+    /// The live block tree is unchanged, and `insert` and `remove_last_n` fail until the root is
+    /// installed or dropped. `commit_paused_writes_and_publish_block_tree` appends
+    /// `block` to it. `discard_prepared_block_tree` drops the retained root.
+    ///
+    /// Appending `block` before its state root is readable from storage makes
+    /// `get_state_path_for_commitment` fail for every commitment.
+    pub fn insert_deferring_block_tree(&self, block: &Block<N>) -> Result<()> {
+        let mut prepared = self.prepared_block_tree_root.lock();
+        ensure!(prepared.is_none(), "A block tree root is already waiting to be installed");
+        // Compute the block tree root containing the new block hash.
+        let root = {
+            let tree = self.tree.read();
+            Self::ensure_next_height(&tree, block)?;
+            tree.append_root(&[block.hash().to_bits_le()])?
+        };
+        // Insert the (state root, block height) pair.
+        self.storage.insert(stored_state_root(block.height(), root), block, self.authority_retention)?;
+        // Retain the root until the caller installs or drops it.
+        *prepared = Some(root);
+        Ok(())
+    }
+
+    /// Appends `block` to the live block tree in place and writes the paused atomic batch.
+    ///
+    /// The retained root and the block-tree write lock are held across the batch write, so no other
+    /// tree change can land in between. If the live tree no longer extends to the retained root,
+    /// the paused batch is discarded.
+    pub fn commit_paused_writes_and_publish_block_tree(&self, block: &Block<N>) -> Result<()> {
+        let mut prepared = self.prepared_block_tree_root.lock();
+        let root = prepared.take().context("No block tree root is waiting to be installed")?;
+        // Hold the live tree exclusive until the batch write returns.
+        let mut tree = self.tree.write();
+        // Append the block hash to the block tree in place, removing it again if the batch write fails.
+        if let Err(error) = tree.append_if_matches(&[block.hash().to_bits_le()], &root) {
+            self.storage
+                .unpause_atomic_writes::<true>()
+                .with_context(|| format!("Failed to discard the paused batch after: {error}"))?;
+            return Err(error);
+        }
+        self.storage.unpause_atomic_writes::<false>().or_else(|error| Self::undo_append(&mut tree, error))?;
+        // Add the block to the block cache.
+        self.cache_block(block)
+    }
+
+    /// Drops a block tree root retained by `insert_deferring_block_tree`.
+    pub fn discard_prepared_block_tree(&self) {
+        self.prepared_block_tree_root.lock().take();
+    }
+
+    /// Removes the block hash appended before `error`, and returns `error`.
+    fn undo_append(tree: &mut BlockTree<N>, error: anyhow::Error) -> Result<()> {
+        tree.remove_last_n(1).with_context(|| format!("Failed to remove the block hash after: {error}"))?;
+        Err(error)
+    }
+
+    /// Ensures `block` is the next block for `tree`.
+    fn ensure_next_height(tree: &BlockTree<N>, block: &Block<N>) -> Result<()> {
+        if block.height() != u32::try_from(tree.number_of_leaves())? {
             bail!("Attempted to insert a block at the incorrect height into storage")
         }
-        // A fixed genesis state root facilitates deterministic creation of transactions for easier testing.
-        //
-        // At height 0 the stored state root is `Field::one()`. `contains_state_root` accepts that
-        // value and rejects the block tree root. `current_state_root` and `Query::VM` return the fixed
-        // root while the tree contains only genesis, so a transaction built from `current_state_root`
-        // verifies at height 0.
-        // `get_state_path_for_commitment` still embeds the block tree root. That root is not stored at
-        // height 0, so spending a genesis record fails with `global state root does not exist (yet)`
-        // until block 1 stores the tree root.
-        // Never enable this feature on a real network. Start the ledger from genesis with the feature
-        // already on. Turning it on or off against an existing store fails the state-root check in
-        // `Ledger::load`.
-        #[cfg(feature = "dev_genesis_state_root")]
-        let state_root = if block.height() == 0 { Field::<N>::one().into() } else { (*updated_tree.root()).into() };
-        #[cfg(not(feature = "dev_genesis_state_root"))]
-        let state_root = (*updated_tree.root()).into();
-        // Insert the (state root, block height) pair.
-        self.storage.insert(state_root, block)?;
-        // Update the block tree, preserving the previous Merkle tree allocation for performance.
-        updated_tree.preserve_tree_allocation(&mut tree);
-        *tree = updated_tree;
-        // Add the block to the block cache (unless it is a genesis block).
+        Ok(())
+    }
+
+    /// Adds the block to the block cache.
+    fn cache_block(&self, block: &Block<N>) -> Result<()> {
+        // Genesis is not cached.
         if block.height() != 0
             && let Some(block_cache) = &*self.block_cache
         {
             block_cache.write().insert(block.clone())?;
         }
-        // Return success.
         Ok(())
     }
 
@@ -1167,25 +1670,14 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         if self.block_cache.is_none() { None } else { Some(BlockCache::<N>::BLOCK_CACHE_SIZE) }
     }
 
-    /// Reverts the Merkle tree to its shape before the insertion of the last 'n' blocks.
-    pub fn remove_last_n_from_tree_only(&self, n: u32) -> Result<()> {
-        // Ensure 'n' is non-zero.
-        ensure!(n > 0, "Cannot remove zero blocks");
-        // Acquire the write lock on the block tree.
-        let mut tree = self.tree.write();
-        // Prepare an updated Merkle tree removing the last 'n' block hashes.
-        let updated_tree = tree.prepare_remove_last_n(usize::try_from(n)?)?;
-        // Update the block tree.
-        *tree = updated_tree;
-        // Return success.
-        Ok(())
-    }
-
-    /// Removes the last (most recent) `n` blocks from storage.
+    /// Removes the last (most recent) `n` blocks from storage. See [`oldest_retained_authority_height`] for
+    /// how this interacts with authority pruning.
     pub fn remove_last_n(&self, n: u32) -> Result<()> {
         // Ensure 'n' is non-zero.
         ensure!(n > 0, "Cannot remove zero blocks");
 
+        let prepared = self.prepared_block_tree_root.lock();
+        ensure!(prepared.is_none(), "Cannot remove blocks while a block tree root is waiting to be installed");
         // Acquire the write lock on the block tree.
         let mut tree = self.tree.write();
 
@@ -1378,15 +1870,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     ///
     /// This may return `None` due to lock contention, even if the cache is enabled.
     #[inline]
-    #[cfg(feature = "locktick")]
-    fn get_block_cache(&self) -> Option<LockGuard<parking_lot::RwLockReadGuard<'_, BlockCache<N>>>> {
-        // This uses `try_read` to avoid deadlocks or prologned blocking of a thread in rayon: https://github.com/rayon-rs/rayon/issues/1205
-        if let Some(cache) = &*self.block_cache { cache.try_read() } else { None }
-    }
-
-    #[inline]
-    #[cfg(not(feature = "locktick"))]
-    fn get_block_cache(&self) -> Option<parking_lot::RwLockReadGuard<'_, BlockCache<N>>> {
+    fn get_block_cache(&self) -> Option<RwLockReadGuard<'_, BlockCache<N>>> {
         // This uses `try_read` to avoid deadlocks or prologned blocking of a thread in rayon: https://github.com/rayon-rs/rayon/issues/1205
         if let Some(cache) = &*self.block_cache { cache.try_read() } else { None }
     }
@@ -1462,13 +1946,15 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 
     /// Returns the block authority for the given `block hash`.
     pub fn get_block_authority(&self, block_hash: &N::BlockHash) -> Result<Option<Authority<N>>> {
-        if let Some(cache) = self.get_block_cache()
-            && let Some(block) = cache.get_block_by_hash(block_hash)
-        {
-            Ok(Some(block.authority().clone()))
-        } else {
-            self.storage.get_block_authority(block_hash)
+        match self.cached_block_authority(block_hash) {
+            Some(authority) => Ok(Some(authority)),
+            None => self.storage.get_block_authority(block_hash),
         }
+    }
+
+    /// Returns the authority of the block `block_hash` from the block cache.
+    fn cached_block_authority(&self, block_hash: &N::BlockHash) -> Option<Authority<N>> {
+        self.get_block_cache()?.get_block_by_hash(block_hash).map(|block| block.authority().clone())
     }
 
     /// Returns the block ratifications for the given `block hash`.
@@ -1538,7 +2024,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     }
 
     /// Retrieve an unconfirmed transaction using its ID.
-    ///  
+    ///
     /// For a rejected transaction, this returns the origin transaction issued by the user, not the fee transaction.
     ///
     /// # Returns
@@ -1555,10 +2041,34 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         if let Some(cache) = self.block_cache.as_ref()
             && let Some(block) = cache.read().get_block_by_hash(block_hash)
         {
-            Ok(Some(block.clone()))
-        } else {
-            self.storage.get_block(block_hash)
+            return Ok(Some(block.clone()));
         }
+        self.storage.get_block(block_hash)
+    }
+
+    /// Returns the authority-pruning watermark `W`: the authorities of heights `1..W` have been pruned,
+    /// so those blocks cannot be served. `None` if nothing has been pruned. Pruning may be on or off.
+    pub fn authority_pruned_below(&self) -> Result<Option<u32>> {
+        self.storage.confirmed_authority_pruned_below()
+    }
+
+    /// Returns `true` if the authority of the block at `height` has been pruned.
+    pub fn is_authority_pruned_at(&self, height: u32) -> Result<bool> {
+        self.storage.is_authority_pruned_at(height)
+    }
+
+    /// Returns the authority of the block `block_hash` at `height`, or why it is absent.
+    pub fn read_block_authority(&self, block_hash: &N::BlockHash, height: u32) -> Result<BlockAuthority<N>> {
+        match self.cached_block_authority(block_hash) {
+            Some(authority) => Ok(BlockAuthority::Present(authority)),
+            None => self.storage.read_block_authority(block_hash, height),
+        }
+    }
+
+    /// Checks that every component of a block except its authority is present and consistent. Use it
+    /// for blocks whose authority may have been pruned.
+    pub fn check_block_data_without_authority(&self, block_hash: &N::BlockHash, height: u32) -> Result<()> {
+        read_block_parts(&self.storage, block_hash, height).map(|_| ())
     }
 
     /// Returns the latest edition for the given `program ID`.
@@ -1620,7 +2130,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 
     /// Returns `true` if the given certificate ID exists.
     pub fn contains_certificate(&self, certificate_id: &Field<N>) -> Result<bool> {
-        self.storage.certificate_map().contains_key_confirmed(certificate_id)
+        self.contains_block_for_certificate(certificate_id)
     }
 
     /// Returns `true` if the given solution ID exists.
@@ -1672,12 +2182,136 @@ impl<N: Network> BlockStore<N, crate::helpers::rocksdb::BlockDB<N>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_chain {
     use super::*;
+    use crate::test_helpers::CurrentNetwork;
+    use console::account::PrivateKey;
+    use snarkvm_ledger_block::Metadata;
+
+    /// Samples a chain of `num_blocks` blocks with beacon authorities and mock headers.
+    pub(crate) fn sample_block_chain(num_blocks: u32, rng: &mut TestRng) -> Vec<Block<CurrentNetwork>> {
+        assert!(num_blocks > 0, "The block chain must not be empty");
+        let private_key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+        let mut previous_hash = <CurrentNetwork as Network>::BlockHash::default();
+        (0..num_blocks)
+            .map(|height| {
+                let transactions = Transactions::from(&[]);
+                let ratifications = Ratifications::try_from(vec![]).unwrap();
+                let header = if height == 0 {
+                    // `Header::genesis` requires a ratification, which this chain does not have.
+                    Header::from(
+                        Field::<CurrentNetwork>::zero().into(),
+                        transactions.to_transactions_root().unwrap(),
+                        transactions.to_finalize_root(vec![]).unwrap(),
+                        ratifications.to_ratifications_root().unwrap(),
+                        Field::zero(),
+                        Field::zero(),
+                        Metadata::genesis().unwrap(),
+                    )
+                    .unwrap()
+                } else {
+                    // Mock metadata saves compute time.
+                    let metadata = Metadata::new(
+                        CurrentNetwork::ID,
+                        u64::from(height) * 2,
+                        height,
+                        0,
+                        u128::from(height) * 1000,
+                        CurrentNetwork::GENESIS_COINBASE_TARGET,
+                        CurrentNetwork::GENESIS_PROOF_TARGET + 1,
+                        CurrentNetwork::GENESIS_COINBASE_TARGET,
+                        CurrentNetwork::GENESIS_TIMESTAMP + i64::from(height - 1) * 100,
+                        CurrentNetwork::GENESIS_TIMESTAMP + i64::from(height) * 100,
+                    )
+                    .unwrap();
+                    Header::from(
+                        rng.random(),
+                        Field::from_u32(1),
+                        Field::from_u32(1),
+                        Field::from_u32(1),
+                        Field::from_u32(1),
+                        Field::from_u32(1),
+                        metadata,
+                    )
+                    .unwrap()
+                };
+                let block_hash = Field::rand(rng);
+                let authority = Authority::new_beacon(&private_key, block_hash, rng).unwrap();
+                let block = Block::from_unchecked(
+                    block_hash.into(),
+                    previous_hash,
+                    header,
+                    authority,
+                    ratifications,
+                    None.into(),
+                    vec![],
+                    transactions,
+                    vec![],
+                )
+                .unwrap();
+                previous_hash = block.hash();
+                block
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{test_chain::sample_block_chain, *};
     use crate::helpers::memory::BlockMemory;
+    #[cfg(feature = "rocks")]
+    use crate::helpers::rocksdb::BlockDB;
     use std::path::Path;
 
     type CurrentNetwork = console::network::MainnetV0;
+
+    /// The retention window of the pruning tests: the smallest one allowed.
+    const TEST_RETENTION: u32 = 100;
+
+    /// Opens a block store that prunes with [`TEST_RETENTION`].
+    fn open_pruning<B: BlockStorage<CurrentNetwork>>(storage: StorageMode) -> BlockStore<CurrentNetwork, B> {
+        BlockStore::open_with_authority_retention(storage, Some(TEST_RETENTION)).unwrap()
+    }
+
+    /// Returns a chain whose block 1 carries a quorum authority, and one of that authority's certificate IDs.
+    fn sample_block_chain_with_quorum(
+        num_blocks: u32,
+        rng: &mut TestRng,
+    ) -> (Vec<Block<CurrentNetwork>>, Field<CurrentNetwork>) {
+        let mut blocks = sample_block_chain(num_blocks, rng);
+        let authority = snarkvm_ledger_authority::test_helpers::sample_quorum_authority(rng);
+        let certificate_id = certificate_ids(&authority)[0];
+        let block = blocks[1].clone();
+        blocks[1] = Block::from_unchecked(
+            block.hash(),
+            block.previous_hash(),
+            *block.header(),
+            authority,
+            block.ratifications().clone(),
+            block.solutions().clone(),
+            block.aborted_solution_ids().clone(),
+            block.transactions().clone(),
+            block.aborted_transaction_ids().clone(),
+        )
+        .unwrap();
+        (blocks, certificate_id)
+    }
+
+    /// Inserts `block` into `storage` with a state root derived from its height.
+    fn insert_block<B: BlockStorage<CurrentNetwork>>(
+        storage: &B,
+        block: &Block<CurrentNetwork>,
+        retention: Option<u32>,
+    ) {
+        let state_root = <CurrentNetwork as Network>::StateRoot::from(Field::from_u32(block.height()));
+        storage.insert(state_root, block, retention).unwrap();
+    }
+
+    /// Returns a block hash derived from a height, for tests that fill the maps directly.
+    fn hash_at(height: u32) -> <CurrentNetwork as Network>::BlockHash {
+        Field::<CurrentNetwork>::from_u32(height).into()
+    }
 
     #[test]
     fn test_current_block_height_empty() {
@@ -1719,6 +2353,755 @@ mod tests {
         // Ensure the block does not exist.
         let candidate = block_store.get_block(&block_hash).unwrap();
         assert_eq!(None, candidate);
+    }
+
+    /// Ensures pruning stores drop authority data outside the retention window while preserving permanent block data.
+    #[test]
+    fn test_authority_retention_with_pruning() {
+        const NUM_BLOCKS: u32 = 103;
+
+        let rng = &mut TestRng::default();
+        let blocks = sample_block_chain(NUM_BLOCKS, rng);
+        let block_store = open_pruning::<BlockMemory<_>>(StorageMode::new_test(None));
+
+        for block in blocks.iter().take(101) {
+            block_store.insert(block).unwrap();
+        }
+
+        let genesis_hash = blocks[0].hash();
+        let expired_hash = blocks[1].hash();
+        let boundary_hash = blocks[2].hash();
+
+        // At height 100, height 1 is still inside the retained window.
+        assert!(block_store.get_block_authority(&expired_hash).unwrap().is_some());
+
+        // At height 101, height 1 expires while height 2 remains retained.
+        block_store.insert(&blocks[101]).unwrap();
+        assert_eq!(speculative_authority_pruned_below(&block_store.storage).unwrap(), Some(2));
+
+        assert!(block_store.get_block_authority(&genesis_hash).unwrap().is_some());
+        assert!(block_store.get_block_authority(&expired_hash).unwrap().is_none());
+        assert!(block_store.get_block_authority(&boundary_hash).unwrap().is_some());
+        let error = block_store.get_block(&expired_hash).unwrap_err().to_string();
+        assert!(error.contains("has been pruned"), "{error}");
+
+        // A missing authority at or above the watermark is corruption, not pruning.
+        block_store.storage.authority_map().remove(&boundary_hash).unwrap();
+        let error = block_store.get_block(&boundary_hash).unwrap_err().to_string();
+        assert!(!error.contains("pruned") && error.contains("Missing authority"), "{error}");
+
+        // Removing a block below the watermark fails with a pruning error.
+        let error = block_store.storage.remove(&expired_hash).unwrap_err().to_string();
+        assert!(error.contains("has been pruned"), "{error}");
+
+        // The check for pruned blocks reports any other missing component.
+        block_store.check_block_data_without_authority(&expired_hash, 1).unwrap();
+        block_store.storage.ratifications_map().remove(&expired_hash).unwrap();
+        let error = block_store.check_block_data_without_authority(&expired_hash, 1).unwrap_err().to_string();
+        assert!(error.contains("Missing ratifications"), "{error}");
+
+        // Permanent block data remains available.
+        assert_eq!(block_store.get_block_hash(1).unwrap(), Some(expired_hash));
+        assert_eq!(block_store.get_block_header(&expired_hash).unwrap(), Some(*blocks[1].header()));
+        assert_eq!(block_store.get_block_transactions(&expired_hash).unwrap(), Some(blocks[1].transactions().clone()));
+    }
+
+    /// Ensures non-pruning stores retain authority data and continue reconstructing old blocks.
+    #[test]
+    fn test_authority_retention_without_pruning() {
+        const NUM_BLOCKS: u32 = 103;
+
+        let rng = &mut TestRng::default();
+        let blocks = sample_block_chain(NUM_BLOCKS, rng);
+        let block_store = BlockStore::<CurrentNetwork, BlockMemory<_>>::open(StorageMode::new_test(None)).unwrap();
+
+        for block in &blocks {
+            block_store.insert(block).unwrap();
+        }
+
+        // Without pruning, height 1 outlives any window.
+        let expired_hash = blocks[1].hash();
+        assert!(block_store.get_block_authority(&expired_hash).unwrap().is_some());
+        assert_eq!(block_store.get_block(&expired_hash).unwrap(), Some(blocks[1].clone()));
+    }
+
+    /// Ensures insert-time pruning leaves the expired block's certificate rows, that they read as
+    /// absent, and that startup pruning removes them.
+    #[test]
+    fn test_certificate_pruning() {
+        let rng = &mut TestRng::default();
+        let (blocks, certificate_id) = sample_block_chain_with_quorum(103, rng);
+
+        let block_store = open_pruning::<BlockMemory<_>>(StorageMode::new_test(None));
+        for block in blocks.iter().take(101) {
+            block_store.insert(block).unwrap();
+        }
+
+        assert!(block_store.contains_certificate(&certificate_id).unwrap());
+        assert!(block_store.get_batch_certificate(&certificate_id).unwrap().is_some());
+
+        block_store.insert(&blocks[101]).unwrap();
+
+        assert!(block_store.get_block_authority(&blocks[1].hash()).unwrap().is_none());
+        assert!(block_store.storage.certificate_map().contains_key_confirmed(&certificate_id).unwrap());
+        assert!(!block_store.contains_certificate(&certificate_id).unwrap());
+        assert!(!block_store.contains_block_for_certificate(&certificate_id).unwrap());
+        assert!(block_store.get_batch_certificate(&certificate_id).unwrap().is_none());
+
+        prune_expired_authorities(&block_store.storage, 101, TEST_RETENTION).unwrap();
+        assert!(!block_store.storage.certificate_map().contains_key_confirmed(&certificate_id).unwrap());
+    }
+
+    /// Ensures a failed block insertion atomically rolls back authority pruning and the watermark.
+    #[test]
+    fn test_insertion_failure_rolls_back_authority_pruning() {
+        check_insertion_failure_rolls_back_authority_pruning(
+            BlockMemory::<CurrentNetwork>::open(StorageMode::new_test(None)).unwrap(),
+        );
+    }
+
+    /// Ensures a failed block insertion atomically rolls back authority pruning and the watermark with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_insertion_failure_rolls_back_authority_pruning_rocksdb() {
+        let temp_dir = Arc::new(tempfile::tempdir().unwrap());
+        check_insertion_failure_rolls_back_authority_pruning(
+            BlockDB::<CurrentNetwork>::open(StorageMode::new_test(Some(temp_dir))).unwrap(),
+        );
+    }
+
+    /// Checks that a failed block insertion atomically rolls back authority pruning and the watermark.
+    fn check_insertion_failure_rolls_back_authority_pruning<B: BlockStorage<CurrentNetwork>>(storage: B) {
+        let rng = &mut TestRng::default();
+        let (blocks, certificate_id) = sample_block_chain_with_quorum(103, rng);
+
+        for block in blocks.iter().take(101) {
+            let state_root = <CurrentNetwork as Network>::StateRoot::from(Field::from_u32(block.height()));
+            storage.insert(state_root, block, Some(TEST_RETENTION)).unwrap();
+        }
+
+        let expired_hash = blocks[1].hash();
+        let candidate = &blocks[101];
+        let candidate_hash = candidate.hash();
+        let candidate_state_root = <CurrentNetwork as Network>::StateRoot::from(Field::from_u32(candidate.height()));
+        let result: Result<()> = atomic_batch_scope!(storage, {
+            storage.insert(candidate_state_root, candidate, Some(TEST_RETENTION))?;
+            bail!("Injected failure after block insertion")
+        });
+
+        assert!(result.is_err());
+        assert!(speculative_authority_pruned_below(&storage).unwrap().is_none());
+        assert!(storage.authority_map().contains_key_confirmed(&expired_hash).unwrap());
+        assert!(storage.certificate_map().contains_key_confirmed(&certificate_id).unwrap());
+        assert!(!storage.id_map().contains_key_confirmed(&candidate.height()).unwrap());
+        assert!(!storage.reverse_id_map().contains_key_confirmed(&candidate_hash).unwrap());
+        assert!(!storage.authority_map().contains_key_confirmed(&candidate_hash).unwrap());
+        assert!(!storage.reverse_state_root_map().contains_key_confirmed(&candidate_state_root).unwrap());
+        storage.insert(candidate_state_root, candidate, Some(TEST_RETENTION)).unwrap();
+        assert!(speculative_authority_pruned_below(&storage).unwrap().is_some());
+        assert!(!storage.authority_map().contains_key_confirmed(&expired_hash).unwrap());
+        // The certificate row stays until the next startup that prunes, and reads as absent.
+        assert!(storage.certificate_map().contains_key_confirmed(&certificate_id).unwrap());
+        assert!(!storage.contains_block_for_certificate(&certificate_id).unwrap());
+        assert!(storage.id_map().contains_key_confirmed(&candidate.height()).unwrap());
+    }
+
+    /// Ensures that when the VM discards a failed block, the pruning marker is discarded with it, and
+    /// that certificate lookups follow only the committed watermark.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_discarded_paused_batch_discards_pruning_marker() {
+        let rng = &mut TestRng::default();
+        let (blocks, certificate_id) = sample_block_chain_with_quorum(103, rng);
+        let temp_dir = Arc::new(tempfile::tempdir().unwrap());
+        let block_store = open_pruning::<BlockDB<_>>(StorageMode::new_test(Some(temp_dir)));
+        for block in blocks.iter().take(101) {
+            block_store.insert(block).unwrap();
+        }
+
+        // The VM's path for a block that fails to finalize.
+        block_store.pause_atomic_writes().unwrap();
+        block_store.insert_deferring_block_tree(&blocks[101]).unwrap();
+        block_store.abort_atomic();
+        block_store.discard_prepared_block_tree();
+        block_store.unpause_atomic_writes::<true>().unwrap();
+        assert!(speculative_authority_pruned_below(&block_store.storage).unwrap().is_none());
+        assert!(block_store.get_block_authority(&blocks[1].hash()).unwrap().is_some());
+        assert!(block_store.contains_certificate(&certificate_id).unwrap());
+
+        // The VM's path for a block that finalizes. Until the batch is written, certificate lookups see
+        // only the committed watermark.
+        block_store.pause_atomic_writes().unwrap();
+        block_store.insert_deferring_block_tree(&blocks[101]).unwrap();
+        assert!(block_store.contains_certificate(&certificate_id).unwrap());
+        block_store.commit_paused_writes_and_publish_block_tree(&blocks[101]).unwrap();
+        assert!(!block_store.contains_certificate(&certificate_id).unwrap());
+    }
+
+    /// Ensures height pruning removes an authority without touching its certificate indexes, and
+    /// fails on heights without a hash.
+    #[test]
+    fn test_prune_authority_heights_leaves_certificate_indexes() {
+        let rng = &mut TestRng::default();
+        let authority = snarkvm_ledger_authority::test_helpers::sample_quorum_authority(rng);
+        let certificate_id = certificate_ids(&authority)[0];
+        let storage = BlockMemory::<CurrentNetwork>::open(StorageMode::new_test(None)).unwrap();
+        let block_hash: <CurrentNetwork as Network>::BlockHash = Field::<CurrentNetwork>::rand(rng).into();
+        let block_height = 1;
+
+        storage.id_map().insert(block_height, block_hash).unwrap();
+        storage.authority_map().insert(block_hash, authority).unwrap();
+        storage.certificate_map().insert(certificate_id, (block_height, 2)).unwrap();
+
+        atomic_batch_scope!(storage, { prune_authority_heights(&storage, block_height..block_height + 1) }).unwrap();
+        assert!(!storage.authority_map().contains_key_confirmed(&block_hash).unwrap());
+        assert!(storage.certificate_map().contains_key_confirmed(&certificate_id).unwrap());
+        assert_eq!(speculative_authority_pruned_below(&storage).unwrap(), Some(block_height + 1));
+
+        // A height without a hash is an error, and rolls back the batch.
+        assert!(atomic_batch_scope!(storage, { prune_authority_heights(&storage, 1..4) }).is_err());
+        assert_eq!(speculative_authority_pruned_below(&storage).unwrap(), Some(block_height + 1));
+    }
+
+    /// Fills the maps of `num_heights` blocks with beacon authorities, indexed by height.
+    fn fill_authorities<B: BlockStorage<CurrentNetwork>>(storage: &B, num_heights: u32) {
+        let rng = &mut TestRng::default();
+        let authority = snarkvm_ledger_authority::test_helpers::sample_beacon_authority(rng);
+        atomic_batch_scope!(storage, {
+            for height in 0..num_heights {
+                storage.id_map().insert(height, hash_at(height))?;
+                storage.authority_map().insert(hash_at(height), authority.clone())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn check_startup_pruning_closes_multi_chunk_gap<B: BlockStorage<CurrentNetwork>>(storage: B) {
+        let latest_height = 3 * AUTHORITY_PRUNING_CHUNK_HEIGHTS + TEST_RETENTION + 1;
+        fill_authorities(&storage, latest_height + 1);
+        // One expired block carries a quorum authority with indexed certificates.
+        let quorum_height = 3 * AUTHORITY_PRUNING_CHUNK_HEIGHTS;
+        let quorum = snarkvm_ledger_authority::test_helpers::sample_quorum_authority(&mut TestRng::default());
+        let quorum_certificates = certificate_ids(&quorum);
+        storage.authority_map().insert(hash_at(quorum_height), quorum).unwrap();
+        for certificate_id in &quorum_certificates {
+            storage.certificate_map().insert(*certificate_id, (quorum_height, 1)).unwrap();
+        }
+
+        // More expired indexes than one certificate batch holds, so the pass flushes mid-iteration.
+        let expired_indexes: Vec<Field<CurrentNetwork>> = (0..3 * u32::try_from(CERTIFICATE_PRUNING_BATCH_SIZE)
+            .unwrap())
+            .map(|i| Field::from_u32(1_000_000 + i))
+            .collect();
+        for (i, certificate_id) in (1..).zip(&expired_indexes) {
+            storage.certificate_map().insert(*certificate_id, (i, 1)).unwrap();
+        }
+        // Indexes of a retained block and of genesis are kept.
+        let retained_index = Field::from_u32(u32::MAX);
+        storage.certificate_map().insert(retained_index, (latest_height, 1)).unwrap();
+        let genesis_index = Field::from_u32(u32::MAX - 1);
+        storage.certificate_map().insert(genesis_index, (0, 1)).unwrap();
+
+        assert!(speculative_authority_pruned_below(&storage).unwrap().is_none());
+        prune_expired_authorities(&storage, latest_height, TEST_RETENTION).unwrap();
+        for certificate_id in quorum_certificates.iter().chain(&expired_indexes) {
+            assert!(!storage.certificate_map().contains_key_confirmed(certificate_id).unwrap());
+        }
+        assert!(storage.certificate_map().contains_key_confirmed(&retained_index).unwrap());
+        assert!(storage.certificate_map().contains_key_confirmed(&genesis_index).unwrap());
+
+        let floor = oldest_retained_authority_height(latest_height, TEST_RETENTION);
+        assert_eq!(speculative_authority_pruned_below(&storage).unwrap(), Some(floor));
+        assert!(storage.authority_map().contains_key_confirmed(&hash_at(0)).unwrap());
+        assert!(!storage.authority_map().contains_key_confirmed(&hash_at(floor - 1)).unwrap());
+        assert!(storage.authority_map().contains_key_confirmed(&hash_at(floor)).unwrap());
+        assert_eq!(storage.authority_map().len_confirmed(), TEST_RETENTION as usize + 1);
+
+        // A second run finds an empty range.
+        prune_expired_authorities(&storage, latest_height, TEST_RETENTION).unwrap();
+        assert_eq!(speculative_authority_pruned_below(&storage).unwrap(), Some(floor));
+        assert_eq!(storage.authority_map().len_confirmed(), TEST_RETENTION as usize + 1);
+    }
+
+    /// Checks that an interrupted startup resumes from the watermark instead of rescanning.
+    fn check_startup_pruning_resumes_from_watermark<B: BlockStorage<CurrentNetwork>>(storage: B) {
+        let latest_height = AUTHORITY_PRUNING_CHUNK_HEIGHTS + TEST_RETENTION + 1;
+        fill_authorities(&storage, latest_height + 1);
+
+        // A previous run committed the chunks below `resume` and stopped.
+        let resume = 10;
+        atomic_batch_scope!(storage, { set_authority_pruned_below(&storage, resume) }).unwrap();
+        prune_expired_authorities(&storage, latest_height, TEST_RETENTION).unwrap();
+
+        let floor = oldest_retained_authority_height(latest_height, TEST_RETENTION);
+        assert_eq!(speculative_authority_pruned_below(&storage).unwrap(), Some(floor));
+        // Heights below the watermark are not revisited.
+        assert!(storage.authority_map().contains_key_confirmed(&hash_at(resume - 1)).unwrap());
+        assert!(!storage.authority_map().contains_key_confirmed(&hash_at(resume)).unwrap());
+        assert!(!storage.authority_map().contains_key_confirmed(&hash_at(floor - 1)).unwrap());
+    }
+
+    /// Ensures a certificate row of a pruned block reads as absent, while a missing authority at or
+    /// above the watermark is still reported as corruption.
+    #[test]
+    fn test_certificate_reader_errors_only_above_watermark() {
+        let storage = BlockMemory::<CurrentNetwork>::open(StorageMode::new_test(None)).unwrap();
+        atomic_batch_scope!(storage, { set_authority_pruned_below(&storage, 3) }).unwrap();
+        for (height, certificate_id) in [(2, Field::from_u32(2)), (3, Field::from_u32(3))] {
+            storage.id_map().insert(height, hash_at(height)).unwrap();
+            storage.certificate_map().insert(certificate_id, (height, 1)).unwrap();
+        }
+
+        // Height 2 is below the watermark: its authority was pruned.
+        assert!(storage.get_batch_certificate(&Field::from_u32(2)).unwrap().is_none());
+        assert!(!storage.contains_block_for_certificate(&Field::from_u32(2)).unwrap());
+        // Height 3 is retained, so its missing authority is corruption.
+        let error = storage.get_batch_certificate(&Field::from_u32(3)).unwrap_err().to_string();
+        assert!(error.contains("authority"), "{error}");
+    }
+
+    /// Checks that the certificate pass decides to compact after deleting at least the threshold, and
+    /// not below.
+    #[cfg(feature = "rocks")]
+    fn check_certificate_pass_compacts_at_least_threshold<B: BlockStorage<CurrentNetwork>>(storage: B) {
+        let insert_rows = |offset: u32, count: usize| {
+            for i in 0..u32::try_from(count).unwrap() {
+                storage.certificate_map().insert(Field::from_u32(offset + i), (1, 1)).unwrap();
+            }
+        };
+        atomic_batch_scope!(storage, { set_authority_pruned_below(&storage, 2) }).unwrap();
+
+        let compactions = || CERTIFICATE_COMPACTIONS.with(|count| count.get());
+        let before = compactions();
+
+        insert_rows(0, AUTHORITY_PRUNING_COMPACTION_THRESHOLD - 1);
+        prune_certificate_indexes(&storage, 2).unwrap();
+        assert_eq!(compactions(), before);
+
+        insert_rows(1_000, AUTHORITY_PRUNING_COMPACTION_THRESHOLD);
+        prune_certificate_indexes(&storage, 2).unwrap();
+        assert_eq!(compactions(), before + 1);
+        assert_eq!(storage.certificate_map().len_confirmed(), 0);
+    }
+
+    /// Ensures the certificate pass compacts only at the threshold with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_certificate_pass_compacts_at_least_threshold_rocksdb() {
+        let temp_dir = Arc::new(tempfile::tempdir().unwrap());
+        check_certificate_pass_compacts_at_least_threshold(
+            BlockDB::<CurrentNetwork>::open(StorageMode::new_test(Some(temp_dir))).unwrap(),
+        );
+    }
+
+    /// Ensures an interrupted startup resumes from the watermark with in-memory storage.
+    #[test]
+    fn test_startup_pruning_resumes_from_watermark() {
+        check_startup_pruning_resumes_from_watermark(
+            BlockMemory::<CurrentNetwork>::open(StorageMode::new_test(None)).unwrap(),
+        );
+    }
+
+    /// Ensures an interrupted startup resumes from the watermark with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_startup_pruning_resumes_from_watermark_rocksdb() {
+        let temp_dir = Arc::new(tempfile::tempdir().unwrap());
+        check_startup_pruning_resumes_from_watermark(
+            BlockDB::<CurrentNetwork>::open(StorageMode::new_test(Some(temp_dir))).unwrap(),
+        );
+    }
+
+    /// Ensures a failed chunk rolls back its deletions and leaves the watermark unchanged.
+    #[test]
+    fn test_failed_pruning_chunk_rolls_back() {
+        let storage = BlockMemory::<CurrentNetwork>::open(StorageMode::new_test(None)).unwrap();
+        fill_authorities(&storage, 10);
+
+        let result: Result<()> = atomic_batch_scope!(storage, {
+            prune_authority_heights(&storage, 1..4)?;
+            bail!("Injected failure after pruning")
+        });
+        assert!(result.is_err());
+        assert_eq!(speculative_authority_pruned_below(&storage).unwrap(), None);
+        assert!(storage.authority_map().contains_key_confirmed(&hash_at(1)).unwrap());
+    }
+
+    /// Ensures the watermark keeps its stored key, which existing stores hold.
+    #[test]
+    fn test_authority_pruned_key_encoding() {
+        assert_eq!(bincode::serialize(&BlockMetadataKey::AuthorityPruned).unwrap(), 0u32.to_le_bytes());
+    }
+
+    /// Ensures readers see only the committed watermark, not one pending in a batch.
+    #[test]
+    fn test_pruned_reads_ignore_pending_watermark() {
+        let storage = BlockMemory::<CurrentNetwork>::open(StorageMode::new_test(None)).unwrap();
+        storage.start_atomic();
+        set_authority_pruned_below(&storage, 5).unwrap();
+        assert!(!storage.is_authority_pruned_at(3).unwrap());
+        storage.finish_atomic().unwrap();
+        assert!(storage.is_authority_pruned_at(3).unwrap());
+    }
+
+    /// Ensures an insert after a block removal prunes nothing until the watermark is reached again.
+    #[test]
+    fn test_insert_pruning_after_removal() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_block_chain(104, rng);
+        let block_store = open_pruning::<BlockMemory<_>>(StorageMode::new_test(None));
+        for block in blocks.iter().take(103) {
+            block_store.insert(block).unwrap();
+        }
+        assert_eq!(speculative_authority_pruned_below(&block_store.storage).unwrap(), Some(3));
+
+        block_store.remove_last_n(1).unwrap();
+        block_store.insert(&blocks[102]).unwrap();
+        assert_eq!(speculative_authority_pruned_below(&block_store.storage).unwrap(), Some(3));
+        block_store.insert(&blocks[103]).unwrap();
+        assert_eq!(speculative_authority_pruned_below(&block_store.storage).unwrap(), Some(4));
+        assert!(block_store.get_block_authority(&blocks[3].hash()).unwrap().is_none());
+    }
+
+    /// Ensures an insert that finds the watermark behind prunes every height up to the one that expires with it.
+    #[test]
+    fn test_insert_pruning_catches_up_a_lagging_watermark() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_block_chain(105, rng);
+        let storage = BlockMemory::<CurrentNetwork>::open(StorageMode::new_test(None)).unwrap();
+        for block in &blocks[..102] {
+            insert_block(&storage, block, Some(TEST_RETENTION));
+        }
+        assert_eq!(storage.confirmed_authority_pruned_below().unwrap(), Some(2));
+
+        // Two inserts that do not prune leave the watermark two heights behind.
+        for block in &blocks[102..104] {
+            insert_block(&storage, block, None);
+        }
+        insert_block(&storage, &blocks[104], Some(TEST_RETENTION));
+        assert_eq!(storage.confirmed_authority_pruned_below().unwrap(), Some(5));
+        for block in &blocks[2..5] {
+            assert!(!storage.authority_map().contains_key_confirmed(&block.hash()).unwrap());
+        }
+        assert!(storage.authority_map().contains_key_confirmed(&blocks[5].hash()).unwrap());
+    }
+
+    /// Ensures two inserts in one pause, where the second does not see the first's watermark, prune
+    /// both expired heights.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_two_inserts_in_one_pause_prune_both() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_block_chain(103, rng);
+        let temp_dir = Arc::new(tempfile::tempdir().unwrap());
+        let storage = BlockDB::<CurrentNetwork>::open(StorageMode::new_test(Some(temp_dir))).unwrap();
+        for block in &blocks[..101] {
+            insert_block(&storage, block, Some(TEST_RETENTION));
+        }
+
+        storage.pause_atomic_writes().unwrap();
+        insert_block(&storage, &blocks[101], Some(TEST_RETENTION));
+        insert_block(&storage, &blocks[102], Some(TEST_RETENTION));
+        assert_eq!(speculative_authority_pruned_below(&storage).unwrap(), None);
+        storage.unpause_atomic_writes::<false>().unwrap();
+
+        assert_eq!(storage.confirmed_authority_pruned_below().unwrap(), Some(3));
+        for block in &blocks[1..3] {
+            assert!(!storage.authority_map().contains_key_confirmed(&block.hash()).unwrap());
+        }
+        assert!(storage.authority_map().contains_key_confirmed(&blocks[3].hash()).unwrap());
+    }
+
+    /// Ensures a pruning failure fails the block insert, direct or deferred, and leaves the block tree.
+    #[test]
+    fn test_insert_fails_when_pruning_fails() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_block_chain(102, rng);
+        for deferred in [false, true] {
+            let block_store = open_pruning::<BlockMemory<_>>(StorageMode::new_test(None));
+            for block in blocks.iter().take(101) {
+                block_store.insert(block).unwrap();
+            }
+            let metadata = block_store.storage.block_metadata_map();
+            metadata.insert(BlockMetadataKey::AuthorityPruned, vec![1, 2, 3]).unwrap();
+            let before = block_store.tree.read().clone();
+            let insert = |block| match deferred {
+                true => block_store
+                    .insert_deferring_block_tree(block)
+                    .and_then(|_| block_store.commit_paused_writes_and_publish_block_tree(block)),
+                false => block_store.insert(block),
+            };
+
+            assert!(insert(&blocks[101]).is_err());
+            let tree = block_store.tree.read().clone();
+            assert_eq!((tree.tree(), tree.root()), (before.tree(), before.root()));
+            assert!(!block_store.storage.reverse_id_map().contains_key_confirmed(&blocks[101].hash()).unwrap());
+
+            // Without the bad watermark, the same block inserts.
+            metadata.remove(&BlockMetadataKey::AuthorityPruned).unwrap();
+            insert(&blocks[101]).unwrap();
+            assert_eq!(block_store.tree.read().number_of_leaves(), 102);
+        }
+    }
+
+    /// Ensures a startup pruning failure fails the open.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_open_fails_when_startup_pruning_fails() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_block_chain(102, rng);
+        let temp_dir = Arc::new(tempfile::tempdir().unwrap());
+        let storage_mode = StorageMode::new_test(Some(temp_dir));
+        let block_store = BlockStore::<CurrentNetwork, BlockDB<_>>::open(storage_mode.clone()).unwrap();
+        for block in &blocks {
+            block_store.insert(block).unwrap();
+        }
+        block_store.storage.block_metadata_map().insert(BlockMetadataKey::AuthorityPruned, vec![1, 2, 3]).unwrap();
+        drop(block_store);
+
+        let open =
+            BlockStore::<CurrentNetwork, BlockDB<_>>::open_with_authority_retention(storage_mode, Some(TEST_RETENTION));
+        let error = match open {
+            Ok(_) => panic!("Opened a store whose startup pruning failed"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("Failed to prune expired authority data"), "{error}");
+        assert!(format!("{error:#}").contains("Resync the store"), "{error:#}");
+    }
+
+    /// Ensures the retention window has a floor.
+    #[test]
+    fn test_authority_retention_floor() {
+        assert_eq!(min_authority_retention_blocks::<CurrentNetwork>(), TEST_RETENTION);
+        assert!(check_authority_retention_blocks::<CurrentNetwork>(TEST_RETENTION - 1).is_err());
+        check_authority_retention_blocks::<CurrentNetwork>(300).unwrap();
+
+        let open = |retention| {
+            BlockStore::<CurrentNetwork, BlockMemory<_>>::open_with_authority_retention(
+                StorageMode::new_test(None),
+                Some(retention),
+            )
+        };
+        assert!(open(TEST_RETENTION - 1).is_err());
+        assert!(open(TEST_RETENTION).is_ok());
+    }
+
+    /// Ensures startup pruning walks heights through `id_map` and leaves authorities it does not index.
+    #[test]
+    fn test_startup_pruning_keeps_unindexed_authorities() {
+        let storage = BlockMemory::<CurrentNetwork>::open(StorageMode::new_test(None)).unwrap();
+        let latest_height = TEST_RETENTION + 10;
+        fill_authorities(&storage, latest_height + 1);
+        // An authority whose hash no height points to.
+        let orphan_hash = hash_at(latest_height + 1);
+        let authority = storage.authority_map().get_confirmed(&hash_at(1)).unwrap().unwrap().into_owned();
+        storage.authority_map().insert(orphan_hash, authority).unwrap();
+
+        prune_expired_authorities(&storage, latest_height, TEST_RETENTION).unwrap();
+
+        assert!(!storage.authority_map().contains_key_confirmed(&hash_at(1)).unwrap());
+        assert!(storage.authority_map().contains_key_confirmed(&orphan_hash).unwrap());
+    }
+
+    /// Ensures startup pruning with nothing to prune leaves the marker unset.
+    #[test]
+    fn test_pruning_marker_not_written_without_pruning() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_block_chain(50, rng);
+        let block_store = BlockStore::<CurrentNetwork, BlockMemory<_>>::open(StorageMode::new_test(None)).unwrap();
+        for block in &blocks {
+            block_store.insert(block).unwrap();
+        }
+        prune_expired_authorities(&block_store.storage, 49, TEST_RETENTION).unwrap();
+        assert!(speculative_authority_pruned_below(&block_store.storage).unwrap().is_none());
+    }
+
+    /// Ensures the in-memory consensus storage passes its retention window to the block store.
+    #[test]
+    fn test_consensus_memory_prunes() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_block_chain(TEST_RETENTION + 2, rng);
+        let store = crate::ConsensusStore::<CurrentNetwork, crate::helpers::memory::ConsensusMemory<_>>::open_with_authority_retention(
+            StorageMode::new_test(None),
+            Some(TEST_RETENTION),
+        )
+        .unwrap();
+        for block in &blocks {
+            store.block_store().insert(block).unwrap();
+        }
+        assert_eq!(store.block_store().authority_pruned_below().unwrap(), Some(2));
+    }
+
+    /// Ensures a block inserted through a paused batch, as the VM does with RocksDB, prunes the
+    /// authority that expires with it when the batch is written.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_deferred_insert_prunes() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_block_chain(TEST_RETENTION + 2, rng);
+        let temp_dir = Arc::new(tempfile::tempdir().unwrap());
+        let block_store = open_pruning::<BlockDB<_>>(StorageMode::new_test(Some(temp_dir)));
+        for block in &blocks[..=TEST_RETENTION as usize] {
+            block_store.insert(block).unwrap();
+        }
+
+        let block = &blocks[TEST_RETENTION as usize + 1];
+        block_store.pause_atomic_writes().unwrap();
+        block_store.insert_deferring_block_tree(block).unwrap();
+        assert_eq!(block_store.authority_pruned_below().unwrap(), None);
+        block_store.commit_paused_writes_and_publish_block_tree(block).unwrap();
+        assert_eq!(block_store.authority_pruned_below().unwrap(), Some(2));
+        assert!(block_store.get_block_authority(&blocks[1].hash()).unwrap().is_none());
+    }
+
+    /// Ensures a pruned store opens with pruning off, reads its pruned authorities as pruned and stops
+    /// pruning, and that reopening with pruning catches up from the watermark, also with a larger window.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_pruned_store_with_pruning_off() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_block_chain(TEST_RETENTION + 20, rng);
+        let temp_dir = Arc::new(tempfile::tempdir().unwrap());
+        let storage_mode = StorageMode::new_test(Some(temp_dir));
+        let open = |retention| {
+            BlockStore::<CurrentNetwork, BlockDB<_>>::open_with_authority_retention(storage_mode.clone(), retention)
+                .unwrap()
+        };
+
+        let block_store = open(Some(TEST_RETENTION));
+        for block in &blocks[..103] {
+            block_store.insert(block).unwrap();
+        }
+        assert_eq!(block_store.authority_pruned_below().unwrap(), Some(3));
+        drop(block_store);
+
+        // With pruning off, the pruned blocks read as pruned and inserts prune nothing.
+        let block_store = open(None);
+        let error = block_store.get_block(&blocks[2].hash()).unwrap_err().to_string();
+        assert!(error.contains("has been pruned"), "{error}");
+        assert!(matches!(block_store.read_block_authority(&blocks[2].hash(), 2).unwrap(), BlockAuthority::Pruned));
+        assert_eq!(block_store.get_block(&blocks[3].hash()).unwrap(), Some(blocks[3].clone()));
+        for block in &blocks[103..110] {
+            block_store.insert(block).unwrap();
+        }
+        assert_eq!(block_store.authority_pruned_below().unwrap(), Some(3));
+        drop(block_store);
+
+        // A larger window does not move the watermark back, and inserts prune once it is reached again.
+        let block_store = open(Some(TEST_RETENTION + 8));
+        assert_eq!(block_store.authority_pruned_below().unwrap(), Some(3));
+        for block in &blocks[110..] {
+            block_store.insert(block).unwrap();
+        }
+        let latest_height = TEST_RETENTION + 19;
+        let floor = oldest_retained_authority_height(latest_height, TEST_RETENTION + 8);
+        assert_eq!(block_store.authority_pruned_below().unwrap(), Some(floor));
+        drop(block_store);
+
+        // Back at the smaller window, startup catches up from the watermark.
+        let block_store = open(Some(TEST_RETENTION));
+        let floor = oldest_retained_authority_height(latest_height, TEST_RETENTION);
+        assert_eq!(block_store.authority_pruned_below().unwrap(), Some(floor));
+        assert!(block_store.get_block_authority(&blocks[floor as usize - 1].hash()).unwrap().is_none());
+        assert!(block_store.get_block_authority(&blocks[floor as usize].hash()).unwrap().is_some());
+    }
+
+    /// Ensures startup pruning closes a multi-chunk gap and is idempotent with in-memory storage.
+    #[test]
+    fn test_startup_pruning_closes_multi_chunk_gap() {
+        let storage = BlockMemory::<CurrentNetwork>::open(StorageMode::new_test(None)).unwrap();
+        check_startup_pruning_closes_multi_chunk_gap(storage);
+    }
+
+    /// Ensures startup pruning closes a multi-chunk gap and is idempotent with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_startup_pruning_closes_multi_chunk_gap_rocksdb() {
+        let temp_dir = Arc::new(tempfile::tempdir().unwrap());
+        let storage = BlockDB::<CurrentNetwork>::open(StorageMode::new_test(Some(temp_dir))).unwrap();
+        check_startup_pruning_closes_multi_chunk_gap(storage);
+    }
+
+    /// Ensures opening a pruning RocksDB store removes stale authority and certificate data.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_authority_pruning_on_startup_enabled() {
+        let rng = &mut TestRng::default();
+        let (blocks, certificate_id) = sample_block_chain_with_quorum(103, rng);
+
+        let temp_dir = Arc::new(tempfile::tempdir().unwrap());
+        let storage_mode = StorageMode::new_test(Some(temp_dir));
+        let block_store = open_pruning::<BlockDB<_>>(storage_mode.clone());
+        for block in &blocks {
+            block_store.insert(block).unwrap();
+        }
+
+        // Insert-time pruning removed block 1's authority. Its certificate row lingers until the next
+        // startup, and reads as absent, not as an error.
+        assert!(block_store.get_block_authority(&blocks[1].hash()).unwrap().is_none());
+        assert!(block_store.storage.certificate_map().contains_key_confirmed(&certificate_id).unwrap());
+        assert!(!block_store.contains_certificate(&certificate_id).unwrap());
+        assert!(!block_store.contains_block_for_certificate(&certificate_id).unwrap());
+        assert!(block_store.get_batch_certificate(&certificate_id).unwrap().is_none());
+
+        // Restore stale authority data and clear the watermark to emulate a database created before pruning.
+        block_store.storage.authority_map().insert(blocks[1].hash(), blocks[1].authority().clone()).unwrap();
+        block_store.storage.certificate_map().insert(certificate_id, (1, 2)).unwrap();
+        block_store.storage.block_metadata_map().remove(&BlockMetadataKey::AuthorityPruned).unwrap();
+        drop(block_store);
+
+        let block_store = open_pruning::<BlockDB<_>>(storage_mode.clone());
+        assert!(speculative_authority_pruned_below(&block_store.storage).unwrap().is_some());
+        assert!(block_store.get_block_authority(&blocks[1].hash()).unwrap().is_none());
+        assert!(!block_store.contains_certificate(&certificate_id).unwrap());
+        assert!(!block_store.storage.certificate_map().contains_key_confirmed(&certificate_id).unwrap());
+        drop(block_store);
+
+        // Reopening after cleanup is idempotent.
+        let block_store = open_pruning::<BlockDB<_>>(storage_mode);
+        assert!(block_store.get_block_authority(&blocks[1].hash()).unwrap().is_none());
+        assert!(!block_store.contains_certificate(&certificate_id).unwrap());
+    }
+
+    /// Ensures a RocksDB store without pruning preserves authority and certificate data.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_authority_pruning_on_startup_disabled() {
+        let rng = &mut TestRng::default();
+        let (blocks, certificate_id) = sample_block_chain_with_quorum(103, rng);
+
+        let temp_dir = Arc::new(tempfile::tempdir().unwrap());
+        let storage_mode = StorageMode::new_test(Some(temp_dir));
+        let block_store = BlockStore::<CurrentNetwork, BlockDB<_>>::open(storage_mode.clone()).unwrap();
+        for block in &blocks {
+            block_store.insert(block).unwrap();
+        }
+
+        assert!(block_store.get_block_authority(&blocks[1].hash()).unwrap().is_some());
+        assert!(block_store.contains_certificate(&certificate_id).unwrap());
+        drop(block_store);
+
+        let block_store = BlockStore::<CurrentNetwork, BlockDB<_>>::open(storage_mode).unwrap();
+        assert!(block_store.get_block_authority(&blocks[1].hash()).unwrap().is_some());
+        assert!(block_store.contains_certificate(&certificate_id).unwrap());
+    }
+
+    /// Ensures state paths remain available after the corresponding block authority is removed.
+    #[test]
+    fn test_state_path_does_not_require_authority() {
+        let rng = &mut TestRng::default();
+        let block = snarkvm_ledger_test_helpers::sample_genesis_block(rng);
+        let block_hash = block.hash();
+        let commitment = *block.transactions().commitments().next().unwrap();
+        let block_store = BlockStore::<CurrentNetwork, BlockMemory<_>>::open(StorageMode::new_test(None)).unwrap();
+
+        block_store.insert(&block).unwrap();
+        let expected = block_store.get_state_path_for_commitment(&commitment).unwrap();
+
+        block_store.storage.authority_map().remove(&block_hash).unwrap();
+        assert!(block_store.get_block(&block_hash).is_err());
+        assert_eq!(block_store.get_state_path_for_commitment(&commitment).unwrap(), expected);
     }
 
     #[test]
@@ -1827,38 +3210,21 @@ mod tests {
     fn test_rejected_transaction() {
         let rng = &mut TestRng::default();
 
-        let private_key = snarkvm_ledger_test_helpers::sample_genesis_private_key(rng);
-
         let block_store = BlockStore::<CurrentNetwork, BlockMemory<_>>::open(StorageMode::new_test(None)).unwrap();
+        let genesis = snarkvm_ledger_test_helpers::sample_genesis_block(rng);
+        block_store.insert(&genesis).unwrap();
 
         let fee = snarkvm_ledger_test_helpers::sample_fee_public_transaction(rng);
-        let rejected = snarkvm_ledger_test_helpers::sample_rejected_execution(false, rng);
+        let rejected = snarkvm_ledger_test_helpers::sample_rejected_execution(rng);
         let transactions =
             Transactions::from_iter([
                 ConfirmedTransaction::rejected_execute(0, fee.clone(), rejected.clone(), vec![]).unwrap()
             ]);
-        let ratifications = Ratifications::try_from(vec![]).unwrap();
-
-        let header = Header::genesis(&ratifications, &transactions, vec![]).unwrap();
-        let previous_hash = <CurrentNetwork as Network>::BlockHash::default();
 
         let fee_id = fee.id();
         let unconfirmed_id = rejected.to_unconfirmed_id(&fee.fee_transition()).unwrap().into();
 
-        // Construct the block.
-        let block = Block::new_beacon(
-            &private_key,
-            previous_hash,
-            header,
-            ratifications,
-            None.into(),
-            vec![],
-            transactions,
-            vec![unconfirmed_id],
-            rng,
-        )
-        .unwrap();
-
+        let block = sample_successor_block_with_transactions(&genesis, transactions, vec![unconfirmed_id], rng);
         block_store.insert(&block).unwrap();
 
         let txn1 = block_store.get_unconfirmed_transaction(&unconfirmed_id).unwrap().unwrap();
@@ -1883,25 +3249,7 @@ mod tests {
     fn test_dev_genesis_state_root() {
         let rng = &mut TestRng::default();
 
-        let private_key = snarkvm_ledger_test_helpers::sample_genesis_private_key(rng);
-        let transactions = Transactions::from_iter(Vec::<ConfirmedTransaction<CurrentNetwork>>::new());
-        let ratifications = Ratifications::try_from(vec![]).unwrap();
-        let header = Header::genesis(&ratifications, &transactions, vec![]).unwrap();
-        let previous_hash = <CurrentNetwork as Network>::BlockHash::default();
-
-        // Construct the genesis block.
-        let block = Block::new_beacon(
-            &private_key,
-            previous_hash,
-            header,
-            ratifications,
-            None.into(),
-            vec![],
-            transactions,
-            vec![],
-            rng,
-        )
-        .unwrap();
+        let block = snarkvm_ledger_test_helpers::sample_genesis_block(rng);
 
         // Initialize a new block store.
         let block_store = BlockStore::<CurrentNetwork, BlockMemory<_>>::open(StorageMode::new_test(None)).unwrap();
@@ -1949,5 +3297,300 @@ mod tests {
         assert!(error.contains("Block 42 exists in tree but not in storage"));
         assert!(error.contains("wrong block tree cache file"));
         assert!(error.contains("/tmp/snarkvm/ledger/block_tree"));
+    }
+
+    /// Builds a block at `previous.height() + 1`. The block is not a valid successor.
+    fn sample_successor_block(previous: &Block<CurrentNetwork>, rng: &mut TestRng) -> Block<CurrentNetwork> {
+        sample_successor_block_with_transactions(previous, Transactions::from(&[]), vec![], rng)
+    }
+
+    /// Builds a block at `previous.height() + 1` with the given transactions. The block is not a valid successor.
+    fn sample_successor_block_with_transactions(
+        previous: &Block<CurrentNetwork>,
+        transactions: Transactions<CurrentNetwork>,
+        aborted_transaction_ids: Vec<<CurrentNetwork as Network>::TransactionID>,
+        rng: &mut TestRng,
+    ) -> Block<CurrentNetwork> {
+        use snarkvm_console::{account::PrivateKey, prelude::Rng};
+        use snarkvm_ledger_block::Metadata;
+
+        let private_key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+        let height = previous.height() + 1;
+        let ratifications = Ratifications::try_from(vec![]).unwrap();
+        let metadata = Metadata::new(
+            CurrentNetwork::ID,
+            u64::from(height * 2),
+            height,
+            0,
+            u128::from(height * 1000),
+            CurrentNetwork::GENESIS_COINBASE_TARGET,
+            CurrentNetwork::GENESIS_PROOF_TARGET + 1,
+            CurrentNetwork::GENESIS_COINBASE_TARGET,
+            CurrentNetwork::GENESIS_TIMESTAMP + i64::from((height - 1) * 100),
+            CurrentNetwork::GENESIS_TIMESTAMP + i64::from(height * 100),
+        )
+        .unwrap();
+        let header = Header::from(
+            rng.random(),
+            Field::from_u32(1),
+            Field::from_u32(1),
+            Field::from_u32(1),
+            Field::from_u32(1),
+            Field::from_u32(1),
+            metadata,
+        )
+        .unwrap();
+        let block_hash: Field<CurrentNetwork> = rng.random();
+        let authority = Authority::new_beacon(&private_key, block_hash, rng).unwrap();
+        Block::from_unchecked(
+            block_hash.into(),
+            previous.hash(),
+            header,
+            authority,
+            ratifications,
+            None.into(),
+            vec![],
+            transactions,
+            aborted_transaction_ids,
+        )
+        .unwrap()
+    }
+
+    /// The live block tree stays on the committed root until the block is committed.
+    fn assert_state_path_tracks_the_committed_tree<B: BlockStorage<CurrentNetwork>>(
+        block_store: &BlockStore<CurrentNetwork, B>,
+        pause_atomic_writes: bool,
+    ) {
+        let rng = &mut TestRng::default();
+        let genesis = snarkvm_ledger_test_helpers::sample_genesis_block(rng);
+        let commitment = genesis.transactions().commitments().next().unwrap();
+        block_store.insert(&genesis).unwrap();
+
+        let committed_height = block_store.current_block_height();
+        block_store.get_state_path_for_commitment(commitment).unwrap();
+
+        let successor = sample_successor_block(&genesis, rng);
+        if pause_atomic_writes {
+            block_store.pause_atomic_writes().unwrap();
+        }
+        block_store.insert_deferring_block_tree(&successor).unwrap();
+
+        // The successor is not part of the live tree yet.
+        assert_eq!(block_store.current_block_height(), committed_height);
+        block_store.get_state_path_for_commitment(commitment).unwrap();
+        if pause_atomic_writes {
+            assert!(block_store.get_state_root(successor.height()).unwrap().is_none());
+        }
+
+        block_store.commit_paused_writes_and_publish_block_tree(&successor).unwrap();
+
+        assert_eq!(block_store.current_block_height(), successor.height());
+        block_store.get_state_path_for_commitment(commitment).unwrap();
+        assert!(block_store.get_state_root(successor.height()).unwrap().is_some());
+    }
+
+    /// Inserts a chain across several powers of two, directly or deferred. After each block, the
+    /// block tree and stored state root match a tree built over every block hash.
+    fn assert_block_tree_matches_a_rebuilt_tree<B: BlockStorage<CurrentNetwork>>(
+        block_store: &BlockStore<CurrentNetwork, B>,
+        deferred: bool,
+        pause_atomic_writes: bool,
+    ) {
+        let rng = &mut TestRng::default();
+        let assert_tree = |hashes: &[Vec<bool>]| {
+            let expected: BlockTree<CurrentNetwork> = CurrentNetwork::merkle_tree_bhp(hashes).unwrap();
+            let tree = block_store.tree.read();
+            assert_eq!((tree.tree(), tree.root()), (expected.tree(), expected.root()));
+            let height = u32::try_from(hashes.len() - 1).unwrap();
+            let state_root = stored_state_root::<CurrentNetwork>(height, *expected.root());
+            assert_eq!(block_store.get_state_root(height).unwrap(), Some(state_root));
+        };
+
+        let mut blocks = vec![snarkvm_ledger_test_helpers::sample_genesis_block(rng)];
+        let mut hashes = vec![blocks[0].hash().to_bits_le()];
+        block_store.insert(&blocks[0]).unwrap();
+        assert_tree(&hashes);
+        for _ in 1..18 {
+            let block = sample_successor_block(blocks.last().unwrap(), rng);
+            if deferred {
+                if pause_atomic_writes {
+                    block_store.pause_atomic_writes().unwrap();
+                }
+                block_store.insert_deferring_block_tree(&block).unwrap();
+                block_store.commit_paused_writes_and_publish_block_tree(&block).unwrap();
+            } else {
+                block_store.insert(&block).unwrap();
+            }
+            hashes.push(block.hash().to_bits_le());
+            blocks.push(block);
+            assert_tree(&hashes);
+        }
+
+        // A block at a taken height fails to insert and leaves the tree.
+        let taken = sample_successor_block(&blocks[blocks.len() - 2], rng);
+        assert!(block_store.insert(&taken).is_err());
+        assert!(block_store.insert_deferring_block_tree(&taken).is_err());
+        assert_tree(&hashes);
+
+        // While a root is retained, other tree changes fail, and the root still commits.
+        let next = sample_successor_block(blocks.last().unwrap(), rng);
+        if pause_atomic_writes {
+            block_store.pause_atomic_writes().unwrap();
+        }
+        block_store.insert_deferring_block_tree(&next).unwrap();
+        assert!(block_store.insert(&next).is_err());
+        assert!(block_store.remove_last_n(1).is_err());
+        block_store.commit_paused_writes_and_publish_block_tree(&next).unwrap();
+        hashes.push(next.hash().to_bits_le());
+        blocks.push(next);
+        assert_tree(&hashes);
+        let commitment = blocks[0].transactions().commitments().next().unwrap();
+        block_store.get_state_path_for_commitment(commitment).unwrap();
+
+        // A retained root that no longer extends the live tree fails to commit, leaves the tree,
+        // and discards the paused batch.
+        let next = sample_successor_block(blocks.last().unwrap(), rng);
+        if pause_atomic_writes {
+            block_store.pause_atomic_writes().unwrap();
+        }
+        block_store.insert_deferring_block_tree(&next).unwrap();
+        block_store.tree.write().append(&[taken.hash().to_bits_le()]).unwrap();
+        let tree = block_store.tree.read().clone();
+        assert!(block_store.commit_paused_writes_and_publish_block_tree(&next).is_err());
+        assert_eq!(block_store.tree.read().tree(), tree.tree());
+        if pause_atomic_writes {
+            assert!(block_store.get_state_root(next.height()).unwrap().is_none());
+            block_store.pause_atomic_writes().unwrap();
+            block_store.unpause_atomic_writes::<true>().unwrap();
+        }
+    }
+
+    /// A secondary RocksDB instance refuses every write, so both insert paths fail at the storage
+    /// write. The block tree must be left exactly as it was.
+    ///
+    /// Only one non-test database can be open per process, so each instance runs in its own.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_failed_write_leaves_the_block_tree() {
+        use crate::helpers::rocksdb::BlockDB;
+        use std::{env, path::PathBuf, process::Command};
+
+        const ROLE: &str = "FAILED_WRITE_TEST_ROLE";
+        const PRIMARY: &str = "FAILED_WRITE_TEST_PRIMARY";
+        const SECONDARY: &str = "FAILED_WRITE_TEST_SECONDARY";
+        const BLOCKS: &str = "FAILED_WRITE_TEST_BLOCKS";
+
+        fn chain(n: usize) -> Vec<Block<CurrentNetwork>> {
+            let mut blocks = vec![snarkvm_ledger_test_helpers::sample_genesis_block(&mut TestRng::from_seed(1))];
+            let rng = &mut TestRng::from_seed(2);
+            while blocks.len() < n {
+                blocks.push(sample_successor_block(blocks.last().unwrap(), rng));
+            }
+            blocks
+        }
+
+        if let Ok(role) = env::var(ROLE) {
+            let n: usize = env::var(BLOCKS).unwrap().parse().unwrap();
+            let primary = PathBuf::from(env::var(PRIMARY).unwrap());
+            if role == "primary" {
+                let store = BlockStore::<CurrentNetwork, BlockDB<_>>::open(StorageMode::Custom(primary, None)).unwrap();
+                chain(n).iter().for_each(|block| store.insert(block).unwrap());
+                return;
+            }
+            let secondary = PathBuf::from(env::var(SECONDARY).unwrap());
+            let store =
+                BlockStore::<CurrentNetwork, BlockDB<_>>::open(StorageMode::Custom(primary, Some(secondary))).unwrap();
+            let next = chain(n + 1).pop().unwrap();
+            let before = store.tree.read().clone();
+            assert_eq!(before.number_of_leaves(), n);
+            let assert_unchanged = || {
+                let tree = store.tree.read();
+                assert_eq!((tree.tree(), tree.root()), (before.tree(), before.root()));
+            };
+
+            assert!(store.insert(&next).is_err());
+            assert_unchanged();
+
+            store.pause_atomic_writes().unwrap();
+            store.insert_deferring_block_tree(&next).unwrap();
+            assert!(store.commit_paused_writes_and_publish_block_tree(&next).is_err());
+            assert_unchanged();
+            // The failed write leaves atomic writes unpaused.
+            store.pause_atomic_writes().unwrap();
+            store.unpause_atomic_writes::<true>().unwrap();
+            return;
+        }
+
+        // The failed append crosses a power of two (4) or stays inside one (5).
+        for n in [4usize, 5] {
+            let (primary, secondary) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            for role in ["primary", "secondary"] {
+                let status = Command::new(env::current_exe().unwrap())
+                    .args(["block::tests::test_failed_write_leaves_the_block_tree", "--exact"])
+                    .env(ROLE, role)
+                    .env(BLOCKS, n.to_string())
+                    .env(PRIMARY, primary.path())
+                    .env(SECONDARY, secondary.path())
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "{role} failed for {n} blocks");
+            }
+        }
+    }
+
+    #[test]
+    fn test_block_tree_matches_a_rebuilt_tree() {
+        for deferred in [false, true] {
+            let block_store = BlockStore::<CurrentNetwork, BlockMemory<_>>::open(StorageMode::new_test(None)).unwrap();
+            assert_block_tree_matches_a_rebuilt_tree(&block_store, deferred, false);
+        }
+    }
+
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_paused_block_tree_matches_a_rebuilt_tree() {
+        use crate::helpers::rocksdb::BlockDB;
+
+        let block_store = BlockStore::<CurrentNetwork, BlockDB<_>>::open(StorageMode::new_test(None)).unwrap();
+        assert_block_tree_matches_a_rebuilt_tree(&block_store, true, true);
+    }
+
+    #[test]
+    fn test_deferred_block_tree_publishes_on_commit() {
+        let block_store = BlockStore::<CurrentNetwork, BlockMemory<_>>::open(StorageMode::new_test(None)).unwrap();
+        assert_state_path_tracks_the_committed_tree(&block_store, false);
+    }
+
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_paused_block_tree_keeps_state_paths_on_the_committed_root() {
+        use crate::helpers::rocksdb::BlockDB;
+
+        let block_store = BlockStore::<CurrentNetwork, BlockDB<_>>::open(StorageMode::new_test(None)).unwrap();
+        assert_state_path_tracks_the_committed_tree(&block_store, true);
+    }
+
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_discarded_block_tree_leaves_the_committed_root_in_place() {
+        use crate::helpers::rocksdb::BlockDB;
+
+        let rng = &mut TestRng::default();
+        let genesis = snarkvm_ledger_test_helpers::sample_genesis_block(rng);
+        let commitment = genesis.transactions().commitments().next().unwrap();
+        let block_store = BlockStore::<CurrentNetwork, BlockDB<_>>::open(StorageMode::new_test(None)).unwrap();
+        block_store.insert(&genesis).unwrap();
+
+        let successor = sample_successor_block(&genesis, rng);
+        block_store.pause_atomic_writes().unwrap();
+        block_store.insert_deferring_block_tree(&successor).unwrap();
+        block_store.abort_atomic();
+        block_store.discard_prepared_block_tree();
+        block_store.unpause_atomic_writes::<true>().unwrap();
+
+        assert_eq!(block_store.current_block_height(), genesis.height());
+        block_store.get_state_path_for_commitment(commitment).unwrap();
+        assert!(block_store.get_state_root(successor.height()).unwrap().is_none());
+        assert!(block_store.commit_paused_writes_and_publish_block_tree(&successor).is_err());
     }
 }

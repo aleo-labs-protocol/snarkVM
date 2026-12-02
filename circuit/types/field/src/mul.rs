@@ -27,9 +27,10 @@ impl<E: Environment> Mul<&Field<E>> for Field<E> {
     type Output = Field<E>;
 
     fn mul(self, other: &Field<E>) -> Self::Output {
-        let mut output = self;
-        output *= other;
-        output
+        match other.is_constant() {
+            true => (self.linear_combination * *other.eject_value()).into(),
+            false => &self * other,
+        }
     }
 }
 
@@ -45,9 +46,18 @@ impl<E: Environment> Mul<&Field<E>> for &Field<E> {
     type Output = Field<E>;
 
     fn mul(self, other: &Field<E>) -> Self::Output {
-        let mut output = self.clone();
-        output *= other;
-        output
+        match (self.is_constant(), other.is_constant()) {
+            (_, true) => (&self.linear_combination * *other.eject_value()).into(),
+            (true, false) => (&other.linear_combination * *self.eject_value()).into(),
+            (false, false) => {
+                let product = witness!(|self, other| self * other);
+
+                // Ensure self * other == product.
+                E::enforce(|| (self, other, &product)).expect("Field multiplication constraint unsatisfied");
+
+                product
+            }
+        }
     }
 }
 
@@ -59,70 +69,7 @@ impl<E: Environment> MulAssign<Field<E>> for Field<E> {
 
 impl<E: Environment> MulAssign<&Field<E>> for Field<E> {
     fn mul_assign(&mut self, other: &Field<E>) {
-        match (self.is_constant(), other.is_constant()) {
-            (true, true) | (false, true) => *self = (&self.linear_combination * *other.eject_value()).into(),
-            (true, false) => *self = (&other.linear_combination * *self.eject_value()).into(),
-            (false, false) => {
-                let product = witness!(|self, other| self * other);
-
-                // Ensure self * other == product.
-                E::enforce(|| (&*self, other, &product)).expect("Field multiplication constraint unsatisfied");
-
-                *self = product;
-            }
-        }
-    }
-}
-
-impl<E: Environment> Metrics<dyn Mul<Field<E>, Output = Field<E>>> for Field<E> {
-    type Case = (Mode, Mode);
-
-    fn count(case: &Self::Case) -> Count {
-        match case.0.is_constant() || case.1.is_constant() {
-            true => Count::is(0, 0, 0, 0),
-            false => Count::is(0, 0, 1, 1),
-        }
-    }
-}
-
-impl<E: Environment> OutputMode<dyn Mul<Field<E>, Output = Field<E>>> for Field<E> {
-    type Case = (CircuitType<Field<E>>, CircuitType<Field<E>>);
-
-    fn output_mode(case: &Self::Case) -> Mode {
-        match (case.0.mode(), case.1.mode()) {
-            (Mode::Constant, Mode::Constant) => Mode::Constant,
-            (Mode::Constant, Mode::Public) => match &case.0 {
-                CircuitType::Constant(constant) => match constant.eject_value() {
-                    value if value.is_zero() => Mode::Constant,
-                    value if value.is_one() => Mode::Public,
-                    _ => Mode::Private,
-                },
-                _ => E::halt("The constant is required to determine the output mode of Constant * Public"),
-            },
-            (Mode::Public, Mode::Constant) => match &case.1 {
-                CircuitType::Constant(constant) => match constant.eject_value() {
-                    value if value.is_zero() => Mode::Constant,
-                    value if value.is_one() => Mode::Public,
-                    _ => Mode::Private,
-                },
-                _ => E::halt("The constant is required to determine the output mode of Public * Constant"),
-            },
-            (Mode::Private, Mode::Constant) => match &case.1 {
-                CircuitType::Constant(constant) => match constant.eject_value() {
-                    value if value.is_zero() => Mode::Constant,
-                    _ => Mode::Private,
-                },
-                _ => E::halt("The constant is required to determine the output mode of Private * Constant"),
-            },
-            (Mode::Constant, Mode::Private) => match &case.0 {
-                CircuitType::Constant(constant) => match constant.eject_value() {
-                    value if value.is_zero() => Mode::Constant,
-                    _ => Mode::Private,
-                },
-                _ => E::halt("The constant is required to determine the output mode of Constant * Private"),
-            },
-            (_, _) => Mode::Private,
-        }
+        *self = &*self * other;
     }
 }
 
@@ -142,8 +89,7 @@ mod tests {
         Circuit::scope(name, || {
             let candidate = a * b;
             assert_eq!(*expected, candidate.eject_value(), "({} * {})", a.eject_value(), b.eject_value());
-            assert_count!(Mul(Field, Field) => Field, &(a.eject_mode(), b.eject_mode()));
-            assert_output_mode!(Mul(Field, Field) => Field, &(CircuitType::from(a), CircuitType::from(b)), candidate);
+            assert_scope!();
         });
     }
 
@@ -157,8 +103,7 @@ mod tests {
             let mut candidate = a.clone();
             candidate *= b;
             assert_eq!(*expected, candidate.eject_value(), "({} * {})", a.eject_value(), b.eject_value());
-            assert_count!(Mul(Field, Field) => Field, &(a.eject_mode(), b.eject_mode()));
-            assert_output_mode!(Mul(Field, Field) => Field, &(CircuitType::from(a), CircuitType::from(b)), candidate);
+            assert_scope!();
         });
     }
 

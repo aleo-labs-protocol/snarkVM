@@ -13,18 +13,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::io::Cursor;
+use std::{io::Cursor, marker::PhantomData};
 
 use snarkvm_fields::{
     FftField,
     Field,
+    Fp256,
+    Fp256Parameters,
+    Fp384,
+    Fp384Parameters,
     LegendreSymbol,
+    One,
     PrimeField,
     SquareRootField,
+    batch_inversion,
+    batch_inversion_and_mul,
     traits::{FftParameters, FieldParameters},
 };
 use snarkvm_utilities::{
-    rand::TestRng,
+    biginteger::{BigInteger, BigInteger256, BigInteger384},
+    rand::{TestRng, Uniform},
     serialize::{CanonicalDeserialize, Flags, SWFlags},
 };
 
@@ -216,7 +224,24 @@ fn random_string_tests<F: PrimeField>(rng: &mut TestRng) {
     }
 }
 
+/// Checks that `a` has a square root exactly when its Legendre symbol says so.
+fn assert_sqrt_matches_legendre<F: SquareRootField>(a: F) {
+    match a.sqrt() {
+        Some(root) => {
+            assert_eq!(root.square(), a);
+            assert_ne!(a.legendre(), LegendreSymbol::QuadraticNonResidue);
+        }
+        None => assert_eq!(a.legendre(), LegendreSymbol::QuadraticNonResidue),
+    }
+}
+
 fn random_sqrt_tests<F: SquareRootField>(rng: &mut TestRng) {
+    // Small integers include non-residues of a prime subfield, which are squares in an extension field.
+    for k in 1..=ITERATIONS {
+        assert_sqrt_matches_legendre(F::from(k));
+        assert_sqrt_matches_legendre(-F::from(k));
+    }
+
     for _ in 0..ITERATIONS {
         let a = F::rand(rng);
         let b = a.square();
@@ -577,9 +602,7 @@ pub fn sqrt_field_test<F: SquareRootField>(elem: F, rng: &mut TestRng) {
     let square = elem.square();
     let sqrt = square.sqrt().unwrap();
     assert!(sqrt == elem || sqrt == -elem);
-    if let Some(sqrt) = elem.sqrt() {
-        assert!(sqrt.square() == elem);
-    }
+    assert_sqrt_matches_legendre(elem);
     random_sqrt_tests::<F>(rng);
 }
 
@@ -684,6 +707,168 @@ pub fn field_serialization_test<F: Field>(rng: &mut TestRng) {
                 let mut cursor = Cursor::new(&serialized[..]);
                 <F as CanonicalDeserialize>::deserialize_with_mode(&mut cursor, compress, validate).unwrap_err();
             }
+        }
+    }
+}
+
+pub fn fp256_inverse_test<P: Fp256Parameters>(rng: &mut TestRng) {
+    inverse_test(rng, |x| Fp256::<P>(x, PhantomData), |a| a.0);
+}
+
+/// Defines `$edges`, which returns values of `$fp` at the edges of the Montgomery limbs, and `$test`,
+/// which checks that `mul_assign` and `square_in_place` match `mul_assign_scalar` and
+/// `square_in_place_scalar` limb for limb, on every pair of those values and on 100,000 random pairs.
+/// Each limb of a first group of edges comes from `$choices`, a function of that limb of the modulus.
+macro_rules! scalar_path_test {
+    ($test:ident, $edges:ident, $fp:ident, $parameters:ident, $bigint:ident, $limbs:literal, $choices:expr) => {
+        pub fn $edges<P: $parameters>() -> Vec<$fp<P>> {
+            let modulus = P::MODULUS.0;
+            let mut limbs = vec![[0u64; $limbs]];
+            for j in 0..$limbs {
+                let choices: Vec<u64> = $choices(modulus[j]);
+                limbs = limbs.iter().flat_map(|e| choices.iter().map(move |l| with_limb(*e, j, *l))).collect();
+            }
+            let mut edges: Vec<$bigint> = limbs.into_iter().map($bigint).collect();
+            let one = $bigint::from(1);
+            for k in 0..64 * $limbs {
+                let mut power = one;
+                power.muln(k);
+                let (mut below, mut above) = (power, power);
+                below.sub_noborrow(&one);
+                above.add_nocarry(&one);
+                edges.extend([power, below, above]);
+            }
+            for i in 1..=64 {
+                let mut near_p = P::MODULUS;
+                near_p.sub_noborrow(&$bigint::from(i));
+                edges.push(near_p);
+            }
+            edges.push($bigint(with_limb([u64::MAX; $limbs], $limbs - 1, modulus[$limbs - 1] - 1)));
+            edges.retain(|e| *e < P::MODULUS);
+
+            let mut values: Vec<$fp<P>> = edges.into_iter().map(|e| $fp::<P>(e, PhantomData)).collect();
+            values.extend((0..=16u64).map($fp::<P>::from));
+            values.extend([-$fp::<P>::one(), $fp::<P>(P::R2, PhantomData)]);
+            values
+        }
+
+        pub fn $test<P: $parameters>(rng: &mut TestRng) {
+            let check_mul = |a: &$fp<P>, b: &$fp<P>| {
+                let mut expected = *a;
+                expected.mul_assign_scalar(b);
+                let mut actual = *a;
+                actual *= b;
+                assert_eq!(actual.0, expected.0, "{:?} * {:?}", a.0, b.0);
+            };
+            let check_square = |a: &$fp<P>| {
+                let mut expected = *a;
+                expected.square_in_place_scalar();
+                let mut actual = *a;
+                actual.square_in_place();
+                assert_eq!(actual.0, expected.0, "{:?}^2", a.0);
+            };
+            let values = $edges::<P>();
+            for a in &values {
+                check_square(a);
+                for b in &values {
+                    check_mul(a, b);
+                }
+            }
+            for _ in 0..100_000 {
+                let a = $fp::rand(rng);
+                check_mul(&a, &$fp::rand(rng));
+                check_square(&a);
+            }
+        }
+    };
+}
+
+/// Returns `limbs` with limb `j` set to `limb`.
+fn with_limb<const N: usize>(mut limbs: [u64; N], j: usize, limb: u64) -> [u64; N] {
+    limbs[j] = limb;
+    limbs
+}
+
+scalar_path_test!(fp256_scalar_path_test, fp256_edge_values, Fp256, Fp256Parameters, BigInteger256, 4, |p: u64| vec![
+    0,
+    1,
+    u64::MAX,
+    p.wrapping_sub(1),
+    p
+]);
+// Fewer choices per limb than `Fp256`, which keeps the number of pairs near it.
+scalar_path_test!(fp384_scalar_path_test, fp384_edge_values, Fp384, Fp384Parameters, BigInteger384, 6, |p: u64| vec![
+    0,
+    u64::MAX,
+    p
+]);
+
+pub fn fp384_inverse_test<P: Fp384Parameters>(rng: &mut TestRng) {
+    inverse_test(rng, |x| Fp384::<P>(x, PhantomData), |a| a.0);
+}
+
+/// `raw` makes an element from its Montgomery representation, and `repr` returns that representation.
+fn inverse_test<F: PrimeField>(
+    rng: &mut TestRng,
+    raw: impl Fn(F::BigInteger) -> F,
+    repr: impl Fn(&F) -> F::BigInteger,
+) {
+    let modulus = F::Parameters::MODULUS;
+    assert_eq!(modulus.as_ref()[0].wrapping_mul(F::Parameters::INV.wrapping_neg()), 1);
+
+    let check = |a: F| {
+        if a.is_zero() {
+            return;
+        }
+        // `a` is nonzero.
+        let inverse = a.inverse().unwrap();
+        assert!(repr(&inverse) < modulus, "{:?}", repr(&a));
+        assert_eq!(a * inverse, F::one(), "{:?}", repr(&a));
+    };
+    let one = F::BigInteger::from(1);
+    let bits = 64 * F::BigInteger::NUM_LIMBS as u32;
+
+    let mut edges = vec![F::Parameters::R, F::Parameters::R2];
+    for k in 0..bits {
+        let mut power = one;
+        power.muln(k);
+        let (mut below, mut above) = (power, power);
+        below.sub_noborrow(&one);
+        above.add_nocarry(&one);
+        edges.extend([power, below, above]);
+    }
+    for i in 1..=64 {
+        let mut near_p = modulus;
+        near_p.sub_noborrow(&F::BigInteger::from(i));
+        edges.push(near_p);
+    }
+    for edge in edges.into_iter().filter(|e| *e < modulus) {
+        check(raw(edge));
+        if let Some(canonical) = F::from_bigint(edge) {
+            check(canonical);
+        }
+    }
+    for i in 0..10_000 {
+        let mut short = F::BigInteger::rand(rng);
+        short.divn(i % bits);
+        if short < modulus {
+            check(raw(short));
+        }
+        check(F::rand(rng));
+    }
+
+    // Lengths on both sides of the serial cutoff of `batch_inversion_and_mul`, for any thread count up to 250.
+    let coeff = F::rand(rng);
+    for len in [0, 1, 2, 3, 7, 8, 9, 31, 32, 33, 63, 64, 65, 287, 288, 289, 1000] {
+        let originals: Vec<F> = (0..len).map(|i| if i % 97 == 0 { F::zero() } else { F::rand(rng) }).collect();
+        let mut values = originals.clone();
+        batch_inversion(&mut values);
+        let mut scaled = originals.clone();
+        batch_inversion_and_mul(&mut scaled, &coeff);
+        for ((original, inverse), scaled) in originals.iter().zip(&values).zip(&scaled) {
+            let expected = if original.is_zero() { F::zero() } else { F::one() };
+            assert_eq!(*original * inverse, expected, "len {len}");
+            assert_eq!(*original * scaled, expected * coeff, "len {len}");
         }
     }
 }

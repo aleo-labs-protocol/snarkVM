@@ -26,7 +26,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     pub fn get_committee_for_round(&self, round: u64) -> Result<Option<Committee<N>>> {
         // If a devnet committee hotswap is installed and active at this round,
         // it takes precedence over both the cache and the on-chain committee.
-        #[cfg(feature = "dev-committee")]
+        #[cfg(feature = "dev-committee-override")]
         if let Some(committee) = self.dev_committee.as_ref()
             && round >= committee.starting_round()
         {
@@ -64,7 +64,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         // If a devnet committee hotswap is installed and active at this round,
         // short-circuit before computing the lookback round (which would otherwise
         // fall ~100 rounds earlier into the pre-hotswap mainnet committee).
-        #[cfg(feature = "dev-committee")]
+        #[cfg(feature = "dev-committee-override")]
         if let Some(committee) = self.dev_committee.as_ref()
             && round >= committee.starting_round()
         {
@@ -122,8 +122,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 
     /// Returns the block for the given block height.
     ///
-    /// This behaves the same as [`Self::get_block`], except that a missing block will cause the function to
-    /// return `Ok(None)` instead of an error.
+    /// This behaves the same as [`Self::get_block`], except that a block the store never had returns `Ok(None)`
+    /// instead of an error. A block whose authority has been pruned is still an error.
     pub fn try_get_block(&self, height: u32) -> Result<Option<Block<N>>> {
         if height == 0 {
             return Ok(Some(self.genesis_block.clone()));
@@ -151,8 +151,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 
     /// Returns the block for the given block hash.
     ///
-    /// This behaves the same as [`Self::get_block_by_hash`], except that a missing block will cause the function to
-    /// return `Ok(None)` instead of an error.
+    /// This behaves the same as [`Self::get_block_by_hash`], except that a block the store never had returns
+    /// `Ok(None)` instead of an error. A block whose authority has been pruned is still an error.
     pub fn try_get_block_by_hash(&self, block_hash: &N::BlockHash) -> Result<Option<Block<N>>> {
         self.vm.block_store().get_block(block_hash)
     }
@@ -353,9 +353,10 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             None => bail!("Block {height} does not exist in storage"),
         };
         // Retrieve the block authority.
-        match self.vm.block_store().get_block_authority(&block_hash)? {
-            Some(authority) => Ok(authority),
-            None => bail!("Missing authority for block {height}"),
+        match self.vm.block_store().read_block_authority(&block_hash, height)? {
+            BlockAuthority::Present(authority) => Ok(authority),
+            BlockAuthority::Pruned => bail!("The authority of block {height} has been pruned"),
+            BlockAuthority::Missing => bail!("Missing authority for block {height}"),
         }
     }
 

@@ -45,7 +45,7 @@ impl<E: Environment> Sub<&Field<E>> for &Field<E> {
     type Output = Field<E>;
 
     fn sub(self, other: &Field<E>) -> Self::Output {
-        let mut result = self.clone();
+        let mut result: Field<E> = (&self.linear_combination).into();
         result -= other;
         result
     }
@@ -60,32 +60,6 @@ impl<E: Environment> SubAssign<Field<E>> for Field<E> {
 impl<E: Environment> SubAssign<&Field<E>> for Field<E> {
     fn sub_assign(&mut self, other: &Field<E>) {
         *self += -other;
-    }
-}
-
-impl<E: Environment> Metrics<dyn Sub<Field<E>, Output = Field<E>>> for Field<E> {
-    type Case = (Mode, Mode);
-
-    fn count(_case: &Self::Case) -> Count {
-        Count::is(0, 0, 0, 0)
-    }
-}
-
-impl<E: Environment> OutputMode<dyn Sub<Field<E>, Output = Field<E>>> for Field<E> {
-    type Case = (CircuitType<Field<E>>, CircuitType<Field<E>>);
-
-    fn output_mode(case: &Self::Case) -> Mode {
-        match (case.0.mode(), case.1.mode()) {
-            (Mode::Constant, Mode::Constant) => Mode::Constant,
-            (Mode::Public, Mode::Constant) => match &case.1 {
-                CircuitType::Constant(constant) => match constant.eject_value().is_zero() {
-                    true => Mode::Public,
-                    false => Mode::Private,
-                },
-                _ => E::halt("The constant is required to determine the output mode of Public + Constant"),
-            },
-            (_, _) => Mode::Private,
-        }
     }
 }
 
@@ -105,8 +79,7 @@ mod tests {
         Circuit::scope(name, || {
             let candidate = a - b;
             assert_eq!(*expected, candidate.eject_value(), "({} - {})", a.eject_value(), b.eject_value());
-            assert_count!(Sub(Field, Field) => Field, &(a.eject_mode(), b.eject_mode()));
-            assert_output_mode!(Sub(Field, Field) => Field, &(CircuitType::from(a), CircuitType::from(b)), candidate);
+            assert_scope!();
         });
     }
 
@@ -120,8 +93,7 @@ mod tests {
             let mut candidate = a.clone();
             candidate -= b;
             assert_eq!(*expected, candidate.eject_value(), "({} - {})", a.eject_value(), b.eject_value());
-            assert_count!(Sub(Field, Field) => Field, &(a.eject_mode(), b.eject_mode()));
-            assert_output_mode!(Sub(Field, Field) => Field, &(CircuitType::from(a), CircuitType::from(b)), candidate);
+            assert_scope!();
         });
     }
 

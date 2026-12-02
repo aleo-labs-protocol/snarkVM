@@ -30,21 +30,16 @@ use crate::{
     cfg_into_iter,
     cfg_iter,
     cfg_iter_mut,
-    fft::{DomainCoeff, SparsePolynomial},
+    fft::{DensePolynomial, DomainCoeff, SparsePolynomial},
 };
-use snarkvm_fields::{FftField, FftParameters, Field, batch_inversion};
-#[cfg(not(feature = "serial"))]
-use snarkvm_utilities::max_available_threads;
-use snarkvm_utilities::{execute_with_max_available_threads, serialize::*};
+use snarkvm_fields::{FftField, FftParameters, Field, PrimeField, batch_inversion};
+use snarkvm_utilities::{execute_with_max_available_threads, max_available_threads, serialize::*};
 
 use rand::RngExt;
 use std::{borrow::Cow, fmt};
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow, ensure};
 
-#[cfg(feature = "serial")]
-use itertools::Itertools;
-#[cfg(not(feature = "serial"))]
 use rayon::prelude::*;
 
 /// Returns the ceiling of the base-2 logarithm of `x`.
@@ -72,7 +67,6 @@ pub fn log2(x: usize) -> u32 {
 
 // minimum size of a parallelized chunk
 #[allow(unused)]
-#[cfg(not(feature = "serial"))]
 const MIN_PARALLEL_CHUNK_SIZE: usize = 1 << 7;
 
 /// Defines a domain over which finite field (I)FFTs can be performed. Works
@@ -226,18 +220,6 @@ impl<F: FftField> EvaluationDomain<F> {
     }
 
     /// Multiply the `i`-th element of `coeffs` with `c*g^i`.
-    #[cfg(feature = "serial")]
-    fn distribute_powers_and_mul_by_const<T: DomainCoeff<F>>(coeffs: &mut [T], g: F, c: F) {
-        // invariant: pow = c*g^i at the ith iteration of the loop
-        let mut pow = c;
-        coeffs.iter_mut().for_each(|coeff| {
-            *coeff *= pow;
-            pow *= &g
-        })
-    }
-
-    /// Multiply the `i`-th element of `coeffs` with `c*g^i`.
-    #[cfg(not(feature = "serial"))]
     fn distribute_powers_and_mul_by_const<T: DomainCoeff<F>>(coeffs: &mut [T], g: F, c: F) {
         let min_parallel_chunk_size = 1024;
         let num_cpus_available = max_available_threads();
@@ -282,10 +264,7 @@ impl<F: FftField> EvaluationDomain<F> {
             // run in parallel.
             //
             // Same shape as `distribute_powers_and_mul_by_const` above.
-            #[cfg(not(feature = "serial"))]
             let chunk = core::cmp::max(size / max_available_threads(), 1024);
-            #[cfg(feature = "serial")]
-            let chunk = core::cmp::max(size, 1);
 
             // The chunks run unordered, so each seeds itself rather than carrying `r` from
             // its predecessor. `chunk_gen^i` is the same seed as `g^(i*chunk)` from a
@@ -344,6 +323,7 @@ impl<F: FftField> EvaluationDomain<F> {
     /// first elements
     pub fn reindex_by_subdomain(&self, other: &Self, index: usize) -> Result<usize> {
         ensure!(self.size() > other.size(), "other.size() must be smaller than self.size()");
+        ensure!(index < self.size(), "index ({index}) must be smaller than self.size()");
 
         // Let this subgroup be G, and the subgroup we're re-indexing by be S.
         // Since its a subgroup, the 0th element of S is at index 0 in G, the first
@@ -395,20 +375,49 @@ impl<F: FftField> EvaluationDomain<F> {
         })
     }
 
+    /// Computes the FFT and IFFT precomputations on the calling thread.
+    pub(crate) fn precompute_serial(&self) -> (FFTPrecomputation<F>, IFFTPrecomputation<F>) {
+        let half = self.size() / 2;
+        let fft = FFTPrecomputation { roots: compute_powers_serial(half, self.group_gen), domain: *self };
+        let ifft = IFFTPrecomputation { inverse_roots: compute_powers_serial(half, self.group_gen_inv), domain: *self };
+        (fft, ifft)
+    }
+
+    /// Runs an in-order transform on the device, and returns whether it did.
+    /// A device error panics, and so does a buffer that is not the domain.
+    ///
+    /// The kernels are compiled for BLS12-377's `Fr` and read every buffer as
+    /// one, so any other coefficient or field takes the host path.
+    #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+    fn ntt_on_device<T: DomainCoeff<F>>(
+        &self,
+        x_s: &mut [T],
+        direction: snarkvm_algorithms_cuda::NTTDirection,
+        ntt_type: snarkvm_algorithms_cuda::NTTType,
+    ) -> bool {
+        // SNP TODO: how to set threshold
+        if self.size < 32 || !super::is_cuda_field::<T>() || !super::is_cuda_field::<F>() {
+            return false;
+        }
+        let result = snarkvm_algorithms_cuda::NTT(
+            self.size as usize,
+            x_s,
+            snarkvm_algorithms_cuda::NTTInputOutputOrder::NN,
+            direction,
+            ntt_type,
+        );
+        crate::cuda_must_succeed!(result, "ntt");
+        true
+    }
+
     pub(crate) fn in_order_fft_in_place<T: DomainCoeff<F>>(&self, x_s: &mut [T]) {
         #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
-        // SNP TODO: how to set threshold and check that the type is Fr
-        if self.size >= 32 && std::mem::size_of::<T>() == 32 {
-            let result = snarkvm_algorithms_cuda::NTT(
-                self.size as usize,
-                x_s,
-                snarkvm_algorithms_cuda::NTTInputOutputOrder::NN,
-                snarkvm_algorithms_cuda::NTTDirection::Forward,
-                snarkvm_algorithms_cuda::NTTType::Standard,
-            );
-            if result.is_ok() {
-                return;
-            }
+        if self.ntt_on_device(
+            x_s,
+            snarkvm_algorithms_cuda::NTTDirection::Forward,
+            snarkvm_algorithms_cuda::NTTType::Standard,
+        ) {
+            return;
         }
 
         let pc = self.precompute_fft();
@@ -426,18 +435,12 @@ impl<F: FftField> EvaluationDomain<F> {
 
     pub(crate) fn in_order_ifft_in_place<T: DomainCoeff<F>>(&self, x_s: &mut [T]) {
         #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
-        // SNP TODO: how to set threshold
-        if self.size >= 32 && std::mem::size_of::<T>() == 32 {
-            let result = snarkvm_algorithms_cuda::NTT(
-                self.size as usize,
-                x_s,
-                snarkvm_algorithms_cuda::NTTInputOutputOrder::NN,
-                snarkvm_algorithms_cuda::NTTDirection::Inverse,
-                snarkvm_algorithms_cuda::NTTType::Standard,
-            );
-            if result.is_ok() {
-                return;
-            }
+        if self.ntt_on_device(
+            x_s,
+            snarkvm_algorithms_cuda::NTTDirection::Inverse,
+            snarkvm_algorithms_cuda::NTTType::Standard,
+        ) {
+            return;
         }
 
         let pc = self.precompute_ifft();
@@ -447,18 +450,12 @@ impl<F: FftField> EvaluationDomain<F> {
 
     pub(crate) fn in_order_coset_ifft_in_place<T: DomainCoeff<F>>(&self, x_s: &mut [T]) {
         #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
-        // SNP TODO: how to set threshold
-        if self.size >= 32 && std::mem::size_of::<T>() == 32 {
-            let result = snarkvm_algorithms_cuda::NTT(
-                self.size as usize,
-                x_s,
-                snarkvm_algorithms_cuda::NTTInputOutputOrder::NN,
-                snarkvm_algorithms_cuda::NTTDirection::Inverse,
-                snarkvm_algorithms_cuda::NTTType::Coset,
-            );
-            if result.is_ok() {
-                return;
-            }
+        if self.ntt_on_device(
+            x_s,
+            snarkvm_algorithms_cuda::NTTDirection::Inverse,
+            snarkvm_algorithms_cuda::NTTType::Coset,
+        ) {
+            return;
         }
 
         let pc = self.precompute_ifft();
@@ -474,21 +471,112 @@ impl<F: FftField> EvaluationDomain<F> {
         pre_comp: &FFTPrecomputation<F>,
     ) {
         #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
-        // SNP TODO: how to set threshold
-        if self.size >= 32 && std::mem::size_of::<T>() == 32 {
-            let result = snarkvm_algorithms_cuda::NTT(
-                self.size as usize,
-                x_s,
-                snarkvm_algorithms_cuda::NTTInputOutputOrder::NN,
-                snarkvm_algorithms_cuda::NTTDirection::Forward,
-                snarkvm_algorithms_cuda::NTTType::Standard,
-            );
-            if result.is_ok() {
-                return;
-            }
+        if self.ntt_on_device(
+            x_s,
+            snarkvm_algorithms_cuda::NTTDirection::Forward,
+            snarkvm_algorithms_cuda::NTTType::Standard,
+        ) {
+            return;
         }
 
         self.fft_helper_in_place_with_pc(x_s, FFTOrder::II, pre_comp)
+    }
+
+    /// Returns `scale * (a * b - c) / (X^n - 1)`, where `n` is the size of this
+    /// domain.
+    ///
+    /// All three operands must have degree below `n`, and `c` must agree with
+    /// the product on this domain. The host path checks only the quotient's top
+    /// coefficient. That catches a disagreement on one point, but not every
+    /// disagreement, and the result is not the quotient without agreement.
+    /// Callers that cannot guarantee agreement must check each point
+    /// themselves.
+    pub(crate) fn divide_product_by_vanishing_poly(
+        &self,
+        a: Cow<'_, DensePolynomial<F>>,
+        b: Cow<'_, DensePolynomial<F>>,
+        c: &DensePolynomial<F>,
+        scale: F,
+        fft_pc: &FFTPrecomputation<F>,
+        ifft_pc: &IFFTPrecomputation<F>,
+    ) -> Result<DensePolynomial<F>>
+    where
+        F: PrimeField,
+    {
+        let n = self.size();
+        ensure!(a.coeffs.len() <= n && b.coeffs.len() <= n && c.coeffs.len() <= n, "An operand exceeds the domain");
+
+        // The host path's out-of-order transforms have no device arm, and the
+        // device multiplies at size `2n` through `polymul`.
+        #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+        if super::is_cuda_field::<F>() {
+            let mut multiplier = crate::fft::polynomial::PolyMultiplier::new();
+            multiplier.add_polynomial_ref(&a, "a");
+            multiplier.add_polynomial_ref(&b, "b");
+            let mut product =
+                multiplier.multiply().ok_or_else(|| anyhow!("The product exceeds the field's domains"))?;
+            drop((a, b));
+            product -= c;
+            let (mut quotient, remainder) = product.divide_by_vanishing_poly(*self)?;
+            ensure!(remainder.is_zero(), "The product does not agree with `c` on the domain");
+            cfg_iter_mut!(quotient.coeffs).for_each(|x| *x *= scale);
+            return Ok(quotient);
+        }
+
+        self.divide_product_by_vanishing_poly_on_host(a, b, c, scale, fft_pc, ifft_pc)
+    }
+
+    // Computes `scale * Q`, where `Q` is the quotient of `a * b - c` by
+    // `X^n - 1`, assuming that `c` agrees with `a * b` on this domain `D`.
+    //
+    // Suppose `a * b = L + X^n * H` with `deg(L) < n` and `deg(H) < n - 1`. We want
+    // the unique `Q` such that `a * b - c = (X^n - 1) * Q`. Subtracting the two
+    // equations and comparing degrees yields `Q = H` and `c = L + H`.
+    //
+    // It therefore suffices to compute `L - H` and then recover `Q` as
+    // `(c - (L - H)) / 2`.
+    //
+    // Let `omega` be a primitive `2n`-th root of unity. Then `omega^n = -1` and,
+    // for any `n`-th root of unity `r`, with `s = omega * r`, one has
+    // `a(s) * b(s) = L(s) + s^n * H(s) = L(s) - H(s)`. In other words, `a * b`
+    // coincides with `L - H` on the coset `omega * D`.
+    //
+    // We can therefore evaluate `a` and `b` over `omega * D` with two size-`n`
+    // coset FFTs and then interpolate `L - H` with one size-`n` coset inverse FFT.
+    fn divide_product_by_vanishing_poly_on_host(
+        &self,
+        a: Cow<'_, DensePolynomial<F>>,
+        b: Cow<'_, DensePolynomial<F>>,
+        c: &DensePolynomial<F>,
+        scale: F,
+        fft_pc: &FFTPrecomputation<F>,
+        ifft_pc: &IFFTPrecomputation<F>,
+    ) -> Result<DensePolynomial<F>> {
+        let n = self.size();
+        let doubled = Self::new(2 * n).ok_or_else(|| anyhow!("The field has no domain of size {}", 2 * n))?;
+        let twisted_evals = |poly: Cow<'_, DensePolynomial<F>>| {
+            let mut evals = poly.into_owned().coeffs;
+            evals.resize(n, F::zero());
+            Self::distribute_powers(&mut evals, doubled.group_gen);
+            self.out_order_fft_in_place_with_pc(&mut evals, fft_pc);
+            evals
+        };
+        let a_evals = twisted_evals(a);
+        let b_evals = twisted_evals(b);
+        let mut l_minus_h = self.mul_polynomials_in_evaluation_domain(a_evals, &b_evals)?;
+        drop(b_evals);
+        self.ifft_helper_in_place_with_pc(&mut l_minus_h, FFTOrder::OI, ifft_pc);
+
+        // `H = ((L + H) - (L - H)) / 2`, and `c` omits its trailing zeros.
+        let half_scale = F::half() * scale;
+        let mut h = l_minus_h;
+        Self::distribute_powers_and_mul_by_const(&mut h, doubled.group_gen_inv, self.size_inv * half_scale);
+        cfg_iter_mut!(h, 1_000)
+            .enumerate()
+            .for_each(|(i, x)| *x = c.coeffs.get(i).copied().unwrap_or_default() * half_scale - *x);
+        // `a * b` has degree at most `2n - 2`, so `H` has no term of degree `n - 1`.
+        ensure!(h[n - 1].is_zero(), "The product does not agree with `c` on the domain");
+        Ok(DensePolynomial::from_coefficients_vec(h))
     }
 
     pub(crate) fn out_order_fft_in_place_with_pc<T: DomainCoeff<F>>(
@@ -505,20 +593,28 @@ impl<F: FftField> EvaluationDomain<F> {
         pre_comp: &IFFTPrecomputation<F>,
     ) {
         #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
-        // SNP TODO: how to set threshold
-        if self.size >= 32 && std::mem::size_of::<T>() == 32 {
-            let result = snarkvm_algorithms_cuda::NTT(
-                self.size as usize,
-                x_s,
-                snarkvm_algorithms_cuda::NTTInputOutputOrder::NN,
-                snarkvm_algorithms_cuda::NTTDirection::Inverse,
-                snarkvm_algorithms_cuda::NTTType::Standard,
-            );
-            if result.is_ok() {
-                return;
-            }
+        if self.ntt_on_device(
+            x_s,
+            snarkvm_algorithms_cuda::NTTDirection::Inverse,
+            snarkvm_algorithms_cuda::NTTType::Standard,
+        ) {
+            return;
         }
 
+        self.in_order_ifft_in_place_with_pc_on_host(x_s, pre_comp)
+    }
+
+    /// The in-order inverse on the host.
+    ///
+    /// Under `cuda` on x86_64, the `in_order_*_in_place` and
+    /// `in_order_*_in_place_with_pc` transforms run on the device for a domain
+    /// of 32 or more over `Fr`, so they are not host references for a test. The
+    /// host references are `in_order_fft_with_pc` (forward) and this (inverse).
+    pub(crate) fn in_order_ifft_in_place_with_pc_on_host<T: DomainCoeff<F>>(
+        &self,
+        x_s: &mut [T],
+        pre_comp: &IFFTPrecomputation<F>,
+    ) {
         self.ifft_helper_in_place_with_pc(x_s, FFTOrder::II, pre_comp);
         cfg_iter_mut!(x_s, 1_000).for_each(|val| *val *= self.size_inv);
     }
@@ -539,18 +635,12 @@ impl<F: FftField> EvaluationDomain<F> {
         pre_comp: &IFFTPrecomputation<F>,
     ) {
         #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
-        // SNP TODO: how to set threshold
-        if self.size >= 32 && std::mem::size_of::<T>() == 32 {
-            let result = snarkvm_algorithms_cuda::NTT(
-                self.size as usize,
-                x_s,
-                snarkvm_algorithms_cuda::NTTInputOutputOrder::NN,
-                snarkvm_algorithms_cuda::NTTDirection::Inverse,
-                snarkvm_algorithms_cuda::NTTType::Coset,
-            );
-            if result.is_ok() {
-                return;
-            }
+        if self.ntt_on_device(
+            x_s,
+            snarkvm_algorithms_cuda::NTTDirection::Inverse,
+            snarkvm_algorithms_cuda::NTTType::Coset,
+        ) {
+            return;
         }
 
         self.ifft_helper_in_place_with_pc(x_s, FFTOrder::II, pre_comp);
@@ -605,16 +695,7 @@ impl<F: FftField> EvaluationDomain<F> {
         }
     }
 
-    /// Computes the first `self.size / 2` roots of unity for the entire domain.
-    /// e.g. for the domain [1, g, g^2, ..., g^{n - 1}], it computes
-    // [1, g, g^2, ..., g^{(n/2) - 1}]
-    #[cfg(feature = "serial")]
-    pub fn roots_of_unity(&self, root: F) -> Vec<F> {
-        compute_powers_serial((self.size as usize) / 2, root)
-    }
-
     /// Computes the first `self.size / 2` roots of unity.
-    #[cfg(not(feature = "serial"))]
     pub fn roots_of_unity(&self, root: F) -> Vec<F> {
         // TODO: check if this method can replace parallel compute powers.
         let log_size = log2(self.size as usize);
@@ -639,7 +720,6 @@ impl<F: FftField> EvaluationDomain<F> {
         }
     }
 
-    #[cfg(not(feature = "serial"))]
     fn roots_of_unity_recursive(out: &mut [F], log_powers: &[F]) {
         assert_eq!(out.len(), 1 << log_powers.len());
         // base case: just compute the powers sequentially,
@@ -718,10 +798,7 @@ impl<F: FftField> EvaluationDomain<F> {
         let mut step = 1;
         let mut first = true;
 
-        #[cfg(not(feature = "serial"))]
         let max_threads = snarkvm_utilities::parallel::max_available_threads();
-        #[cfg(feature = "serial")]
-        let max_threads = 1;
 
         let mut gap = xi.len() / 2;
         while gap > 0 {
@@ -767,10 +844,7 @@ impl<F: FftField> EvaluationDomain<F> {
             core::cmp::min(roots_cache.len() / 2, roots_cache.len() / MIN_NUM_CHUNKS_FOR_COMPACTION);
         let mut compacted_roots = vec![F::default(); compaction_max_size];
 
-        #[cfg(not(feature = "serial"))]
         let max_threads = snarkvm_utilities::parallel::max_available_threads();
-        #[cfg(feature = "serial")]
-        let max_threads = 1;
 
         let mut gap = 1;
         while gap < xi.len() {
@@ -806,7 +880,6 @@ const MIN_NUM_CHUNKS_FOR_COMPACTION: usize = 1 << 7;
 const MIN_GAP_SIZE_FOR_PARALLELISATION: usize = 1 << 10;
 
 // minimum size at which to parallelize.
-#[cfg(not(feature = "serial"))]
 const LOG_ROOTS_OF_UNITY_PARALLEL_SIZE: u32 = 7;
 
 #[inline]
@@ -855,7 +928,6 @@ pub(crate) fn compute_powers_and_mul_by_const_serial<F: Field>(size: usize, root
 }
 
 #[allow(unused)]
-#[cfg(not(feature = "serial"))]
 pub(crate) fn compute_powers<F: Field>(size: usize, g: F) -> Vec<F> {
     if size < MIN_PARALLEL_CHUNK_SIZE {
         return compute_powers_serial(size, g);
@@ -966,6 +1038,58 @@ mod tests {
     use snarkvm_curves::bls12_377::Fr;
     use snarkvm_fields::{FftField, Field, One, Zero};
     use snarkvm_utilities::{TestRng, Uniform};
+
+    #[test]
+    fn test_divide_product_by_vanishing_poly() {
+        use crate::fft::polynomial::PolyMultiplier;
+        use std::borrow::Cow;
+
+        let rng = &mut TestRng::default();
+        for log_n in 0..10 {
+            let domain = EvaluationDomain::<Fr>::new(1 << log_n).unwrap();
+            let n = domain.size();
+            let (fft_pc, ifft_pc) = EvaluationDomain::<Fr>::new(2 * n).unwrap().precompute_serial();
+            // Full degree, a shorter operand, and a zero operand.
+            for (len_a, len_b) in [(n, n), (n / 2 + 1, n), (0, n)] {
+                let a = DensePolynomial::from_coefficients_vec((0..len_a).map(|_| Fr::rand(rng)).collect());
+                let b = DensePolynomial::from_coefficients_vec((0..len_b).map(|_| Fr::rand(rng)).collect());
+
+                let mut multiplier = PolyMultiplier::new();
+                multiplier.add_polynomial_ref(&a, "a");
+                multiplier.add_polynomial_ref(&b, "b");
+                let product = multiplier.multiply_on_host().unwrap();
+                let (quotient, c) = product.divide_by_vanishing_poly(domain).unwrap();
+
+                let scale = Fr::rand(rng);
+                let mut expected = quotient;
+                expected *= scale;
+
+                let (a, b) = (Cow::Borrowed(&a), Cow::Borrowed(&b));
+                let result = domain
+                    .divide_product_by_vanishing_poly(a.clone(), b.clone(), &c, scale, &fft_pc, &ifft_pc)
+                    .unwrap();
+                assert_eq!(result, expected, "n = {n}, operand lengths {len_a} and {len_b}");
+                let result = domain
+                    .divide_product_by_vanishing_poly_on_host(a.clone(), b.clone(), &c, scale, &fft_pc, &ifft_pc)
+                    .unwrap();
+                assert_eq!(result, expected, "host, n = {n}, operand lengths {len_a} and {len_b}");
+
+                // A disagreement on one point of the domain.
+                let mut wrong_c = domain.fft(&c.coeffs);
+                wrong_c.resize(n, Fr::zero());
+                wrong_c[n / 2] += Fr::one();
+                let wrong_c = DensePolynomial::from_coefficients_vec(domain.ifft(&wrong_c));
+                assert!(
+                    domain
+                        .divide_product_by_vanishing_poly(a.clone(), b.clone(), &wrong_c, scale, &fft_pc, &ifft_pc)
+                        .is_err()
+                );
+                assert!(
+                    domain.divide_product_by_vanishing_poly_on_host(a, b, &wrong_c, scale, &fft_pc, &ifft_pc).is_err()
+                );
+            }
+        }
+    }
 
     #[test]
     fn vanishing_polynomial_evaluation() {
@@ -1164,6 +1288,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_serial_precomputation_matches_parallel() {
+        for log_size in [0, 1, 7, 8, 9, 12, 16] {
+            let domain = EvaluationDomain::<Fr>::new(1 << log_size).expect("a domain");
+            let (fft_pc, ifft_pc) = domain.precompute_serial();
+            assert_eq!(fft_pc, domain.precompute_fft());
+            assert_eq!(ifft_pc, domain.precompute_ifft());
+        }
+    }
+
+    /// A multiply of two polynomials over `max_domain()` fits the pool.
+    ///
+    /// `PolyMul` is the guard that binds: its product domain is
+    /// `2 * max_domain()`, which is exactly its `pool / 4` limit.
+    /// `snarkvm_t::NTT` admits eight times the bound, so an FFT here would
+    /// prove nothing.
+    #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+    #[test]
+    fn test_max_domain_is_a_bound_polymul_accepts_cuda() {
+        use crate::fft::polynomial::PolyMultiplier;
+
+        let max = snarkvm_algorithms_cuda::max_domain();
+        assert!(max > 0, "no usable pool: either no device, or its construction failed");
+
+        let mut rng = TestRng::default();
+        let a = DensePolynomial::<Fr>::rand(max - 1, &mut rng);
+        let b = DensePolynomial::<Fr>::rand(max - 1, &mut rng);
+        let expected_degree = a.degree() + b.degree();
+
+        let mut multiplier = PolyMultiplier::new();
+        multiplier.add_polynomial_ref(&a, "a");
+        multiplier.add_polynomial_ref(&b, "b");
+        let product = multiplier.multiply().expect("the product domain is within the pool");
+
+        assert_eq!(product.degree(), expected_degree, "the multiply ran but did not produce the product");
+    }
+
+    /// One step past `PolyMul`'s pool guard is refused with
+    /// `cudaErrorNotSupported`, and the error names the domain and the limit it
+    /// exceeds.
+    #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+    #[test]
+    fn test_polymul_pool_guard_names_the_domain_and_limit_cuda() {
+        let pool = snarkvm_algorithms_cuda::pool_elements();
+        assert!(pool > 0, "no usable pool: either no device, or its construction failed");
+
+        let (limit, one) = (pool / 4, [Fr::one()]);
+        let domain = 2 * limit;
+        let err = snarkvm_algorithms_cuda::polymul(domain, &[&one, &one], &[], &Fr::zero())
+            .expect_err("a multiply larger than the pool must be refused");
+        assert_eq!(err.code, 801);
+        assert_eq!(
+            String::from(&err),
+            format!("PolyMul domain of {domain} exceeds the device pool's limit of {limit}")
+        );
+    }
+
     /// Tests that the FFTs output the correct result.
     #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
     #[test]
@@ -1245,6 +1426,111 @@ mod tests {
         }
     }
 
+    /// A `DomainCoeff` as wide as `Fr` and not `Fr`.
+    ///
+    /// Scaling multiplies twice, so a transform over it differs from one over
+    /// the same bytes as `Fr`.
+    #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+    #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+    struct Squared(Fr);
+
+    #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+    mod squared_impls {
+        use super::{Fr, Squared};
+        use snarkvm_fields::Zero;
+
+        impl Zero for Squared {
+            fn zero() -> Self {
+                Self(Fr::zero())
+            }
+
+            fn is_zero(&self) -> bool {
+                self.0.is_zero()
+            }
+        }
+
+        impl core::ops::Add for Squared {
+            type Output = Self;
+
+            fn add(self, other: Self) -> Self {
+                Self(self.0 + other.0)
+            }
+        }
+
+        impl core::ops::Sub for Squared {
+            type Output = Self;
+
+            fn sub(self, other: Self) -> Self {
+                Self(self.0 - other.0)
+            }
+        }
+
+        impl core::ops::AddAssign for Squared {
+            fn add_assign(&mut self, other: Self) {
+                self.0 += other.0;
+            }
+        }
+
+        impl core::ops::SubAssign for Squared {
+            fn sub_assign(&mut self, other: Self) {
+                self.0 -= other.0;
+            }
+        }
+
+        impl core::ops::MulAssign<Fr> for Squared {
+            fn mul_assign(&mut self, f: Fr) {
+                self.0 *= f;
+                self.0 *= f;
+            }
+        }
+    }
+
+    /// A coefficient the width of `Fr` and not `Fr` must take the host path.
+    ///
+    /// The kernel reads any buffer as `fr_t`, so on the device it would give a
+    /// wrong answer without an error.
+    #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+    #[test]
+    fn a_type_the_width_of_fr_still_takes_the_host_path() {
+        assert_eq!(
+            core::mem::size_of::<Squared>(),
+            core::mem::size_of::<Fr>(),
+            "the fixture must be as wide as `Fr` to show that a width check is not enough"
+        );
+
+        let mut rng = TestRng::default();
+        let domain = EvaluationDomain::<Fr>::new(64).unwrap();
+        let pc = domain.precompute_ifft();
+        let values: Vec<Squared> = (0..domain.size()).map(|_| Squared(Fr::rand(&mut rng))).collect();
+
+        let mut got = values.clone();
+        domain.in_order_ifft_in_place_with_pc(&mut got, &pc);
+        let mut want = values.clone();
+        domain.in_order_ifft_in_place_with_pc_on_host(&mut want, &pc);
+
+        assert_eq!(got, want, "a non-Fr coefficient must not reach the device");
+
+        // The assertion above means something only while the fixture's
+        // arithmetic differs from `Fr`'s.
+        let mut as_fr: Vec<Fr> = values.iter().map(|s| s.0).collect();
+        domain.in_order_ifft_in_place_with_pc_on_host(&mut as_fr, &pc);
+        assert_ne!(
+            got.iter().map(|s| s.0).collect::<Vec<_>>(),
+            as_fr,
+            "the fixture must not agree with `Fr` over the same bytes, or it distinguishes nothing"
+        );
+    }
+
+    /// A buffer that is not the domain panics instead of taking the host path.
+    #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+    #[test]
+    #[should_panic(expected = "exactly the domain")]
+    fn a_buffer_that_is_not_the_domain_panics() {
+        let domain = EvaluationDomain::<Fr>::new(64).unwrap();
+        let mut buffer = vec![Fr::zero(); 2 * domain.size()];
+        domain.in_order_fft_in_place(&mut buffer);
+    }
+
     #[test]
     fn test_reindex_by_subdomain_is_a_permutation() {
         // `(4, 2)` makes `period - 1` equal 1, and `(8, 1)` is the smallest subdomain.
@@ -1258,6 +1544,19 @@ mod tests {
             }
             image.sort_unstable();
             assert_eq!(image, (0..g.size()).collect::<Vec<_>>(), "big={big} small={small} not a permutation");
+        }
+    }
+
+    /// `reindex_by_subdomain` rejects an index outside the domain, up to the
+    /// largest `usize`.
+    #[test]
+    fn reindex_by_subdomain_rejects_an_index_outside_the_domain() {
+        for (big, small) in [(2usize, 1usize), (8, 2)] {
+            let g = EvaluationDomain::<Fr>::new(big).unwrap();
+            let s = EvaluationDomain::<Fr>::new(small).unwrap();
+            for index in [g.size(), usize::MAX / 2 + 2, usize::MAX] {
+                assert!(g.reindex_by_subdomain(&s, index).is_err(), "big={big} small={small} index={index}");
+            }
         }
     }
 }

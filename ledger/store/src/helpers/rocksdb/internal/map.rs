@@ -65,12 +65,118 @@ impl<K: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> InnerData
             .map_err(|e| anyhow::anyhow!("Failed to catch up with the primary: {e}"))
     }
 
+    /// Raises the database's schema version. See `schema::raise_storage_version`.
+    pub(crate) fn raise_storage_version(&self, version: StorageVersion) -> Result<()> {
+        schema::raise_storage_version(&self.database, self.database.network_id, version)
+    }
+
     /// Reads RocksDB internal properties and publishes them to the metrics registry.
     /// Any map can be used since they all share the same underlying `RocksDB` instance.
     #[cfg(feature = "metrics")]
     pub fn export_rocksdb_metrics(&self) {
         self.database.export_rocksdb_metrics();
     }
+}
+
+/// An outside crate cannot implement the map traits for a `DataMap` with a key type that the impls below do not cover.
+///
+/// ```compile_fail,E0277
+/// use serde::{Deserialize, Deserializer, Serialize, Serializer};
+/// use snarkvm_console::prelude::Result;
+/// use snarkvm_ledger_store::helpers::{MapRead, rocksdb::DataMap};
+/// use std::{
+///     borrow::{Borrow, Cow},
+///     hash::Hash,
+///     iter::Empty,
+/// };
+///
+/// #[derive(Clone, PartialEq, Eq, Hash)]
+/// struct Key;
+///
+/// impl Serialize for Key {
+///     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+///         serializer.serialize_unit()
+///     }
+/// }
+///
+/// impl<'de> Deserialize<'de> for Key {
+///     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+///         <()>::deserialize(deserializer).map(|()| Key)
+///     }
+/// }
+///
+/// impl<'a> MapRead<'a, Key, u8> for DataMap<Key, u8> {
+///     type PendingIterator = Empty<(Cow<'a, Key>, Option<Cow<'a, u8>>)>;
+///     type Iterator = Empty<(Cow<'a, Key>, Cow<'a, u8>)>;
+///     type Keys = Empty<Cow<'a, Key>>;
+///     type Values = Empty<Cow<'a, u8>>;
+///
+///     fn len_confirmed(&self) -> usize {
+///         0
+///     }
+///
+///     fn contains_key_confirmed<Q>(&self, _key: &Q) -> Result<bool>
+///     where
+///         Key: Borrow<Q>,
+///         Q: PartialEq + Eq + Hash + Serialize + ?Sized,
+///     {
+///         Ok(false)
+///     }
+///
+///     fn contains_key_speculative<Q>(&self, _key: &Q) -> Result<bool>
+///     where
+///         Key: Borrow<Q>,
+///         Q: PartialEq + Eq + Hash + Serialize + ?Sized,
+///     {
+///         Ok(false)
+///     }
+///
+///     fn get_confirmed<Q>(&'a self, _key: &Q) -> Result<Option<Cow<'a, u8>>>
+///     where
+///         Key: Borrow<Q>,
+///         Q: PartialEq + Eq + Hash + Serialize + ?Sized,
+///     {
+///         Ok(None)
+///     }
+///
+///     fn get_pending<Q>(&self, _key: &Q) -> Option<Option<u8>>
+///     where
+///         Key: Borrow<Q>,
+///         Q: PartialEq + Eq + Hash + Serialize + ?Sized,
+///     {
+///         None
+///     }
+///
+///     fn get_floor_confirmed<Q>(&'a self, _key: &Q) -> Result<Option<(Cow<'a, Key>, Cow<'a, u8>)>>
+///     where
+///         Key: Borrow<Q>,
+///         Q: PartialEq + Eq + Hash + Serialize + ?Sized,
+///     {
+///         Ok(None)
+///     }
+///
+///     fn iter_pending(&'a self) -> Self::PendingIterator {
+///         std::iter::empty()
+///     }
+///
+///     fn iter_confirmed(&'a self) -> Self::Iterator {
+///         std::iter::empty()
+///     }
+///
+///     fn keys_confirmed(&'a self) -> Self::Keys {
+///         std::iter::empty()
+///     }
+///
+///     fn values_confirmed(&'a self) -> Self::Values {
+///         std::iter::empty()
+///     }
+/// }
+/// ```
+impl<
+    K: Clone + Debug + PartialEq + Eq + Hash + Serialize + DeserializeOwned + Send + Sync,
+    V: Clone + Serialize + DeserializeOwned + Send + Sync,
+> crate::sealed::SealedMap<K, V> for DataMap<K, V>
+{
 }
 
 impl<
@@ -469,6 +575,20 @@ impl<
     }
 
     ///
+    /// Visits confirmed entries, returning read, decode, or callback errors.
+    ///
+    fn try_for_each_confirmed<F>(&'a self, mut f: F) -> Result<()>
+    where
+        F: FnMut((Cow<'a, K>, Cow<'a, V>)) -> Result<()>,
+    {
+        for entry in self.database.prefix_iterator(&self.context) {
+            let (key, value) = entry?;
+            f((Cow::Owned(unchecked_deserialize(&key[PREFIX_LEN..])?), Cow::Owned(unchecked_deserialize(&value)?)))?;
+        }
+        Ok(())
+    }
+
+    ///
     /// Returns an iterator over each key in the map.
     ///
     fn keys_confirmed(&'a self) -> Self::Keys {
@@ -633,6 +753,12 @@ impl<'a, V: 'a + Clone + Serialize + DeserializeOwned> Iterator for Values<'a, V
 }
 
 impl<K: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> DataMap<K, V> {
+    /// Compacts this map's keys. See `RocksDB::compact_prefix`.
+    pub fn compact(&self) -> Result<()> {
+        let prefix = <[u8; PREFIX_LEN]>::try_from(self.context.as_slice())?;
+        self.database.compact_prefix(prefix)
+    }
+
     #[inline]
     fn create_prefixed_key<Q>(&self, key: &Q) -> Result<SmallVec<[u8; 64]>>
     where
@@ -677,8 +803,8 @@ mod tests {
         account::{Address, FromStr},
         network::MainnetV0,
     };
+    use snarkvm_utilities::StorageMode;
 
-    use aleo_std::StorageMode;
     use anyhow::{anyhow, bail};
     use tracing_test::traced_test;
 

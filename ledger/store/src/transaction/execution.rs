@@ -23,14 +23,16 @@ use crate::{
 use console::network::prelude::*;
 use snarkvm_ledger_block::{Execution, Transaction, Transition};
 use snarkvm_synthesizer_snark::Proof;
+use snarkvm_utilities::StorageMode;
 
-use aleo_std_storage::StorageMode;
 use anyhow::Result;
 use core::marker::PhantomData;
 use std::borrow::Cow;
 
 /// A trait for execution storage.
-pub trait ExecutionStorage<N: Network>: Clone + Send + Sync {
+///
+/// This trait is sealed. Only snarkVM implements it.
+pub trait ExecutionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + Sync {
     /// The mapping of `transaction ID` to `([transition ID], has_fee)`.
     type IDMap: for<'a> Map<'a, N::TransactionID, (Vec<N::TransitionID>, bool)>;
     /// The mapping of `transition ID` to `transaction ID`.
@@ -264,22 +266,20 @@ pub trait ExecutionStorage<N: Network>: Clone + Send + Sync {
         // Construct the execution.
         let execution = Execution::from(transitions.into_iter(), global_state_root, proof)?;
 
-        // Construct the transaction.
-        let transaction = match has_fee {
-            // Retrieve the fee.
-            true => match self.fee_store().get_fee(transaction_id)? {
-                // Construct the transaction.
-                Some(fee) => Transaction::from_execution(execution, Some(fee))?,
-                None => bail!("Failed to get the fee for transaction '{transaction_id}'"),
-            },
-            false => Transaction::from_execution(execution, None)?,
+        // Retrieve the fee.
+        let fee = match has_fee {
+            true => {
+                let Some(fee) = self.fee_store().get_fee(transaction_id)? else {
+                    bail!("Failed to get the fee for transaction '{transaction_id}'");
+                };
+                Some(fee)
+            }
+            false => None,
         };
 
-        // Ensure the transaction ID matches.
-        match *transaction_id == transaction.id() {
-            true => Ok(Some(transaction)),
-            false => bail!("Mismatching transaction ID for transaction '{transaction_id}'"),
-        }
+        // Construct the transaction.
+        let execution_id = execution.to_execution_id()?;
+        Ok(Some(Transaction::Execute(*transaction_id, execution_id, Box::new(execution), fee)))
     }
 }
 
@@ -381,7 +381,7 @@ impl<N: Network, E: ExecutionStorage<N>> ExecutionStore<N, E> {
 
 impl<N: Network, E: ExecutionStorage<N>> ExecutionStore<N, E> {
     /// Returns an iterator over the execution transaction IDs, for all executions.
-    pub fn execution_transaction_ids(&self) -> impl '_ + Iterator<Item = Cow<'_, N::TransactionID>> {
+    pub(crate) fn execution_transaction_ids(&self) -> impl '_ + Iterator<Item = Cow<'_, N::TransactionID>> {
         self.storage.id_map().keys_confirmed()
     }
 }

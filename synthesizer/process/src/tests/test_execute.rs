@@ -20,6 +20,7 @@ use crate::{
     InclusionVersion,
     Process,
     Trace,
+    Translation,
     execution_cost,
     execution_cost_for_authorization,
 };
@@ -38,18 +39,15 @@ use snarkvm_ledger_store::{
     BlockStore,
     FinalizeStorage,
     FinalizeStore,
+    StorageMode,
     helpers::memory::{BlockMemory, FinalizeMemory},
 };
 use snarkvm_synthesizer_program::{FinalizeGlobalState, FinalizeStoreTrait, Program, StackTrait};
 use snarkvm_synthesizer_snark::UniversalSRS;
+use snarkvm_utilities::locks::RwLock;
 
-use aleo_std::StorageMode;
 use indexmap::{IndexMap, IndexSet};
-#[cfg(feature = "locktick")]
-use locktick::parking_lot::RwLock;
-#[cfg(not(feature = "locktick"))]
-use parking_lot::RwLock;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 type CurrentNetwork = MainnetV0;
 type CurrentAleo = AleoV0;
@@ -3471,4 +3469,388 @@ fn test_execution_keys_checks_each_key_is_of_its_kind() {
     process.lock().add_program_with_edition(&edition_1, 1).unwrap();
     let message = process.execution_keys(&authorization).unwrap_err().to_string();
     assert_eq!(message, "Record 'token.aleo/pass' is not defined.");
+}
+
+/// Builds `caller.aleo/main`, which passes one dynamic record to `token.aleo/spend` (a `note`) and another to
+/// `wrapper.aleo/peek` (an external `ticket`), and authorizes it on two records holding `1u64`, with distinct nonces.
+fn authorize_dynamic_record_inputs(
+    rng: &mut TestRng,
+) -> (
+    Process<CurrentNetwork>,
+    PrivateKey<CurrentNetwork>,
+    [Record<CurrentNetwork, Plaintext<CurrentNetwork>>; 2],
+    Authorization<CurrentNetwork>,
+) {
+    let field = |name: &str| Identifier::<CurrentNetwork>::from_str(name).unwrap().to_field().unwrap();
+    let (token, wrapper, aleo, spend, peek) =
+        (field("token"), field("wrapper"), field("aleo"), field("spend"), field("peek"));
+    let programs = [
+        r"
+        program token.aleo;
+        record note: owner as address.private; amount as u64.private;
+        record ticket: owner as address.private; amount as u64.private;
+        function spend: input r0 as note.record; add r0.amount 0u64 into r1; output r1 as u64.private;",
+        r"
+        import token.aleo;
+        program wrapper.aleo;
+        function peek: input r0 as token.aleo/ticket.record; add r0.amount 0u64 into r1; output r1 as u64.private;",
+        format!(
+            r"
+        program caller.aleo;
+        function main:
+            input r0 as dynamic.record;
+            input r1 as dynamic.record;
+            call.dynamic {token} {aleo} {spend} with r0 (as dynamic.record) into r2 (as u64.private);
+            call.dynamic {wrapper} {aleo} {peek} with r1 (as dynamic.record) into r3 (as u64.private);
+            output r2 as u64.private;"
+        )
+        .as_str(),
+    ]
+    .map(|source| Program::<CurrentNetwork>::from_str(source).unwrap());
+
+    let process = Process::<CurrentNetwork>::load().unwrap();
+    for program in &programs {
+        process.lock().add_program(program).unwrap();
+    }
+
+    let private_key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+    let address = Address::try_from(&private_key).unwrap();
+    let records = [console::types::Group::<CurrentNetwork>::zero(), console::types::Group::generator()].map(|nonce| {
+        Record::<CurrentNetwork, Plaintext<CurrentNetwork>>::from_str(&format!(
+            "{{ owner: {address}.private, amount: 1u64.private, _nonce: {nonce}.public, _version: 1u8.public }}"
+        ))
+        .unwrap()
+    });
+    let inputs = records.each_ref().map(|record| Value::DynamicRecord(DynamicRecord::from_record(record).unwrap()));
+    let authorization = process
+        .authorize::<CurrentAleo, _>(
+            &private_key,
+            ProgramID::from_str("caller.aleo").unwrap(),
+            Identifier::from_str("main").unwrap(),
+            inputs.iter(),
+            rng,
+        )
+        .unwrap();
+    (process, private_key, records, authorization)
+}
+
+/// An authorization read back from bytes holds its dynamic records without their entry data. `authorize_requests`
+/// and `execute` still check a dynamic callee's inputs against the call's, and accept it.
+#[test]
+fn test_dynamic_record_inputs_are_checked_without_entry_data() {
+    let rng = &mut TestRng::default();
+    let (process, _, _, authorization) = authorize_dynamic_record_inputs(rng);
+
+    let decoded = Authorization::<CurrentNetwork>::read_le(&authorization.to_bytes_le().unwrap()[..]).unwrap();
+    let root = decoded.peek_next().unwrap();
+    for input in root.inputs() {
+        let Value::DynamicRecord(record) = input else { panic!("expected a dynamic record, found {input}") };
+        assert!(record.data().is_none());
+    }
+
+    process
+        .get_stack(ProgramID::from_str("caller.aleo").unwrap())
+        .unwrap()
+        .authorize_requests::<CurrentAleo, _>(decoded.to_vec_deque().into(), rng)
+        .unwrap();
+    process.execute::<CurrentAleo, _>(decoded, rng).unwrap();
+}
+
+/// `Translation::prepare_verifier_inputs` takes a map of owned functions, and the verifier calls
+/// `prepare_verifier_inputs_internal` with a map of borrowed functions. Both return the same batches for an execution
+/// that translates a local record and an external record.
+#[test]
+fn test_prepare_verifier_inputs_matches_for_owned_and_borrowed_functions() -> Result<()> {
+    let rng = &mut TestRng::default();
+    let (process, _, _, authorization) = authorize_dynamic_record_inputs(rng);
+    let (_, trace) = process.execute::<CurrentAleo, _>(authorization, rng)?;
+    let transitions = trace.transitions();
+
+    let stacks =
+        transitions.iter().map(|transition| process.get_stack(transition.program_id())).collect::<Result<Vec<_>>>()?;
+    let functions = transitions
+        .iter()
+        .zip_eq(&stacks)
+        .map(|(transition, stack)| stack.get_function_ref(transition.function_name()))
+        .collect::<Result<Vec<_>>>()?;
+    let owned = transitions
+        .iter()
+        .zip_eq(&functions)
+        .map(|(transition, function)| (*transition.id(), (transition, (*function).clone())))
+        .collect::<HashMap<_, _>>();
+    let borrowed = transitions
+        .iter()
+        .zip_eq(&functions)
+        .map(|(transition, function)| (*transition.id(), (transition, *function)))
+        .collect::<HashMap<_, _>>();
+    let get_verifying_key = |(program_id, record_name): &(ProgramID<CurrentNetwork>, Identifier<CurrentNetwork>)| {
+        process.get_stack(program_id)?.get_verifying_key(record_name)
+    };
+
+    let from_owned = Translation::prepare_verifier_inputs(transitions.iter(), &owned, &get_verifying_key)?;
+    let from_borrowed =
+        Translation::prepare_verifier_inputs_internal(transitions.iter(), &borrowed, &get_verifying_key)?;
+
+    // One batch for the local `token.aleo/note` and one for the external `token.aleo/ticket`, one input each.
+    assert_eq!(from_owned.iter().map(|(_, inputs)| inputs.len()).collect::<Vec<_>>(), [1, 1]);
+    // The batches come from a `HashMap`, so their order differs between calls.
+    assert_eq!(from_owned.len(), from_borrowed.len());
+    for batch in &from_owned {
+        assert!(from_borrowed.contains(batch), "Missing batch from the borrowed map");
+    }
+    Ok(())
+}
+
+/// A dynamic callee request that takes a record other than the call's input, or the same record with the owner's
+/// visibility changed, is rejected by `authorize_requests` and by `execute`, before `execute` creates the callee's key.
+/// A different record fails the inputs check, and a changed visibility fails the callee's input types. Both callees
+/// are covered: `token.aleo/spend` takes a local `note`, and `wrapper.aleo/peek` an external `ticket`.
+#[test]
+fn test_dynamic_record_inputs_reject_another_record() {
+    let rng = &mut TestRng::default();
+    let (process, private_key, records, authorization) = authorize_dynamic_record_inputs(rng);
+    let address = Address::try_from(&private_key).unwrap();
+
+    // The callee's index in the authorization, its program, function and input type, and its record.
+    let callees = [
+        (1, "token.aleo", "spend", "note.record", &records[0]),
+        (2, "wrapper.aleo", "peek", "token.aleo/ticket.record", &records[1]),
+    ];
+    for (index, program, function, input_type, record) in callees {
+        for (owner, amount, expected) in [
+            ("private", "2u64", "different inputs"),
+            ("public", "1u64", "Visibility of record entry 'owner' does not match"),
+        ] {
+            let mut requests = authorization.to_vec_deque();
+            let root = requests.pop_front().unwrap();
+            let other = Record::<CurrentNetwork, Plaintext<CurrentNetwork>>::from_str(&format!(
+                "{{ owner: {address}.{owner}, amount: {amount}.private, _nonce: {}.public, _version: 1u8.public }}",
+                record.nonce()
+            ))
+            .unwrap();
+            let resigned = Request::sign(
+                &private_key,
+                ProgramID::from_str(program).unwrap(),
+                Identifier::from_str(function).unwrap(),
+                [Value::Record(other)].iter(),
+                &[ValueType::from_str(input_type).unwrap()],
+                Some(*root.tvk()),
+                false,
+                None,
+                true,
+                rng,
+            )
+            .unwrap();
+            requests[index - 1] = resigned;
+            let tampered = Authorization::new(root);
+            for request in requests {
+                tampered.push(request).unwrap();
+            }
+            let case = format!("{program}/{function}: owner {owner}, amount {amount}");
+
+            let error = process
+                .get_stack(ProgramID::from_str("caller.aleo").unwrap())
+                .unwrap()
+                .authorize_requests::<CurrentAleo, _>(tampered.to_vec_deque().into(), rng)
+                .expect_err(&case);
+            assert!(format!("{error:#}").contains(expected), "{case}: {error:#}");
+
+            let error = process.execute::<CurrentAleo, _>(tampered, rng).map(|_| ()).expect_err(&case);
+            assert!(format!("{error:#}").contains(expected), "{case}: {error:#}");
+            let stack = process.get_stack(ProgramID::from_str(program).unwrap()).unwrap();
+            assert!(!stack.contains_proving_key(&Identifier::from_str(function).unwrap()), "{case}");
+        }
+    }
+}
+
+/// Each function builds a scalar from a caller-supplied input. The circuit only constrains the input to be less than
+/// the scalar modulus, so an input at or above the modulus leaves the circuit unsatisfied.
+const UNCHECKED_SCALAR_PROGRAM: &str = r"
+program unchecked_scalar.aleo;
+function with_output:
+    input r0 as [boolean; 251u32].private;
+    deserialize.bits.raw r0 ([boolean; 251u32]) into r1 (scalar);
+    output r1 as scalar.private;
+function no_output:
+    input r0 as [boolean; 251u32].private;
+    deserialize.bits.raw r0 ([boolean; 251u32]) into r1 (scalar);
+function used_internally:
+    input r0 as [boolean; 251u32].private;
+    deserialize.bits.raw r0 ([boolean; 251u32]) into r1 (scalar);
+    mul group::GEN r1 into r2;
+    output r2 as group.private;
+function cast_field:
+    input r0 as field.private;
+    cast r0 into r1 as scalar;
+    output r1 as scalar.private;
+";
+
+/// The console evaluation error for each input of `unchecked_scalar_cases` at or above the scalar modulus.
+const SCALAR_MODULUS_ERROR: &str = "failed: The scalar is greater than or equal to the modulus.";
+
+/// Returns the functions of `UNCHECKED_SCALAR_PROGRAM`, each with an input below the scalar modulus and an input at
+/// or above it.
+fn unchecked_scalar_cases() -> Vec<(&'static str, Value<CurrentNetwork>, Value<CurrentNetwork>)> {
+    let bits = |bit: bool| Value::Plaintext(Plaintext::from_bit_array(vec![bit; 251], 251).unwrap());
+    // The scalar modulus is 2111115437357092606062206234695386632838870926408408195193685246394721360383.
+    let below_modulus =
+        Value::from_str("2111115437357092606062206234695386632838870926408408195193685246394721360382field").unwrap();
+    let modulus =
+        Value::from_str("2111115437357092606062206234695386632838870926408408195193685246394721360383field").unwrap();
+    vec![
+        ("with_output", bits(false), bits(true)),
+        ("no_output", bits(false), bits(true)),
+        ("used_internally", bits(false), bits(true)),
+        ("cast_field", below_modulus, modulus),
+    ]
+}
+
+/// `authorize` refuses an input that leaves the circuit unsatisfied, and authorizes and executes an input that does
+/// not.
+#[test]
+fn test_authorize_rejects_unsatisfied_circuit() {
+    let rng = &mut TestRng::default();
+
+    let program = Program::<CurrentNetwork>::from_str(UNCHECKED_SCALAR_PROGRAM).unwrap();
+    let process = Process::<CurrentNetwork>::load().unwrap();
+    process.lock().add_program(&program).unwrap();
+    let private_key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+
+    for (function, valid, invalid) in unchecked_scalar_cases() {
+        let authorization =
+            process.authorize::<CurrentAleo, _>(&private_key, program.id(), function, [valid].iter(), rng).unwrap();
+        process.execute::<CurrentAleo, _>(authorization, rng).unwrap();
+
+        let error = process
+            .authorize::<CurrentAleo, _>(&private_key, program.id(), function, [invalid].iter(), rng)
+            .map(|_| ())
+            .expect_err(function);
+        assert!(format!("{error:#}").contains("is not satisfied"), "{function}: {error:#}");
+        assert!(format!("{error:#}").contains(SCALAR_MODULUS_ERROR), "{function}: {error:#}");
+    }
+}
+
+/// `execute_function` in `PackageRun` mode refuses an input that leaves the circuit unsatisfied.
+#[test]
+fn test_package_run_rejects_unsatisfied_circuit() {
+    let rng = &mut TestRng::default();
+
+    let program = Program::<CurrentNetwork>::from_str(UNCHECKED_SCALAR_PROGRAM).unwrap();
+    let process = Process::<CurrentNetwork>::load().unwrap();
+    process.lock().add_program(&program).unwrap();
+    let stack = process.get_stack(program.id()).unwrap();
+    let private_key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+
+    for (function, valid, invalid) in unchecked_scalar_cases() {
+        let function_name = Identifier::from_str(function).unwrap();
+        let input_types = stack.get_function(&function_name).unwrap().input_types();
+        let mut package_run = |input: Value<CurrentNetwork>| {
+            let request = Request::sign(
+                &private_key,
+                *program.id(),
+                function_name,
+                [input].iter(),
+                &input_types,
+                None,
+                true,
+                None,
+                false,
+                rng,
+            )
+            .unwrap();
+            let call_stack = CallStack::PackageRun(vec![request], private_key, Default::default());
+            stack.execute_function::<CurrentAleo, _>(call_stack, None, None, rng).map(|_| ()).map_err(Error::from)
+        };
+
+        package_run(valid).unwrap();
+        let error = package_run(invalid).expect_err(function);
+        assert!(format!("{error:#}").contains("is not satisfied"), "{function}: {error:#}");
+        assert!(format!("{error:#}").contains(SCALAR_MODULUS_ERROR), "{function}: {error:#}");
+    }
+}
+
+/// `authorize` names the instruction that fails in the console evaluation when the circuit is unsatisfied. A halt adds
+/// no operand values.
+#[test]
+fn test_authorize_unsatisfied_circuit_names_the_failure() -> Result<()> {
+    let rng = &mut TestRng::default();
+
+    let child = Program::<CurrentNetwork>::from_str(
+        r"
+program unsatisfied_child.aleo;
+function add_u8:
+    input r0 as u8.private;
+    input r1 as u8.private;
+    add r0 r1 into r2;
+    output r2 as u8.private;
+function caller_is_not_signer:
+    input r0 as u8.private;
+    assert.neq self.caller self.signer;
+function caller_is_signer:
+    input r0 as u8.private;
+    assert.eq self.caller self.signer;
+",
+    )?;
+    let parent = Program::<CurrentNetwork>::from_str(
+        r"
+import unsatisfied_child.aleo;
+program unsatisfied_parent.aleo;
+function call_caller_is_signer:
+    input r0 as u8.private;
+    call unsatisfied_child.aleo/caller_is_signer r0;
+",
+    )?;
+    let process = Process::<CurrentNetwork>::load()?;
+    process.lock().add_program(&child)?;
+    process.lock().add_program(&parent)?;
+    let private_key = PrivateKey::<CurrentNetwork>::new(rng)?;
+    let signer = Address::try_from(&private_key)?;
+    let parent_address = parent.id().to_address()?;
+
+    let cases = [
+        (
+            child.id(),
+            "add_u8",
+            vec!["255u8", "1u8"],
+            (
+                "'unsatisfied_child.aleo/add_u8' is not satisfied on the given inputs (".to_string(),
+                " constraints): the console evaluation halted".to_string(),
+            ),
+        ),
+        (
+            child.id(),
+            "caller_is_not_signer",
+            vec!["0u8"],
+            (
+                "'unsatisfied_child.aleo/caller_is_not_signer' is not satisfied on the given inputs (".to_string(),
+                format!(
+                    " constraints): Instruction (assert.neq self.caller self.signer;) at index 0 failed: 'assert.neq' \
+                 failed: '{signer}' is equal to '{signer}' (should not be equal)"
+                ),
+            ),
+        ),
+        (
+            parent.id(),
+            "call_caller_is_signer",
+            vec!["0u8"],
+            (
+                "'unsatisfied_child.aleo/caller_is_signer' is not satisfied on the given inputs (".to_string(),
+                format!(
+                    " constraints): Instruction (assert.eq self.caller self.signer;) at index 0 failed: 'assert.eq' \
+                 failed: '{parent_address}' is not equal to '{signer}' (should be equal)"
+                ),
+            ),
+        ),
+    ];
+    for (program_id, function, inputs, (contained, suffix)) in cases {
+        let inputs = inputs.into_iter().map(Value::<CurrentNetwork>::from_str).collect::<Result<Vec<_>>>()?;
+        let Err(error) = process.authorize::<CurrentAleo, _>(&private_key, program_id, function, inputs.iter(), rng)
+        else {
+            bail!("{function}: expected an error");
+        };
+        let error = error.to_string();
+        assert!(error.contains(&contained), "{function}: expected '{contained}' in '{error}'");
+        assert!(error.ends_with(&suffix), "{function}: expected '{error}' to end with '{suffix}'");
+    }
+    Ok(())
 }

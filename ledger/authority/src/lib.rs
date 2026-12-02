@@ -23,7 +23,7 @@ mod serialize;
 mod string;
 
 use console::{
-    account::{Address, PrivateKey, Signature},
+    account::{Address, ComputeKeyCache, PrivateKey, Signature},
     network::Network,
     prelude::{
         Debug,
@@ -123,6 +123,7 @@ impl<N: Network> Authority<N> {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)]
 pub mod test_helpers {
     use super::*;
     use console::prelude::{TestRng, Uniform};

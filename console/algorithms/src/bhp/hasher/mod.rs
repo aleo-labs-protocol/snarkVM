@@ -20,10 +20,8 @@ mod tests;
 
 use crate::Blake2Xs;
 use snarkvm_console_types::prelude::*;
-use snarkvm_utilities::BigInteger;
+use snarkvm_utilities::{BigInteger, timing_span, tracing::trace};
 
-#[cfg(not(feature = "serial"))]
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -60,29 +58,51 @@ impl<E: Environment, const NUM_WINDOWS: u8, const WINDOW_SIZE: u8> BHPHasher<E, 
     /// The minimum number of input bits (at least one window).
     const MIN_BITS: usize = WINDOW_SIZE as usize * BHP_CHUNK_SIZE;
 
+    /// Largest absolute value of one window sum, `4 * (16^window_size - 1) / 15`.
+    ///
+    /// Chunk `j` contributes a coefficient in `{±1, ±2, ±3, ±4}` times `16^j`.
+    /// Returns an error when that sum does not fit in `E::BigInteger`.
+    fn window_sum_bound(window_size: u8) -> Result<E::BigInteger> {
+        let mut place = E::BigInteger::from(1_u64);
+        let mut sum = E::BigInteger::from(0_u64);
+        for index in 0..u32::from(window_size) {
+            let mut term = place;
+            term.muln(2);
+            ensure!(term > place, "BHP window sum exceeds the integer width");
+            ensure!(!sum.add_nocarry(&term), "BHP window sum exceeds the integer width");
+            if index + 1 < u32::from(window_size) {
+                let previous = place;
+                place.muln(4);
+                ensure!(place > previous, "BHP window sum exceeds the integer width");
+            }
+        }
+        Ok(sum)
+    }
+
     /// Initializes a new instance of BHP with the given domain.
     pub fn setup(domain: &str) -> Result<Self> {
-        #[cfg(feature = "dev-print")]
-        let timer = std::time::Instant::now();
+        let _timer = timing_span!(
+            "BHP hasher setup",
+            num_windows = NUM_WINDOWS,
+            window_size = WINDOW_SIZE,
+            num_combined_chunks = BHP_NUM_COMBINED_CHUNKS,
+            domain
+        )
+        .entered();
 
-        // Calculate the maximum window size.
-        let mut maximum_window_size = 0;
-        let mut range = E::BigInteger::from(2_u64);
-        while range < E::Scalar::modulus_minus_one_div_two() {
-            // range < (p-1)/2
-            range.muln(4); // range * 2^4
-            maximum_window_size += 1;
-        }
-        ensure!(WINDOW_SIZE <= maximum_window_size, "The maximum BHP window size is {maximum_window_size}");
+        // Chunk `j` contributes a coefficient in {±1, ±2, ±3, ±4} times `16^j`.
+        // The absolute value of one window is at most `4 * (16^WINDOW_SIZE - 1) / 15`.
+        // Incomplete Montgomery addition divides by a difference of x-coordinates.
+        // The division is defined when that bound is below the group order and no base is the identity.
+        let window_sum = Self::window_sum_bound(WINDOW_SIZE)?;
+        ensure!(window_sum < E::Scalar::modulus(), "BHP window sum must be below the group order");
 
         // Compute the bases.
         let bases = (0..NUM_WINDOWS)
             .map(|index| {
                 // Construct an indexed message to attempt to sample a base.
-                let (generator, _, _) = Blake2Xs::hash_to_curve::<E::Affine>(&format!(
-                    "Aleo.BHP.{NUM_WINDOWS}.{WINDOW_SIZE}.{domain}.{index}"
-                ));
-                let mut base = Group::<E>::new(generator);
+                let mut base =
+                    Blake2Xs::hash_to_generator::<E>(&format!("Aleo.BHP.{NUM_WINDOWS}.{WINDOW_SIZE}.{domain}.{index}"));
                 // Compute the generators for the sampled base.
                 let mut powers = Vec::with_capacity(WINDOW_SIZE as usize);
                 for _ in 0..WINDOW_SIZE {
@@ -97,10 +117,17 @@ impl<E: Environment, const NUM_WINDOWS: u8, const WINDOW_SIZE: u8> BHPHasher<E, 
         ensure!(bases.len() == NUM_WINDOWS as usize, "Incorrect number of BHP windows ({})", bases.len());
         for window in &bases {
             ensure!(window.len() == WINDOW_SIZE as usize, "Incorrect BHP window size ({})", window.len());
+            // Hash-to-curve clears the cofactor and resamples the identity.
+            // A stored identity has no Montgomery coordinates.
+            for base in window {
+                ensure!(!base.is_zero(), "BHP base point is the identity");
+            }
         }
 
         // Compute the bases lookup.
-        let bases_lookup = cfg_iter!(bases)
+        // No rayon here: a worker setting up a static BHP could steal a job that waits on it.
+        let bases_lookup = bases
+            .iter()
             .map(|window| {
                 window
                     .iter()
@@ -141,7 +168,8 @@ impl<E: Environment, const NUM_WINDOWS: u8, const WINDOW_SIZE: u8> BHPHasher<E, 
         // corresponding to the first six bits of the input. Note that bases
         // lookup must still be kept around since the ending bits of an input
         // could end in the middle of any preprocessed combined chunk.
-        let combined_bases_lookup: Arc<[Vec<Vec<Group<E>>>]> = cfg_iter!(bases_lookup)
+        let combined_bases_lookup: Arc<[Vec<Vec<Group<E>>>]> = bases_lookup
+            .iter()
             .map(|window| {
                 window
                     .chunks_exact(BHP_NUM_COMBINED_CHUNKS)
@@ -159,9 +187,8 @@ impl<E: Environment, const NUM_WINDOWS: u8, const WINDOW_SIZE: u8> BHPHasher<E, 
             .into();
 
         // Next, compute the random base.
-        let (generator, _, _) =
-            Blake2Xs::hash_to_curve::<E::Affine>(&format!("Aleo.BHP.{NUM_WINDOWS}.{WINDOW_SIZE}.{domain}.Randomizer"));
-        let mut base_power = Group::<E>::new(generator);
+        let mut base_power =
+            Blake2Xs::hash_to_generator::<E>(&format!("Aleo.BHP.{NUM_WINDOWS}.{WINDOW_SIZE}.{domain}.Randomizer"));
         let mut random_base = Vec::with_capacity(Scalar::<E>::size_in_bits());
         for _ in 0..Scalar::<E>::size_in_bits() {
             random_base.push(base_power);
@@ -172,17 +199,11 @@ impl<E: Environment, const NUM_WINDOWS: u8, const WINDOW_SIZE: u8> BHPHasher<E, 
             "Incorrect number of BHP random base powers ({})",
             random_base.len()
         );
+        for base in &random_base {
+            ensure!(!base.is_zero(), "BHP random base point is the identity");
+        }
 
-        #[cfg(feature = "dev-print")]
-        {
-            // Display the setup time and approximate hasher size.
-
-            let elapsed = timer.elapsed().as_micros() as f64 / 1000.0;
-
-            println!(
-                " • BHP hasher setup (NUM_WINDOWS = {NUM_WINDOWS}, WINDOW_SIZE = {WINDOW_SIZE}, NUM_COMBINED_CHUNKS = {BHP_NUM_COMBINED_CHUNKS}, DOMAIN = '{domain}'): {elapsed:.2} ms"
-            );
-
+        trace!("Approximate BHP hasher size: {} B", {
             // The number of group elements stored in the hasher is
             //    N (basis elements)
             //  + N * 8 (lookup for basis elements)
@@ -193,7 +214,6 @@ impl<E: Environment, const NUM_WINDOWS: u8, const WINDOW_SIZE: u8> BHPHasher<E, 
             //  - W_SIZE = WINDOW_SIZE,
             //  - N = number of basis elements = NUM_W * W_SIZE,
             //  - C = BHP_NUM_COMBINED_CHUNKS
-
             let num_els_bases: usize = bases.iter().map(|v| v.len()).sum();
             let num_els_bases_lookup: usize =
                 bases_lookup.iter().map(|vs| vs.iter().map(|v| v.len()).sum::<usize>()).sum();
@@ -201,11 +221,9 @@ impl<E: Environment, const NUM_WINDOWS: u8, const WINDOW_SIZE: u8> BHPHasher<E, 
                 combined_bases_lookup.iter().map(|vs| vs.iter().map(|v| v.len()).sum::<usize>()).sum();
             let num_els_random_base = random_base.len();
 
-            let bytes = (num_els_bases + num_els_bases_lookup + num_els_combined_bases_lookup + num_els_random_base)
-                * std::mem::size_of::<Group<E>>();
-
-            println!("   Approximate BHP hasher size: {bytes} B");
-        }
+            (num_els_bases + num_els_bases_lookup + num_els_combined_bases_lookup + num_els_random_base)
+                * std::mem::size_of::<Group<E>>()
+        });
 
         Ok(Self {
             bases: Arc::new(bases),

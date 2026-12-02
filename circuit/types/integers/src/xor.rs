@@ -47,9 +47,10 @@ impl<E: Environment, I: IntegerType> BitXor<&Integer<E, I>> for &Integer<E, I> {
 
     /// Returns `(self != other)`.
     fn bitxor(self, other: &Integer<E, I>) -> Self::Output {
-        let mut output = self.clone();
-        output ^= other;
-        output
+        Self::Output {
+            bits_le: self.bits_le.iter().zip_eq(other.bits_le.iter()).map(|(a, b)| a ^ b).collect(),
+            phantom: Default::default(),
+        }
     }
 }
 
@@ -63,41 +64,7 @@ impl<E: Environment, I: IntegerType> BitXorAssign<Integer<E, I>> for Integer<E, 
 impl<E: Environment, I: IntegerType> BitXorAssign<&Integer<E, I>> for Integer<E, I> {
     /// Sets `self` as `(self != other)`.
     fn bitxor_assign(&mut self, other: &Integer<E, I>) {
-        // Stores the bitwise XOR of `self` and `other` in `self`.
-        *self = Self {
-            bits_le: self.bits_le.iter().zip_eq(other.bits_le.iter()).map(|(a, b)| a ^ b).collect(),
-            phantom: Default::default(),
-        }
-    }
-}
-
-impl<E: Environment, I: IntegerType> Metrics<dyn BitXor<Integer<E, I>, Output = Integer<E, I>>> for Integer<E, I> {
-    type Case = (Mode, Mode);
-
-    fn count(case: &Self::Case) -> Count {
-        match (case.0, case.1) {
-            (Mode::Constant, _) | (_, Mode::Constant) => Count::is(0, 0, 0, 0),
-            (_, _) => Count::is(0, 0, I::BITS, I::BITS),
-        }
-    }
-}
-
-impl<E: Environment, I: IntegerType> OutputMode<dyn BitXor<Integer<E, I>, Output = Integer<E, I>>> for Integer<E, I> {
-    type Case = (CircuitType<Integer<E, I>>, CircuitType<Integer<E, I>>);
-
-    fn output_mode(case: &Self::Case) -> Mode {
-        match ((case.0.mode(), &case.0), (case.1.mode(), &case.1)) {
-            ((Mode::Constant, _), (Mode::Constant, _)) => Mode::Constant,
-            ((Mode::Constant, case), (mode, _)) | ((mode, _), (Mode::Constant, case)) => match case {
-                // Determine if the constant is all zeros.
-                CircuitType::Constant(constant) => match constant.eject_value().is_zero() {
-                    true => mode,
-                    false => Mode::Private,
-                },
-                _ => E::halt(format!("The constant is required to determine the output mode of Constant OR {mode}")),
-            },
-            (_, _) => Mode::Private,
-        }
+        *self = &*self ^ other;
     }
 }
 
@@ -124,8 +91,7 @@ mod tests {
         Circuit::scope(name, || {
             let candidate = (&a).bitxor(&b);
             assert_eq!(expected, candidate.eject_value());
-            assert_count!(BitXor(Integer<I>, Integer<I>) => Integer<I>, &(mode_a, mode_b));
-            assert_output_mode!(BitXor(Integer<I>, Integer<I>) => Integer<I>, &(CircuitType::from(&a), CircuitType::from(&b)), candidate);
+            assert_scope!();
         });
         Circuit::reset();
     }

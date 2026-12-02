@@ -19,7 +19,7 @@ use snarkvm_algorithms::{crypto_hash::sha256::sha256, snark::varuna::VarunaVersi
 use snarkvm_circuit::{Aleo, Assignment};
 use snarkvm_console::{
     account::PrivateKey,
-    network::{CanaryV0, MainnetV0, Network, TestnetV0},
+    network::{MainnetV0, Network, TestnetV0},
     prelude::ToBytes,
     program::{DynamicRecord, Identifier, One, ProgramID, ToFields, Zero, compute_function_id},
     types::{Address, Field, Group, U16},
@@ -141,7 +141,7 @@ pub fn sample_assignment<N: Network, A: Aleo<Network = N>>(
     Ok((translation_assignment.to_circuit_assignment::<A>(translation_index, None, None, None)?, verifier_inputs))
 }
 
-/// Synthesizes the circuit keys for the credits.aleo credits record translation circuit. (cargo run --release --example translation [network])
+/// Synthesizes the circuit keys for the credits.aleo credits record translation circuit. (cargo run --release --features filesystem --example translation [network])
 pub fn translation<N: Network, A: Aleo<Network = N>>() -> Result<()> {
     let rng = &mut rand::rng();
     let process = Process::<N>::setup::<A, _>(rng)?;
@@ -206,7 +206,7 @@ pub fn translation<N: Network, A: Aleo<Network = N>>() -> Result<()> {
 }
 
 /// Run the following command to generate the translation circuit keys.
-/// `cargo run --example translation [network]`
+/// `cargo run --features filesystem --example translation [network]`
 pub fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
@@ -221,9 +221,6 @@ pub fn main() -> Result<()> {
         }
         "testnet" => {
             translation::<TestnetV0, snarkvm_circuit::AleoTestnetV0>()?;
-        }
-        "canary" => {
-            translation::<CanaryV0, snarkvm_circuit::AleoCanaryV0>()?;
         }
         _ => panic!("Invalid network"),
     };
