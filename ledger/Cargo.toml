@@ -1,6 +1,6 @@
 [package]
 name = "snarkvm-ledger"
-version = "4.13.1"
+version = "5.0.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "A node ledger for a decentralized virtual machine"
 homepage = "https://aleo.org"
@@ -145,9 +145,6 @@ workspace = true
 workspace = true
 
 [dependencies.anyhow]
-workspace = true
-
-[dependencies.cfg-if]
 workspace = true
 
 [dependencies.indexmap]

@@ -27,7 +27,17 @@ use core::any::TypeId;
 pub struct VariableBase;
 
 impl VariableBase {
+    /// Returns the sum of `bases[i] * scalars[i]` over `0..scalars.len()`.
+    ///
+    /// Panics if `scalars.len() > bases.len()`. Each scalar must be below
+    /// `2^G::ScalarField::size_in_bits()`. See `batched::msm` for bases outside
+    /// the prime-order subgroup.
     pub fn msm<G: AffineCurve>(bases: &[G], scalars: &[<G::ScalarField as PrimeField>::BigInteger]) -> G::Projective {
+        assert!(scalars.len() <= bases.len());
+        debug_assert!(
+            scalars.iter().all(|s| batched::scalar_fits_in_bits(s, G::ScalarField::size_in_bits())),
+            "MSM scalars must be below 2^size_in_bits()",
+        );
         #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
         // TODO SNP: where to set the threshold
         if TypeId::of::<G>() == TypeId::of::<G1Affine>() && scalars.len() > 1024 {
@@ -58,8 +68,11 @@ impl VariableBase {
     /// Multi-scalar multiplications over field elements, several at once.
     ///
     /// Returns the sum of `base * scalar` over each of `msms`, in their
-    /// order. Each MSM runs on the CPU, also in a `cuda` build, by the method
-    /// that [`Self::msm`] picks for its size on the CPU.
+    /// order. Every MSM runs on the CPU, also in a `cuda` build. The MSMs
+    /// below the bucket method's cutoff go together through
+    /// `AffineCurve::msm_lanes` where the curve has lanes. Every other MSM
+    /// takes the method that [`Self::msm`] picks for its size on the CPU.
+    /// See `batched::msm` for bases outside the prime-order subgroup.
     ///
     /// Hazard: do not send these MSMs to a CUDA device. Proof verification
     /// calls this function, both in `VM::check_transaction` and in finalize's
@@ -68,11 +81,18 @@ impl VariableBase {
     /// or reject a valid transaction and commit a block that differs from its
     /// peers' blocks.
     pub fn msm_many<G: AffineCurve>(msms: &[&[(G, G::ScalarField)]]) -> Vec<G::Projective> {
+        let msm = |terms: &[(G, G::ScalarField)]| {
+            let (bases, scalars): (Vec<_>, Vec<_>) =
+                terms.iter().map(|(base, scalar)| (*base, scalar.to_bigint())).unzip();
+            Self::msm_on_cpu(&bases, &scalars)
+        };
+        let is_small = |terms: &[(G, G::ScalarField)]| terms.len() < batched::BUCKET_MIN_BASES;
+        let small: Vec<_> = msms.iter().copied().filter(|terms| is_small(terms)).collect();
+        let mut small_sums = G::msm_lanes(&small).map(Vec::into_iter);
         msms.iter()
             .map(|terms| {
-                let (bases, scalars): (Vec<_>, Vec<_>) =
-                    terms.iter().map(|(base, scalar)| (*base, scalar.to_bigint())).unzip();
-                Self::msm_on_cpu(&bases, &scalars)
+                let sum = small_sums.as_mut().filter(|_| is_small(terms)).and_then(Iterator::next);
+                sum.unwrap_or_else(|| msm(terms))
             })
             .collect()
     }
@@ -143,7 +163,8 @@ mod tests {
     #[test]
     fn test_msm_small_edge_cases() {
         use snarkvm_curves::ProjectiveCurve;
-        use snarkvm_fields::{Field, One, Zero};
+        use snarkvm_fields::{Field, FieldParameters, One, Zero};
+        use snarkvm_utilities::BigInteger;
 
         let two = Fr::from(2u64);
         let special = [
@@ -183,6 +204,15 @@ mod tests {
             let naive = VariableBase::msm_naive(bases.as_slice(), all_special.as_slice()).to_affine();
             let candidate = batched::msm(bases.as_slice(), all_special.as_slice()).to_affine();
             assert_eq!(naive, candidate, "MSM size: {msm_size}, special scalars");
+
+            // A scalar at or above the modulus, below 2^253.
+            let mut above = scalars.clone();
+            let mut big = <Fr as PrimeField>::Parameters::MODULUS;
+            big.add_nocarry(&(msm_size as u64).into());
+            above[msm_size / 2] = big;
+            let naive = VariableBase::msm_naive(bases.as_slice(), above.as_slice()).to_affine();
+            let candidate = batched::msm(bases.as_slice(), above.as_slice()).to_affine();
+            assert_eq!(naive, candidate, "MSM size: {msm_size}, a scalar above the modulus");
         }
     }
 
@@ -287,6 +317,52 @@ mod tests {
                 bases.iter().zip(&scalars).map(|(base, scalar)| (*base, Fr::from_bigint(*scalar).unwrap())).collect();
             assert_eq!(VariableBase::msm_many(&[pairs.as_slice()])[0].to_affine(), naive, "{case}");
         }
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_msm_panics_when_more_scalars_than_bases() {
+        let mut rng = TestRng::default();
+        let (bases, _) = create_scalar_bases::<G1Affine, Fr>(&mut rng, 4);
+        let (_, scalars) = create_scalar_bases::<G1Affine, Fr>(&mut rng, 5);
+        let _ = VariableBase::msm(&bases, &scalars);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_msm_edwards_panics_when_more_scalars_than_bases() {
+        use snarkvm_curves::edwards_bls12::{EdwardsAffine, Fr as EdwardsFr};
+
+        let mut rng = TestRng::default();
+        let (bases, _) = create_scalar_bases::<EdwardsAffine, EdwardsFr>(&mut rng, 4);
+        let (_, scalars) = create_scalar_bases::<EdwardsAffine, EdwardsFr>(&mut rng, 5);
+        let _ = VariableBase::msm(&bases, &scalars);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "MSM scalars must be below 2^size_in_bits()")]
+    fn test_msm_debug_panics_on_scalar_at_size_in_bits() {
+        use snarkvm_utilities::{BigInteger256, Uniform};
+
+        let mut rng = TestRng::default();
+        let bases = [G1Affine::rand(&mut rng)];
+        let scalars = [BigInteger256::new([0, 0, 0, 1u64 << 61])];
+        let _ = VariableBase::msm(&bases, &scalars);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "MSM scalars must be below 2^size_in_bits()")]
+    fn test_msm_edwards_debug_panics_on_scalar_at_size_in_bits() {
+        use snarkvm_curves::edwards_bls12::EdwardsAffine;
+        use snarkvm_utilities::{BigInteger256, Uniform};
+
+        let mut rng = TestRng::default();
+        let bases = [EdwardsAffine::rand(&mut rng)];
+        // `edwards_bls12::Fr::size_in_bits()` is 251 (`64 * 3 + 59`).
+        let scalars = [BigInteger256::new([0, 0, 0, 1u64 << 59])];
+        let _ = VariableBase::msm(&bases, &scalars);
     }
 
     /// Bases at infinity must survive the trip to the device.

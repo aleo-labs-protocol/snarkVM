@@ -65,6 +65,11 @@ impl<K: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> InnerData
             .map_err(|e| anyhow::anyhow!("Failed to catch up with the primary: {e}"))
     }
 
+    /// Raises the database's schema version. See `schema::raise_storage_version`.
+    pub(crate) fn raise_storage_version(&self, version: StorageVersion) -> Result<()> {
+        schema::raise_storage_version(&self.database, self.database.network_id, version)
+    }
+
     /// Reads RocksDB internal properties and publishes them to the metrics registry.
     /// Any map can be used since they all share the same underlying `RocksDB` instance.
     #[cfg(feature = "metrics")]
@@ -605,6 +610,20 @@ impl<
     }
 
     ///
+    /// Visits confirmed entries, returning read, decode, or callback errors.
+    ///
+    fn try_for_each_confirmed<F>(&'a self, mut f: F) -> Result<()>
+    where
+        F: FnMut((Cow<'a, K>, Cow<'a, V>)) -> Result<()>,
+    {
+        for entry in self.database.prefix_iterator(&self.context) {
+            let (key, value) = entry?;
+            f((Cow::Owned(unchecked_deserialize(&key[PREFIX_LEN..])?), Cow::Owned(unchecked_deserialize(&value)?)))?;
+        }
+        Ok(())
+    }
+
+    ///
     /// Returns an iterator over each key in the map.
     ///
     fn keys_confirmed(&'a self) -> Self::Keys {
@@ -769,6 +788,12 @@ impl<'a, V: 'a + Clone + Serialize + DeserializeOwned> Iterator for Values<'a, V
 }
 
 impl<K: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> DataMap<K, V> {
+    /// Compacts this map's keys. See `RocksDB::compact_prefix`.
+    pub fn compact(&self) -> Result<()> {
+        let prefix = <[u8; PREFIX_LEN]>::try_from(self.context.as_slice())?;
+        self.database.compact_prefix(prefix)
+    }
+
     #[inline]
     fn create_prefixed_key<Q>(&self, key: &Q) -> Result<SmallVec<[u8; 64]>>
     where

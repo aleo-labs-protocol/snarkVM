@@ -221,6 +221,16 @@ pub trait MapRead<
     fn iter_confirmed(&'a self) -> Self::Iterator;
 
     ///
+    /// Visits confirmed entries, returning read, decode, or callback errors.
+    ///
+    fn try_for_each_confirmed<F>(&'a self, f: F) -> Result<()>
+    where
+        F: FnMut((Cow<'a, K>, Cow<'a, V>)) -> Result<()>,
+    {
+        self.iter_confirmed().try_for_each(f)
+    }
+
+    ///
     /// Returns an iterator over each key in the map.
     ///
     fn keys_confirmed(&'a self) -> Self::Keys;

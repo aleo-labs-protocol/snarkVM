@@ -363,35 +363,6 @@ fn test_edwards_to_montgomery_point() {
     assert_eq!(y, y_reconstructed);
 }
 
-#[ignore]
-#[test]
-fn print_montgomery_to_weierstrass_parameters() {
-    const A: Fq = <EdwardsParameters as MontgomeryParameters>::MONTGOMERY_A;
-    const B: Fq = <EdwardsParameters as MontgomeryParameters>::MONTGOMERY_B;
-
-    let two = Fq::one() + Fq::one();
-    let three = Fq::one() + two;
-    let nine = three + (three + three);
-    let twenty_seven = nine + (nine + nine);
-
-    let a2 = A.square();
-    let a3 = A * a2;
-    let b2 = B.square();
-    let b3 = B * b2;
-
-    // Let a = (3 - A^2) / (3 * B^2).
-    let numerator = three - a2;
-    let denominator = three * b2;
-    let a = numerator * denominator.inverse().unwrap();
-
-    // Let b = (2 * A^3 - 9 * A) / (27 * B^3).
-    let numerator = (two * a3) - (nine * A);
-    let denominator = twenty_seven * b3;
-    let b = numerator * denominator.inverse().unwrap();
-
-    println!("A - {a}\nB - {b}");
-}
-
 #[test]
 #[allow(clippy::many_single_char_names)]
 fn test_isomorphism() {
@@ -628,4 +599,15 @@ fn test_isomorphism() {
     };
 
     assert_eq!(fr_element, fr_element_reconstructed);
+}
+
+#[test]
+fn test_checked_mul_by_cofactor_inv_off_the_curve() {
+    // `(x, 0)` is not on the curve, and its product with the inverse of the cofactor has a zero Z.
+    let x = Fq::from_str("7647702037709885229845698841124471395615470129800647510314961670563126650261")
+        .expect("The literal is a field element");
+    let point = EdwardsAffine::from_coordinates_unchecked((x, Fq::zero()));
+    assert!(!point.is_on_curve());
+    assert_eq!(point.checked_mul_by_cofactor_inv(), None);
+    assert!(std::panic::catch_unwind(|| point.mul_by_cofactor_inv()).is_err());
 }

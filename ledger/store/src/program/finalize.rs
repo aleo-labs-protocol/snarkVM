@@ -95,6 +95,10 @@ fn to_key_id<N: Network>(
 /// This trait is sealed. Only snarkVM implements it.
 pub trait FinalizeStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Send + Sync {
     /// Whether a mapping reset in an atomic batch retains writes to previously absent keys.
+    ///
+    /// This must match how the backend's nested map commits a reset. For RocksDB, see
+    /// `NestedDataMap::finish_atomic`. If that behavior changes, change this constant too,
+    /// or mapping history stops matching committed state.
     const RETAINS_PENDING_WRITES_ON_RESET: bool;
 
     /// The committee storage.
@@ -141,6 +145,11 @@ pub trait FinalizeStorage<N: Network>: crate::sealed::Sealed + 'static + Clone +
 
     /// Returns the storage mode.
     fn storage_mode(&self) -> &StorageMode;
+
+    /// Ensures the backend can write the program history layout.
+    fn allow_program_history(&self) -> Result<()> {
+        Ok(())
+    }
 
     /// Starts an atomic batch write operation.
     fn start_atomic(&self) {
@@ -729,17 +738,20 @@ impl<N: Network, P: FinalizeStorage<N>> FinalizeStore<N, P> {
         if let Some(previous) = &previous {
             ensure!(height >= previous.2, "History cursor exceeds the current ledger height");
         }
+        if archival || !selected.is_empty() {
+            self.storage.allow_program_history()?;
+        }
 
         // An active archival range stops at the last indexed block when recording changes or skips blocks.
         if previous.as_ref().is_some_and(|previous| previous.0 && (!archival || previous.2 != height)) {
             let previous_end = previous.as_ref().map_or(0, |previous| previous.2);
-            let active_ranges: Vec<_> = self
-                .storage
-                .program_history_map()
-                .iter_confirmed()
-                .filter(|(_, end)| *end.as_ref() == u32::MAX)
-                .map(|(key, _)| key.into_owned())
-                .collect();
+            let mut active_ranges = Vec::new();
+            self.storage.program_history_map().try_for_each_confirmed(|(key, end)| {
+                if *end == u32::MAX {
+                    active_ranges.push(key.into_owned());
+                }
+                Ok(())
+            })?;
             for chunk in active_ranges.chunks(batch_size) {
                 self.start_atomic();
                 let result = (|| {
@@ -756,7 +768,12 @@ impl<N: Network, P: FinalizeStorage<N>> FinalizeStore<N, P> {
         }
 
         let programs: IndexSet<_> = if archival {
-            self.storage.program_id_map().keys_confirmed().map(|program| program.into_owned()).collect()
+            let mut programs = IndexSet::new();
+            self.storage.program_id_map().try_for_each_confirmed(|(program, _)| {
+                programs.insert(program.into_owned());
+                Ok(())
+            })?;
+            programs
         } else {
             selected.iter().copied().collect()
         };
@@ -921,27 +938,29 @@ impl<N: Network, P: FinalizeStorage<N>> FinalizeStore<N, P> {
                     .chain(self.storage.key_value_map().iter_pending().map(|(map, _, _)| map.0))
                     .collect()
             } else {
-                self.storage
-                    .program_id_map()
-                    .keys_confirmed()
-                    .map(|program| program.into_owned())
-                    .chain(self.storage.program_id_map().iter_pending().map(|(program, _)| program.into_owned()))
-                    .collect()
+                let mut programs = IndexSet::new();
+                self.storage.program_id_map().try_for_each_confirmed(|(program, _)| {
+                    programs.insert(program.into_owned());
+                    Ok(())
+                })?;
+                programs.extend(self.storage.program_id_map().iter_pending().map(|(program, _)| program.into_owned()));
+                programs
             }
         } else {
             selected.iter().copied().collect()
         };
         ensure!(self.is_atomic_in_progress(), "Program history requires an atomic finalize batch");
+        self.storage.allow_program_history()?;
 
         if metadata.as_ref().is_some_and(|metadata| metadata.0 && !continuing_archival) {
             let previous_end = metadata.as_ref().map_or(0, |metadata| metadata.2);
-            let active_ranges: Vec<_> = self
-                .storage
-                .program_history_map()
-                .iter_confirmed()
-                .filter(|(_, end)| *end.as_ref() == u32::MAX)
-                .map(|(key, _)| key.into_owned())
-                .collect();
+            let mut active_ranges = Vec::new();
+            self.storage.program_history_map().try_for_each_confirmed(|(key, end)| {
+                if *end == u32::MAX {
+                    active_ranges.push(key.into_owned());
+                }
+                Ok(())
+            })?;
             for key in active_ranges {
                 self.storage.program_history_map().insert(key, previous_end)?;
             }
@@ -2576,6 +2595,120 @@ mod tests {
         assert_eq!(finalize_store.get_value_at_height(before_program, mapping, &key, 0)?, Some(value.clone()));
         assert_eq!(finalize_store.get_value_at_height(program_id, mapping, &key, 0)?, Some(value));
         Ok(())
+    }
+
+    #[cfg(feature = "rocks")]
+    fn check_history_range_scan(finalize: bool) -> Result<()> {
+        use crate::helpers::rocksdb::{Database, MapID, ProgramMap, RocksDB};
+
+        let store = sample_rocksdb_finalize_store();
+        let program = ProgramID::from_str("hello.aleo")?;
+        store.set_archival(true);
+        store.storage.program_history_map().insert((program, 0u32.to_be_bytes()), 5)?;
+        store.storage.program_history_map().insert((program, 10u32.to_be_bytes()), u32::MAX)?;
+        store.storage.history_metadata_map().insert(HISTORY_METADATA_KEY, (true, vec![], 10))?;
+
+        let database = RocksDB::open(CurrentNetwork::ID, store.storage.storage_mode().clone())?;
+        let mut raw_key = CurrentNetwork::ID.to_le_bytes().to_vec();
+        raw_key.extend_from_slice(&u16::from(MapID::Program(ProgramMap::ProgramHistory)).to_le_bytes());
+        raw_key.extend_from_slice(&bincode::serialize(&(program, 0u32.to_be_bytes()))?);
+        database.put(&raw_key, [0xff])?;
+
+        if finalize {
+            store.start_atomic();
+            let result = store.record_program_history(15);
+            store.abort_atomic();
+            assert!(result.is_err());
+        } else {
+            assert!(store.prepare_history_baseline(15).is_err());
+        }
+        assert_eq!(store.storage.history_metadata_map().get_confirmed(&HISTORY_METADATA_KEY)?.map(|m| m.2), Some(10));
+        assert_eq!(store.get_program_history_range(&program, 12)?, None);
+
+        database.put(&raw_key, bincode::serialize(&5u32)?)?;
+        if finalize {
+            store.start_atomic();
+            store.record_program_history(15)?;
+            store.finish_atomic()?;
+        } else {
+            store.prepare_history_baseline(15)?;
+        }
+        assert_eq!(store.get_program_history_range(&program, 10)?, Some((10, 10)));
+        assert_eq!(store.get_program_history_range(&program, 12)?, None);
+        assert_eq!(store.storage.history_metadata_map().get_confirmed(&HISTORY_METADATA_KEY)?.map(|m| m.2), Some(15));
+        Ok(())
+    }
+
+    #[cfg(feature = "rocks")]
+    fn check_history_catalog_scan(finalize: bool) -> Result<()> {
+        use crate::helpers::rocksdb::{Database, MapID, ProgramMap, RocksDB};
+
+        let store = sample_rocksdb_finalize_store();
+        let program = ProgramID::from_str("hello.aleo")?;
+        let mapping = Identifier::from_str("records")?;
+        let key = Plaintext::from_str("1u8")?;
+        let value = Value::from_str("7u64")?;
+        store.initialize_mapping(program, mapping)?;
+        store.insert_key_value(program, mapping, key.clone(), value.clone())?;
+        store.set_archival(true);
+
+        let database = RocksDB::open(CurrentNetwork::ID, store.storage.storage_mode().clone())?;
+        let mut raw_key = CurrentNetwork::ID.to_le_bytes().to_vec();
+        raw_key.extend_from_slice(&u16::from(MapID::Program(ProgramMap::ProgramID)).to_le_bytes());
+        raw_key.push(0);
+        database.put(&raw_key, [0xff])?;
+
+        if finalize {
+            store.start_atomic();
+            let result = store.record_program_history(10);
+            store.abort_atomic();
+            assert!(result.is_err());
+        } else {
+            assert!(store.prepare_history_baseline(10).is_err());
+        }
+        assert!(store.storage.history_metadata_map().get_confirmed(&HISTORY_METADATA_KEY)?.is_none());
+        assert_eq!(store.get_program_history_range(&program, 10)?, None);
+        assert_eq!(store.get_value_confirmed(program, mapping, &key)?, Some(value.clone()));
+
+        database.delete(&raw_key)?;
+        if finalize {
+            store.configure_history(vec![program], false)?;
+        }
+        store.prepare_history_baseline(10)?;
+        if finalize {
+            store.configure_history(vec![], true)?;
+            store.start_atomic();
+            store.record_program_history(11)?;
+            store.finish_atomic()?;
+        }
+        let height = if finalize { 11 } else { 10 };
+        assert_eq!(store.get_program_history_range(&program, height)?, Some((10, height)));
+        assert_eq!(store.get_value_at_height(program, mapping, &key, height)?, Some(value));
+        Ok(())
+    }
+
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_history_scan_corrupt_range_baseline() -> Result<()> {
+        check_history_range_scan(false)
+    }
+
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_history_scan_corrupt_range_finalize() -> Result<()> {
+        check_history_range_scan(true)
+    }
+
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_history_scan_corrupt_catalog_baseline() -> Result<()> {
+        check_history_catalog_scan(false)
+    }
+
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_history_scan_corrupt_catalog_finalize() -> Result<()> {
+        check_history_catalog_scan(true)
     }
 
     fn check_insert_then_reset_history<P: FinalizeStorage<CurrentNetwork>>(

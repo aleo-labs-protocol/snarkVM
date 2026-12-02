@@ -37,7 +37,7 @@ use crate::{
         msm_lane_outputs,
     },
     templates::{
-        bls12::{Bls12Parameters, G1Prepared, G2Prepared},
+        bls12::{Bls12, Bls12Parameters, G1Prepared, G2Prepared, TwistType},
         short_weierstrass_jacobian::tests::sw_tests,
         twisted_edwards_extended::tests::edwards_test,
     },
@@ -71,6 +71,7 @@ use snarkvm_fields::{
     Field,
     FieldParameters,
     Fp2Parameters,
+    Fp384,
     LegendreSymbol::*,
     One,
     PrimeField,
@@ -81,6 +82,7 @@ use snarkvm_fields::{
 use snarkvm_utilities::{
     BitIteratorBE,
     Compress,
+    ToBytes,
     Validate,
     biginteger::{BigInteger, BigInteger256, BigInteger384},
     rand::{TestRng, Uniform},
@@ -90,6 +92,7 @@ use snarkvm_utilities::{
 use rand::RngExt;
 use std::{
     cmp::Ordering,
+    marker::PhantomData,
     ops::{AddAssign, Mul, MulAssign, SubAssign},
     str::FromStr,
 };
@@ -343,6 +346,59 @@ fn test_fq_sub_assign() {
 
         tmp1.add_assign(tmp2);
         assert!(tmp1.is_zero());
+    }
+}
+
+#[test]
+fn test_fq_add_sub_double_against_biguint() {
+    let mut rng = TestRng::default();
+
+    let fq = |repr: BigInteger384| Fp384::<FqParameters>(repr, PhantomData);
+    let modulus = FqParameters::MODULUS;
+    let modulus_minus = |n: u64| {
+        let mut repr = modulus;
+        repr.sub_noborrow(&BigInteger384::from(n));
+        repr
+    };
+
+    // Checks each operation on the raw representations against `BigUint` arithmetic modulo the modulus.
+    let check = |a: BigInteger384, b: BigInteger384| {
+        let p = modulus.to_biguint();
+        let (a_big, b_big) = (a.to_biguint(), b.to_biguint());
+
+        let mut sum = fq(a);
+        sum.add_assign(&fq(b));
+        assert_eq!(sum.0.to_biguint(), (&a_big + &b_big) % &p, "{a} + {b}");
+
+        let mut difference = fq(a);
+        difference.sub_assign(&fq(b));
+        assert_eq!(difference.0.to_biguint(), (&a_big + &p - &b_big) % &p, "{a} - {b}");
+
+        let mut double = fq(a);
+        double.double_in_place();
+        assert_eq!(double.0.to_biguint(), (&a_big + &a_big) % &p, "2 * {a}");
+    };
+
+    let edge_cases =
+        [BigInteger384::from(0), BigInteger384::from(1), BigInteger384::from(2), modulus_minus(2), modulus_minus(1)];
+    for a in edge_cases {
+        for b in edge_cases {
+            check(a, b);
+        }
+    }
+
+    for _ in 0..10_000 {
+        let a = Fq::rand(&mut rng).0;
+        let b = Fq::rand(&mut rng).0;
+        check(a, b);
+        check(b, a);
+        check(a, a);
+        // The sum of `a` and `p - a` is exactly `p`.
+        if !a.is_zero() {
+            let mut complement = modulus;
+            complement.sub_noborrow(&a);
+            check(a, complement);
+        }
     }
 }
 
@@ -734,6 +790,43 @@ fn test_fq12_mul_by_034() {
     }
 }
 
+#[test]
+fn test_fq12_mul_by_14() {
+    let mut rng = TestRng::default();
+
+    for _ in 0..1000 {
+        let c1 = Fq2::rand(&mut rng);
+        let c4 = Fq2::rand(&mut rng);
+        let mut a = Fq12::rand(&mut rng);
+        let mut b = a;
+
+        a.mul_by_14(&c1, &c4);
+        b = fq12_schoolbook(
+            &b,
+            &Fq12::new(Fq6::new(Fq2::one(), c1, Fq2::zero()), Fq6::new(Fq2::zero(), c4, Fq2::zero())),
+        );
+
+        assert_eq!(a, b);
+    }
+}
+
+#[test]
+fn test_fq12_mul_by_34() {
+    let mut rng = TestRng::default();
+
+    for _ in 0..1000 {
+        let c3 = Fq2::rand(&mut rng);
+        let c4 = Fq2::rand(&mut rng);
+        let mut a = Fq12::rand(&mut rng);
+        let mut b = a;
+
+        a.mul_by_34(&c3, &c4);
+        b = fq12_schoolbook(&b, &Fq12::new(Fq6::one(), Fq6::new(c3, c4, Fq2::zero())));
+
+        assert_eq!(a, b);
+    }
+}
+
 /// The elements at the edges of the lane kernel's input range: 0, 1, 2, -1, -2, and the
 /// Montgomery words 1, 2, p - 1 and R^2.
 fn fq_edge_elements() -> Vec<Fq> {
@@ -835,8 +928,6 @@ const PAIRING_OF_GENERATORS: &str = concat!(
 
 #[test]
 fn test_pairing_of_generators() {
-    use snarkvm_utilities::ToBytes;
-
     let e = Bls12_377::pairing(G1Affine::prime_subgroup_generator(), G2Affine::prime_subgroup_generator());
     let hex: String = e.to_bytes_le().unwrap().iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(hex, PAIRING_OF_GENERATORS);
@@ -922,17 +1013,22 @@ fn fq12_cyclotomic_exp_reference(x: &Fq12, exp: &[u64]) -> Fq12 {
     res
 }
 
+/// Projects a nonzero `f` into the cyclotomic subgroup via `f^((p^6 - 1)(p^2 + 1))`.
+fn fq12_cyclotomic_project(f: &Fq12) -> Option<Fq12> {
+    let f_inv = f.inverse()?;
+    let mut r = *f;
+    r.conjugate();
+    r = fq12_schoolbook(&r, &f_inv);
+    let mut s = r;
+    s.frobenius_map(2);
+    Some(fq12_schoolbook(&s, &r))
+}
+
 /// Returns `f^((p^6 - 1)(p^2 + 1))` for a random `f`: the easy part of the final exponentiation,
 /// which lies in the cyclotomic subgroup.
 fn fq12_cyclotomic_element(rng: &mut TestRng) -> Fq12 {
-    let f = Fq12::rand(rng);
-    let mut r = f;
-    r.conjugate();
     // A random element is nonzero.
-    r = fq12_schoolbook(&r, &f.inverse().unwrap());
-    let mut s = r;
-    s.frobenius_map(2);
-    fq12_schoolbook(&s, &r)
+    fq12_cyclotomic_project(&Fq12::rand(rng)).unwrap()
 }
 
 /// Inputs for the cyclotomic squaring and exponentiation: every coefficient equal to an edge
@@ -982,6 +1078,8 @@ fn test_fq12_cyclotomic_exp() {
         vec![1],
         vec![2],
         vec![3],
+        vec![0x0002_aaaa_aaaa_0000],
+        vec![0x0002_aaaa_aaaa_0001],
         vec![u64::MAX],
         vec![1 << 63],
         vec![0, 1],
@@ -992,41 +1090,66 @@ fn test_fq12_cyclotomic_exp() {
     exponents.extend((0..20).map(|_| vec![rng.random::<u64>() >> rng.random_range(0..64)]));
     exponents.extend((0..5).map(|_| vec![rng.random::<u64>(), rng.random::<u64>()]));
 
-    for (i, x) in fq12_cyclotomic_inputs(&mut rng).into_iter().enumerate() {
-        // Every exponent for a subset of the inputs, and a random one for the rest.
-        let chosen = if i % 25 == 0 {
+    let raw_inputs = fq12_cyclotomic_inputs(&mut rng);
+
+    // The IFMA lane program evaluates the uncompressed Granger-Scott chain, so where it runs it
+    // matches `fq12_cyclotomic_exp_reference` on arbitrary limb-edge inputs as well.
+    if lanes_supported() {
+        for (i, x) in raw_inputs.iter().enumerate() {
+            // Every exponent for a subset of the inputs, and a random one for the rest.
+            let chosen = if i % 25 == 0 {
+                &exponents[..]
+            } else {
+                let j = rng.random_range(0..exponents.len());
+                &exponents[j..=j]
+            };
+            for exp in chosen {
+                let c = x.cyclotomic_exp(exp);
+                assert_eq!(c, fq12_cyclotomic_exp_reference(x, exp), "{x} ^ {exp:?}");
+                assert!(fq12_coefficients(&c).all(|x| x.is_valid()), "{x} ^ {exp:?}");
+            }
+        }
+    }
+
+    // On the cyclotomic subgroup (and boundary elements `0` and `1`), both the IFMA Granger-Scott
+    // lanes and the Karabina compressed scalar path match `fq12_cyclotomic_exp_reference` and `pow`.
+    let mut cyclotomic_inputs = vec![Fq12::zero(), Fq12::one()];
+    cyclotomic_inputs.extend(raw_inputs.iter().take(80).filter_map(fq12_cyclotomic_project));
+    cyclotomic_inputs.extend((0..64).map(|_| fq12_cyclotomic_element(&mut rng)));
+
+    for (i, a) in cyclotomic_inputs.iter().enumerate() {
+        let chosen = if i % 10 == 0 {
             &exponents[..]
         } else {
             let j = rng.random_range(0..exponents.len());
             &exponents[j..=j]
         };
         for exp in chosen {
-            let c = x.cyclotomic_exp(exp);
-            assert_eq!(c, fq12_cyclotomic_exp_reference(&x, exp), "{x} ^ {exp:?}");
-            assert!(fq12_coefficients(&c).all(|x| x.is_valid()), "{x} ^ {exp:?}");
-            assert_eq!(x.cyclotomic_exp_scalar(exp), c, "{x} ^ {exp:?} by the scalar path");
+            let expected = fq12_cyclotomic_exp_reference(a, exp);
+            let c = a.cyclotomic_exp(exp);
+            let s = a.cyclotomic_exp_scalar(exp);
+            assert_eq!(c, expected, "{a} ^ {exp:?}");
+            assert_eq!(s, expected, "{a} ^ {exp:?} by the scalar path");
+            assert_eq!(a.pow(exp), expected, "{a} ^ {exp:?} by pow");
+            assert!(fq12_coefficients(&c).all(|x| x.is_valid()), "{a} ^ {exp:?}");
+            assert!(fq12_coefficients(&s).all(|x| x.is_valid()), "{a} ^ {exp:?} by the scalar path");
         }
-    }
-
-    // On the cyclotomic subgroup, the chain exponentiates.
-    for _ in 0..3 {
-        let a = fq12_cyclotomic_element(&mut rng);
-        assert_eq!(a.cyclotomic_exp(x), a.pow(x));
     }
 }
 
-/// A G1 point and the line coefficients of its G2 point, as `ifma::miller_loop_fp12` takes them.
+/// Scale factors `[s0, s1]` and the affine line coefficients `(c1, c2)` of a G2 point, as
+/// `ifma::miller_loop_fp12` takes them.
 type Pair<'a> = snarkvm_fields::ifma::MillerLoopPair<'a, Fq2Parameters>;
 
-/// A `Pair` that owns its point and lines.
-type OwnedPair = ([Fq; 2], Vec<(Fq2, Fq2, Fq2)>);
+/// A `Pair` that owns its scale factors and lines.
+type OwnedPair = ([Fq; 2], Vec<(Fq2, Fq2)>);
 
-/// `Bls12::ell` for the D-type twist, from `fq12_schoolbook`.
-fn ell_reference(f: &Fq12, (c0, c1, c2): &(Fq2, Fq2, Fq2), [x, y]: [&Fq; 2]) -> Fq12 {
-    let (mut c0, mut c1) = (*c0, *c1);
-    c0.mul_by_fp(y);
-    c1.mul_by_fp(x);
-    fq12_schoolbook(f, &Fq12::new(Fq6::new(c0, Fq2::zero(), Fq2::zero()), Fq6::new(c1, *c2, Fq2::zero())))
+/// Multiplies `f` by `1 + (c1 s0) w + (c2 s1) w^3`, from `fq12_schoolbook`.
+fn ell_reference(f: &Fq12, (c1, c2): &(Fq2, Fq2), [s0, s1]: [&Fq; 2]) -> Fq12 {
+    let (mut c1, mut c2) = (*c1, *c2);
+    c1.mul_by_fp(s0);
+    c2.mul_by_fp(s1);
+    fq12_schoolbook(f, &Fq12::new(Fq6::one(), Fq6::new(c1, c2, Fq2::zero())))
 }
 
 /// The loop of `Bls12::miller_loop` from `f`, before its final conjugation, from `fq12_schoolbook`
@@ -1036,11 +1159,92 @@ fn miller_loop_reference(mut f: Fq12, x: &[u64], pairs: &[Pair<'_>]) -> Fq12 {
     for bit in BitIteratorBE::new(x).skip(1) {
         f = fq12_schoolbook(&f, &f);
         for _ in 0..1 + bit as usize {
-            for (point, lines) in pairs {
-                f = ell_reference(&f, &lines[k], *point);
+            for (scales, lines) in pairs {
+                f = ell_reference(&f, &lines[k], *scales);
             }
             k += 1;
         }
+    }
+    f
+}
+
+/// Unnormalized homogeneous projective line triples `(c0, c1, c2)` of `q` over `x` for `twist`.
+fn projective_g2_lines(q: G2Affine, x: &[u64], twist: TwistType) -> Vec<(Fq2, Fq2, Fq2)> {
+    let two_inv = Fq::half();
+    let b_twist = Bls12_377G2Parameters::WEIERSTRASS_B;
+    let mut r = [q.x, q.y, Fq2::one()];
+    let mut out = Vec::new();
+    for bit in BitIteratorBE::new(x).skip(1) {
+        let [rx, ry, rz] = r;
+        let mut a = rx * ry;
+        a.mul_by_fp(&two_inv);
+        let b = ry.square();
+        let c = rz.square();
+        let e = b_twist * (c.double() + c);
+        let f_term = e.double() + e;
+        let mut g = b + f_term;
+        g.mul_by_fp(&two_inv);
+        let h = (ry + rz).square() - (b + c);
+        let i = e - b;
+        let j = rx.square();
+        let e_sq = e.square();
+        r = [a * (b - f_term), g.square() - (e_sq.double() + e_sq), b * h];
+        out.push(match twist {
+            TwistType::M => (i, j.double() + j, -h),
+            TwistType::D => (-h, j.double() + j, i),
+        });
+        if bit {
+            let [rx, ry, rz] = r;
+            let theta = ry - q.y * rz;
+            let lambda = rx - q.x * rz;
+            let c = theta.square();
+            let d = lambda.square();
+            let e = lambda * d;
+            let f_term = rz * c;
+            let g = rx * d;
+            let h = e + f_term - g.double();
+            r = [lambda * h, theta * (g - h) - e * ry, rz * e];
+            let j_add = theta * q.x - lambda * q.y;
+            out.push(match twist {
+                TwistType::M => (j_add, -theta, lambda),
+                TwistType::D => (lambda, -theta, j_add),
+            });
+        }
+    }
+    out
+}
+
+/// `Bls12::miller_loop` from unnormalized projective `(c0, c1, c2)` lines and `fq12_schoolbook`.
+fn projective_miller_loop_reference(pairs: &[(G1Affine, G2Affine)]) -> Fq12 {
+    let active: Vec<_> = pairs
+        .iter()
+        .copied()
+        .filter(|(p, q)| !p.is_zero() && !q.is_zero())
+        .map(|(p, q)| (p, projective_g2_lines(q, Bls12_377Parameters::X, TwistType::D)))
+        .collect();
+    if active.is_empty() {
+        return Fq12::one();
+    }
+
+    let mut f = Fq12::one();
+    let mut k = 0;
+    for bit in BitIteratorBE::new(Bls12_377Parameters::X).skip(1) {
+        f = fq12_schoolbook(&f, &f);
+        for _ in 0..1 + usize::from(bit) {
+            for (p, lines) in &active {
+                let (mut c0, mut c1, c2) = lines[k];
+                c0.mul_by_fp(&p.y);
+                c1.mul_by_fp(&p.x);
+                f = fq12_schoolbook(
+                    &f,
+                    &Fq12::new(Fq6::new(c0, Fq2::zero(), Fq2::zero()), Fq6::new(c1, c2, Fq2::zero())),
+                );
+            }
+            k += 1;
+        }
+    }
+    if Bls12_377Parameters::X_IS_NEGATIVE {
+        f.conjugate();
     }
     f
 }
@@ -1065,19 +1269,19 @@ fn check_miller_loop_fp12(f: &Fq12, x: &[u64], pairs: &[Pair<'_>]) {
 fn test_fq12_miller_loop_lanes() {
     let mut rng = TestRng::default();
     let edges = fq_edge_elements();
-    // `n` pairs whose point and line coefficients `element` draws, with the lines the loop takes
-    // for `x`.
+    // `n` pairs whose scale factors and line coefficients `element` draws, with the lines the loop
+    // takes for `x`.
     let pairs = |rng: &mut TestRng, n: usize, x: &[u64], element: &dyn Fn(&mut TestRng) -> Fq| -> Vec<OwnedPair> {
         (0..n)
             .map(|_| {
                 let mut fq2 = || Fq2::new(element(rng), element(rng));
-                let lines = (0..miller_loop_lines(x)).map(|_| (fq2(), fq2(), fq2())).collect();
+                let lines = (0..miller_loop_lines(x)).map(|_| (fq2(), fq2())).collect();
                 ([element(rng), element(rng)], lines)
             })
             .collect()
     };
     let check = |f: &Fq12, x: &[u64], pairs: &[OwnedPair]| {
-        let pairs: Vec<Pair<'_>> = pairs.iter().map(|([x, y], lines)| ([x, y], lines.as_slice())).collect();
+        let pairs: Vec<Pair<'_>> = pairs.iter().map(|([s0, s1], lines)| ([s0, s1], lines.as_slice())).collect();
         check_miller_loop_fp12(f, x, &pairs);
     };
     let random = |rng: &mut TestRng| Fq::rand(rng);
@@ -1107,8 +1311,8 @@ fn test_fq12_miller_loop_lanes() {
         check(&Fq12::one(), x, &pairs(&mut rng, n, x, &random));
     }
 
-    // Every coefficient of `f`, of the lines and of the points equal to an edge element, for each
-    // pair of edge elements.
+    // Every coefficient of `f`, of the lines and of the scale factors equal to an edge element, for
+    // each pair of edge elements.
     let x = [0b1011];
     for a in &edges {
         for b in &edges {
@@ -1116,8 +1320,8 @@ fn test_fq12_miller_loop_lanes() {
         }
     }
 
-    // The coefficients of `f`, the lines and the points each 0 or p - 1 in random patterns, and edge
-    // elements mixed with random ones.
+    // The coefficients of `f`, the lines and the scale factors each 0 or p - 1 in random patterns,
+    // and edge elements mixed with random ones.
     let pick = |rng: &mut TestRng| fq_edge_or_random(rng, &edges);
     for element in [&fq_zero_or_minus_one as &dyn Fn(&mut TestRng) -> Fq, &pick] {
         for _ in 0..40 {
@@ -1202,6 +1406,43 @@ fn test_fq12_miller_loop_lanes_square_extreme() {
     check_miller_loop_fp12(&Fq12::new(Fq6::new(f0, f2, f4), Fq6::new(f1, f3, f5)), &[1], &[]);
 }
 
+/// Runs `snarkvm_fields::ifma::miller_loop_fp12` through a 4-pair step at `x = [0b10]` whose
+/// first three pairs end at `1 + w + w^2 + w^3 + w^4 + w^5` (`F_0..F_5 = 1`) via the cube root of
+/// unity `PHI`, and whose fourth pair ends with `(neg_k_inv, neg_k_inv)` (`neg_k_inv = -K^-1 u`,
+/// `K = 2^416 mod p`). Because `below_2p` holds the zero imaginary parts of `F_0..F_5` as `p`, the
+/// fourth line's products `Q_1`, `Q_3`, `P_0` and `P_4` evaluate to `(-5 p, -1)`, taking lane 6's
+/// imaginary part to `-13 p` and its real-part low limbs to `-14.328 * 2^52` before `below_2p`.
+#[test]
+fn test_fq12_miller_loop_lanes_line_extreme() {
+    let phi = Bls12_377G1Parameters::PHI;
+    let a = Fq2::new(-phi, Fq::zero());
+    let c = Fq2::new(Fq::one() + phi, Fq::zero());
+    let k = Fq::from(2u64).pow([416]);
+    // `K = 2^416 mod p` is nonzero, so it has an inverse.
+    let neg_k_inv = Fq2::new(Fq::zero(), -k.inverse().unwrap());
+
+    let one = Fq::one();
+    let scales = [&one, &one];
+    // `x = [0b10]` takes 64 lines; the first 63 are `1` and keep `f = 1`.
+    let pad = |l: (Fq2, Fq2)| {
+        let mut v = vec![(Fq2::zero(), Fq2::zero()); 63];
+        v.push(l);
+        v
+    };
+    let l0 = pad((a, Fq2::zero()));
+    let l1 = pad((c, Fq2::zero()));
+    let l2 = pad((Fq2::zero(), Fq2::one()));
+    let l3 = pad((neg_k_inv, neg_k_inv));
+    let pairs: [Pair<'_>; 4] = [(scales, &l0), (scales, &l1), (scales, &l2), (scales, &l3)];
+
+    assert_eq!(l0.len(), miller_loop_lines(&[0b10]));
+    assert_eq!(
+        miller_loop_reference(Fq12::one(), &[0b10], &pairs[..3]),
+        Fq12::new(Fq6::new(Fq2::one(), Fq2::one(), Fq2::one()), Fq6::new(Fq2::one(), Fq2::one(), Fq2::one())),
+    );
+    check_miller_loop_fp12(&Fq12::one(), &[0b10], &pairs);
+}
+
 type PreparedPair = (G1Prepared<Bls12_377Parameters>, G2Prepared<Bls12_377Parameters>);
 
 /// Returns `n` pairs of random points with their prepared forms, the G1 point of pair `i` at
@@ -1216,14 +1457,16 @@ fn prepared_pairs(rng: &mut TestRng, n: usize, zero_g1: &[usize], zero_g2: &[usi
         .collect()
 }
 
-/// `Bls12::miller_loop` from `miller_loop_reference`, over the pairs without a point at infinity.
+/// `Bls12::miller_loop` from `miller_loop_reference`, over the pairs without a point at infinity
+/// when every active G1 point has nonzero `y`.
 fn miller_loop_of_pairs_reference(pairs: &[PreparedPair]) -> Fq12 {
-    let pairs: Vec<Pair<'_>> = pairs
-        .iter()
-        .filter(|(p, q)| !p.is_zero() && !q.is_zero())
-        .map(|(p, q)| ([&p.0.x, &p.0.y], q.ell_coeffs.as_slice()))
-        .collect();
-    let mut f = miller_loop_reference(Fq12::one(), Bls12_377Parameters::X, &pairs);
+    let active: Vec<(&G1Prepared<Bls12_377Parameters>, &G2Prepared<Bls12_377Parameters>)> =
+        pairs.iter().filter(|(p, q)| !p.is_zero() && !q.is_zero()).map(|(p, q)| (p, q)).collect();
+    // Active prime-order G1 points have `y != 0`, so `g1_d_scales` returns `Some`.
+    let scales = Bls12_377::g1_d_scales(&active).unwrap();
+    let lines: Vec<Pair<'_>> =
+        scales.iter().zip(&active).map(|([s0, s1], (_, q))| ([s0, s1], q.ell_coeffs.as_slice())).collect();
+    let mut f = miller_loop_reference(Fq12::one(), Bls12_377Parameters::X, &lines);
     if Bls12_377Parameters::X_IS_NEGATIVE {
         f.conjugate();
     }
@@ -1246,22 +1489,197 @@ fn test_miller_loop() {
                 "{n} pairs, zero G1 {zero_g1:?}, zero G2 {zero_g2:?}"
             );
             assert!(fq12_coefficients(&f).all(|x| x.is_valid()));
+
+            let refs: Vec<_> =
+                pairs.iter().filter(|(p, q)| !p.is_zero() && !q.is_zero()).map(|(p, q)| (p, q)).collect();
+            assert_eq!(Bls12_377Parameters::miller_loop_fp12(&refs), Bls12_377::miller_loop_scalar(&refs));
         }
     }
     assert_eq!(Bls12_377::miller_loop(std::iter::empty()), Fq12::one());
 
-    // The pairing and the product of pairings against the reference Miller loop.
-    for n in [1, 2, 6] {
-        let pairs = prepared_pairs(&mut rng, n, &[], &[]);
-        // The Miller loop of points not at infinity is nonzero, so it has an inverse.
-        let expected = Bls12_377::final_exponentiation(&miller_loop_of_pairs_reference(&pairs)).unwrap();
-        assert_eq!(Bls12_377::product_of_pairings(pairs.iter().map(|(p, q)| (p, q))), expected, "{n} pairs");
+    // The pairing and the product of pairings against the projective Miller loop reference.
+    for n in 0..=8 {
+        let raw: Vec<(G1Affine, G2Affine)> = (0..n)
+            .map(|_| (G1Projective::rand(&mut rng).to_affine(), G2Projective::rand(&mut rng).to_affine()))
+            .collect();
+        let prepared: Vec<PreparedPair> = raw.iter().map(|(p, q)| (p.prepare(), q.prepare())).collect();
+        // The projective Miller loop of valid curve points is nonzero, so `final_exponentiation` returns `Some`.
+        let expected = Bls12_377::final_exponentiation(&projective_miller_loop_reference(&raw)).unwrap();
+        assert_eq!(Bls12_377::product_of_pairings(prepared.iter().map(|(p, q)| (p, q))), expected, "{n} pairs");
     }
     let (p, q) = (G1Projective::rand(&mut rng).to_affine(), G2Projective::rand(&mut rng).to_affine());
     // As above.
-    let expected =
-        Bls12_377::final_exponentiation(&miller_loop_of_pairs_reference(&[(p.prepare(), q.prepare())])).unwrap();
+    let expected = Bls12_377::final_exponentiation(&projective_miller_loop_reference(&[(p, q)])).unwrap();
     assert_eq!(Bls12_377::pairing(p, q), expected);
+
+    // Points outside the prime-order subgroups in G1 (including `y == 0`) and G2 against the projective reference.
+    let [order_2, order_3] = g1_small_order_points();
+    let fq = |s: &str| Fq::from_str(s).expect("the literal is a canonical Fq element");
+    let off_g2_x = Fq2::new(
+        fq(
+            "80453520267516129593051327224590975620090736720770429508396740963130851304924183393465498314279415142214774756387",
+        ),
+        fq(
+            "208004220316808651132818824654517262152313755570600949882521492435178790612687529516238401457775909276130267505865",
+        ),
+    );
+    let off_g2 = G2Affine::from_x_coordinate(off_g2_x, true).expect("off_g2_x has an on-curve point");
+    for g1_pt in [order_2, order_3, p] {
+        for g2_pt in [q, off_g2] {
+            let f_single = Bls12_377::miller_loop(std::iter::once((&g1_pt.prepare(), &g2_pt.prepare())));
+            let f_proj_single = projective_miller_loop_reference(&[(g1_pt, g2_pt)]);
+            // Both Miller loops of valid curve points are nonzero, and their ratio lies in `Fq2^*`.
+            let ratio_single = f_proj_single * f_single.inverse().unwrap();
+            assert!(
+                ratio_single.c1.is_zero()
+                    && ratio_single.c0.c1.is_zero()
+                    && ratio_single.c0.c2.is_zero()
+                    && !ratio_single.c0.c0.is_zero()
+            );
+            // `f_proj_single` is nonzero, so `final_exponentiation` returns `Some`.
+            let expected = Bls12_377::final_exponentiation(&f_proj_single).unwrap();
+            assert_eq!(Bls12_377::pairing(g1_pt, g2_pt), expected);
+
+            let mixed = [(p, q), (g1_pt, g2_pt)];
+            let mixed_prep: Vec<PreparedPair> = mixed.iter().map(|(a, b)| (a.prepare(), b.prepare())).collect();
+            let f_mixed = Bls12_377::miller_loop(mixed_prep.iter().map(|(a, b)| (a, b)));
+            let f_proj_mixed = projective_miller_loop_reference(&mixed);
+            // As above.
+            let ratio_mixed = f_proj_mixed * f_mixed.inverse().unwrap();
+            assert!(
+                ratio_mixed.c1.is_zero()
+                    && ratio_mixed.c0.c1.is_zero()
+                    && ratio_mixed.c0.c2.is_zero()
+                    && !ratio_mixed.c0.c0.is_zero()
+            );
+            // As above.
+            let expected_mixed = Bls12_377::final_exponentiation(&f_proj_mixed).unwrap();
+            assert_eq!(Bls12_377::product_of_pairings(mixed_prep.iter().map(|(a, b)| (a, b))), expected_mixed);
+        }
+    }
+
+    // Canonical serialization round-trip and `ToBytes` encoding for finite and infinity `G2Prepared` values.
+    for g2_prep in [q.prepare(), G2Affine::zero().prepare()] {
+        let mut bytes = Vec::new();
+        // Writing to an in-memory `Vec<u8>` cannot fail.
+        g2_prep.serialize_with_mode(&mut bytes, Compress::Yes).unwrap();
+        // Serialized `G2Prepared` bytes are well-formed.
+        let decoded =
+            G2Prepared::<Bls12_377Parameters>::deserialize_with_mode(&bytes[..], Compress::Yes, Validate::Yes).unwrap();
+        assert_eq!(decoded, g2_prep);
+        // `ToBytes::to_bytes_le` writes into an in-memory `Vec<u8>`, which cannot fail.
+        let le_bytes = g2_prep.to_bytes_le().unwrap();
+        assert_eq!(le_bytes.len(), 4 + g2_prep.ell_coeffs.len() * 2 * 96 + 1);
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+struct TestMTwistParameters;
+
+impl crate::sealed::Sealed for TestMTwistParameters {}
+
+impl Bls12Parameters for TestMTwistParameters {
+    type Fp = Fq;
+    type Fp12Params = Fq12Parameters;
+    type Fp2Params = Fq2Parameters;
+    type Fp6Params = Fq6Parameters;
+    type G1Parameters = Bls12_377G1Parameters;
+    type G2Parameters = Bls12_377G2Parameters;
+
+    const TWIST_TYPE: TwistType = TwistType::M;
+    const X: &'static [u64] = Bls12_377Parameters::X;
+    const X_IS_NEGATIVE: bool = true;
+}
+
+/// Checks `TwistType::M` (`G2Prepared::from_affine`, `Bls12::miller_loop_scalar`, and `ell_m`) and
+/// the zero-skipping `c0 == 0` guard in `G2Prepared::from_affine`'s batch inversion.
+#[test]
+fn test_miller_loop_m_twist_and_c0_zero() {
+    let mut rng = TestRng::default();
+
+    // `TwistType::M` Miller loop across 0..=4 pairs, including `y == 0` in G1 (`order_2`).
+    let [order_2, _] = g1_small_order_points();
+    for n in 0..=4 {
+        let raw: Vec<(G1Affine, G2Affine)> = (0..n)
+            .map(|idx| {
+                let p = if idx == 0 && n == 3 { order_2 } else { G1Projective::rand(&mut rng).to_affine() };
+                (p, G2Projective::rand(&mut rng).to_affine())
+            })
+            .collect();
+        let prep_g1: Vec<_> = raw.iter().map(|(p, _)| G1Prepared::<TestMTwistParameters>::from_affine(*p)).collect();
+        let prep_g2: Vec<_> = raw.iter().map(|(_, q)| G2Prepared::<TestMTwistParameters>::from_affine(*q)).collect();
+        let refs: Vec<_> = prep_g1.iter().zip(&prep_g2).collect();
+
+        let mut f_aff = Bls12::<TestMTwistParameters>::miller_loop_scalar(&refs);
+        if TestMTwistParameters::X_IS_NEGATIVE {
+            f_aff.conjugate();
+        }
+
+        let per_pair_lines: Vec<_> =
+            raw.iter().map(|(_, q)| projective_g2_lines(*q, TestMTwistParameters::X, TwistType::M)).collect();
+        let mut f_proj = Fq12::one();
+        let mut step_idx = 0;
+        for bit in BitIteratorBE::new(TestMTwistParameters::X).skip(1) {
+            f_proj = fq12_schoolbook(&f_proj, &f_proj);
+            for _ in 0..1 + usize::from(bit) {
+                for ((p, _), lines) in raw.iter().zip(&per_pair_lines) {
+                    let (c0, mut c1, mut c2) = lines[step_idx];
+                    c1.mul_by_fp(&p.x);
+                    c2.mul_by_fp(&p.y);
+                    f_proj = fq12_schoolbook(
+                        &f_proj,
+                        &Fq12::new(Fq6::new(c0, c1, Fq2::zero()), Fq6::new(Fq2::zero(), c2, Fq2::zero())),
+                    );
+                }
+                step_idx += 1;
+            }
+        }
+        if TestMTwistParameters::X_IS_NEGATIVE {
+            f_proj.conjugate();
+        }
+
+        // Both Miller loops over valid curve points are nonzero, so `f_aff` has an inverse.
+        let ratio = f_proj * f_aff.inverse().unwrap();
+        assert!(ratio.c1.is_zero() && ratio.c0.c1.is_zero() && ratio.c0.c2.is_zero() && !ratio.c0.c0.is_zero());
+        assert_eq!(Bls12_377::final_exponentiation(&f_aff), Bls12_377::final_exponentiation(&f_proj));
+    }
+
+    // On `Bls12_377`, `c0` is nonzero at every step for every curve point in `E'(Fq2)`. For
+    // unchecked inputs where `c0 == 0`, `G2Prepared::from_affine` skips zeros in its prefix-product
+    // batch inversion without panicking, sets zero-`c0` steps to `(0, 0)`, and normalizes every
+    // nonzero-`c0` step before and after a zero to `(c1 / c0, c2 / c0)`.
+    let check_c0_guard = |got: &[(Fq2, Fq2)], raw: &[(Fq2, Fq2, Fq2)]| {
+        assert_eq!(got.len(), raw.len());
+        for (ell, (c0, c1, c2)) in got.iter().zip(raw) {
+            if let Some(c0_inv) = c0.inverse() {
+                assert_eq!(*ell, (*c1 * c0_inv, *c2 * c0_inv));
+            } else {
+                assert_eq!(*ell, (Fq2::zero(), Fq2::zero()));
+            }
+        }
+    };
+
+    // `(1, 0)` on `TwistType::D`: all 69 steps have `c0 == 0`.
+    let q_all_zero = G2Affine::from_coordinates_unchecked((Fq2::one(), Fq2::zero(), false));
+    let raw_all_zero = projective_g2_lines(q_all_zero, Bls12_377Parameters::X, TwistType::D);
+    assert!(raw_all_zero.iter().all(|(c0, _, _)| c0.is_zero()));
+    check_c0_guard(&G2Prepared::<Bls12_377Parameters>::from_affine(q_all_zero).ell_coeffs, &raw_all_zero);
+
+    // `(0, 1)` on `TwistType::D` (`c0 != 0` on `0..5`, `c0 == 0` on `5..69`) and `TwistType::M`
+    // (`c0 != 0` on `0..5`, `c0 == 0` at `5`, `c0 != 0` on `6..8`, `c0 == 0` on `8..69`).
+    let q_mixed = G2Affine::from_coordinates_unchecked((Fq2::zero(), Fq2::one(), false));
+    let raw_d = projective_g2_lines(q_mixed, Bls12_377Parameters::X, TwistType::D);
+    assert!(raw_d[..5].iter().all(|(c0, _, _)| !c0.is_zero()) && raw_d[5..].iter().all(|(c0, _, _)| c0.is_zero()));
+    check_c0_guard(&G2Prepared::<Bls12_377Parameters>::from_affine(q_mixed).ell_coeffs, &raw_d);
+
+    let raw_m = projective_g2_lines(q_mixed, TestMTwistParameters::X, TwistType::M);
+    assert!(
+        raw_m[..5].iter().all(|(c0, _, _)| !c0.is_zero())
+            && raw_m[5].0.is_zero()
+            && raw_m[6..8].iter().all(|(c0, _, _)| !c0.is_zero())
+            && raw_m[8..].iter().all(|(c0, _, _)| c0.is_zero())
+    );
+    check_c0_guard(&G2Prepared::<TestMTwistParameters>::from_affine(q_mixed).ell_coeffs, &raw_m);
 }
 
 #[test]
@@ -1269,7 +1687,10 @@ fn test_bls12_377_miller_loop_lanes() {
     let mut rng = TestRng::default();
     let pairs = prepared_pairs(&mut rng, 2, &[], &[]);
     let prepared: Vec<_> = pairs.iter().map(|(p, q)| (p, q)).collect();
-    let lines: Vec<Pair<'_>> = pairs.iter().map(|(p, q)| ([&p.0.x, &p.0.y], q.ell_coeffs.as_slice())).collect();
+    // Active prime-order G1 points have `y != 0`, so `g1_d_scales` returns `Some`.
+    let scales = Bls12_377::g1_d_scales(&prepared).unwrap();
+    let lines: Vec<Pair<'_>> =
+        scales.iter().zip(&pairs).map(|([s0, s1], (_, q))| ([s0, s1], q.ell_coeffs.as_slice())).collect();
 
     // The hook and the scalar path give the value of the loop.
     let expected = miller_loop_of_pairs_reference(&pairs);
@@ -1284,7 +1705,7 @@ fn test_bls12_377_miller_loop_lanes() {
     // Coefficients past the ones the loop takes are not read; with one fewer, the lanes decline.
     let coefficients = &pairs[1].1.ell_coeffs;
     let mut long = coefficients.clone();
-    long.push((Fq2::rand(&mut rng), Fq2::rand(&mut rng), Fq2::rand(&mut rng)));
+    long.push((Fq2::rand(&mut rng), Fq2::rand(&mut rng)));
     assert_eq!(run(&[lines[0], (lines[1].0, &long)]), in_lanes);
     let short = &coefficients[..coefficients.len() - 1];
     assert_eq!(run(&[lines[0], (lines[1].0, short)]), None);
@@ -1831,10 +2252,291 @@ fn test_g1_msm_lanes() {
     }
 }
 
-#[cfg(debug_assertions)]
+/// `msm_lanes` accepts bases outside G1 in every build. Its sum is that of `mul_projective`, which
+/// differs from the sum of `k P` by a point whose order divides the cofactor. The bases are G1
+/// points shifted by such a point, and points of order 2 and 3, whose lanes meet excluded cases
+/// and take the scalar path.
 #[test]
-#[should_panic(expected = "prime-order subgroup")]
-fn test_g1_msm_lanes_rejects_a_base_outside_g1() {
-    let [outside, _] = g1_small_order_points();
-    let _ = G1Affine::msm_lanes(&[&[(outside, Fr::one()), (outside, Fr::one())]]);
+fn test_g1_msm_lanes_on_bases_outside_g1() {
+    let mut rng = TestRng::default();
+    let mut bases: Vec<G1Affine> = (0..6)
+        .map(|_| {
+            // Most curve points are outside G1, so the search ends.
+            let p = std::iter::repeat_with(|| G1Affine::from_x_coordinate(Fq::rand(&mut rng), true))
+                .flatten()
+                .find(|p| !p.is_in_correct_subgroup_assuming_on_curve())
+                .unwrap();
+            (G1Projective::rand(&mut rng) + p.mul_bits(BitIteratorBE::new(Fr::characteristic()))).to_affine()
+        })
+        .collect();
+    bases.extend(g1_small_order_points());
+    for n in [2, 5, bases.len()] {
+        let msm: Vec<_> = bases.iter().take(n).map(|base| (*base, Fr::rand(&mut rng))).collect();
+        let glv: G1Projective =
+            msm.iter().map(|(base, k)| Bls12_377G1Parameters::mul_projective(base.to_projective(), *k)).sum();
+        let multiple: G1Projective =
+            msm.iter().map(|(base, k)| base.mul_bits(BitIteratorBE::new_without_leading_zeros(k.to_bigint()))).sum();
+        assert!((glv - multiple).to_affine().mul_by_cofactor_to_projective().is_zero(), "{n} terms");
+        match G1Affine::msm_lanes(&[&msm]) {
+            Some(sums) => assert!(lanes_supported() && sums[0] == glv, "{n} terms"),
+            None => assert!(!lanes_supported(), "{n} terms"),
+        }
+    }
+}
+
+#[test]
+fn test_bls12_377_cyclotomic_karabina_edge_exponents() {
+    let mut rng = TestRng::default();
+
+    let exponents: &[&[u64]] = &[
+        &[],
+        &[0u64],
+        &[0u64, 0u64],
+        &[1u64],
+        &[2u64],
+        &[3u64],
+        &[1u64 << 46],
+        &[1u64 << 63],
+        &[0u64, 1u64],
+        &[5u64, 0u64, 0u64],
+        // 17 set bits above bit 0, with bit 0 clear, spanning two 16-slot batches.
+        &[0x0002_aaaa_aaaa_0000u64],
+        // 17 set bits above bit 0, with bit 0 set, spanning two 16-slot batches.
+        &[0x0002_aaaa_aaaa_0001u64],
+        &[0xaaaa_aaaa_aaaa_aaabu64],
+        Bls12_377Parameters::X,
+        &[u64::MAX],
+        &[u64::MAX, u64::MAX],
+    ];
+
+    for _ in 0..24 {
+        let g = fq12_cyclotomic_element(&mut rng);
+        assert_eq!(g.cyclotomic_square(), g.square());
+
+        for &exp in exponents {
+            let expected = g.pow(exp);
+            assert_eq!(g.cyclotomic_exp(exp), expected);
+            assert_eq!(g.cyclotomic_exp_scalar(exp), expected);
+        }
+    }
+
+    // Boundary elements (`1` and `0`, where `z2 == z3 == 0`).
+    for elem in [Fq12::one(), Fq12::zero()] {
+        for &exp in exponents {
+            let expected = elem.pow(exp);
+            assert_eq!(elem.cyclotomic_exp(exp), expected);
+            assert_eq!(elem.cyclotomic_exp_scalar(exp), expected);
+        }
+    }
+}
+
+/// Tests Karabina's secondary `z2 == 0, z3 != 0` decompression branch (`gnark-crypto#874`) on an
+/// explicit nontrivial cyclotomic element `g in G_{Phi_6(q^2)}` constructed in polynomial time.
+///
+/// Setting `z2 = 0` in Karabina's cyclotomic equations and `g * conj(g) = 1` defines the genus-0
+/// rational curve `u * z3^3 - 6 * z3 * z4 + 8 * z4^3 = 0` over `Fq2` (`u^2 = -5`). Parameterizing
+/// by `z3 = lam * z4` with `lam = 1 + u` (`D = u * lam^3 + 8 = 10 + 6 * u != 0`) gives:
+///   `z0 = (u * lam^3 - 4) / D`, `z1 = 4 * tau / D`, `z2 = 0`,
+///   `z3 = 6 * lam^2 / D`, `z4 = 6 * lam / D`, `z5 = 2 * lam * tau / D`,
+/// where `tau^2 = 3 * (u * lam^3 - 1) / u` in `Fq2`.
+///
+/// Raising `g` to `2^-46 mod (q^4 - q^2 + 1)` yields `h_x in G_{Phi_6(q^2)}` with `h_x.c1.c0 != 0`
+/// whose 46th squaring lands directly on `g` (`z2 == 0, z3 != 0`) at bit 46 of `Bls12_377Parameters::X`.
+#[test]
+fn test_bls12_377_cyclotomic_karabina_z2_zero_z3_nonzero() {
+    // Each literal word array is strictly below `FqParameters::MODULUS`, so `from_bigint` returns `Some`.
+    let fq = |w: [u64; 6]| Fq::from_bigint(BigInteger384(w)).unwrap();
+    let fq2 = |c0: [u64; 6], c1: [u64; 6]| Fq2::new(fq(c0), fq(c1));
+
+    let u = Fq2::new(Fq::zero(), Fq::one());
+    let lam = Fq2::new(Fq::one(), Fq::one());
+    let lam2 = lam.square();
+    let ulam3 = Fq6Parameters::mul_fp2_by_nonresidue(&(lam2 * lam));
+    let tau = fq2(
+        [
+            0xcef3249d486c5423,
+            0x30f38d622f94f9f8,
+            0x1207392bc4d9b5c6,
+            0x11d210e43fae9ab5,
+            0xca63c5b50553ea97,
+            0x019dbaeaaeed10de,
+        ],
+        [
+            0x74a5e079a09ff796,
+            0x7989676925fbe15b,
+            0x04e0950a48db7621,
+            0x40f31fe55a723ed4,
+            0x9b14b874bac4b587,
+            0x017da7dad854be67,
+        ],
+    );
+    // `u = (0, 1)` is nonzero in `Fq2`, so `u.inverse()` returns `Some`.
+    assert_eq!(tau.square(), Fq2::from(3u64) * (ulam3 - Fq2::one()) * u.inverse().unwrap());
+
+    // `u * lam^3 + 8 = 10 + 6 * u != 0`, so `inverse()` returns `Some`.
+    let d_inv = (ulam3 + Fq2::from(8u64)).inverse().unwrap();
+    let z0 = (ulam3 - Fq2::from(4u64)) * d_inv;
+    let z1 = Fq2::from(4u64) * tau * d_inv;
+    let z2 = Fq2::zero();
+    let z3 = Fq2::from(6u64) * lam2 * d_inv;
+    let z4 = Fq2::from(6u64) * lam * d_inv;
+    let z5 = Fq2::from(2u64) * lam * tau * d_inv;
+    let g = Fq12::new(Fq6::new(z0, z4, z3), Fq6::new(z2, z1, z5));
+
+    // Verify `g != +-1`, `z2 == 0`, `z3 != 0`, and membership in `G_{Phi_6(q^2)}` (`g^(q^4 - q^2 + 1) == 1`).
+    assert_ne!(g, Fq12::one());
+    assert_ne!(g, -Fq12::one());
+    assert!(g.c1.c0.is_zero());
+    assert!(!g.c0.c2.is_zero());
+    let assert_in_cyclotomic_subgroup = |el: Fq12| {
+        let mut conj = el;
+        conj.conjugate();
+        assert_eq!(el * conj, Fq12::one());
+        let mut frob2 = el;
+        frob2.frobenius_map(2);
+        let mut frob4 = el;
+        frob4.frobenius_map(4);
+        assert_eq!(frob4 * el, frob2);
+    };
+    assert_in_cyclotomic_subgroup(g);
+
+    // `h_x = g^(2^-46 mod (q^4 - q^2 + 1))` in `G_{Phi_6(q^2)}`: its 45th squaring `h1` satisfies
+    // `h1^2 == g`, and its 46th squaring hits `g` (`z2 == 0, z3 != 0`) at bit 46 of `Bls12_377Parameters::X`.
+    let h_x = Fq12::new(
+        Fq6::new(
+            fq2(
+                [
+                    0x9a4b3ee0bdca69fa,
+                    0x0ba6a502d9c9ee79,
+                    0xa309cffe3582708f,
+                    0x6e4f4442a1ed4e04,
+                    0xaa4ac4a6b4562ae0,
+                    0x00cfe3a5190fc4c7,
+                ],
+                [
+                    0xbb260d6a66adf90d,
+                    0xfb347ce1899cca4b,
+                    0xc64f68c01010409c,
+                    0x07a0f266d23c8e97,
+                    0x094dd828c7bf97c0,
+                    0x00429d4f6ab17474,
+                ],
+            ),
+            fq2(
+                [
+                    0xbaf90c0015a1425e,
+                    0x5aabf182e1439262,
+                    0x78c1219d8cadaa6a,
+                    0xc754ec97df7ff2e5,
+                    0x841ddfb643bfceba,
+                    0x01905f33bc82d032,
+                ],
+                [
+                    0x5843aacf409b7f9f,
+                    0x974631225aeaa8a5,
+                    0x1e2da5c7e5a4a82c,
+                    0x20ca181cfe53dc6d,
+                    0x3342179937dbf9e0,
+                    0x004c71095edae832,
+                ],
+            ),
+            fq2(
+                [
+                    0x9653c98adc370388,
+                    0xaa868d2e0906f0a0,
+                    0x6a7acc19d5978006,
+                    0xa1d1b56b0486423d,
+                    0x6ae879a673754853,
+                    0x00dcffe7c75b6ede,
+                ],
+                [
+                    0x8371d0b811e966b6,
+                    0x3c17596e8651f95f,
+                    0xd22e215be9f5742f,
+                    0x2890481e1bec6e36,
+                    0x22bee49aac9ef567,
+                    0x00f607021cb11bbb,
+                ],
+            ),
+        ),
+        Fq6::new(
+            fq2(
+                [
+                    0x24f89b07e2585b2e,
+                    0x590fe57357891a3c,
+                    0x3e10f8ee2a7f5dfa,
+                    0x727304625b6a4d8a,
+                    0x05bbb406d6dd995c,
+                    0x00c8f655d497a60a,
+                ],
+                [
+                    0xe722cb56749548c0,
+                    0x46992627f99f0522,
+                    0xba7311972b169452,
+                    0x6e7d1a18b04c7b83,
+                    0x665c890a04331509,
+                    0x00f60b9eabb3af34,
+                ],
+            ),
+            fq2(
+                [
+                    0xfd4e62c56afb4e99,
+                    0x36257b0cc2a1fbd1,
+                    0x5c80aac4a08047b7,
+                    0x663bfb3b4b20ee12,
+                    0x4faee0524d1b44e9,
+                    0x008afd51fc678fe3,
+                ],
+                [
+                    0x2299273976b9a2b4,
+                    0xbfa4a248eb6dd311,
+                    0x9af74c6b8ee80e8a,
+                    0x08ed67201081edcd,
+                    0xaf48cb50ad45e414,
+                    0x0154f5332fe612e5,
+                ],
+            ),
+            fq2(
+                [
+                    0x6c40dd23f21a0b4c,
+                    0x959f4355b52ca9bb,
+                    0x04b43fa8633415e9,
+                    0xa08b6619b68d6858,
+                    0x69e174f48be4cd73,
+                    0x009a82211acb2c5c,
+                ],
+                [
+                    0x9160206be677bd88,
+                    0xb618ffc757b65507,
+                    0x9dd98f4e321d1536,
+                    0x4d89c91bac85c741,
+                    0x7da1b7a7833e53d6,
+                    0x0115d2e32de5b363,
+                ],
+            ),
+        ),
+    );
+    assert_in_cyclotomic_subgroup(h_x);
+    assert!(!h_x.c1.c0.is_zero());
+
+    let h1 = h_x.pow([1u64 << 45]);
+    assert!(!h1.c1.c0.is_zero());
+    assert_eq!(h1.square(), g);
+    assert_eq!(h1.cyclotomic_square(), g);
+
+    // Exercise the `z2 == 0, z3 != 0` decompression branch alone (`[2]`), with bit 0 (`[3]`),
+    // in a multi-bit batch (`[0b10110]`), and on `Bls12_377Parameters::X` itself (`h_x`).
+    for (base, exp) in [
+        (h1, &[2u64][..]),
+        (h1, &[3u64][..]),
+        (h1, &[0b10110u64][..]),
+        (g, Bls12_377Parameters::X),
+        (h_x, Bls12_377Parameters::X),
+        (h_x, &[0x0002_aaaa_aaaa_0000u64][..]),
+    ] {
+        let expected = base.pow(exp);
+        assert_eq!(base.cyclotomic_exp(exp), expected);
+        assert_eq!(base.cyclotomic_exp_scalar(exp), expected);
+    }
+    assert_eq!(h1.cyclotomic_exp_scalar(&[2u64]), g);
 }
