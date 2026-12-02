@@ -61,11 +61,13 @@ impl VariableBase {
     /// them.
     ///
     /// `SNARKVM_MSM_BUCKET_MIN_BASES` sets it to a decimal number; `0` and `1`
-    /// send every MSM with a base to the bucket method. Unset, empty or any
+    /// send every MSM with a scalar to the bucket method. Unset, empty or any
     /// other value gives the default for this CPU, with or without the lanes.
     /// The variable is read once, at the first call. The value changes the
     /// time of an MSM, and its sum only as `batched::msm` describes for bases
-    /// outside the prime-order subgroup.
+    /// outside the prime-order subgroup. A value far above the default makes
+    /// large MSMs much slower, and without the lanes it also costs memory in
+    /// proportion to the size of the MSM.
     pub fn bucket_min_bases() -> (usize, BucketMinBasesSource) {
         static RESOLVED: OnceLock<(usize, BucketMinBasesSource)> = OnceLock::new();
         *RESOLVED.get_or_init(|| {
@@ -419,7 +421,7 @@ mod tests {
             }
         }
         assert!(batched::msm_with_min_bases::<G1Affine>(&[], &[], 0).is_zero());
-        // Bases without scalars sum to zero on the bucket method too.
+        // Bases without scalars sum to zero at every cutoff.
         let (bases, _) = &unzipped[5];
         for min_bases in [0, 1, 33] {
             assert!(batched::msm_with_min_bases(bases, &[], min_bases).is_zero(), "cutoff {min_bases}");
@@ -453,6 +455,7 @@ mod tests {
             })
             .collect();
         for threads in [1, 2, 3, 7, 16] {
+            // A pool of a few threads builds on any test machine.
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
             let sums = pool.install(|| batched::msm_small_many(&slices));
             for ((msm, sum), naive) in msms.iter().zip_eq(&sums).zip_eq(&naive) {

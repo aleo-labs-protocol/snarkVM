@@ -758,6 +758,9 @@ const BUCKET_MIN_BASES_LANES: usize = 4096;
 /// all busy.
 const BUCKET_MIN_BASES_SCALAR: usize = 64;
 
+/// The cutoff of `msm` on curves other than BLS12-377 G1.
+const BUCKET_MIN_BASES_OTHER_CURVES: usize = 32;
+
 /// Returns the default of `VariableBase::bucket_min_bases` for this CPU.
 pub(super) fn default_bucket_min_bases() -> usize {
     if has_lanes::<G1Affine>() { BUCKET_MIN_BASES_LANES } else { BUCKET_MIN_BASES_SCALAR }
@@ -772,8 +775,9 @@ const LANE_JOB_MIN_TERMS: usize = 32;
 /// spends more on its tables than on its doublings from a few terms up.
 const STRAUS_JOB_MIN_TERMS: usize = 16;
 
-/// Whether `AffineCurve::msm_lanes` runs for `G` on this CPU. Only the size of
-/// a job depends on it, so a wrong answer costs time but not correctness.
+/// Whether `AffineCurve::msm_lanes` runs for `G` on this CPU. The size of a job
+/// and the default cutoff depend on it, so a wrong answer costs time but not
+/// correctness.
 fn has_lanes<G: AffineCurve>() -> bool {
     TypeId::of::<G>() == TypeId::of::<G1Affine>() && ifma::is_supported::<FqParameters>()
 }
@@ -883,7 +887,8 @@ fn msm_scalar<G: AffineCurve>(bases: &[G], scalars: &[<G::ScalarField as PrimeFi
 }
 
 /// Returns the sum of `bases[i] * scalars[i]` over `0..scalars.len()`, by the
-/// bucket method from `VariableBase::bucket_min_bases` terms up.
+/// bucket method from `VariableBase::bucket_min_bases` terms up on BLS12-377
+/// G1, and from 32 terms up on other curves.
 ///
 /// Panics if `scalars.len() > bases.len()`. Each scalar must be below
 /// `2^G::ScalarField::size_in_bits()`; bits at or above `size_in_bits()` are
@@ -896,7 +901,12 @@ fn msm_scalar<G: AffineCurve>(bases: &[G], scalars: &[<G::ScalarField as PrimeFi
 /// and on how `msm_small_many` splits the terms across the threads. A pairing
 /// maps that point to one, so a pairing check on the sum does not.
 pub fn msm<G: AffineCurve>(bases: &[G], scalars: &[<G::ScalarField as PrimeField>::BigInteger]) -> G::Projective {
-    msm_with_min_bases(bases, scalars, super::VariableBase::bucket_min_bases().0)
+    let min_bases = if TypeId::of::<G>() == TypeId::of::<G1Affine>() {
+        super::VariableBase::bucket_min_bases().0
+    } else {
+        BUCKET_MIN_BASES_OTHER_CURVES
+    };
+    msm_with_min_bases(bases, scalars, min_bases)
 }
 
 /// `msm` with the cutoff `min_bases` in place of
@@ -1008,6 +1018,7 @@ mod tests {
                         jobs.iter().map(|job| job.iter().map(|(_, part)| part.len()).sum()).collect();
                     if jobs.len() > 1 {
                         assert!(lens.iter().all(|len| *len >= min_terms), "{case}: {lens:?}");
+                        // `jobs.len() > 1`, so `lens` is not empty.
                         let (most, least) = (lens.iter().max().unwrap(), lens.iter().min().unwrap());
                         assert!(most - least <= 1, "{case}: {lens:?}");
                     }
@@ -1347,7 +1358,7 @@ mod tests {
         }
     }
 
-    /// Exercises `batched::msm` across the Straus/bucket cutoff, mid-loop batch
+    /// Exercises the bucket method at every size, mid-loop batch
     /// flushes on both `x86_64` (`batch_size = 300`, `batch_size / 2 = 150`)
     /// and other targets such as ARM (`batch_size = 3000`, `batch_size / 2
     /// = 1500`), and unequal `(bases.len() > scalars.len())` slices.

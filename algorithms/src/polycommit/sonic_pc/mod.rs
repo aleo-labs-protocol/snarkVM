@@ -1459,6 +1459,7 @@ mod tests {
         use snarkvm_utilities::{BitIteratorBE, CanonicalDeserialize, CanonicalSerialize, Uniform};
 
         const NO_IFMA: &str = "SNARKVM_NO_IFMA";
+        const CHILD: &str = "SNARKVM_TEST_VERDICT_CHILD";
         const TEST_NAME: &str =
             "polycommit::sonic_pc::tests::batch_check_verdict_outside_g1_does_not_depend_on_the_lanes";
         let is_set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
@@ -1487,7 +1488,7 @@ mod tests {
         };
         // Without `TEST_SEED`, each `TestRng::default()` draws a fresh seed, here and
         // in `full_end_to_end_test`. So the test reruns itself with one, which
-        // its lanes-off child inherits.
+        // its children inherit.
         if std::env::var_os("TEST_SEED").is_none() {
             run_child(&[("TEST_SEED", &rand::random::<u64>().to_string())], "with a fixed TEST_SEED");
             return;
@@ -1546,14 +1547,24 @@ mod tests {
             assert!(!check(&wrong), "a wrong evaluation passed, {mode}");
         }
 
-        // A child inherits the parent's variables, so the lanes-off child starts
-        // its own two cutoff children.
-        if !min_bases_set {
+        // The first run with `TEST_SEED` runs every other setting of the lanes and
+        // the cutoff that its own variables leave open, each in a child.
+        if std::env::var_os(CHILD).is_none() {
             let max = usize::MAX.to_string();
-            run_child(&[(BUCKET_MIN_BASES_VAR, "1")], "with every MSM on the bucket method");
-            run_child(&[(BUCKET_MIN_BASES_VAR, &max)], "with every MSM on the small path");
-            if !lanes_off {
-                run_child(&[(NO_IFMA, "1")], "with the lanes off");
+            let cutoffs: &[Option<&str>] = if min_bases_set { &[None] } else { &[None, Some("1"), Some(&max)] };
+            let turn_lanes_off: &[bool] = if lanes_off { &[false] } else { &[false, true] };
+            for (&turn_off, &cutoff) in turn_lanes_off.iter().cartesian_product(cutoffs) {
+                if !turn_off && cutoff.is_none() {
+                    continue;
+                }
+                let mut envs = vec![(CHILD, "1")];
+                if turn_off {
+                    envs.push((NO_IFMA, "1"));
+                }
+                if let Some(cutoff) = cutoff {
+                    envs.push((BUCKET_MIN_BASES_VAR, cutoff));
+                }
+                run_child(&envs, &format!("with lanes off: {}, cutoff: {cutoff:?}", lanes_off || turn_off));
             }
         }
     }
