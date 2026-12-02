@@ -4,20 +4,26 @@
 [![Authors](https://img.shields.io/badge/authors-Aleo-orange.svg)](https://aleo.org)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](./LICENSE.md)
 
-## CUDA tuning
+## MSM tuning
 
-The variable-base BLS12-377 MSM (multi-scalar multiplication) path can use CUDA
-when the `cuda` feature is enabled on x86_64. Set `SNARKVM_CUDA_MSM_THRESHOLD`
-before starting snarkVM to adjust the dispatch threshold:
+Two environment variables set where a BLS12-377 G1 MSM (multi-scalar
+multiplication) of `VariableBase::msm` runs. Each is read once, at the first
+MSM, and neither changes the result.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `SNARKVM_MSM_BUCKET_MIN_BASES` | 4096 with the IFMA lanes, 64 without | On the CPU, an MSM of at least this many bases takes the bucket method. A smaller one takes the IFMA lanes, or Straus's method without them. |
+| `SNARKVM_MSM_CUDA_MIN_BASES` | 4096 | In a `cuda` build on x86_64, an MSM of at least this many bases runs on the GPU. A smaller one runs on the CPU. |
+
+An unset or empty variable, or a value that is not a decimal number, gives the
+default. `VariableBase::bucket_min_bases` and `VariableBase::cuda_min_bases`
+return each value and its source, so that a node can log it or refuse an
+invalid value.
+
+The best values depend on the CPU, the GPU and the workload. Measure your own
+workload before you change them:
 
 ```bash
-export SNARKVM_CUDA_MSM_THRESHOLD=8192
+export SNARKVM_MSM_CUDA_MIN_BASES=8192
 <your-snarkVM-command>
 ```
-
-CUDA is attempted only when the MSM input length is greater than the threshold.
-The default remains 1024. An unset, invalid, or zero value uses that default.
-The value is read once and cached for the lifetime of the process. The best
-value depends on the GPU, CPU, and workload; benchmark representative workloads
-before changing it. This setting affects performance only and does not change
-proof semantics.

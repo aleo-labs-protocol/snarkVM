@@ -1446,7 +1446,7 @@ mod tests {
         use super::{Commitment, LabeledCommitment};
         use crate::{
             AlgebraicSponge,
-            msm::{BUCKET_MIN_BASES_VAR, BucketMinBasesSource, VariableBase},
+            msm::{BUCKET_MIN_BASES_VAR, MinBasesConfigSource, VariableBase},
             polycommit::kzg10::KZGCommitment,
         };
         use snarkvm_curves::{
@@ -1470,7 +1470,7 @@ mod tests {
         let min_bases_set = is_set(BUCKET_MIN_BASES_VAR);
         if min_bases_set {
             let (_, source) = VariableBase::bucket_min_bases();
-            assert_eq!(source, BucketMinBasesSource::Environment, "{BUCKET_MIN_BASES_VAR} did not set the cutoff");
+            assert_eq!(source, MinBasesConfigSource::Environment, "{BUCKET_MIN_BASES_VAR} did not set the cutoff");
         }
         let run_child = |envs: &[(&str, &str)], mode: &str| {
             let output =
