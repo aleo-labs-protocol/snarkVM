@@ -8,7 +8,9 @@
 
 Two environment variables set where a BLS12-377 G1 MSM (multi-scalar
 multiplication) of `VariableBase::msm` runs. Each is read once, at the first
-MSM, and neither changes the result.
+call of `VariableBase::bucket_min_bases` or `VariableBase::cuda_min_bases`, or
+at the first MSM that needs it. For bases in the prime-order subgroup, neither
+changes the result. For other bases, see `batched::msm`.
 
 | Variable | Default | Effect |
 |---|---|---|

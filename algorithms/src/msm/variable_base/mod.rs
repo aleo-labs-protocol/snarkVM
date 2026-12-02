@@ -38,7 +38,8 @@ const DEFAULT_CUDA_MIN_BASES: usize = 4096;
 /// took its value from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MinBasesConfigSource {
-    /// The default for this machine.
+    /// The built-in default. For [`VariableBase::bucket_min_bases`], it
+    /// depends on whether the CPU has the IFMA lanes.
     Default,
     /// The environment variable.
     Environment,
@@ -102,8 +103,9 @@ impl VariableBase {
     /// `SNARKVM_MSM_CUDA_MIN_BASES` sets it to a decimal number; `0` and `1`
     /// send every MSM with a scalar to the device. Unset, empty or any other
     /// value gives the default, 4096. The variable is read once, at the first
-    /// call. It does not change the sum. [`Self::msm_many`] always runs on the
-    /// CPU. Without the `cuda` feature, nothing reads the value.
+    /// call. For bases in the prime-order subgroup, the device and the CPU
+    /// give the same sum. [`Self::msm_many`] always runs on the CPU. Without
+    /// the `cuda` feature, the value has no effect.
     pub fn cuda_min_bases() -> (usize, MinBasesConfigSource) {
         static RESOLVED: OnceLock<(usize, MinBasesConfigSource)> = OnceLock::new();
         *RESOLVED.get_or_init(|| {
