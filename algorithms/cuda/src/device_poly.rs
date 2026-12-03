@@ -136,11 +136,6 @@ impl DevicePoly {
         self.len == 0
     }
 
-    /// The device ordinal the coefficients are on.
-    pub fn device(&self) -> usize {
-        0
-    }
-
     fn ptr(&self) -> *const c_void {
         (self.buf.ptr + self.offset * FR_BYTES) as *const c_void
     }
