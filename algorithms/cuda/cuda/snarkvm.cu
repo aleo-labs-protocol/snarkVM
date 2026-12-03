@@ -360,9 +360,10 @@ public:
     // interpolations it runs the shift into g, the b*f multiply, the
     // subtraction and the vanishing divide with its scaling.
     //
-    // a, b and g come back, because they are committed and opened, as do the
-    // selector's quotient and f's constant term. `g = f.coeffs[1..]` is a
-    // download starting at `d_f + 1`.
+    // Without `keep`, a, b and g come back, because they are committed and
+    // opened, as do the selector's quotient and f's constant term.
+    // `g = f.coeffs[1..]` is a download starting at `d_f + 1`. With `keep`,
+    // only f's constant term and the flags come back.
     //
     // The caller's obligations:
     //
@@ -372,10 +373,10 @@ public:
     // - `q_len` is an upper bound on the quotient's length; the caller passes
     //   `domain_size - 1`, which always holds. Too small a bound strands
     //   quotient coefficients, which `d_vanishing_scaled` refuses.
-    // - `g_out` receives `domain_size - 1` untrimmed coefficients, and
-    //   `check_degrees_and_bounds` rejects `g` above its degree bound, so the
-    //   caller must build `g` through something that trims, such as
-    //   `from_coefficients_vec`.
+    // - Without `keep`, `g_out` receives `domain_size - 1` untrimmed
+    //   coefficients, and `check_degrees_and_bounds` rejects `g` above its
+    //   degree bound, so the caller must build `g` through something that
+    //   trims, such as `from_coefficients_vec`.
     // - `d_evals`, when not null, is `row`, `col` and `rcv` already on device
     //   0, contiguous, and is read in place of the host arrays.
     // - `keep`, when not null, is four buffers of `domain_size` elements on
@@ -1337,9 +1338,11 @@ public:
         }
     }
 
-    // Frees what `AllocBases`, `UploadResident` or `FourthRoundChain`'s `keep`
-    // allocated. Every call that read it has returned with its device work
-    // complete, so the free needs no ordering against another stream.
+    // Frees what `AllocBases`, `UploadResident`, `ReserveResident` or
+    // `DeviceCombine` allocated from the resident pool. Each of them syncs the
+    // stream it allocated on before it returns, and every call that read or
+    // wrote the memory since has returned with its device work complete, so
+    // the free needs no ordering against another stream.
     //
     // The sync hands the memory back: the pool's release threshold is 0, and a
     // pool trims at a synchronisation of its stream. It waits only for the
