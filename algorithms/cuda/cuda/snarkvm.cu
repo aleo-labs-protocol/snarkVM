@@ -327,9 +327,9 @@ public:
     //
     // The caller's obligations:
     //
-    // - `selector_mult` is `combiner * src_domain.size_as_field_element *
-    //   target_domain.size_inv`, not the combiner. A wrong value is not
-    //   detected.
+    // - `selector_mult` is `src_domain.size_as_field_element *
+    //   target_domain.size_inv`, without the combiner, which the fifth round
+    //   applies. A wrong value is not detected.
     // - `q_len` is an upper bound on the quotient's length; the caller passes
     //   `domain_size - 1`, which always holds. Too small a bound strands
     //   quotient coefficients, which `d_vanishing_scaled` refuses.
