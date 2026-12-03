@@ -14,6 +14,12 @@
 // limitations under the License.
 
 use console::network::varuna_version_from_consensus;
+use snarkvm_synthesizer_process::deployment_freeze::{
+    DEPLOYMENT_FREEZE_CONSENSUS_VERSION,
+    PROTOCOL_CONTROLS_PROGRAM_ID,
+    is_built_in_program,
+    protocol_controls_program_id,
+};
 
 use super::*;
 
@@ -94,6 +100,44 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 }
 
 impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
+    /// Ensures that the transaction is well formed and serializes to at most `max_transaction_size` bytes.
+    pub(super) fn ensure_transaction_size(transaction: &Transaction<N>, max_transaction_size: usize) -> Result<()> {
+        // Count the bytes without storing them: the sink accepts every byte, so the writer fails only
+        // when the limit is exceeded, as it would when writing into a buffer.
+        if let Err(error) = transaction.write_le(LimitedWriter::new(std::io::sink(), max_transaction_size)) {
+            bail!("Transaction '{}' is not well-formed: {error}", transaction.id())
+        }
+        Ok(())
+    }
+
+    /// Returns an error if `transaction` uses the built-in freeze program before
+    /// [`DEPLOYMENT_FREEZE_CONSENSUS_VERSION`]: if it has a transition of the program, including a
+    /// nested or dynamic call, or deploys a program that imports it.
+    ///
+    /// Every process loads the program, but before that version a node must behave as one without it.
+    /// `consensus_version` is the version at the current tip.
+    pub(super) fn ensure_deployment_freeze_program_is_active(
+        transaction: &Transaction<N>,
+        consensus_version: ConsensusVersion,
+    ) -> Result<()> {
+        if consensus_version >= DEPLOYMENT_FREEZE_CONSENSUS_VERSION {
+            return Ok(());
+        }
+        let program_id = protocol_controls_program_id::<N>();
+        ensure!(
+            transaction.transitions().all(|transition| transition.program_id() != &program_id),
+            "Transaction '{}' executes '{PROTOCOL_CONTROLS_PROGRAM_ID}' before it is active",
+            transaction.id()
+        );
+        if let Transaction::Deploy(id, _, _, deployment, _) = transaction {
+            ensure!(
+                !deployment.program().imports().contains_key(&program_id),
+                "Invalid deployment transaction '{id}' - '{PROTOCOL_CONTROLS_PROGRAM_ID}' cannot be imported before it is active"
+            );
+        }
+        Ok(())
+    }
+
     /// Verifies the transaction in the VM. On failure, returns an error.
     #[inline]
     pub fn check_transaction<R: CryptoRng + Rng>(
@@ -112,12 +156,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // Get the maximum transaction size for the current consensus version.
         let max_transaction_size = consensus_config_value!(N, MAX_TRANSACTION_SIZE, current_block_height)
             .ok_or(anyhow!("Failed to fetch maximum transaction size"))?;
-        // Allocate a buffer to write the transaction.
-        let mut buffer = Vec::with_capacity(max_transaction_size);
         // Ensure that the transaction is well formed and does not exceed the maximum size.
-        if let Err(error) = transaction.write_le(LimitedWriter::new(&mut buffer, max_transaction_size)) {
-            bail!("Transaction '{}' is not well-formed: {error}", transaction.id())
-        }
+        Self::ensure_transaction_size(transaction, max_transaction_size)?;
 
         // Ensure the transaction ID is unique.
         if self.block_store().contains_transaction_id(&transaction.id())? {
@@ -172,6 +212,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // Get the consensus version.
         let consensus_version = N::CONSENSUS_VERSION(current_block_height)?;
 
+        // Before the deployment freeze version, refuse a transaction that uses the built-in freeze
+        // program. Like the other version gates in this function, this uses the version at the current
+        // tip, so the program is usable from the block after the activation block, by which time the VM
+        // has initialized its mappings.
+        Self::ensure_deployment_freeze_program_is_active(transaction, consensus_version)?;
+
         // Fetch all required stacks for transition checks once, and reuse them for static import checks.
         // This is just a partial performance optimization, dynamic calls will fetch fresh Stacks.
         // Starting at ConsensusVersion::V18, we also include first-level imports for the record-existance
@@ -185,12 +231,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             let program_id = stack.program_id();
             // Get the program edition.
             let edition = stack.program_edition();
-            // If the consensus version is V8 or greater and any of the component programs (except for `credits.aleo`)
+            // If the consensus version is V8 or greater and any of the component programs (except for the built-in programs)
             //   - have edition 0
             //   - and the program does not have a constructor.
             // then fail.
             if consensus_version >= ConsensusVersion::V8
-                && *program_id != ProgramID::from_str("credits.aleo")?
+                && !is_built_in_program(program_id)
                 && edition.is_zero()
                 && !stack.program().contains_constructor()
             {
@@ -219,6 +265,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             Transaction::Deploy(id, deployment_id, owner, deployment, _) => {
                 // Sanity check that the program is not `credits.aleo`.
                 ensure!(deployment.program_id() != &ProgramID::credits(), "Cannot deploy 'credits.aleo'");
+                // The built-in freeze program, like `credits.aleo`, cannot be deployed, upgraded or amended.
+                // Its name contains "aleo", so a deployment of it at edition 0 is refused anyway.
+                ensure!(
+                    deployment.program_id() != &protocol_controls_program_id::<N>(),
+                    "Cannot deploy, upgrade or amend '{PROTOCOL_CONTROLS_PROGRAM_ID}'"
+                );
                 // Verify the signature corresponds to the transaction ID.
                 ensure!(owner.verify(*deployment_id), "Invalid owner signature for deployment transaction '{id}'");
 
@@ -922,7 +974,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// Note: This is an internal check only. To ensure all components of the fee are checked,
     /// use `VM::check_fee` instead.
     #[inline]
-    fn check_fee_internal(
+    pub(super) fn check_fee_internal(
         &self,
         fee: &Fee<N>,
         deployment_or_execution_id: Field<N>,
