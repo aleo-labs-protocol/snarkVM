@@ -1047,7 +1047,7 @@ mod cuda_tests {
 
     /// The commitment to `coeffs` without hiding, from the CPU's MSM.
     /// `PC::commit` of a host polynomial runs `msm_field`, which goes to the
-    /// device above 1024 coefficients.
+    /// device from `VariableBase::cuda_min_bases` coefficients up.
     fn commit_on_cpu(
         ck: &super::CommitterUnionKey<snarkvm_curves::bls12_377::Bls12_377>,
         coeffs: &[Fr],
