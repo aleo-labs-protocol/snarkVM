@@ -183,7 +183,8 @@ impl VariableBase {
 
     /// `msm_many` with the cutoff `min_bases` in place of
     /// [`Self::bucket_min_bases`].
-    fn msm_many_with_min_bases<G: AffineCurve>(
+    #[doc(hidden)]
+    pub fn msm_many_with_min_bases<G: AffineCurve>(
         msms: &[&[(G, G::ScalarField)]],
         min_bases: usize,
     ) -> Vec<G::Projective> {
