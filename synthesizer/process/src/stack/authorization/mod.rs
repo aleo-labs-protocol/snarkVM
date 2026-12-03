@@ -169,7 +169,7 @@ impl<N: Network> Authorization<N> {
         let program_ids = transitions.iter().map(|(_, t)| t.program_id());
         for program_id in program_ids {
             // The built-in programs have one edition and no constructor, so skip them.
-            if !crate::deployment_freeze::is_built_in_program(program_id) {
+            if !crate::aleo_protocol_controls::is_built_in_program(program_id) {
                 // Get the stack.
                 let stack = process.get_stack(program_id)?;
                 // Get the program edition.

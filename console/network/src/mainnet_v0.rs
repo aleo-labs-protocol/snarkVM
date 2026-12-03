@@ -98,6 +98,18 @@ lazy_static! {
         snarkvm_parameters::insert_credit_keys!(map, VarunaVerifyingKey<Console>, Verifier);
         map
     };
+    pub static ref PROTOCOL_CONTROLS_PROVING_KEYS: IndexMap<String, Arc<VarunaProvingKey<Console>>> = {
+        let mut map = IndexMap::new();
+        snarkvm_parameters::insert_key!(map, "prover", VarunaProvingKey<Console>,
+            ("submit_votes", snarkvm_parameters::mainnet::ProtocolControlsSubmitVotesProver::load_bytes()));
+        map
+    };
+    pub static ref PROTOCOL_CONTROLS_VERIFYING_KEYS: IndexMap<String, Arc<VarunaVerifyingKey<Console>>> = {
+        let mut map = IndexMap::new();
+        snarkvm_parameters::insert_key!(map, "verifier", VarunaVerifyingKey<Console>,
+            ("submit_votes", snarkvm_parameters::mainnet::ProtocolControlsSubmitVotesVerifier::load_bytes()));
+        map
+    };
 }
 
 pub const TRANSACTION_PREFIX: &str = "at";
@@ -237,6 +249,20 @@ impl Network for MainnetV0 {
         CREDITS_VERIFYING_KEYS
             .get(&function_name)
             .ok_or_else(|| anyhow!("Verifying key for credits.aleo/{function_name}' not found"))
+    }
+
+    /// Returns the proving key for the given function name in `aleo_protocol_controls.aleo`.
+    fn get_protocol_controls_proving_key(function_name: String) -> Result<&'static Arc<VarunaProvingKey<Self>>> {
+        PROTOCOL_CONTROLS_PROVING_KEYS
+            .get(&function_name)
+            .ok_or_else(|| anyhow!("Proving key for 'aleo_protocol_controls.aleo/{function_name}' not found"))
+    }
+
+    /// Returns the verifying key for the given function name in `aleo_protocol_controls.aleo`.
+    fn get_protocol_controls_verifying_key(function_name: String) -> Result<&'static Arc<VarunaVerifyingKey<Self>>> {
+        PROTOCOL_CONTROLS_VERIFYING_KEYS
+            .get(&function_name)
+            .ok_or_else(|| anyhow!("Verifying key for 'aleo_protocol_controls.aleo/{function_name}' not found"))
     }
 
     /// Checks that `file` is the shipped proving key file for `credits.aleo/{function_name}`.

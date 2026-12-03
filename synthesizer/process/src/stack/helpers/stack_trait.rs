@@ -78,8 +78,8 @@ impl<N: Network> StackTrait<N> for Stack<N> {
     /// Returns the proving key for the given name.
     /// The name can be a function name or a record name (for translation keys).
     fn get_proving_key(&self, function_or_record_name: &Identifier<N>) -> Result<ProvingKey<N>> {
-        // If the program is 'credits.aleo', try to load the proving key, if it does not exist.
-        self.try_insert_credits_function_proving_key(function_or_record_name)?;
+        // Load a built-in program's proving key from network parameters if needed.
+        self.try_insert_built_in_function_proving_key(function_or_record_name)?;
         // Return the proving key, if it exists.
         match self.proving_keys.read().get(function_or_record_name) {
             Some(pk) => Ok(pk.clone()),

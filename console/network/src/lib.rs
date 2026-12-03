@@ -22,6 +22,11 @@ extern crate lazy_static;
 
 pub use snarkvm_console_network_environment as environment;
 pub use snarkvm_console_network_environment::*;
+pub use snarkvm_parameters::{
+    PROTOCOL_CONTROLS_LEO_SOURCE,
+    PROTOCOL_CONTROLS_PROGRAM_CHECKSUM,
+    PROTOCOL_CONTROLS_PROGRAM_SOURCE,
+};
 
 mod helpers;
 pub use helpers::*;
@@ -459,6 +464,12 @@ pub trait Network:
 
     /// Returns the verifying key for the given function name in `credits.aleo`.
     fn get_credits_verifying_key(function_name: String) -> Result<&'static Arc<VarunaVerifyingKey<Self>>>;
+
+    /// Returns the proving key for the given function name in `aleo_protocol_controls.aleo`.
+    fn get_protocol_controls_proving_key(function_name: String) -> Result<&'static Arc<VarunaProvingKey<Self>>>;
+
+    /// Returns the verifying key for the given function name in `aleo_protocol_controls.aleo`.
+    fn get_protocol_controls_verifying_key(function_name: String) -> Result<&'static Arc<VarunaVerifyingKey<Self>>>;
 
     /// Checks that `file` is the shipped proving key file for `credits.aleo/{function_name}`, by its size and
     /// checksum. The file is a version byte, then the key.

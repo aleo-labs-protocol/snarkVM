@@ -176,6 +176,10 @@ macro_rules! insert_testnet_key {
     }};
 }
 
+// Protocol controls
+impl_remote!(ProtocolControlsSubmitVotesProver, REMOTE_URLS, "resources/", "submit_votes", "prover", "aleo_protocol_controls");
+impl_local!(ProtocolControlsSubmitVotesVerifier, "resources/", "submit_votes", "verifier", "aleo_protocol_controls");
+
 // Inclusion
 impl_remote!(InclusionV0Prover, REMOTE_URLS, "resources/", "inclusion", "prover", "credits_v0");
 impl_local!(InclusionV0Verifier, "resources/", "inclusion", "verifier", "credits_v0");

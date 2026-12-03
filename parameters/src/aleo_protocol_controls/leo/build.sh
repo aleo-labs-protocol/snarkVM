@@ -11,7 +11,7 @@
 # and this script renames the compiled program to `aleo_protocol_controls.aleo`.
 #
 # Any change to the compiled program changes the `submit_votes` circuit, so regenerate the
-# committed verifying keys afterwards (see `test_verifying_keys_match_program` in `../mod.rs`).
+# published circuit keys afterwards with `parameters/scripts/<network>/aleo_protocol_controls.sh`.
 
 set -euo pipefail
 

@@ -5,7 +5,7 @@
 //
 // Built into the protocol like credits.aleo: nodes load the compiled program, and it is never
 // deployed. `build.sh` compiles this source into `../aleo_protocol_controls.aleo`. The constants
-// below must match `deployment_freeze/mod.rs`, which `test_leo_constants_match` checks.
+// below must match `synthesizer/process/src/aleo_protocol_controls.rs`, which the process tests check.
 //
 // Validators vote by signing a `freeze_vote` payload offline, for example with
 // `snarkos account sign --message '<literal>'`. Anyone submits signatures from validators holding a
