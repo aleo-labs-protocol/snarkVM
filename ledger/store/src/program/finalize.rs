@@ -1207,14 +1207,13 @@ impl<N: Network, P: FinalizeStorage<N>> FinalizeStore<N, P> {
             // Seek past every version of the last key, or to the first key of the mapping.
             let next = match &last {
                 Some(key) => {
-                    key_history.get_ceiling_confirmed(&(program, start, mapping, key, u32::MAX.to_be_bytes()))?
+                    key_history.get_ceiling_key_confirmed(&(program, start, mapping, key, u32::MAX.to_be_bytes()))?
                 }
-                None => key_history.get_ceiling_confirmed(&(program, start, mapping))?,
+                None => key_history.get_ceiling_key_confirmed(&(program, start, mapping))?,
             };
-            let Some((stored_key, _)) = next else {
+            let Some((found_program, found_start, found_mapping, key, first_version)) = next else {
                 return Ok((entries, None));
             };
-            let (found_program, found_start, found_mapping, key, first_version) = stored_key.into_owned();
             if found_program != program || found_start != start || found_mapping != mapping {
                 return Ok((entries, None));
             }
@@ -1230,15 +1229,21 @@ impl<N: Network, P: FinalizeStorage<N>> FinalizeStore<N, P> {
 
             // The first version of a key is its oldest, so a later first version means no value yet.
             let probe = (program, start, mapping, key, height.to_be_bytes());
-            if u32::from_be_bytes(first_version) <= height
-                && let Some((stored_key, value)) = key_history.get_floor_confirmed(&probe)?
-            {
+            if u32::from_be_bytes(first_version) <= height {
+                // The first version is at or below the probe, so a version of this key is the floor.
+                let Some((stored_key, value)) = key_history.get_floor_confirmed(&probe)? else {
+                    bail!("Mapping history for '{program}/{mapping}' has no version of a key at block {height}");
+                };
                 let (found_program, found_start, found_mapping, found_key, version) = stored_key.into_owned();
-                if found_program == program
-                    && found_start == start
-                    && found_mapping == mapping
-                    && found_key == probe.3
-                    && u32::from_be_bytes(version) >= created
+                ensure!(
+                    found_program == program
+                        && found_start == start
+                        && found_mapping == mapping
+                        && found_key == probe.3,
+                    "Mapping history for '{program}/{mapping}' is inconsistent at block {height}"
+                );
+                // A version from before the mapping was last created or reset holds no value at the height.
+                if u32::from_be_bytes(version) >= created
                     && let Some(value) = value.into_owned()
                 {
                     entries.push((found_key, value));

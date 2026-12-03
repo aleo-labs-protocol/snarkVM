@@ -541,6 +541,8 @@ impl<
         iter.seek_for_prev(&raw_key);
 
         if !iter.valid() {
+            // An invalid iterator is either before the first key or stopped on a read error.
+            iter.status()?;
             return Ok(None);
         }
 
@@ -560,12 +562,11 @@ impl<
     }
 
     ///
-    /// Returns the (key, value) pair for the least confirmed key ≥ the given bound,
-    /// or `None` if no such entry exists in this map.
+    /// Returns the least confirmed key ≥ the given bound, or `None` if no such key exists in this map.
     ///
     /// Uses RocksDB `seek` for O(log n) performance.
     ///
-    fn get_ceiling_confirmed<Q>(&'a self, bound: &Q) -> Result<Option<(Cow<'a, K>, Cow<'a, V>)>>
+    fn get_ceiling_key_confirmed<Q>(&'a self, bound: &Q) -> Result<Option<K>>
     where
         Q: Serialize + ?Sized,
     {
@@ -576,12 +577,13 @@ impl<
         iter.seek(&raw_bound);
 
         if !iter.valid() {
+            // An invalid iterator is either past the last key or stopped on a read error.
+            iter.status()?;
             return Ok(None);
         }
 
-        let (k_bytes, v_bytes) = match iter.item() {
-            Some(item) => item,
-            None => return Ok(None),
+        let Some(k_bytes) = iter.key() else {
+            return Ok(None);
         };
 
         // Verify this entry belongs to the same map (compare the map-ID bytes in the context).
@@ -589,9 +591,7 @@ impl<
             return Ok(None);
         }
 
-        let k: K = unchecked_deserialize(&k_bytes[PREFIX_LEN..])?;
-        let v: V = unchecked_deserialize(v_bytes)?;
-        Ok(Some((Cow::Owned(k), Cow::Owned(v))))
+        Ok(Some(unchecked_deserialize(&k_bytes[PREFIX_LEN..])?))
     }
 
     ///
@@ -662,6 +662,8 @@ impl<
             keys.push(unchecked_deserialize(&key[PREFIX_LEN..])?);
             iter.next();
         }
+        // The loop also ends when the iterator stops on a read error.
+        iter.status()?;
         Ok(keys)
     }
 }
