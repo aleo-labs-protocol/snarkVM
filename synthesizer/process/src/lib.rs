@@ -26,7 +26,6 @@ mod cost;
 pub use cost::*;
 
 pub mod aleo_protocol_controls;
-pub use aleo_protocol_controls as deployment_freeze;
 
 mod stack;
 pub use stack::*;
@@ -328,7 +327,7 @@ impl<N: Network> Process<N> {
 
         // Add the 'credits.aleo' stack to the process.
         process.lock().add_stack(stack);
-        // Add the built-in freeze program, which imports 'credits.aleo', with its committed verifying key.
+        // Add 'aleo_protocol_controls.aleo' with its network parameter verifying key.
         process.lock().add_stack(aleo_protocol_controls::protocol_controls_stack(&process, true)?);
 
         drop(timer);
@@ -423,7 +422,7 @@ impl<N: Network> Process<N> {
 
         // Add the stack to the process.
         process.lock().add_stack(stack);
-        // Add the built-in freeze program, which imports 'credits.aleo', with its committed verifying key.
+        // Add 'aleo_protocol_controls.aleo' with its network parameter verifying key.
         process.lock().add_stack(aleo_protocol_controls::protocol_controls_stack(&process, true)?);
 
         timing_event!("Process::load");
@@ -470,7 +469,7 @@ impl<N: Network> Process<N> {
 
         // Add the stack to the process.
         process.lock().add_stack(stack);
-        // Add the built-in freeze program, which imports 'credits.aleo', with its committed verifying key.
+        // Add 'aleo_protocol_controls.aleo' with its network parameter verifying key.
         process.lock().add_stack(aleo_protocol_controls::protocol_controls_stack(&process, true)?);
 
         timing_event!("Process::load_v0");

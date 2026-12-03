@@ -1,5 +1,5 @@
 // Compiled from leo/src/main.leo by leo/build.sh with Leo 4.4.5. Do not edit by hand:
-// edit the Leo source, rebuild, and regenerate the verifying keys.
+// edit the Leo source, rebuild, and regenerate the circuit parameters.
 
 import credits.aleo;
 program aleo_protocol_controls.aleo;

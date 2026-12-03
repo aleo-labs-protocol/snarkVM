@@ -37,10 +37,6 @@ pub mod testnet;
 
 /// The built-in protocol controls program.
 pub const PROTOCOL_CONTROLS_PROGRAM_SOURCE: &str = include_str!("aleo_protocol_controls/aleo_protocol_controls.aleo");
-/// The checksum of the protocol controls program associated with its circuit keys.
-pub const PROTOCOL_CONTROLS_PROGRAM_CHECKSUM: &str = include_str!("aleo_protocol_controls/program.checksum");
-/// The Leo source of the protocol controls program.
-pub const PROTOCOL_CONTROLS_LEO_SOURCE: &str = include_str!("aleo_protocol_controls/leo/src/main.leo");
 
 pub mod prelude {
     pub use crate::errors::*;

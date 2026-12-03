@@ -607,12 +607,6 @@ impl<N: Network> Stack<N> {
         // Eject the circuit assignment and reset the circuit.
         let assignment = A::eject_assignment_and_reset();
 
-        if matches!(registers.call_stack_ref(), CallStack::Execute(..))
-            && self.program_id() == &crate::aleo_protocol_controls::protocol_controls_program_id::<N>()
-        {
-            self.try_insert_built_in_function_proving_key(function.name())?;
-        }
-
         // If the circuit is in `Synthesize` or `Execute` mode, synthesize the circuit key, if it does not exist.
         if matches!(registers.call_stack_ref(), CallStack::Synthesize(..) | CallStack::Execute(..)) {
             // If the proving key does not exist, then synthesize it.
