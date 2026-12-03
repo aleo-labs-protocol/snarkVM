@@ -364,15 +364,16 @@ public:
     // subtraction, and the vanishing divide or, at the half size, the coset's
     // constant, with the selector's scaling.
     //
-    // a, b and g come back, because they are committed and opened, as do the
-    // selector's quotient and f's constant term. `g = f.coeffs[1..]` is a
-    // download starting at `d_f + 1`.
+    // Without `keep`, a, b and g come back, because they are committed and
+    // opened, as do the selector's quotient and f's constant term.
+    // `g = f.coeffs[1..]` is a download starting at `d_f + 1`. With `keep`,
+    // only f's constant term and the flags come back.
     //
     // The caller's obligations:
     //
-    // - `selector_mult` is `combiner * src_domain.size_as_field_element *
-    //   target_domain.size_inv`, not the combiner. A wrong value is not
-    //   detected.
+    // - `selector_mult` is `src_domain.size_as_field_element *
+    //   target_domain.size_inv`, without the combiner, which the fifth round
+    //   applies. A wrong value is not detected.
     // - `lg_mul_domain` equal to `lg_domain_size` multiplies on the coset with
     //   shift `g` and skips the division, so `selector_mult` must also carry
     //   `1 / (g^n - 1)`, and only the quotient's top coefficient is checked.
@@ -381,10 +382,10 @@ public:
     //   which always holds. Too small a bound strands
     //   quotient coefficients, which `d_vanishing_scaled` and
     //   `d_scale_checked` refuse.
-    // - `g_out` receives `domain_size - 1` untrimmed coefficients, and
-    //   `check_degrees_and_bounds` rejects `g` above its degree bound, so the
-    //   caller must build `g` through something that trims, such as
-    //   `from_coefficients_vec`.
+    // - Without `keep`, `g_out` receives `domain_size - 1` untrimmed
+    //   coefficients, and `check_degrees_and_bounds` rejects `g` above its
+    //   degree bound, so the caller must build `g` through something that
+    //   trims, such as `from_coefficients_vec`.
     // - `d_evals`, when not null, is `row`, `col` and `rcv` already on device
     //   0, contiguous, and is read in place of the host arrays.
     // - `keep`, when not null, is four buffers of `domain_size` elements on
@@ -643,6 +644,11 @@ public:
             ret = RustError{e.code(), e.what()};
 #else
             ret = RustError{e.code()};
+#endif
+#ifdef TAKE_RESPONSIBILITY_FOR_ERROR_MESSAGE
+        } catch (const std::exception& e) {
+            // Ahead of the catch-all, so a `std::bad_alloc` keeps its message.
+            ret = RustError{cudaErrorUnknown, e.what()};
 #endif
         } catch (...) {
             // Nothing may cross `extern "C"`: the wrappers in `snarkvm_api.cu`
@@ -1413,9 +1419,11 @@ public:
         }
     }
 
-    // Frees what `AllocBases`, `UploadResident` or `FourthRoundChain`'s `keep`
-    // allocated. Every call that read it has returned with its device work
-    // complete, so the free needs no ordering against another stream.
+    // Frees what `AllocBases`, `UploadResident`, `ReserveResident` or
+    // `DeviceCombine` allocated from the resident pool. Each of them syncs the
+    // stream it allocated on before it returns, and every call that read or
+    // wrote the memory since has returned with its device work complete, so
+    // the free needs no ordering against another stream.
     //
     // The sync hands the memory back: the pool's release threshold is 0, and a
     // pool trims at a synchronisation of its stream. It waits only for the
