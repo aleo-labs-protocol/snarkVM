@@ -495,7 +495,7 @@ mod gpu_lineval_interpolate_mul_contract {
             let assignment: Vec<Fr> = (0..assignment_len).map(|_| Fr::rand(rng)).collect();
 
             // The host sequence, written out.
-            let eval_domain = EvaluationDomain::<Fr>::new(domain).unwrap();
+            let eval_domain = EvaluationDomain::<Fr>::new(domain).expect("the field has this domain");
             let pc = eval_domain.precompute_ifft();
             let mut m_at_alpha = evals.clone();
             eval_domain.in_order_ifft_in_place_with_pc_on_host(&mut m_at_alpha, &pc);

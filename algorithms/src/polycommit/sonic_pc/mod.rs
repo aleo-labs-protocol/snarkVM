@@ -944,6 +944,7 @@ mod cuda_tests {
     #[test]
     fn accumulate_open_matches_the_host_sequence() {
         use crate::msm::variable_base::batched;
+        use itertools::Itertools;
         use snarkvm_curves::{ProjectiveCurve, bls12_377::G1Projective};
         use snarkvm_fields::PrimeField;
 
@@ -980,7 +981,7 @@ mod cuda_tests {
 
             // The host sequence, written out.
             let mut combined = DensePolynomial::zero();
-            for (c, p) in coeffs.iter().zip(&polys) {
+            for (c, p) in coeffs.iter().zip_eq(&polys) {
                 combined += (*c, p);
             }
             let (quotient, _) = combined.divide_by_monic_linear(z);
@@ -992,7 +993,8 @@ mod cuda_tests {
                 batched::msm(&bases[..ints.len()], &ints)
             };
 
-            let terms: Vec<(Fr, &[Fr])> = coeffs.iter().zip(&polys).map(|(c, p)| (*c, p.coeffs.as_slice())).collect();
+            let terms: Vec<(Fr, &[Fr])> =
+                coeffs.iter().zip_eq(&polys).map(|(c, p)| (*c, p.coeffs.as_slice())).collect();
             match snarkvm_algorithms_cuda::accumulate_open::<_, G1Projective, _>(out_len, &terms, &z, &bases) {
                 Err(_) => bad.push(format!("out {out_len}: the device call failed")),
                 // The device commits to the untrimmed quotient and the host to
