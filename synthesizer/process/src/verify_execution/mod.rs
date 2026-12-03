@@ -167,7 +167,7 @@ impl<N: Network> Process<N> {
             // Retrieve the function from the stack.
             let function = stack.get_function_ref(transition.function_name())?;
             if consensus_version >= ConsensusVersion::V24 {
-                stack.check_static_call_external_record_types(function)?;
+                stack.check_static_call_record_types(function)?;
             }
             // Retrieve the program checksum, if the program has a constructor.
             let program_checksum = match stack.program().contains_constructor() {

@@ -19,6 +19,7 @@ use crate::{
     ExecutionKeyKind,
     InclusionVersion,
     Process,
+    Stack,
     Trace,
     Translation,
     execution_cost,
@@ -1277,35 +1278,46 @@ function transfer:
 }
 
 #[test]
-fn test_static_call_external_record_types() -> Result<()> {
+fn test_static_call_record_types() -> Result<()> {
     let process = Process::<CurrentNetwork>::load()?;
     let issuer = Program::from_str(
         "program issuer.aleo;
         record ticket: owner as address.private; id as u64.private;
         record voucher: owner as address.private; label as field.private;
-        function noop:",
+        closure lookup: input r0 as ticket.record; add r0.id 0u64 into r1; output r1 as u64;
+        function read: input r0 as ticket.record; output r0.id as u64.private;",
     )?;
     let reader = Program::from_str(
         "import issuer.aleo;
         program reader.aleo;
+        closure lookup: input r0 as issuer.aleo/ticket.record; add r0.id 0u64 into r1; output r1 as u64;
         function read: input r0 as issuer.aleo/ticket.record; output r0.id as u64.private;",
     )?;
-    let caller = Program::from_str(
-        "import issuer.aleo;
-        import reader.aleo;
-        program caller.aleo;
-        function read_ticket: input r0 as issuer.aleo/ticket.record; call reader.aleo/read r0 into r1;
-        function read_voucher: input r0 as issuer.aleo/voucher.record; call reader.aleo/read r0 into r1;",
-    )?;
-    for program in [&issuer, &reader, &caller] {
+    for program in [&issuer, &reader] {
         process.lock().add_program(program)?;
     }
 
-    let stack = process.get_stack(caller.id())?;
-    stack.check_static_call_external_record_types(caller.get_function_ref(&Identifier::from_str("read_ticket")?)?)?;
-    let result =
-        stack.check_static_call_external_record_types(caller.get_function_ref(&Identifier::from_str("read_voucher")?)?);
-    assert!(result.expect_err("The record types must differ").to_string().contains("issuer.aleo/voucher"));
+    for target in ["issuer.aleo/read", "reader.aleo/read", "issuer.aleo/lookup", "reader.aleo/lookup", "lookup"] {
+        let caller = Program::from_str(&format!(
+            "import issuer.aleo;
+             import reader.aleo;
+             program caller.aleo;
+             record ticket: owner as address.private; flag as boolean.private;
+             closure lookup: input r0 as issuer.aleo/ticket.record; add r0.id 0u64 into r1; output r1 as u64;
+             function matching: input r0 as issuer.aleo/ticket.record; call {target} r0 into r1;
+             function wrong_name: input r0 as issuer.aleo/voucher.record; call {target} r0 into r1;
+             function wrong_program: input r0 as ticket.record; call {target} r0 into r1;"
+        ))?;
+        let stack = Stack::new(&process, &caller)?;
+        stack.check_static_call_record_types(caller.get_function_ref(&Identifier::from_str("matching")?)?)?;
+        for (function, actual) in [("wrong_name", "issuer.aleo/voucher"), ("wrong_program", "caller.aleo/ticket")] {
+            let error = stack
+                .check_static_call_record_types(caller.get_function_ref(&Identifier::from_str(function)?)?)
+                .expect_err("The record locators must differ");
+            let message = error.to_string();
+            assert!(message.contains("issuer.aleo/ticket") && message.contains(actual), "{target}: {error}");
+        }
+    }
     Ok(())
 }
 

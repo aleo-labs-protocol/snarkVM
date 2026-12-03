@@ -493,7 +493,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     check_program_plaintext_sizes(deployment.program(), &stack, max_plaintext_type_bits)?;
                     if consensus_version >= ConsensusVersion::V24 {
                         for function in stack.program().functions().values() {
-                            stack.check_static_call_external_record_types(function)?;
+                            stack.check_static_call_record_types(function)?;
                         }
                     }
                 }
@@ -1807,6 +1807,59 @@ function compute:
             deploy_3_tx_id,
             deploy_4_tx_id
         ]);
+    }
+
+    #[test]
+    #[ignore = "slow"]
+    fn test_static_call_record_deployment() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let activation = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V24)?;
+        let mut vm = test_helpers::sample_vm_at_height(activation - 3, rng);
+        let private_key = test_helpers::sample_genesis_private_key();
+
+        for source in [
+            "program issuer.aleo;
+             record ticket: owner as address.private; id as u64.private;
+             record voucher: owner as address.private; label as field.private;
+             function read: input r0 as ticket.record; output r0.id as u64.private;
+             constructor: assert.eq true true;",
+            "import issuer.aleo;
+             program reader.aleo;
+             function read: input r0 as issuer.aleo/ticket.record; output r0.id as u64.private;
+             constructor: assert.eq true true;",
+        ] {
+            let program = Program::from_str(source)?;
+            let tx = vm.deploy(&private_key, &program, None, 0, None, rng)?;
+            test_helpers::add_and_test_with_costs(&vm, &private_key, None, &[tx], rng);
+        }
+
+        let caller = |name, callee, record| {
+            Program::from_str(&format!(
+                "import issuer.aleo;
+                 import reader.aleo;
+                 program {name}.aleo;
+                 function read:
+                     input r0 as issuer.aleo/{record}.record;
+                     call {callee}.aleo/read r0 into r1;
+                     output r1 as u64.private;
+                 constructor: assert.eq true true;"
+            ))
+        };
+
+        assert_eq!(vm.block_store().current_block_height(), activation - 1);
+        for (name, callee) in [("wrong_local", "issuer"), ("wrong_external", "reader")] {
+            let error = vm
+                .deploy(&private_key, &caller(name, callee, "voucher")?, None, 0, None, rng)
+                .expect_err("Synthesis must reject the incompatible record fields");
+            assert!(error.to_string().contains("expected 'id', found 'label'"), "{error}");
+        }
+
+        test_helpers::advance_vm_to_height(&mut vm, private_key, activation, rng);
+        for (name, callee) in [("right_local", "issuer"), ("right_external", "reader")] {
+            let tx = vm.deploy(&private_key, &caller(name, callee, "ticket")?, None, 0, None, rng)?;
+            vm.check_transaction(&tx, None, rng)?;
+        }
+        Ok(())
     }
 
     #[test]
