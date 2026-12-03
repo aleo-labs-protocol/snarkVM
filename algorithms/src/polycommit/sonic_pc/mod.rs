@@ -1215,6 +1215,34 @@ mod cuda_tests {
         }
     }
 
+    /// `polynomial_mut` of a device-only polynomial moves out its downloaded
+    /// coefficients when no clone shares them, and leaves a clone's intact.
+    #[test]
+    fn polynomial_mut_moves_an_unshared_download() {
+        use super::LabeledPolynomial;
+
+        const LG: u32 = 11;
+
+        if !snarkvm_algorithms_cuda::resident_supported() {
+            return;
+        }
+        let ([.., g, _], [.., d_g, _]) = chain(LG);
+        let coeffs = |p: &LabeledPolynomial<Fr>| p.polynomial().as_dense().expect("g is dense").coeffs.as_ptr();
+
+        let mut p = LabeledPolynomial::device_only("g", d_g.clone(), None);
+        let downloaded = coeffs(&p);
+        assert_eq!(p.polynomial_mut().as_dense().expect("g is dense").coeffs, g);
+        assert_eq!(coeffs(&p), downloaded, "the download was copied");
+
+        let mut p = LabeledPolynomial::device_only("g", d_g, None);
+        let shared = p.clone();
+        let downloaded = coeffs(&p);
+        assert_eq!(p.polynomial_mut().as_dense().expect("g is dense").coeffs, g);
+        assert_ne!(coeffs(&p), downloaded, "a clone's download was taken");
+        assert_eq!(coeffs(&shared), downloaded);
+        assert_eq!(shared.polynomial().as_dense().expect("g is dense").coeffs, g);
+    }
+
     /// An opening over device-only polynomials is the opening over the same
     /// polynomials built on the host.
     #[test]

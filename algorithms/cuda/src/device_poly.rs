@@ -294,6 +294,29 @@ impl DeviceCopy {
         Some(host.downcast_ref().expect("every caller makes the same host form"))
     }
 
+    /// For a device-only copy, the host form [`Self::host`] makes, and this
+    /// copy becomes empty. The form moves out when no clone of this copy
+    /// shares it, and is cloned otherwise.
+    ///
+    /// # Panics
+    ///
+    /// If an earlier call made a different type.
+    pub fn take_host<P: Any + Clone + Send + Sync>(&mut self, download: impl FnOnce(&DevicePoly) -> P) -> Option<P> {
+        let (device, host) = self.0.take()?;
+        let form = match Arc::try_unwrap(host) {
+            Ok(host) => match host.into_inner() {
+                Some(form) => *form.downcast().expect("every caller makes the same host form"),
+                None => download(&device),
+            },
+            Err(host) => host
+                .get_or_init(|| Box::new(download(&device)))
+                .downcast_ref::<P>()
+                .expect("every caller makes the same host form")
+                .clone(),
+        };
+        Some(form)
+    }
+
     /// The number of coefficients of a term whose host coefficients are
     /// `host`: the device copy's for a device-only copy, otherwise `host`'s.
     pub fn coeffs_len<T>(&self, host: &[T]) -> usize {

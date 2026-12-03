@@ -126,11 +126,15 @@ impl<F: Field> CanonicalSerialize for LabeledPolynomial<F> {
 /// shared by every clone of its copy. `None` for any other polynomial.
 #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
 pub(super) fn host_of<F: Field>(info: &PolynomialInfo) -> Option<&Polynomial<'static, F>> {
-    info.device.host(|d| {
-        let mut coeffs = vec![F::zero(); d.len()];
-        crate::cuda_must_succeed!(d.download(&mut coeffs), "download");
-        Polynomial::<'static, F>::from(DensePolynomial::from_coefficients_vec(coeffs))
-    })
+    info.device.host(download)
+}
+
+/// The host form of a device-only polynomial.
+#[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+fn download<F: Field>(d: &snarkvm_algorithms_cuda::DevicePoly) -> Polynomial<'static, F> {
+    let mut coeffs = vec![F::zero(); d.len()];
+    crate::cuda_must_succeed!(d.download(&mut coeffs), "download");
+    Polynomial::<'static, F>::from(DensePolynomial::from_coefficients_vec(coeffs))
 }
 
 #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
@@ -183,11 +187,8 @@ impl<F: Field> LabeledPolynomial<F> {
     /// would make stale.
     pub fn polynomial_mut(&mut self) -> &mut Polynomial<'static, F> {
         #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
-        {
-            if self.info.device.device_only().is_some() {
-                self.polynomial = self.host().clone();
-            }
-            self.info.device = Default::default();
+        if let Some(polynomial) = self.info.device.take_host(download) {
+            self.polynomial = polynomial;
         }
         &mut self.polynomial
     }
