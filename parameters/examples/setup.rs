@@ -121,6 +121,22 @@ pub fn credits_program<N: Network, A: Aleo<Network = N>>() -> Result<()> {
     Ok(())
 }
 
+/// Synthesizes the circuit keys for the built-in protocol controls program.
+pub fn protocol_controls_program<N: Network, A: Aleo<Network = N>>() -> Result<()> {
+    let rng = &mut FixedRng::new([0u8; 32]);
+    let process = Process::<N>::load()?;
+    let program = Program::<N>::from_str(snarkvm_parameters::PROTOCOL_CONTROLS_PROGRAM_SOURCE)?;
+    for function_name in program.functions().keys() {
+        process.synthesize_key::<A, _>(program.id(), function_name, rng)?;
+        let command = write_keys(&process, program.id(), function_name, &function_name.to_string())?;
+        println!("{command}");
+        process.remove_proving_key(program.id(), function_name)?;
+    }
+    let checksum = program.to_checksum().iter().map(|byte| format!("{:02x}", **byte)).collect::<String>() + "\n";
+    fs::write("program.checksum", checksum)?;
+    Ok(())
+}
+
 /// Synthesizes the circuit keys for the last program given, after its imports in dependency order: for
 /// every function, or for those `--functions` names.
 /// (cargo run --release --example setup program mainnet [--functions a,b] [imports.aleo...] program.aleo)
@@ -222,6 +238,11 @@ pub fn main() -> Result<()> {
         "credits" => match args[2].as_str() {
             "mainnet" => credits_program::<MainnetV0, snarkvm_circuit::AleoV0>(),
             "testnet" => credits_program::<TestnetV0, snarkvm_circuit::AleoTestnetV0>(),
+            _ => panic!("Invalid network"),
+        }?,
+        "aleo_protocol_controls" => match args[2].as_str() {
+            "mainnet" => protocol_controls_program::<MainnetV0, snarkvm_circuit::AleoV0>(),
+            "testnet" => protocol_controls_program::<TestnetV0, snarkvm_circuit::AleoTestnetV0>(),
             _ => panic!("Invalid network"),
         }?,
         "program" => match args[2].as_str() {

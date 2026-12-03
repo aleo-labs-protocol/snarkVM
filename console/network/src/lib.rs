@@ -22,6 +22,7 @@ extern crate lazy_static;
 
 pub use snarkvm_console_network_environment as environment;
 pub use snarkvm_console_network_environment::*;
+pub use snarkvm_parameters::PROTOCOL_CONTROLS_PROGRAM_SOURCE;
 
 mod helpers;
 pub use helpers::*;
@@ -460,6 +461,18 @@ pub trait Network:
     /// Returns the verifying key for the given function name in `credits.aleo`.
     fn get_credits_verifying_key(function_name: String) -> Result<&'static Arc<VarunaVerifyingKey<Self>>>;
 
+    /// Returns the proving key for the given function name in `aleo_protocol_controls.aleo`.
+    /// Loading requires a native build with `filesystem`. Other builds can verify and insert a
+    /// caller-supplied key. A failed load leaves the cache unset and can be retried.
+    fn get_protocol_controls_proving_key(function_name: String) -> Result<&'static Arc<VarunaProvingKey<Self>>>;
+
+    /// Checks that `file` is the shipped proving key file for `aleo_protocol_controls.aleo/{function_name}`,
+    /// by its size and checksum. The file is a version byte, then the key.
+    fn verify_protocol_controls_proving_key_file(function_name: &str, file: &[u8]) -> Result<()>;
+
+    /// Returns the verifying key for the given function name in `aleo_protocol_controls.aleo`.
+    fn get_protocol_controls_verifying_key(function_name: String) -> Result<&'static Arc<VarunaVerifyingKey<Self>>>;
+
     /// Checks that `file` is the shipped proving key file for `credits.aleo/{function_name}`, by its size and
     /// checksum. The file is a version byte, then the key.
     fn verify_credits_proving_key_file(function_name: &str, _file: &[u8]) -> Result<()> {
@@ -700,6 +713,28 @@ pub trait Network:
 
     /// Returns the Poseidon path hasher for dynamic records (rate 2).
     fn dynamic_record_path_hasher() -> &'static Poseidon2<Self>;
+}
+
+/// Loads and caches the protocol controls proving key. A failed load leaves the cache unset.
+#[cfg(all(feature = "filesystem", not(feature = "wasm")))]
+fn load_protocol_controls_proving_key<'a, N: Environment>(
+    cache: &'a OnceLock<Arc<VarunaProvingKey<N>>>,
+    lock: &std::sync::Mutex<()>,
+    load_bytes: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<&'a Arc<VarunaProvingKey<N>>> {
+    if let Some(key) = cache.get() {
+        return Ok(key);
+    }
+    // Serialize loads so concurrent callers do not decode several copies of the large key.
+    let _guard = lock.lock().map_err(|_| anyhow!("The protocol controls proving key load lock is poisoned"))?;
+    if let Some(key) = cache.get() {
+        return Ok(key);
+    }
+    let file = load_bytes()?;
+    let Some((&1, mut bytes)) = file.split_first() else { bail!("The proving key file is not version 1") };
+    let key = VarunaProvingKey::<N>::read_le(&mut bytes)?;
+    ensure!(bytes.is_empty(), "{} bytes follow the proving key", bytes.len());
+    Ok(cache.get_or_init(|| Arc::new(key)))
 }
 
 /// Reads the proving key in the file `file`, sharing its committer key's powers with `srs`.

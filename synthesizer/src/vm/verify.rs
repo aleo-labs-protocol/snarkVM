@@ -14,7 +14,7 @@
 // limitations under the License.
 
 use console::network::varuna_version_from_consensus;
-use snarkvm_synthesizer_process::deployment_freeze::{
+use snarkvm_synthesizer_process::aleo_protocol_controls::{
     DEPLOYMENT_FREEZE_CONSENSUS_VERSION,
     PROTOCOL_CONTROLS_PROGRAM_ID,
     is_built_in_program,
@@ -116,7 +116,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     ///
     /// Every process loads the program, but before that version a node must behave as one without it.
     /// `consensus_version` is the version at the current tip.
-    pub(super) fn ensure_deployment_freeze_program_is_active(
+    pub(super) fn ensure_protocol_controls_program_is_active(
         transaction: &Transaction<N>,
         consensus_version: ConsensusVersion,
     ) -> Result<()> {
@@ -216,7 +216,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // program. Like the other version gates in this function, this uses the version at the current
         // tip, so the program is usable from the block after the activation block, by which time the VM
         // has initialized its mappings.
-        Self::ensure_deployment_freeze_program_is_active(transaction, consensus_version)?;
+        Self::ensure_protocol_controls_program_is_active(transaction, consensus_version)?;
 
         // Fetch all required stacks for transition checks once, and reuse them for static import checks.
         // This is just a partial performance optimization, dynamic calls will fetch fresh Stacks.

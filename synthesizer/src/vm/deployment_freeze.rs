@@ -18,10 +18,10 @@
 use super::*;
 
 use snarkvm_synthesizer_process::{
-    deployment_freeze::{
+    aleo_protocol_controls::{
         FreezeWindow,
-        deployment_freeze_program,
         is_deployment_freeze_activation_height,
+        protocol_controls_program,
         read_deployment_freeze,
     },
     frozen_deployment_minimum_cost,
@@ -63,7 +63,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         if !is_deployment_freeze_activation_height::<N>(state.block_height()) {
             return Ok(Vec::new());
         }
-        let program = deployment_freeze_program::<N>()?;
+        let program = protocol_controls_program::<N>()?;
         program.mappings().values().map(|mapping| store.initialize_mapping(*program.id(), *mapping.name())).collect()
     }
 

@@ -11,7 +11,7 @@
 # and this script renames the compiled program to `aleo_protocol_controls.aleo`.
 #
 # Any change to the compiled program changes the `submit_votes` circuit, so regenerate the
-# committed verifying keys afterwards (see `test_verifying_keys_match_program` in `../mod.rs`).
+# published circuit keys afterwards with `parameters/scripts/<network>/aleo_protocol_controls.sh`.
 
 set -euo pipefail
 
@@ -31,7 +31,7 @@ compiled=build/protocol_controls/protocol_controls.aleo
 
 {
   echo "// Compiled from leo/src/main.leo by leo/build.sh with Leo $LEO_VERSION. Do not edit by hand:"
-  echo "// edit the Leo source, rebuild, and regenerate the verifying keys."
+  echo "// edit the Leo source, rebuild, and regenerate the circuit parameters."
   echo
   sed 's/protocol_controls\.aleo/aleo_protocol_controls.aleo/g' "$compiled"
 } > ../aleo_protocol_controls.aleo

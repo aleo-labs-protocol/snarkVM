@@ -99,6 +99,12 @@ lazy_static! {
         snarkvm_parameters::insert_testnet_credit_keys!(map, VarunaVerifyingKey<Console>, Verifier);
         map
     };
+    pub static ref TESTNET_PROTOCOL_CONTROLS_VERIFYING_KEYS: IndexMap<String, Arc<VarunaVerifyingKey<Console>>> = {
+        let mut map = IndexMap::new();
+        snarkvm_parameters::insert_key!(map, "verifier", VarunaVerifyingKey<Console>,
+            ("submit_votes", snarkvm_parameters::testnet::ProtocolControlsSubmitVotesVerifier::load_bytes()));
+        map
+    };
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -236,6 +242,41 @@ impl Network for TestnetV0 {
         TESTNET_CREDITS_VERIFYING_KEYS
             .get(&function_name)
             .ok_or_else(|| anyhow!("Verifying key for credits.aleo/{function_name}' not found"))
+    }
+
+    /// Returns the proving key for the given function name in `aleo_protocol_controls.aleo`.
+    fn get_protocol_controls_proving_key(function_name: String) -> Result<&'static Arc<VarunaProvingKey<Self>>> {
+        ensure!(
+            function_name == "submit_votes",
+            "Proving key for 'aleo_protocol_controls.aleo/{function_name}' not found"
+        );
+        #[cfg(all(feature = "filesystem", not(feature = "wasm")))]
+        {
+            static KEY: OnceLock<Arc<VarunaProvingKey<Console>>> = OnceLock::new();
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            load_protocol_controls_proving_key::<Self>(&KEY, &LOCK, || {
+                Ok(snarkvm_parameters::testnet::ProtocolControlsSubmitVotesProver::load_bytes()?)
+            })
+        }
+        #[cfg(any(not(feature = "filesystem"), feature = "wasm"))]
+        bail!(
+            "Automatic proving key loading is unavailable for 'aleo_protocol_controls.aleo/{function_name}'; supply or synthesize the key"
+        )
+    }
+
+    /// Returns the verifying key for the given function name in `aleo_protocol_controls.aleo`.
+    fn get_protocol_controls_verifying_key(function_name: String) -> Result<&'static Arc<VarunaVerifyingKey<Self>>> {
+        TESTNET_PROTOCOL_CONTROLS_VERIFYING_KEYS
+            .get(&function_name)
+            .ok_or_else(|| anyhow!("Verifying key for 'aleo_protocol_controls.aleo/{function_name}' not found"))
+    }
+
+    /// Checks that `file` is the shipped proving key file for `aleo_protocol_controls.aleo/{function_name}`.
+    fn verify_protocol_controls_proving_key_file(function_name: &str, file: &[u8]) -> Result<()> {
+        match function_name {
+            "submit_votes" => Ok(snarkvm_parameters::testnet::ProtocolControlsSubmitVotesProver::verify_bytes(file)?),
+            _ => bail!("'aleo_protocol_controls.aleo/{function_name}' has no proving key file"),
+        }
     }
 
     /// Checks that `file` is the shipped proving key file for `credits.aleo/{function_name}`.
@@ -713,6 +754,15 @@ impl Network for TestnetV0 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(not(feature = "filesystem"), feature = "wasm"))]
+    #[test]
+    fn test_protocol_controls_proving_key_requires_supplied_key() {
+        for _ in 0..2 {
+            assert!(TestnetV0::get_protocol_controls_proving_key("submit_votes".to_string()).is_err());
+            assert!(TestnetV0::get_protocol_controls_proving_key("unknown".to_string()).is_err());
+        }
+    }
 
     type CurrentNetwork = TestnetV0;
 

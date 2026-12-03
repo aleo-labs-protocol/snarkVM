@@ -17,7 +17,7 @@ use super::*;
 
 use snarkvm_ledger_committee::{MAX_DELEGATORS, MIN_DELEGATOR_STAKE, MIN_VALIDATOR_SELF_STAKE};
 use snarkvm_ledger_puzzle::SolutionID;
-use snarkvm_synthesizer_process::deployment_freeze::MAX_FROZEN_DEPLOYMENTS_PER_BLOCK;
+use snarkvm_synthesizer_process::aleo_protocol_controls::MAX_FROZEN_DEPLOYMENTS_PER_BLOCK;
 
 use snarkvm_synthesizer_error::{
     FinalizeError,
@@ -1217,7 +1217,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // reconstructs a rejected execution or deployment without calling it. Like `check_transaction`,
         // this uses the version at the current tip.
         if let Err(error) = N::CONSENSUS_VERSION(self.block_store().current_block_height())
-            .and_then(|tip_version| Self::ensure_deployment_freeze_program_is_active(transaction, tip_version))
+            .and_then(|tip_version| Self::ensure_protocol_controls_program_is_active(transaction, tip_version))
         {
             return ShouldAbortResult::Abort(error.to_string());
         }

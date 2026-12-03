@@ -28,7 +28,7 @@ use console::account::{Signature, ViewKey};
 use snarkvm_ledger_block::{Header, Metadata, Transactions};
 use snarkvm_ledger_committee::{MIN_DELEGATOR_STAKE, MIN_VALIDATOR_STAKE};
 use snarkvm_synthesizer_process::{
-    deployment_freeze::{
+    aleo_protocol_controls::{
         ACTION_FREEZE,
         ACTION_THAW,
         DEPLOYMENT_FREEZE_CONSENSUS_VERSION,
@@ -42,7 +42,7 @@ use snarkvm_synthesizer_process::{
         PROTOCOL_CONTROLS_PROGRAM_ID,
         SUBMIT_VOTES_FUNCTION,
         committee_list,
-        deployment_freeze_program,
+        protocol_controls_program,
         protocol_controls_program_id,
         signed_slots,
         submit_votes_inputs,
@@ -593,7 +593,7 @@ fn small_program(name: &str) -> Program<CurrentNetwork> {
 fn freeze_program_deployment(edition: u16, rng: &mut TestRng) -> Deployment<CurrentNetwork> {
     let other = sample_vm().process().deploy::<CurrentAleo, _>(&small_program("freeze_test_borrowed"), rng).unwrap();
     let certificate = other.verifying_keys()[0].1.1.clone();
-    let program = deployment_freeze_program::<CurrentNetwork>().unwrap();
+    let program = protocol_controls_program::<CurrentNetwork>().unwrap();
     let verifying_key = submit_votes_verifying_key::<CurrentNetwork>().unwrap();
     let name = Identifier::from_str(SUBMIT_VOTES_FUNCTION).unwrap();
     Deployment::new(edition, program, vec![(name, (verifying_key, certificate))], None, None).unwrap()

@@ -29,11 +29,12 @@
 //!
 //! The program, `aleo_protocol_controls.aleo`, holds protocol controls that validators vote on. The
 //! deployment freeze is its only control today; it is named generally so that other freezes can be
-//! added to it in a later network upgrade. It is compiled from the Leo source in `leo/src/main.leo`
-//! by `leo/build.sh`, with a pinned Leo release, and committed. `test_leo_constants_match` checks the
-//! source's constants against the ones here.
+//! added to it in a later network upgrade. The program and Leo source are in
+//! `parameters/src/aleo_protocol_controls/`. Its build script pins the Leo release, and the compiled
+//! program is committed. `test_leo_constants_match` checks the source's constants against the ones here.
 //! The program is built into the protocol, like `credits.aleo`: every [`Process`] loads it at edition
-//! 0, with the committed verifying key of `submit_votes` for its network, and it is never deployed.
+//! 0, with the network parameter verifying key of `submit_votes`, and it is never deployed.
+//! Provers can preload the published proving key through the network's parameter loader or synthesize it.
 //! Its name contains "aleo", which every deployment has been refused since `ConsensusVersion::V7`,
 //! so no deployed program can share its ID.
 //!
@@ -64,21 +65,9 @@ pub const DEPLOYMENT_FREEZE_CONSENSUS_VERSION: ConsensusVersion = ConsensusVersi
 
 /// The program ID of the protocol controls program, which holds the deployment freeze.
 pub const PROTOCOL_CONTROLS_PROGRAM_ID: &str = "aleo_protocol_controls.aleo";
-/// The protocol controls program, as compiled from `leo/src/main.leo` by `leo/build.sh`.
-pub const PROTOCOL_CONTROLS_PROGRAM_SOURCE: &str = include_str!("aleo_protocol_controls.aleo");
+pub use console::network::PROTOCOL_CONTROLS_PROGRAM_SOURCE;
 /// The name of the program's only function.
 pub const SUBMIT_VOTES_FUNCTION: &str = "submit_votes";
-/// The verifying key of `submit_votes` on each network (`VerifyingKey::to_bytes_le`), indexed by
-/// network ID. `test_verifying_keys_match_program` checks them against a fresh synthesis. It takes
-/// minutes, so it is ignored by default and CI runs it on merge; on every change,
-/// `test_verifying_keys_are_for_this_program` checks the program checksum recorded with them.
-const SUBMIT_VOTES_VERIFYING_KEYS: [&[u8]; 2] = [
-    include_bytes!("resources/submit_votes.mainnet.verifier"),
-    include_bytes!("resources/submit_votes.testnet.verifier"),
-];
-/// The checksum (`Program::to_checksum`, in hex) of the program the verifying keys were synthesized from.
-#[cfg(test)]
-const SUBMIT_VOTES_VERIFYING_KEYS_PROGRAM_CHECKSUM: &str = include_str!("resources/program.checksum");
 
 /// The mapping that holds the freeze window. This is the only value consensus reads.
 pub const FREEZE_MAPPING: &str = "freeze";
@@ -293,7 +282,7 @@ pub fn protocol_controls_program_id<N: Network>() -> ProgramID<N> {
 }
 
 /// Returns the freeze program.
-pub fn deployment_freeze_program<N: Network>() -> Result<Program<N>> {
+pub fn protocol_controls_program<N: Network>() -> Result<Program<N>> {
     Program::from_str(PROTOCOL_CONTROLS_PROGRAM_SOURCE)
 }
 
@@ -303,21 +292,22 @@ pub fn is_built_in_program<N: Network>(program_id: &ProgramID<N>) -> bool {
     *program_id == ProgramID::credits() || *program_id == protocol_controls_program_id::<N>()
 }
 
-/// Returns the committed verifying key of `submit_votes` for the network `N`.
+/// Returns the network parameter verifying key of `submit_votes`.
 pub fn submit_votes_verifying_key<N: Network>() -> Result<VerifyingKey<N>> {
-    let Some(bytes) = SUBMIT_VOTES_VERIFYING_KEYS.get(usize::from(N::ID)) else {
-        bail!("There is no {PROTOCOL_CONTROLS_PROGRAM_ID} verifying key for network {}", N::ID);
-    };
-    VerifyingKey::from_bytes_le(bytes)
+    let key = N::get_protocol_controls_verifying_key(SUBMIT_VOTES_FUNCTION.to_string())?;
+    // Built-in program keys follow the credits convention: constants are excluded from this count.
+    // This count is used for deployments, and built-in programs are never deployed.
+    let num_variables = key.circuit_info.num_public_and_private_variables as u64;
+    Ok(VerifyingKey::new(key.clone(), num_variables))
 }
 
-/// Builds the stack of the freeze program, with the committed verifying key unless `with_verifying_key`
-/// is false (for web contexts, which load no keys). The process must already hold `credits.aleo`.
+/// Builds the protocol controls stack, with the network parameters' verifying key unless
+/// `with_verifying_key` is false (for web contexts, which load no keys). The process must already
+/// hold `credits.aleo`.
 ///
-/// No proving key is loaded. A caller that executes `submit_votes` synthesizes it, which gives the
-/// same verifying key, because synthesis depends only on the circuit.
-pub(crate) fn deployment_freeze_stack<N: Network>(process: &Process<N>, with_verifying_key: bool) -> Result<Stack<N>> {
-    let stack = Stack::new(process, &deployment_freeze_program()?)?;
+/// No proving key is loaded. Callers can preload the published key; otherwise execution synthesizes it.
+pub(crate) fn protocol_controls_stack<N: Network>(process: &Process<N>, with_verifying_key: bool) -> Result<Stack<N>> {
+    let stack = Stack::new(process, &protocol_controls_program()?)?;
     if with_verifying_key {
         stack.insert_verifying_key(&Identifier::from_str(SUBMIT_VOTES_FUNCTION)?, submit_votes_verifying_key()?)?;
     }
@@ -402,8 +392,12 @@ mod tests {
     use super::*;
     use crate::cost::minimum_cost_in_microcredits_v3;
     use console::network::MainnetV0;
+    use snarkvm_synthesizer_snark::ProvingKey;
 
     type CurrentNetwork = MainnetV0;
+
+    const PROTOCOL_CONTROLS_PROGRAM_CHECKSUM: &str =
+        include_str!("../../../parameters/src/aleo_protocol_controls/program.checksum");
 
     fn program() -> Program<CurrentNetwork> {
         Program::from_str(PROTOCOL_CONTROLS_PROGRAM_SOURCE).unwrap()
@@ -419,74 +413,129 @@ mod tests {
             lock: Default::default(),
         };
         process.lock().add_stack(Stack::new(&process, &Program::credits().unwrap()).unwrap());
-        let stack = Stack::new(&process, &deployment_freeze_program().unwrap()).unwrap();
+        let stack = Stack::new(&process, &protocol_controls_program().unwrap()).unwrap();
         let name = Identifier::from_str(SUBMIT_VOTES_FUNCTION).unwrap();
         stack.synthesize_key::<A, _>(&name, rng).unwrap();
         stack.get_verifying_key(&name).unwrap().to_bytes_le().unwrap()
     }
 
-    /// The path of a file in `resources/`.
-    fn resource_path(file: &str) -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/deployment_freeze/resources").join(file)
-    }
-
-    /// The program checksum, in hex, as recorded in `resources/program.checksum`.
+    /// The program checksum, in hex, as recorded in `parameters/src/aleo_protocol_controls/program.checksum`.
     fn program_checksum_hex() -> String {
         program().to_checksum().iter().map(|byte| format!("{:02x}", **byte)).collect::<String>() + "\n"
     }
 
-    /// Checks the committed verifying key of `submit_votes` for the network of `A` against a fresh
-    /// synthesis. With `REGENERATE_DEPLOYMENT_FREEZE_KEYS` set, writes the fresh key instead.
-    fn check_verifying_key<A: circuit::Aleo>(file: &str) {
+    /// Checks the network's verifying key against a fresh synthesis.
+    fn check_verifying_key<A: circuit::Aleo>() {
         let rng = &mut TestRng::default();
-        let synthesized = synthesize_submit_votes_verifying_key::<A>(rng);
-        let constraints = VerifyingKey::<A::Network>::from_bytes_le(&synthesized).unwrap().circuit_info.num_constraints;
-        println!("{file}: {constraints} constraints");
-        let path = resource_path(file);
-        if std::env::var_os("REGENERATE_DEPLOYMENT_FREEZE_KEYS").is_some() {
-            std::fs::write(&path, &synthesized).unwrap();
-            return;
-        }
-        let committed = SUBMIT_VOTES_VERIFYING_KEYS[usize::from(A::Network::ID)];
-        assert!(
-            committed == synthesized.as_slice(),
-            "{} does not match the program; regenerate it with REGENERATE_DEPLOYMENT_FREEZE_KEYS=1",
-            path.display()
-        );
-        assert_eq!(submit_votes_verifying_key::<A::Network>().unwrap().to_bytes_le().unwrap(), synthesized);
+        let bytes = synthesize_submit_votes_verifying_key::<A>(rng);
+        let synthesized = VerifyingKey::<A::Network>::from_bytes_le(&bytes).expect("the synthesized key serializes");
+        let published = A::Network::get_protocol_controls_verifying_key(SUBMIT_VOTES_FUNCTION.to_string())
+            .expect("the network exposes the verifying key");
+        let loaded = submit_votes_verifying_key::<A::Network>().expect("the key loads");
+        assert_eq!(synthesized.num_variables(), 831_647);
+        assert_eq!(loaded.num_variables(), 692_597);
+        assert_eq!(synthesized.deref(), published.as_ref());
+        assert_eq!(loaded.deref(), published.as_ref());
     }
 
-    /// The committed verifying keys are the keys of the program's circuit on each network. Synthesis
-    /// samples its inputs from a random seed, so this also checks that the key depends only on the circuit.
-    ///
-    /// This takes minutes, so it is ignored by default; CI runs it on merge. Run it with
-    /// `cargo test --release -p snarkvm-synthesizer-process --lib test_verifying_keys_match_program -- --ignored`,
-    /// or regenerate the keys after a program change by adding `REGENERATE_DEPLOYMENT_FREEZE_KEYS=1`.
+    /// The published verifying keys match fresh synthesis on both networks.
     #[test]
     #[ignore = "slow: synthesizes a 693K-constraint circuit on each network; CI runs it on merge"]
     fn test_verifying_keys_match_program() {
-        check_verifying_key::<circuit::network::AleoV0>("submit_votes.mainnet.verifier");
-        check_verifying_key::<circuit::network::AleoTestnetV0>("submit_votes.testnet.verifier");
-        if std::env::var_os("REGENERATE_DEPLOYMENT_FREEZE_KEYS").is_some() {
-            std::fs::write(resource_path("program.checksum"), program_checksum_hex()).unwrap();
-            return;
-        }
-        assert_eq!(SUBMIT_VOTES_VERIFYING_KEYS_PROGRAM_CHECKSUM, program_checksum_hex());
+        check_verifying_key::<circuit::network::AleoV0>();
+        check_verifying_key::<circuit::network::AleoTestnetV0>();
+        assert_eq!(PROTOCOL_CONTROLS_PROGRAM_CHECKSUM, program_checksum_hex());
     }
 
-    /// The committed verifying keys were synthesized from the current program. This is the fast check
-    /// that runs on every change: a program edit without regenerated keys fails here. The full check
-    /// against a fresh synthesis is `test_verifying_keys_match_program`.
+    /// The network parameters' verifying keys were synthesized from the current program. This fast
+    /// check runs on every change: a program edit without regenerated keys fails here. The full
+    /// check against a fresh synthesis is `test_verifying_keys_match_program`.
     #[test]
     fn test_verifying_keys_are_for_this_program() {
         assert_eq!(
-            SUBMIT_VOTES_VERIFYING_KEYS_PROGRAM_CHECKSUM,
+            PROTOCOL_CONTROLS_PROGRAM_CHECKSUM,
             program_checksum_hex(),
-            "The program changed; regenerate the verifying keys with REGENERATE_DEPLOYMENT_FREEZE_KEYS=1 (see test_verifying_keys_match_program)"
+            "The program changed; regenerate its parameters with the setup example"
         );
     }
 
-    /// The program is built in: every process loads it, at edition 0, with the committed
+    /// Executing the built-in program preserves a caller-supplied published proving key.
+    #[test]
+    #[ignore = "slow: loads the published proving keys and executes the circuit on both networks"]
+    fn test_protocol_controls_proving_keys_load_from_parameters() {
+        fn check<A: circuit::Aleo>() {
+            let rng = &mut TestRng::default();
+            let process = Process::<A::Network>::load().expect("the built-in programs load");
+            let program_id = protocol_controls_program_id::<A::Network>();
+            let stack = process.get_stack(program_id).expect("the program is built in");
+            let function = Identifier::from_str(SUBMIT_VOTES_FUNCTION).expect("the function name is valid");
+            assert!(!stack.contains_proving_key(&function));
+            let published = A::Network::get_protocol_controls_proving_key(SUBMIT_VOTES_FUNCTION.to_string())
+                .expect("the network exposes the proving key");
+            process
+                .insert_proving_key(&program_id, &function, ProvingKey::new(published.clone()))
+                .expect("the caller supplies the published key");
+            let vote = FreezeVote {
+                network_id: A::Network::ID,
+                action: ACTION_FREEZE,
+                duration: 200,
+                nonce: 0,
+                expires: 1_000,
+            };
+            let inputs = submit_votes_inputs::<A::Network>(&[], 0, 0, &[], &vote.literal())
+                .expect("the unsigned payload has valid types");
+            let caller = PrivateKey::new(rng).expect("the caller key is valid");
+            let authorization = process
+                .authorize::<A, _>(&caller, program_id, function, inputs.iter(), rng)
+                .expect("the call authorizes");
+            process.execute::<A, _>(authorization, rng).expect("the off-chain call executes");
+            let key = stack.get_proving_key(&function).expect("the supplied proving key is held");
+            assert!(std::ptr::eq(key.deref(), published.as_ref()));
+            let verifier = A::Network::get_protocol_controls_verifying_key(SUBMIT_VOTES_FUNCTION.to_string())
+                .expect("the network exposes the verifying key");
+            assert_eq!(key.circuit_verifying_key, **verifier);
+            assert!(stack.contains_proving_key(&function));
+        }
+        check::<circuit::network::AleoV0>();
+        check::<circuit::network::AleoTestnetV0>();
+    }
+
+    #[test]
+    #[ignore = "slow: executes and synthesizes the circuit on both networks"]
+    fn test_protocol_controls_execution_synthesizes_missing_key() {
+        fn check<A: circuit::Aleo>() {
+            let rng = &mut TestRng::default();
+            let process = Process::<A::Network>::load().expect("the built-in programs load");
+            let program_id = protocol_controls_program_id::<A::Network>();
+            let stack = process.get_stack(program_id).expect("the program is built in");
+            let function = Identifier::from_str(SUBMIT_VOTES_FUNCTION).expect("the function name is valid");
+            assert!(!stack.contains_proving_key(&function));
+            let vote = FreezeVote {
+                network_id: A::Network::ID,
+                action: ACTION_FREEZE,
+                duration: 200,
+                nonce: 0,
+                expires: 1_000,
+            };
+            let inputs = submit_votes_inputs::<A::Network>(&[], 0, 0, &[], &vote.literal())
+                .expect("the unsigned payload has valid types");
+            let caller = PrivateKey::new(rng).expect("the caller key is valid");
+            let authorization = process
+                .authorize::<A, _>(&caller, program_id, function, inputs.iter(), rng)
+                .expect("the call authorizes");
+            process.execute::<A, _>(authorization, rng).expect("the off-chain call executes");
+            assert!(stack.contains_proving_key(&function));
+            let verifier = stack.get_verifying_key(&function).expect("execution stores the synthesized key");
+            assert_eq!(verifier.num_variables(), 831_647);
+            let published = A::Network::get_protocol_controls_verifying_key(SUBMIT_VOTES_FUNCTION.to_string())
+                .expect("the network exposes the verifying key");
+            assert_eq!(verifier.deref(), published.as_ref());
+        }
+        check::<circuit::network::AleoV0>();
+        check::<circuit::network::AleoTestnetV0>();
+    }
+
+    /// The program is built in: every process loads it, at edition 0, with the network parameters'
     /// verifying key, and it cannot be added again or replaced.
     #[test]
     fn test_process_loads_built_in_program() {
@@ -531,7 +580,7 @@ mod tests {
     /// The constants in the Leo source are the ones here. The compiled program has them only as literals.
     #[test]
     fn test_leo_constants_match() {
-        let source = include_str!("leo/src/main.leo");
+        let source = include_str!("../../../parameters/src/aleo_protocol_controls/leo/src/main.leo");
         // `const NAME: u32 = 60u32;` -> `60u32`
         let constant = |name: &str| -> String {
             let prefix = format!("const {name}: ");
