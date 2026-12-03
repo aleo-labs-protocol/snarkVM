@@ -319,6 +319,7 @@ impl<F: PrimeField, SM: SNARKMode> AHPForR1CS<F, SM> {
 #[cfg(all(test, feature = "cuda", target_arch = "x86_64"))]
 mod gpu_fourth_round_polys_contract {
     use crate::fft::{DensePolynomial, EvaluationDomain};
+    use itertools::Itertools;
     use snarkvm_curves::bls12_377::Fr;
     use snarkvm_fields::{One, Zero, batch_inversion_and_mul};
     use snarkvm_utilities::rand::{TestRng, Uniform};
@@ -338,15 +339,15 @@ mod gpu_fourth_round_polys_contract {
         b_scale: Fr,
         a_scale: Fr,
     ) {
-        let domain = EvaluationDomain::<Fr>::new(1usize << lg).unwrap();
+        let domain = EvaluationDomain::<Fr>::new(1usize << lg).expect("the field has a domain of 2^lg");
         assert_eq!(domain.size(), 1usize << lg, "domain is the power of two, not len");
         let pc = domain.precompute_ifft();
 
-        let cross: Vec<Fr> = row.iter().zip(col).map(|(&r, &c)| (alpha - r) * (beta - c)).collect();
+        let cross: Vec<Fr> = row.iter().zip_eq(col).map(|(&r, &c)| (alpha - r) * (beta - c)).collect();
         let want_b_evals: Vec<Fr> = cross.iter().map(|&cp| b_scale * cp).collect();
         let mut want_f_evals = cross;
         batch_inversion_and_mul(&mut want_f_evals, &coeff);
-        want_f_evals.iter_mut().zip(rcv).for_each(|(inv, v)| *inv *= v);
+        want_f_evals.iter_mut().zip_eq(rcv).for_each(|(inv, v)| *inv *= v);
         let want_a_evals: Vec<Fr> = rcv.iter().map(|v| a_scale * v).collect();
 
         let interpolate = |mut evals: Vec<Fr>| {
@@ -536,9 +537,9 @@ mod gpu_fourth_round_chain_contract {
             [(5u32, 1usize << 5), (10, 1 << 10), (12, 1 << 12), (10, (1 << 10) - 7), (12, (1 << 12) - 1025)]
         {
             let domain_size = 1usize << lg;
-            let non_zero_domain = EvaluationDomain::<Fr>::new(domain_size).unwrap();
+            let non_zero_domain = EvaluationDomain::<Fr>::new(domain_size).expect("the field has this domain");
             // Four times the source, so `selector_mult` is not one.
-            let max_non_zero_domain = EvaluationDomain::<Fr>::new(domain_size * 4).unwrap();
+            let max_non_zero_domain = EvaluationDomain::<Fr>::new(domain_size * 4).expect("the field has this domain");
             let selector_mult = non_zero_domain.size_as_field_element * max_non_zero_domain.size_inv;
 
             let row: Vec<Fr> = (0..len).map(|_| Fr::rand(rng)).collect();
@@ -654,8 +655,8 @@ mod gpu_fourth_round_chain_contract {
         let rng = &mut TestRng::default();
         let lg = 10u32;
         let domain_size = 1usize << lg;
-        let non_zero = EvaluationDomain::<Fr>::new(domain_size).unwrap();
-        let max_non_zero = EvaluationDomain::<Fr>::new(domain_size * 4).unwrap();
+        let non_zero = EvaluationDomain::<Fr>::new(domain_size).expect("the field has this domain");
+        let max_non_zero = EvaluationDomain::<Fr>::new(domain_size * 4).expect("the field has this domain");
         let selector_mult = non_zero.size_as_field_element * max_non_zero.size_inv;
 
         let row: Vec<Fr> = (0..domain_size).map(|_| Fr::rand(rng)).collect();
@@ -711,7 +712,7 @@ mod gpu_fourth_round_chain_contract {
         let rng = &mut TestRng::default();
         for lg in [5u32, 10] {
             let n = 1usize << lg;
-            let w = Fr::get_root_of_unity(n).unwrap();
+            let w = Fr::get_root_of_unity(n).expect("the field has a root of unity of order n");
 
             let (alpha, beta) = (Fr::rand(rng), Fr::rand(rng));
             let row: Vec<Fr> = (0..n)
@@ -768,7 +769,7 @@ mod gpu_fourth_round_chain_contract {
             // is nothing above the quotient to find.
             let h_top = b_poly[n - 1] * f_poly[n - 1];
             assert!(!h_top.is_zero(), "lg {lg}: the tail coefficient must be non-zero");
-            let a_scale = b_scale * coeff - h_top * gamma.inverse().unwrap();
+            let a_scale = b_scale * coeff - h_top * gamma.inverse().expect("a random gamma is non-zero");
 
             // Check the witness pattern on the host, because the error code
             // alone does not say which check fired.

@@ -131,17 +131,25 @@ impl Hit {
 /// The device copy of `arrays` if they are exactly one registered matrix.
 pub(crate) fn lookup<T>(arrays: [&[T]; 3]) -> Hit {
     let want = arrays.map(|a| (a.as_ptr() as *const u8, std::mem::size_of_val(a)));
-    let (found, dead) = {
+    let (found, dead, others) = {
         let mut reg = lock(&REGISTRY);
         let dead = take_dead(&mut reg);
+        // The keys that do not match, dropped once the lock is released: one
+        // whose other owners went meanwhile is freed by that drop.
+        let mut others = Vec::new();
         let found = reg.iter().find_map(|entry| {
             let key = entry.key.upgrade()?;
-            let m = key.evals().into_iter().position(|matrix| matrix == want)?;
-            Some((entry.clone(), key, m))
+            match key.evals().into_iter().position(|matrix| matrix == want) {
+                Some(m) => Some((entry.clone(), key, m)),
+                None => {
+                    others.push(key);
+                    None
+                }
+            }
         });
-        (found, dead)
+        (found, dead, others)
     };
-    drop(dead);
+    drop((dead, others));
     let miss = || {
         MISSES.fetch_add(1, Relaxed);
         Hit { _key: None, _entry: None, ptr: std::ptr::null() }
@@ -226,4 +234,68 @@ pub fn resident_bytes_of<K: Evals>(key: &Arc<K>) -> usize {
         .flat_map(|e| e.matrices.iter())
         .filter_map(|m| lock(m).as_ref().map(|d| d.bytes))
         .sum()
+}
+
+/// The registry without a device: these keys never match, so nothing uploads.
+#[cfg(all(test, have_nvcc))]
+mod tests {
+    use super::{Evals, Mutex, REGISTRY, lock, lookup, offer};
+    use std::{
+        sync::{
+            Arc,
+            TryLockError,
+            atomic::{AtomicU8, Ordering::Relaxed},
+        },
+        time::{Duration, Instant},
+    };
+
+    /// 1 if a `LastOwner` was dropped with the registry lock free, 2 if not.
+    static DROPPED: AtomicU8 = AtomicU8::new(0);
+
+    /// A key that holds its only `Arc` itself. Its `evals` hands that `Arc` to
+    /// another thread and waits until the thread drops it, so the `Arc` the
+    /// caller upgraded becomes the last owner.
+    struct LastOwner {
+        own: Mutex<Option<Arc<LastOwner>>>,
+    }
+
+    impl Evals for LastOwner {
+        fn evals(&self) -> [[(*const u8, usize); 3]; 3] {
+            if let Some(own) = lock(&self.own).take() {
+                std::thread::spawn(move || drop(own)).join().expect("the other thread drops the key's own `Arc`");
+            }
+            [[(std::ptr::null(), 0); 3]; 3]
+        }
+    }
+
+    impl Drop for LastOwner {
+        fn drop(&mut self) {
+            // Other tests take the lock for a moment. A drop under the lock
+            // holds it on this thread for the whole wait.
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let free = loop {
+                if !matches!(REGISTRY.try_lock(), Err(TryLockError::WouldBlock)) {
+                    break true;
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::yield_now();
+            };
+            DROPPED.store(if free { 1 } else { 2 }, Relaxed);
+        }
+    }
+
+    /// A key whose last `Arc` is the one `lookup` upgraded is freed after
+    /// `lookup` releases the registry lock.
+    #[test]
+    fn lookup_frees_a_key_outside_the_registry_lock() {
+        let key = Arc::new(LastOwner { own: Mutex::new(None) });
+        offer(&key);
+        *lock(&key.own) = Some(key.clone());
+        drop(key);
+        let arrays = [0u8; 4];
+        assert!(lookup([&arrays[..]; 3]).ptr().is_null(), "arrays of no key were served a device copy");
+        assert_eq!(DROPPED.load(Relaxed), 1, "the key was not freed, or was freed under the registry lock");
+    }
 }

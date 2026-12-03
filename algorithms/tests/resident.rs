@@ -57,7 +57,7 @@ fn key(degree: usize, bound: usize) -> CommitterKey<Bls12_377> {
     PC::trim(&PP, degree, [], 1, Some(&[bound])).expect("the SRS holds every degree these tests trim to").0
 }
 
-/// The device MSM at any size, without `VariableBase`'s `> 1024` gate.
+/// The device MSM at any size, without `VariableBase::msm`'s cutoff.
 fn cuda_msm(bases: &[G1Affine], scalars: &[BigInt]) -> Projective {
     snarkvm_algorithms::cuda_must_succeed!(
         snarkvm_algorithms_cuda::msm::<G1Affine, Projective, BigInt>(bases, scalars),

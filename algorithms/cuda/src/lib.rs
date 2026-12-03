@@ -337,8 +337,9 @@ pub fn lineval_interpolate_mul<T: 'static>(
 ///
 /// # Contracts
 ///
-/// - `selector_mult` is `combiner * src_domain.size_as_field_element *
-///   target_domain.size_inv`, not the combiner. A wrong value is not detected.
+/// - `selector_mult` is `src_domain.size_as_field_element *
+///   target_domain.size_inv`, without the combiner, which the fifth round
+///   applies. A wrong value is not detected.
 /// - `q_len` is an upper bound on the quotient's length for `h = a_poly - b*f`.
 ///   Pass `domain - 1`, which always holds since `deg(b*f) <= 2 * domain - 2`.
 ///   A bound that is too small is refused with `cudaErrorAssert`.
@@ -621,8 +622,8 @@ pub fn polymul<T: std::clone::Clone + 'static>(
 ///
 /// # Panics
 ///
-/// If any term is longer than `out_len`, or `bases` is shorter than
-/// `out_len - 1`.
+/// If `out_len < 2`, any term is longer than `out_len`, or `bases` is shorter
+/// than `out_len - 1`.
 pub fn accumulate_open<Affine: 'static, Projective: 'static, F>(
     out_len: usize,
     terms: &[(F, &[F], &DeviceCopy)],

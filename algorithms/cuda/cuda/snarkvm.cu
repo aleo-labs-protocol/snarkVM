@@ -366,9 +366,9 @@ public:
     //
     // The caller's obligations:
     //
-    // - `selector_mult` is `combiner * src_domain.size_as_field_element *
-    //   target_domain.size_inv`, not the combiner. A wrong value is not
-    //   detected.
+    // - `selector_mult` is `src_domain.size_as_field_element *
+    //   target_domain.size_inv`, without the combiner, which the fifth round
+    //   applies. A wrong value is not detected.
     // - `q_len` is an upper bound on the quotient's length; the caller passes
     //   `domain_size - 1`, which always holds. Too small a bound strands
     //   quotient coefficients, which `d_vanishing_scaled` refuses.
@@ -624,6 +624,11 @@ public:
             ret = RustError{e.code(), e.what()};
 #else
             ret = RustError{e.code()};
+#endif
+#ifdef TAKE_RESPONSIBILITY_FOR_ERROR_MESSAGE
+        } catch (const std::exception& e) {
+            // Ahead of the catch-all, so a `std::bad_alloc` keeps its message.
+            ret = RustError{cudaErrorUnknown, e.what()};
 #endif
         } catch (...) {
             // Nothing may cross `extern "C"`: the wrappers in `snarkvm_api.cu`

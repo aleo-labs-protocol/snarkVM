@@ -699,8 +699,10 @@ impl<E: PairingEngine, S: AlgebraicSponge<E::Fq, 2>> SonicKZG10<E, S> {
         challenges: &[E::Fr],
         query: E::Fr,
     ) -> Result<Combined<E>> {
-        // With `cuda` and BLS12-377 the device path is unconditional. The host
-        // path runs without `cuda` or for any other field.
+        // With `cuda` and BLS12-377, the device path takes a group with a
+        // device-only term, and any other group whose quotient
+        // `VariableBase::msm` would send to the device. The host path runs
+        // otherwise, and without `cuda` or for any other field.
         #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
         if core::any::TypeId::of::<E::Fr>() == core::any::TypeId::of::<snarkvm_curves::bls12_377::Fr>() {
             // `to_dense` borrows a dense polynomial and converts a sparse one,
@@ -723,9 +725,13 @@ impl<E: PairingEngine, S: AlgebraicSponge<E::Fq, 2>> SonicKZG10<E, S> {
                 .collect();
             let out_len = terms.iter().map(|(_, p, d)| d.coeffs_len(p)).max().unwrap_or(0);
 
+            // The host path would download a device-only term.
+            let device_only = terms.iter().any(|(_, _, d)| d.device_only().is_some());
             // A quotient needs two coefficients. Below that only the host path
             // is defined.
-            if out_len >= 2 {
+            if out_len >= 2
+                && (device_only || crate::msm::uses_cuda(out_len - 1, crate::msm::VariableBase::cuda_min_bases().0))
+            {
                 let powers = ck.powers();
                 // `KZG10::open`'s check, against the bound `out_len - 1` rather
                 // than the trimmed degree, so it can only reject more.
@@ -971,6 +977,7 @@ mod cuda_tests {
     #[test]
     fn accumulate_open_matches_the_host_sequence() {
         use crate::msm::variable_base::batched;
+        use itertools::Itertools;
         use snarkvm_curves::{ProjectiveCurve, bls12_377::G1Projective};
         use snarkvm_fields::PrimeField;
 
@@ -1007,12 +1014,13 @@ mod cuda_tests {
 
             // The host sequence, written out.
             let mut combined = DensePolynomial::zero();
-            for (c, p) in coeffs.iter().zip(&polys) {
+            for (c, p) in coeffs.iter().zip_eq(&polys) {
                 combined += (*c, p);
             }
             let (quotient, _) = combined.divide_by_monic_linear(z);
-            // `VariableBase::msm` runs on the device above 1024 scalars, so the
-            // reference is the CPU's MSM.
+            // `VariableBase::msm` runs on the device from
+            // `VariableBase::cuda_min_bases` scalars up, so the reference is
+            // the CPU's MSM.
             let want = {
                 let ints: Vec<_> = quotient.coeffs.iter().map(|c| c.to_bigint()).collect();
                 batched::msm(&bases[..ints.len()], &ints)
@@ -1020,7 +1028,7 @@ mod cuda_tests {
 
             let none = snarkvm_algorithms_cuda::DeviceCopy::default();
             let terms: Vec<(Fr, &[Fr], _)> =
-                coeffs.iter().zip(&polys).map(|(c, p)| (*c, p.coeffs.as_slice(), &none)).collect();
+                coeffs.iter().zip_eq(&polys).map(|(c, p)| (*c, p.coeffs.as_slice(), &none)).collect();
             match snarkvm_algorithms_cuda::accumulate_open::<_, G1Projective, _>(out_len, &terms, &z, &bases) {
                 Err(_) => bad.push(format!("out {out_len}: the device call failed")),
                 // The device commits to the untrimmed quotient and the host to
@@ -1868,13 +1876,18 @@ mod tests {
     /// `deserialize_compressed_unchecked`. Over such a base, the curve's lanes
     /// and Straus's method return different sums. The pairing maps their
     /// difference to one, so `batch_check` reaches the same verdict with
-    /// the lanes on and with `SNARKVM_NO_IFMA` set. The lanes-off run is a
-    /// child process with the parent's `TEST_SEED`, so both runs check the
-    /// same commitments, proofs and shifts.
+    /// the lanes on and with `SNARKVM_NO_IFMA` set, and with every MSM on the
+    /// bucket method or on the small path by `SNARKVM_MSM_BUCKET_MIN_BASES`.
+    /// Each other setting is a child process with the parent's `TEST_SEED`, so
+    /// every run checks the same commitments, proofs and shifts.
     #[test]
     fn batch_check_verdict_outside_g1_does_not_depend_on_the_lanes() {
         use super::{Commitment, LabeledCommitment};
-        use crate::{AlgebraicSponge, polycommit::kzg10::KZGCommitment};
+        use crate::{
+            AlgebraicSponge,
+            msm::{BUCKET_MIN_BASES_VAR, MinBasesConfigSource, VariableBase},
+            polycommit::kzg10::KZGCommitment,
+        };
         use snarkvm_curves::{
             AffineCurve,
             ProjectiveCurve,
@@ -1885,17 +1898,24 @@ mod tests {
         use snarkvm_utilities::{BitIteratorBE, CanonicalDeserialize, CanonicalSerialize, Uniform};
 
         const NO_IFMA: &str = "SNARKVM_NO_IFMA";
+        const CHILD: &str = "SNARKVM_TEST_VERDICT_CHILD";
         const TEST_NAME: &str =
             "polycommit::sonic_pc::tests::batch_check_verdict_outside_g1_does_not_depend_on_the_lanes";
-        let lanes_off = std::env::var_os(NO_IFMA).is_some_and(|value| !value.is_empty());
+        let is_set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+        let lanes_off = is_set(NO_IFMA);
         if lanes_off {
             assert!(!ifma::is_supported::<FqParameters>(), "{NO_IFMA} did not turn the lanes off");
         }
-        let run_child = |name: &str, value: String, mode: &str| {
+        let min_bases_set = is_set(BUCKET_MIN_BASES_VAR);
+        if min_bases_set {
+            let (_, source) = VariableBase::bucket_min_bases();
+            assert_eq!(source, MinBasesConfigSource::Environment, "{BUCKET_MIN_BASES_VAR} did not set the cutoff");
+        }
+        let run_child = |envs: &[(&str, &str)], mode: &str| {
             let output =
                 std::process::Command::new(std::env::current_exe().expect("Failed to locate the test executable"))
                     .args([TEST_NAME, "--exact", "--nocapture"])
-                    .env(name, value)
+                    .envs(envs.iter().copied())
                     .output()
                     .expect("Failed to launch the child test process");
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1907,9 +1927,9 @@ mod tests {
         };
         // Without `TEST_SEED`, each `TestRng::default()` draws a fresh seed, here and
         // in `full_end_to_end_test`. So the test reruns itself with one, which
-        // its lanes-off child inherits.
+        // its children inherit.
         if std::env::var_os("TEST_SEED").is_none() {
-            run_child("TEST_SEED", rand::random::<u64>().to_string(), "with a fixed TEST_SEED");
+            run_child(&[("TEST_SEED", &rand::random::<u64>().to_string())], "with a fixed TEST_SEED");
             return;
         }
 
@@ -1958,15 +1978,33 @@ mod tests {
                 )
                 .unwrap()
             };
-            assert!(check(&evaluations), "a commitment shifted out of G1 failed, lanes off: {lanes_off}");
+            let mode = format!("lanes off: {lanes_off}, cutoff: {:?}", VariableBase::bucket_min_bases());
+            assert!(check(&evaluations), "a commitment shifted out of G1 failed, {mode}");
             let mut wrong = evaluations.clone();
             // `test_template` queries every polynomial at least once.
             *wrong.values_mut().next().unwrap() += Fr::one();
-            assert!(!check(&wrong), "a wrong evaluation passed, lanes off: {lanes_off}");
+            assert!(!check(&wrong), "a wrong evaluation passed, {mode}");
         }
 
-        if !lanes_off {
-            run_child(NO_IFMA, "1".to_string(), "with the lanes off");
+        // The first run with `TEST_SEED` runs every other setting of the lanes and
+        // the cutoff that its own variables leave open, each in a child.
+        if std::env::var_os(CHILD).is_none() {
+            let max = usize::MAX.to_string();
+            let cutoffs: &[Option<&str>] = if min_bases_set { &[None] } else { &[None, Some("1"), Some(&max)] };
+            let turn_lanes_off: &[bool] = if lanes_off { &[false] } else { &[false, true] };
+            for (&turn_off, &cutoff) in turn_lanes_off.iter().cartesian_product(cutoffs) {
+                if !turn_off && cutoff.is_none() {
+                    continue;
+                }
+                let mut envs = vec![(CHILD, "1")];
+                if turn_off {
+                    envs.push((NO_IFMA, "1"));
+                }
+                if let Some(cutoff) = cutoff {
+                    envs.push((BUCKET_MIN_BASES_VAR, cutoff));
+                }
+                run_child(&envs, &format!("with lanes off: {}, cutoff: {cutoff:?}", lanes_off || turn_off));
+            }
         }
     }
 }
