@@ -49,9 +49,9 @@ pub struct BatchCertificate<N: Network> {
     /// same addresses were previously recomputed at every point that needed them.
     ///
     /// It is populated eagerly by `from`, which already recovers the addresses in order to
-    /// validate them, and lazily on first use otherwise (see `signers`). It is never
-    /// serialized, and it takes no part in `PartialEq`, `Eq`, or `Hash`, all of which are
-    /// keyed on the batch ID alone.
+    /// validate them, and by `from_verified`, which takes them from the caller. It is populated
+    /// lazily on first use otherwise (see `signers`). It is never serialized, and it takes no
+    /// part in `PartialEq`, `Eq`, or `Hash`, all of which are keyed on the batch ID alone.
     signers: OnceLock<Vec<Address<N>>>,
 }
 
@@ -95,6 +95,37 @@ impl<N: Network> BatchCertificate<N> {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        // Drop the borrows of `signatures` before handing it over.
+        drop(signature_list);
+
+        Self::from_signers(batch_header, signatures, signers)
+    }
+
+    /// Initializes a new batch certificate from signatures that the caller has already verified.
+    ///
+    /// It makes every check that `from` makes, except the signature verification.
+    ///
+    /// Hazard: the caller must have verified every signature against `batch_header.batch_id()`, and
+    /// `signers[i]` must be the address that `signatures[i]` verifies to, in the same order. Otherwise
+    /// the certificate holds an invalid signature, or its `signers` names accounts that did not sign it.
+    pub fn from_verified(
+        batch_header: BatchHeader<N>,
+        signatures: IndexSet<Signature<N>>,
+        signers: Vec<Address<N>>,
+    ) -> Result<Self> {
+        // Ensure that the number of signatures is within bounds.
+        ensure!(signatures.len() <= Self::max_signatures() as usize, "Invalid number of signatures");
+        // Ensure that there is one signer per signature.
+        ensure!(signers.len() == signatures.len(), "The number of signers does not match the number of signatures");
+        Self::from_signers(batch_header, signatures, signers)
+    }
+
+    /// Initializes a new batch certificate whose `signers` are the addresses `signatures` verify to.
+    fn from_signers(
+        batch_header: BatchHeader<N>,
+        signatures: IndexSet<Signature<N>>,
+        signers: Vec<Address<N>>,
+    ) -> Result<Self> {
         // Ensure that the signature is from a unique signer and not from the author.
         let signature_authors = signers.iter().copied().collect::<HashSet<_>>();
         ensure!(
@@ -103,12 +134,9 @@ impl<N: Network> BatchCertificate<N> {
         );
         ensure!(signature_authors.len() == signatures.len(), "A duplicate author was found in the set of signatures");
 
-        // Drop the borrows of `signatures` before handing it over.
-        drop(signature_list);
-
         // Return the batch certificate.
         let certificate = Self::from_unchecked(batch_header, signatures)?;
-        // Cache the addresses recovered above. `from_unchecked` always returns an empty cache,
+        // Cache the signer addresses. `from_unchecked` always returns an empty cache,
         // so this cannot fail.
         let _ = certificate.signers.set(signers);
         Ok(certificate)
@@ -197,7 +225,7 @@ impl<N: Network> BatchCertificate<N> {
     /// Prefer this over mapping `Signature::to_address` over `signatures`. Recovering a signer
     /// address is a fixed-base scalar multiplication, and certificates are checked, stored, and
     /// inspected many times over their lifetime, so recomputing it at each site is significant
-    /// wasted work. Certificates built by `from` already have this populated.
+    /// wasted work. Certificates built by `from` or `from_verified` already have this populated.
     ///
     /// The lazy path takes a lock for the duration of the recovery. It is a leaf: nothing else
     /// is acquired underneath it, and the work is pure computation, so it cannot participate in
@@ -374,6 +402,69 @@ mod tests {
         let mut signatures = endorse(&committee[1..], batch_id, rng);
         signatures.insert(committee[1].sign(&[batch_id], rng).unwrap());
         assert!(BatchCertificate::from(batch_header, signatures).is_err());
+    }
+
+    #[test]
+    fn test_from_verified_matches_from() {
+        let rng = &mut TestRng::default();
+
+        for _ in 0..8 {
+            let expected = test_helpers::sample_batch_certificate(rng);
+            let signatures = expected.signatures().copied().collect::<IndexSet<_>>();
+            let signers = recompute_signers(&expected);
+            let certificate =
+                BatchCertificate::from_verified(expected.batch_header().clone(), signatures, signers).unwrap();
+            // `PartialEq` compares only the batch ID, so compare the bytes and the signers.
+            assert_eq!(certificate.to_bytes_le().unwrap(), expected.to_bytes_le().unwrap());
+            assert_eq!(certificate.signers.get().unwrap(), expected.signers());
+        }
+    }
+
+    #[test]
+    fn test_from_verified_rejects_invalid_signers() {
+        let rng = &mut TestRng::default();
+
+        let committee: Vec<_> = (0..5).map(|_| PrivateKey::<CurrentNetwork>::new(rng).unwrap()).collect();
+        let addresses: Vec<_> = committee.iter().map(|key| Address::try_from(key).unwrap()).collect();
+        let batch_header =
+            snarkvm_ledger_narwhal_batch_header::test_helpers::sample_batch_header_for_round_and_key_with_previous_certificate_ids(
+                rng.random(),
+                &committee[0],
+                (0..10).map(|_| Field::rand(rng)).collect(),
+                rng,
+            );
+        let batch_id = batch_header.batch_id();
+        let endorse = |signers: &[PrivateKey<CurrentNetwork>], rng: &mut TestRng| {
+            signers.iter().map(|private_key| private_key.sign(&[batch_id], rng).unwrap()).collect::<IndexSet<_>>()
+        };
+
+        // An honest endorsement set is accepted.
+        let signatures = endorse(&committee[1..], rng);
+        assert!(BatchCertificate::from_verified(batch_header.clone(), signatures, addresses[1..].to_vec()).is_ok());
+
+        // No signatures are rejected.
+        assert!(BatchCertificate::from_verified(batch_header.clone(), IndexSet::new(), vec![]).is_err());
+
+        // A signer count that does not match the signature count is rejected.
+        let signatures = endorse(&committee[1..], rng);
+        assert!(BatchCertificate::from_verified(batch_header.clone(), signatures, addresses[2..].to_vec()).is_err());
+
+        // The author's own signature is rejected.
+        let signatures = endorse(&committee, rng);
+        assert!(BatchCertificate::from_verified(batch_header.clone(), signatures, addresses.clone()).is_err());
+
+        // Two signatures from one signer are rejected.
+        let mut signatures = endorse(&committee[1..], rng);
+        signatures.insert(committee[1].sign(&[batch_id], rng).unwrap());
+        let mut signers = addresses[1..].to_vec();
+        signers.push(addresses[1]);
+        assert!(BatchCertificate::from_verified(batch_header.clone(), signatures, signers).is_err());
+
+        // More signatures than a certificate holds are rejected.
+        let num_signatures = BatchCertificate::<CurrentNetwork>::max_signatures() as usize + 1;
+        let keys: Vec<_> = (0..num_signatures).map(|_| PrivateKey::<CurrentNetwork>::new(rng).unwrap()).collect();
+        let signers = keys.iter().map(|key| Address::try_from(key).unwrap()).collect();
+        assert!(BatchCertificate::from_verified(batch_header, endorse(&keys, rng), signers).is_err());
     }
 
     #[test]
