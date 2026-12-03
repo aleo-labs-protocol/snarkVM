@@ -520,8 +520,8 @@ pub fn polymul<T: std::clone::Clone + 'static>(
 ///
 /// # Panics
 ///
-/// If any term is longer than `out_len`, or `bases` is shorter than
-/// `out_len - 1`.
+/// If `out_len < 2`, any term is longer than `out_len`, or `bases` is shorter
+/// than `out_len - 1`.
 pub fn accumulate_open<Affine: 'static, Projective: 'static, F>(
     out_len: usize,
     terms: &[(F, &[F])],
