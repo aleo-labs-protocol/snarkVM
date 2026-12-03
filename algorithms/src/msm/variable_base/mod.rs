@@ -169,14 +169,25 @@ impl VariableBase {
     ///
     /// On the GPU path the digit-extraction kernel reduces the scalars out of
     /// Montgomery form. Elsewhere this converts them and calls [`Self::msm`].
+    /// It sends an MSM to the device exactly when [`Self::msm`] does.
     pub fn msm_field<G: AffineCurve>(bases: &[G], scalars: &[G::ScalarField]) -> G::Projective {
+        Self::msm_field_with_cuda_min_bases(bases, scalars, Self::cuda_min_bases().0)
+    }
+
+    /// `msm_field` with the cutoff `cuda_min_bases` in place of
+    /// [`Self::cuda_min_bases`].
+    fn msm_field_with_cuda_min_bases<G: AffineCurve>(
+        bases: &[G],
+        scalars: &[G::ScalarField],
+        cuda_min_bases: usize,
+    ) -> G::Projective {
         #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
-        if TypeId::of::<G>() == TypeId::of::<G1Affine>() && scalars.len() > 1024 {
+        if TypeId::of::<G>() == TypeId::of::<G1Affine>() && uses_cuda(scalars.len(), cuda_min_bases) {
             let result = snarkvm_algorithms_cuda::msm::<G, G::Projective, G::ScalarField>(bases, scalars);
             return crate::cuda_must_succeed!(result, "MSM");
         }
         let bigints = cfg_iter!(scalars).map(|s| s.to_bigint()).collect::<Vec<_>>();
-        Self::msm(bases, &bigints)
+        Self::msm_with_cuda_min_bases(bases, &bigints, cuda_min_bases)
     }
 
     /// Multi-scalar multiplications over field elements, several at once.
@@ -304,22 +315,20 @@ mod tests {
         }
     }
 
-    /// `msm_field` on Montgomery-form scalars matches `msm` on reduced ones.
-    ///
-    /// Sized over the `> 1024` threshold, because below it `msm_field` calls
-    /// `msm`.
+    /// `msm_field` on Montgomery-form scalars, at the cutoff 1 and so on the
+    /// device, matches the CPU's MSM on reduced ones, also at sizes below the
+    /// default cutoff.
     #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
     #[test]
     fn test_msm_field_matches_msm() {
         let mut rng = TestRng::default();
-        for i in 11..15 {
-            let size = 1 << i;
+        for size in [1, 2, 1000, 1 << 11, 1 << 12, 1 << 13, 1 << 14] {
             let bases = (0..size).map(|_| G1Affine::rand(&mut rng)).collect::<Vec<_>>();
             let fields = (0..size).map(|_| Fr::rand(&mut rng)).collect::<Vec<_>>();
             let bigints = fields.iter().map(|s| s.to_bigint()).collect::<Vec<_>>();
 
-            let reduced_on_the_cpu = VariableBase::msm::<G1Affine>(&bases, &bigints);
-            let reduced_on_the_gpu = VariableBase::msm_field::<G1Affine>(&bases, &fields);
+            let reduced_on_the_cpu = VariableBase::msm_on_cpu::<G1Affine>(&bases, &bigints);
+            let reduced_on_the_gpu = VariableBase::msm_field_with_cuda_min_bases::<G1Affine>(&bases, &fields, 1);
             assert_eq!(reduced_on_the_cpu.to_affine(), reduced_on_the_gpu.to_affine(), "size {size}");
         }
     }
