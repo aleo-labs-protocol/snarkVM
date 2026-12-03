@@ -166,6 +166,9 @@ impl<N: Network> Process<N> {
                 .ok_or_else(|| anyhow!("Missing stack for program '{}'", transition.program_id()))?;
             // Retrieve the function from the stack.
             let function = stack.get_function_ref(transition.function_name())?;
+            if consensus_version >= ConsensusVersion::V24 {
+                stack.check_static_call_external_record_types(function)?;
+            }
             // Retrieve the program checksum, if the program has a constructor.
             let program_checksum = match stack.program().contains_constructor() {
                 true => Some(stack.program_checksum_as_field()?),

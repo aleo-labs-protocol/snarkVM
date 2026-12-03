@@ -479,6 +479,34 @@ impl<N: Network> Stack<N> {
         Ok(())
     }
 
+    /// Checks the declared record locators of external record arguments in static function calls.
+    #[doc(hidden)]
+    pub fn check_static_call_external_record_types(&self, function: &Function<N>) -> Result<()> {
+        let register_types = self.register_types.read();
+        let register_types = register_types
+            .get(function.name())
+            .ok_or_else(|| anyhow!("Register types for '{}' do not exist", function.name()))?;
+
+        for instruction in function.instructions() {
+            let Instruction::Call(call) = instruction else { continue };
+            let CallOperator::Locator(target) = call.operator() else { continue };
+            let callee_stack = self.get_external_stack(target.program_id())?;
+            let Ok(callee) = callee_stack.get_function_ref(target.resource()) else { continue };
+
+            for (operand, input) in call.operands().iter().zip_eq(callee.inputs()) {
+                let ValueType::ExternalRecord(expected) = input.value_type() else { continue };
+                let actual = register_types.get_type_from_operand(self, operand)?.qualify(*self.program_id());
+                ensure!(
+                    actual == RegisterType::ExternalRecord(*expected),
+                    "In '{}/{}', call to '{target}' expects external record '{expected}', found '{actual}'",
+                    self.program_id(),
+                    function.name(),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the constructor types for the program.
     #[inline]
     pub(crate) fn get_constructor_types(&self) -> Result<FinalizeTypes<N>> {

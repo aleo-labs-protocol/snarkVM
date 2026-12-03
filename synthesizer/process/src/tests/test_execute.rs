@@ -1277,6 +1277,39 @@ function transfer:
 }
 
 #[test]
+fn test_static_call_external_record_types() -> Result<()> {
+    let process = Process::<CurrentNetwork>::load()?;
+    let issuer = Program::from_str(
+        "program issuer.aleo;
+        record ticket: owner as address.private; id as u64.private;
+        record voucher: owner as address.private; label as field.private;
+        function noop:",
+    )?;
+    let reader = Program::from_str(
+        "import issuer.aleo;
+        program reader.aleo;
+        function read: input r0 as issuer.aleo/ticket.record; output r0.id as u64.private;",
+    )?;
+    let caller = Program::from_str(
+        "import issuer.aleo;
+        import reader.aleo;
+        program caller.aleo;
+        function read_ticket: input r0 as issuer.aleo/ticket.record; call reader.aleo/read r0 into r1;
+        function read_voucher: input r0 as issuer.aleo/voucher.record; call reader.aleo/read r0 into r1;",
+    )?;
+    for program in [&issuer, &reader, &caller] {
+        process.lock().add_program(program)?;
+    }
+
+    let stack = process.get_stack(caller.id())?;
+    stack.check_static_call_external_record_types(caller.get_function_ref(&Identifier::from_str("read_ticket")?)?)?;
+    let result =
+        stack.check_static_call_external_record_types(caller.get_function_ref(&Identifier::from_str("read_voucher")?)?);
+    assert!(result.expect_err("The record types must differ").to_string().contains("issuer.aleo/voucher"));
+    Ok(())
+}
+
+#[test]
 fn test_process_execute_and_finalize_get_add_set() {
     // Initialize a new program.
     let (string, program) = Program::<CurrentNetwork>::parse(
