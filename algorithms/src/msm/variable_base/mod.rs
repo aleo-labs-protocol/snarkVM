@@ -70,7 +70,7 @@ fn resolve_min_bases(value: Option<&OsStr>, default: usize) -> (usize, MinBasesC
 /// CUDA device at the cutoff `min_bases`. The device takes no MSM without a
 /// term.
 #[cfg(any(all(feature = "cuda", target_arch = "x86_64"), test))]
-fn uses_cuda(n: usize, min_bases: usize) -> bool {
+pub(crate) fn uses_cuda(n: usize, min_bases: usize) -> bool {
     n >= min_bases.max(1)
 }
 

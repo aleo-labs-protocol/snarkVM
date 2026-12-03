@@ -677,8 +677,9 @@ impl<E: PairingEngine, S: AlgebraicSponge<E::Fq, 2>> SonicKZG10<E, S> {
         challenges: &[E::Fr],
         query: E::Fr,
     ) -> Result<Combined<E>> {
-        // With `cuda` and BLS12-377 the device path is unconditional. The host
-        // path runs without `cuda` or for any other field.
+        // With `cuda` and BLS12-377, the device path takes a quotient that
+        // `VariableBase::msm` would send to the device. The host path runs
+        // otherwise, and without `cuda` or for any other field.
         #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
         if core::any::TypeId::of::<E::Fr>() == core::any::TypeId::of::<snarkvm_curves::bls12_377::Fr>() {
             // `to_dense` borrows a dense polynomial and converts a sparse one,
@@ -695,7 +696,7 @@ impl<E: PairingEngine, S: AlgebraicSponge<E::Fq, 2>> SonicKZG10<E, S> {
 
             // A quotient needs two coefficients. Below that only the host path
             // is defined.
-            if out_len >= 2 {
+            if out_len >= 2 && crate::msm::uses_cuda(out_len - 1, crate::msm::VariableBase::cuda_min_bases().0) {
                 let terms: Vec<(E::Fr, &[E::Fr])> = densified.iter().map(|(c, p)| (*c, p.coeffs.as_slice())).collect();
 
                 let powers = ck.powers();
@@ -983,8 +984,9 @@ mod cuda_tests {
                 combined += (*c, p);
             }
             let (quotient, _) = combined.divide_by_monic_linear(z);
-            // `VariableBase::msm` runs on the device above 1024 scalars, so the
-            // reference is the CPU's MSM.
+            // `VariableBase::msm` runs on the device from
+            // `VariableBase::cuda_min_bases` scalars up, so the reference is
+            // the CPU's MSM.
             let want = {
                 let ints: Vec<_> = quotient.coeffs.iter().map(|c| c.to_bigint()).collect();
                 batched::msm(&bases[..ints.len()], &ints)
