@@ -546,6 +546,11 @@ public:
 #else
             ret = RustError{e.code()};
 #endif
+#ifdef TAKE_RESPONSIBILITY_FOR_ERROR_MESSAGE
+        } catch (const std::exception& e) {
+            // Ahead of the catch-all, so a `std::bad_alloc` keeps its message.
+            ret = RustError{cudaErrorUnknown, e.what()};
+#endif
         } catch (...) {
             // Nothing may cross `extern "C"`: the wrappers in `snarkvm_api.cu`
             // have no handler.
