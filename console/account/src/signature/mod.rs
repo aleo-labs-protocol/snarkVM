@@ -78,6 +78,30 @@ impl<N: Network> Signature<N> {
     }
 }
 
+/// A published signature with its signer's address, derived with public-scalar arithmetic.
+///
+/// Only `Signature::published_signer` builds it, so the address is always the one the signature's compute key
+/// derives.
+#[derive(Copy, Clone, Debug)]
+pub struct PublishedSigner<N: Network> {
+    /// The signature.
+    signature: Signature<N>,
+    /// The address of the signature's compute key.
+    address: Address<N>,
+}
+
+impl<N: Network> PublishedSigner<N> {
+    /// Returns the address of the signature's compute key. It is the signer's only if `verify` passes.
+    pub const fn address(&self) -> Address<N> {
+        self.address
+    }
+
+    /// Returns the signature.
+    pub const fn signature(&self) -> &Signature<N> {
+        &self.signature
+    }
+}
+
 impl<N: Network> TypeName for Signature<N> {
     /// Returns the type name as a string.
     #[inline]

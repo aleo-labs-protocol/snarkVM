@@ -32,8 +32,16 @@ impl<N: Network> Signature<N> {
     /// Its table lookups depend on the scalars of the signature and on `sk_prf`, so it takes only published
     /// signatures, as a batch certificate's are. Other signatures keep `verify`.
     pub fn verify_and_recover_signer(&self, message: &[Field<N>]) -> Option<Address<N>> {
-        let address = self.compute_key.public_address();
-        self.verify_published_challenge(&address, message, None).then_some(address)
+        let signer = self.published_signer();
+        signer.verify(message).then_some(signer.address())
+    }
+
+    /// Derives the address of the signature's compute key, for `PublishedSigner::verify` to check later.
+    ///
+    /// Hazard: the derivation looks up a window table by `sk_prf`, so it takes only published signatures, like
+    /// `verify_and_recover_signer`. Other signatures keep `verify`.
+    pub fn published_signer(&self) -> PublishedSigner<N> {
+        PublishedSigner { signature: *self, address: self.compute_key.public_address() }
     }
 
     /// Verifies challenge == challenge' for a published signature, where:
@@ -104,6 +112,13 @@ impl<N: Network> Signature<N> {
                 false
             }
         }
+    }
+}
+
+impl<N: Network> PublishedSigner<N> {
+    /// Returns `true` if the signature is valid for `message`, as `Signature::verify(&self.address(), message)` does.
+    pub fn verify(&self, message: &[Field<N>]) -> bool {
+        self.signature.verify_published_challenge(&self.address, message, None)
     }
 }
 
@@ -197,6 +212,51 @@ mod tests {
             assert_eq!(forger_table.mul(&challenge) + CurrentNetwork::g_scalar_multiply(&response), g_r);
             // `verify_published_challenge` ignores the mismatched table, so the forgery fails.
             assert!(!forgery.verify_published_challenge(&victim_address, &message, Some(&forger_table)));
+            assert!(!check_published_signer(&forgery, &message));
+        }
+        Ok(())
+    }
+
+    /// Checks that `PublishedSigner` agrees with `verify` and `verify_and_recover_signer`, and returns its verdict.
+    fn check_published_signer(signature: &Signature<CurrentNetwork>, message: &[Field<CurrentNetwork>]) -> bool {
+        let signer = signature.published_signer();
+        assert_eq!(signer.address(), signature.to_address());
+        assert_eq!(signer.signature(), signature);
+        let is_valid = signer.verify(message);
+        assert_eq!(is_valid, signature.verify(&signer.address(), message));
+        assert_eq!(signature.verify_and_recover_signer(message), is_valid.then_some(signer.address()));
+        is_valid
+    }
+
+    #[test]
+    fn test_published_signer() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        for i in 0..ITERATIONS {
+            let private_key = PrivateKey::<CurrentNetwork>::new(rng)?;
+            let other_key = PrivateKey::<CurrentNetwork>::new(rng)?;
+            let message: Vec<_> = (0..i).map(|_| Uniform::rand(rng)).collect();
+            let failure_message: Vec<_> = (0..i).map(|_| Uniform::rand(rng)).collect();
+            let signature = Signature::sign(&private_key, &message, rng)?;
+
+            // Check a valid signature, a signature over another message, and an oversized message.
+            assert!(check_published_signer(&signature, &message));
+            if message != failure_message {
+                assert!(!check_published_signer(&signature, &failure_message));
+            }
+            let oversized = vec![Field::<CurrentNetwork>::zero(); CurrentNetwork::MAX_DATA_SIZE_IN_FIELDS as usize + 1];
+            assert!(!check_published_signer(&signature, &oversized));
+
+            // Check a signature that carries another account's compute key.
+            let other_compute_key = ComputeKey::try_from(&other_key)?;
+            let swapped = Signature::from((signature.challenge(), signature.response(), other_compute_key));
+            assert_eq!(swapped.published_signer().address(), Address::try_from(&other_key)?);
+            assert!(!check_published_signer(&swapped, &message));
+
+            // Check the zero signature and a random signature.
+            for signature in [Signature::zero(), Signature::rand(rng)] {
+                assert!(!check_published_signer(&signature, &message));
+            }
         }
         Ok(())
     }
