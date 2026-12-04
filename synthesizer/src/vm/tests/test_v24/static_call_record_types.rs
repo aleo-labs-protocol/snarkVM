@@ -179,12 +179,17 @@ fn test_static_call_record_types_across_v24() -> Result<()> {
     assert!(tx.transitions().any(|transition| transition.program_id().to_string() == "reader.aleo"));
     add_and_test_with_costs(&vm, &private_key, None, &[tx], rng);
 
-    // From V24, that execution is rejected.
+    // From V24, that execution is rejected: the record-type check of the execution finds the local record at the
+    // call boundary before the static call check runs.
     assert_eq!(next_consensus_version(&vm)?, ConsensusVersion::V24);
-    let tx =
-        vm.execute(&private_key, (format!("{executed}.aleo").as_str(), "foo"), inputs.iter(), None, 0, None, rng)?;
-    let error = vm.check_transaction(&tx, None, rng).unwrap_err().to_string();
-    assert!(error.contains(REJECTION), "{executed}: unexpected error: {error}");
+    let error = vm
+        .execute(&private_key, (format!("{executed}.aleo").as_str(), "foo"), inputs.iter(), None, 0, None, rng)
+        .map_err(|error| anyhow!("{error}"))
+        .and_then(|tx| vm.check_transaction(&tx, None, rng))
+        .unwrap_err()
+        .to_string();
+    let rejection = "the record is a 'local_to_fn.aleo/ticket' record, but a 'issuer.aleo/ticket' record is expected";
+    assert!(error.contains(rejection), "{executed}: unexpected error: {error}");
 
     // From V24, each forgery is rejected as a new program and as an upgrade of the deployed one.
     for (name, body) in FORGERIES {

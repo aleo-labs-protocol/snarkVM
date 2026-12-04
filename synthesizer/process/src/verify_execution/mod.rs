@@ -78,9 +78,12 @@ impl<N: Network> Process<N> {
         // From ConsensusVersion::V15 onwards, ensure that, for each non-closure
         // function in the execution, all DynamicRecords and ExternalRecords
         // received as inputs or from callees exist on the ledger at the end of
-        // the execution (whether spent or not).
+        // the execution (whether spent or not). From ConsensusVersion::V24 onwards,
+        // also ensure that each record reaches every callee, output, and consumption
+        // with the static record type it was minted or input as.
         if consensus_version >= ConsensusVersion::V15 {
-            Self::ensure_records_exist(execution.transitions(), &call_graph, execution_stacks)?;
+            let check_record_types = consensus_version >= ConsensusVersion::V24;
+            Self::ensure_records_exist(execution.transitions(), &call_graph, execution_stacks, check_record_types)?;
         }
 
         // Construct the reverse call graph of the execution.

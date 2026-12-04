@@ -214,8 +214,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 // the execution (whether spent or not).
                 if consensus_version >= ConsensusVersion::V15 {
                     let include_direct_imports = consensus_version >= ConsensusVersion::V18;
+                    let check_record_types = consensus_version >= ConsensusVersion::V24;
                     let execution_stacks = $process.get_stacks(trace.transitions(), include_direct_imports)?;
-                    Process::ensure_records_exist(trace.transitions().iter(), trace.call_graph(), &execution_stacks)?;
+                    Process::ensure_records_exist(
+                        trace.transitions().iter(),
+                        trace.call_graph(),
+                        &execution_stacks,
+                        check_record_types,
+                    )?;
                     timing_event!("Check record existence");
                 }
 
@@ -272,8 +278,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 // the execution (whether spent or not).
                 if consensus_version >= ConsensusVersion::V15 {
                     let include_direct_imports = consensus_version >= ConsensusVersion::V18;
+                    let check_record_types = consensus_version >= ConsensusVersion::V24;
                     let execution_stacks = $process.get_stacks(trace.transitions(), include_direct_imports)?;
-                    Process::ensure_records_exist(trace.transitions().iter(), trace.call_graph(), &execution_stacks)?;
+                    Process::ensure_records_exist(
+                        trace.transitions().iter(),
+                        trace.call_graph(),
+                        &execution_stacks,
+                        check_record_types,
+                    )?;
                     timing_event!("Check record existence");
                 }
 

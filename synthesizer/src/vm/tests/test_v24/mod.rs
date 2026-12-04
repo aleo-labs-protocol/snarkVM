@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Tests on the record types of dynamic call arguments.
+mod dynamic_call_record_types;
 // Tests on the record types of static call arguments.
 mod static_call_record_types;
 

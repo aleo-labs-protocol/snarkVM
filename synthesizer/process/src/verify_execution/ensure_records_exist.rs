@@ -106,6 +106,89 @@ use snarkvm_synthesizer_program::CallOperator;
 //     - Case 7: DynamicRecords cast from locally minted static Records and output (local check)
 //     - Case 8: Connections between the caller registers where call outputs are received and call and the callee's
 //       output registers (global check).
+//
+// From ConsensusVersion::V24, process_transition also performs the *record-type check*: a DynamicRecord carries no
+// program ID or record name, and an ExternalRecord input is bound to its fields only, so neither identifies the static
+// record type it came from. The check tracks the record-like registers that hold the same record (connected by call
+// boundaries and casts to DynamicRecord) and requires them to have a single static record type, which is fixed by a
+// local mint, by a declaration as a Record or ExternalRecord input of the root function, by a callee receiving the
+// record as a Record or ExternalRecord, or by a function outputting it as a Record or ExternalRecord. Without it, a
+// record of one type reaches a callee that declares another type with the same layout, such as a locally minted
+// look-alike of a record that only its issuer can mint.
+
+// Structure that keeps track of the record-type check of an execution, from ConsensusVersion::V24. It is a union-find
+// over record-like registers, where each set of connected registers has at most one static record type.
+struct TypeCheck<N: Network> {
+    // The parent of each register in the union-find. A register absent from the map is its own parent.
+    parents: HashMap<(N::TransitionID, u64), (N::TransitionID, u64)>,
+    // The static record type of each root of the union-find whose type is fixed.
+    types: HashMap<(N::TransitionID, u64), Locator<N>>,
+}
+
+impl<N: Network> TypeCheck<N> {
+    fn new() -> Self {
+        Self { parents: HashMap::new(), types: HashMap::new() }
+    }
+
+    // Returns the root of the set containing the register, compressing the path to it.
+    fn find(&mut self, register: (N::TransitionID, u64)) -> (N::TransitionID, u64) {
+        let mut root = register;
+        while let Some(parent) = self.parents.get(&root) {
+            root = *parent;
+        }
+        let mut current = register;
+        while current != root {
+            // The unwrap is safe since every register on the path to the root has a parent.
+            let parent = self.parents.insert(current, root).unwrap();
+            current = parent;
+        }
+        root
+    }
+
+    // Connects two registers that hold the same record. `context` describes the connection for the error returned if
+    // the registers have different types.
+    fn connect(
+        &mut self,
+        old_register: (N::TransitionID, u64),
+        new_register: (N::TransitionID, u64),
+        context: impl FnOnce() -> String,
+    ) -> Result<()> {
+        let old_root = self.find(old_register);
+        let new_root = self.find(new_register);
+        if old_root == new_root {
+            return Ok(());
+        }
+        match (self.types.get(&old_root).copied(), self.types.remove(&new_root)) {
+            (Some(old_type), Some(new_type)) if old_type != new_type => {
+                bail!("{}: the record is a '{new_type}' record, but a '{old_type}' record is expected", context())
+            }
+            (None, Some(new_type)) => {
+                self.types.insert(old_root, new_type);
+            }
+            _ => {}
+        }
+        self.parents.insert(new_root, old_root);
+        Ok(())
+    }
+
+    // Fixes the type of the record in the register to `expected`, which is the type the register is declared,
+    // consumed, or minted as. `context` describes the declaration for the error returned if the record has another
+    // type.
+    fn fix(
+        &mut self,
+        register: (N::TransitionID, u64),
+        expected: Locator<N>,
+        context: impl FnOnce() -> String,
+    ) -> Result<()> {
+        let root = self.find(register);
+        match self.types.insert(root, expected) {
+            Some(found) if found != expected => {
+                bail!("{}: the record is a '{found}' record, but a '{expected}' record is expected", context())
+            }
+            _ => Ok(()),
+        }
+    }
+}
 
 // Structure that keeps track of the global record-existence check of an execution, i.e. that each DynamicRecord and
 // ExternalRecord input to the root transition corresponds to a static Record that exists on the ledger at the end of
@@ -259,10 +342,15 @@ impl<N: Network> Process<N> {
     /// Input `call_graph`: A copy of the call graph. It is assumed to contain all transitions in `transitions`. All
     /// children of a given Transition ID must appear in the same order as the corresponding calls happen in the
     /// function.
+    ///
+    /// Input `check_record_types`: Whether to also check that each record reaches every callee, output, and
+    /// consumption with the static record type it was minted or input as, which is required from
+    /// `ConsensusVersion::V24`.
     pub fn ensure_records_exist<'a>(
         transitions: impl ExactSizeIterator<Item = &'a Transition<N>> + DoubleEndedIterator + Clone,
         call_graph: &HashMap<N::TransitionID, Vec<N::TransitionID>>,
         execution_stacks: &IndexMap<ProgramID<N>, Arc<Stack<N>>>,
+        check_record_types: bool,
     ) -> Result<()> {
         let root_transition = transitions.clone().last().ok_or_else(|| anyhow!("Empty transition list"))?;
 
@@ -309,11 +397,13 @@ impl<N: Network> Process<N> {
         // Note: even if non_static_input_registers is empty, we need to process the transitions to enforce the
         // local-check restrictions.
         let mut global_check = GlobalCheck::new(non_static_input_registers);
+        let mut type_check = check_record_types.then(TypeCheck::new);
 
         // Recursively explore the execution, keeping track of record connections across the relevant casts and calls.
         process_transition(
             execution_stacks,
             &mut global_check,
+            type_check.as_mut(),
             root_transition.id(),
             None,
             &tid_to_transition,
@@ -337,6 +427,9 @@ fn process_transition<N: Network>(
     // Global check keeping track of families of registers connected to DynamicRecords or ExternalRecords input to the
     // root transition.
     global_check: &mut GlobalCheck<N>,
+    // Record-type check keeping track of the static record type of each record-like register, from
+    // ConsensusVersion::V24.
+    mut type_check: Option<&mut TypeCheck<N>>,
     // TransitionID of the transition being processed.
     transition_id: &N::TransitionID,
     // `None` for the root transition. For non-root transitions, `Some` containing:
@@ -381,6 +474,24 @@ fn process_transition<N: Network>(
     // Number of function calls encountered in the current transition so far.
     let mut processed_function_calls = 0;
 
+    // Returns the static record type that the function declares for a record-like input or output, if any.
+    let declared_type = |value_type: &ValueType<N>| match value_type {
+        ValueType::Record(record_name) => Some(Locator::new(*transition.program_id(), *record_name)),
+        ValueType::ExternalRecord(record_locator) => Some(*record_locator),
+        _ => None,
+    };
+
+    // Record-type check at the root: the inputs declared as Records or ExternalRecords fix the type of their record.
+    if caller_info.is_none()
+        && let Some(type_check) = type_check.as_deref_mut()
+    {
+        for (input, register) in function.inputs().iter().zip_eq(input_registers.iter()) {
+            if let Some(expected) = declared_type(input.value_type()) {
+                type_check.fix((*transition_id, *register), expected, || format!("In {locator}, input r{register}"))?;
+            }
+        }
+    }
+
     // Processing the inputs if the transition is not the root.
     if let Some((caller_tid, caller_input_registers, _)) = &caller_info {
         ensure!(
@@ -388,10 +499,30 @@ fn process_transition<N: Network>(
             "Mismatch in the number of callee/caller inputs and registers in call to {locator} (TransitionID {transition_id})",
         );
 
-        for ((caller_input_register_opt, callee_input_register), callee_input) in
-            caller_input_registers.iter().zip_eq(input_registers.iter()).zip_eq(inputs.iter())
+        for (((caller_input_register_opt, callee_input_register), callee_input), input) in caller_input_registers
+            .iter()
+            .zip_eq(input_registers.iter())
+            .zip_eq(inputs.iter())
+            .zip_eq(function.inputs().iter())
         {
             if let Some(caller_input_register) = caller_input_register_opt {
+                // Record-type check at the input boundary: a record the callee receives as a Record or ExternalRecord
+                // must have that type, and a record the callee receives as a DynamicRecord keeps its type.
+                if let Some(type_check) = type_check.as_deref_mut()
+                    && matches!(
+                        input.value_type(),
+                        ValueType::Record(..) | ValueType::ExternalRecord(..) | ValueType::DynamicRecord
+                    )
+                {
+                    let old_register = (*caller_tid, *caller_input_register);
+                    let new_register = (*transition_id, *callee_input_register);
+                    let context = || format!("In the call to {locator}, input r{caller_input_register} of the caller");
+                    if let Some(expected) = declared_type(input.value_type()) {
+                        type_check.fix(old_register, expected, context)?;
+                    }
+                    type_check.connect(old_register, new_register, context)?;
+                }
+
                 match callee_input {
                     Input::RecordWithDynamicID(..) | Input::Record(..) => {
                         // Case 1: consuming a Record translating from a DynamicRecord or passed as an ExternalRecord
@@ -415,9 +546,18 @@ fn process_transition<N: Network>(
         match instruction {
             Instruction::Cast(cast) => {
                 match cast.cast_type() {
-                    CastType::Record(_) => {
+                    CastType::Record(record_name) => {
                         // Case 3: minting a static Record locally.
-                        local_check.mint_static(cast.destinations()[0].locator());
+                        let destination_register = cast.destinations()[0].locator();
+                        local_check.mint_static(destination_register);
+
+                        // Record-type check: the mint fixes the type of the record.
+                        if let Some(type_check) = type_check.as_deref_mut() {
+                            let expected = Locator::new(*transition.program_id(), *record_name);
+                            type_check.fix((*transition_id, destination_register), expected, || {
+                                format!("In {locator}, cast into r{destination_register}")
+                            })?;
+                        }
                     }
                     CastType::DynamicRecord => {
                         let operand_register = match cast.operands().first() {
@@ -439,6 +579,13 @@ fn process_transition<N: Network>(
                         // Case 5: Local-check update. This keeps track of the cast if the operand is a locally minted
                         // static Record.
                         local_check.cast_to_dynamic(operand_register, destination_register);
+
+                        // Record-type check: the DynamicRecord keeps the type of the record it is cast from.
+                        if let Some(type_check) = type_check.as_deref_mut() {
+                            type_check.connect(old_register, new_register, || {
+                                format!("In {locator}, cast of r{operand_register} into r{destination_register}")
+                            })?;
+                        }
                     }
                     _ => {}
                 }
@@ -513,6 +660,7 @@ fn process_transition<N: Network>(
                 process_transition(
                     execution_stacks,
                     global_check,
+                    type_check.as_deref_mut(),
                     tid_callee,
                     Some((*transition_id, &caller_input_registers, &caller_output_registers)),
                     tid_to_transition,
@@ -534,6 +682,20 @@ fn process_transition<N: Network>(
         }
     }
 
+    // Record-type check at the outputs: a record output as a Record or ExternalRecord must have that type.
+    if let Some(type_check) = type_check.as_deref_mut() {
+        for output in function.outputs().iter() {
+            if let Operand::Register(output_register) = output.operand()
+                && let Some(expected) = declared_type(output.value_type())
+            {
+                let output_register = output_register.locator();
+                type_check.fix((*transition_id, output_register), expected, || {
+                    format!("In {locator}, output r{output_register}")
+                })?;
+            }
+        }
+    }
+
     // For non-root calls, update the global check's record families with the connections at the output boundary.
     if let Some((caller_tid, _, caller_output_registers)) = &caller_info {
         let outputs = function.outputs();
@@ -544,6 +706,21 @@ fn process_transition<N: Network>(
         );
 
         for (caller_output_register, callee_output) in caller_output_registers.iter().zip_eq(outputs.iter()) {
+            // Record-type check at the output boundary: the caller's register keeps the type of the callee's.
+            if let Some(type_check) = type_check.as_deref_mut()
+                && let Operand::Register(callee_output_register) = callee_output.operand()
+                && matches!(
+                    callee_output.value_type(),
+                    ValueType::Record(..) | ValueType::ExternalRecord(..) | ValueType::DynamicRecord
+                )
+            {
+                let old_register = (*transition_id, callee_output_register.locator());
+                let new_register = (*caller_tid, *caller_output_register);
+                type_check.connect(old_register, new_register, || {
+                    format!("In the call to {locator}, output r{caller_output_register} of the caller")
+                })?;
+            }
+
             if let Operand::Register(callee_output_register) = callee_output.operand()
                 && matches!(callee_output.value_type(), ValueType::DynamicRecord | ValueType::ExternalRecord(..))
             {
