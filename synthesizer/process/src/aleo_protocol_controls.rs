@@ -85,12 +85,6 @@ pub const MAX_FREEZE_BLOCKS: u32 = 201_600;
 /// The length of the committee list `submit_votes` takes.
 pub const COMMITTEE_LIST_LENGTH: usize = 64;
 
-/// The maximum number of frozen deployments in a block. A later frozen deployment is aborted.
-///
-/// A frozen deployment adds no compute spend, so the block spend limit does not bound how many a
-/// block carries, and one paid with a private fee escapes the one-deployment-per-public-payer rule.
-pub const MAX_FROZEN_DEPLOYMENTS_PER_BLOCK: usize = 1;
-
 /// The `action` of a freeze vote.
 pub const ACTION_FREEZE: u8 = 1;
 /// The `action` of a thaw vote. A thaw has duration `0`.
