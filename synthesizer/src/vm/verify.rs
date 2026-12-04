@@ -491,6 +491,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         )?;
                     let stack = Stack::new(&self.process, deployment.program())?;
                     check_program_plaintext_sizes(deployment.program(), &stack, max_plaintext_type_bits)?;
+                    if consensus_version >= ConsensusVersion::V24 {
+                        for function in stack.program().functions().values() {
+                            stack.check_static_call_record_types(function)?;
+                        }
+                    }
                 }
 
                 // Determine if any of the array types exceed the maximum array elements.
