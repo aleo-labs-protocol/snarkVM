@@ -17,7 +17,6 @@ use super::*;
 
 use snarkvm_ledger_committee::{MAX_DELEGATORS, MIN_DELEGATOR_STAKE, MIN_VALIDATOR_SELF_STAKE};
 use snarkvm_ledger_puzzle::SolutionID;
-use snarkvm_synthesizer_process::aleo_protocol_controls::MAX_FROZEN_DEPLOYMENTS_PER_BLOCK;
 
 use snarkvm_synthesizer_error::{
     FinalizeError,
@@ -56,8 +55,6 @@ struct CandidateTransactionDetails<N: Network> {
     /// The combined density (variables and constraints) of the deployments in this block, excluding
     /// frozen deployments.
     block_combined_density: u64,
-    /// The number of frozen deployments in this block.
-    frozen_deployments: usize,
 }
 
 impl<N: Network> Default for CandidateTransactionDetails<N> {
@@ -75,7 +72,6 @@ impl<N: Network> Default for CandidateTransactionDetails<N> {
             deployment_payers: IndexSet::new(),
             deployments: IndexSet::new(),
             block_combined_density: 0,
-            frozen_deployments: 0,
         }
     }
 }
@@ -93,9 +89,8 @@ impl<N: Network> CandidateTransactionDetails<N> {
         }
     }
 
-    /// Records a deployment frozen by the deployment freeze: extends uniqueness sets, records its
-    /// public fee payer, and counts it. Its program ID and density are not recorded, because it
-    /// deploys nothing.
+    /// Records a deployment frozen by the deployment freeze: extends uniqueness sets and records its
+    /// public fee payer. Its program ID and density are not recorded, because it deploys nothing.
     ///
     /// Call it with the deploy transaction, not the fee transaction of its `RejectedDeploy`.
     fn record_frozen_deployment(&mut self, transaction: &Transaction<N>) {
@@ -103,7 +98,6 @@ impl<N: Network> CandidateTransactionDetails<N> {
         if let Transaction::Deploy(_, _, _, _, fee) = transaction {
             fee.payer().map(|payer| self.deployment_payers.insert(payer));
         }
-        self.frozen_deployments = self.frozen_deployments.saturating_add(1);
     }
 
     /// Extends the uniqueness sets with the transaction's elements.
@@ -1189,7 +1183,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// - The transaction is producing a duplicate nonce
     /// - The transaction is producing a duplicate transition commitment
     /// - The transaction is another deployment in the block from the same public fee payer.
-    /// - The transaction is a frozen deployment, and the block already has `MAX_FROZEN_DEPLOYMENTS_PER_BLOCK`.
     /// - The transaction contains a transition that has been deployed or upgraded in this block.
     /// - The transaction surpasses the spend limits.
     ///
@@ -1369,12 +1362,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 
         // If the deployment freeze is in force, a deployment gets only the fee-only checks, and is then rejected.
         if deployments_frozen && transaction.is_deploy() {
-            // Ensure the block does not exceed the maximum number of frozen deployments.
-            if candidate_transaction_details.frozen_deployments >= MAX_FROZEN_DEPLOYMENTS_PER_BLOCK {
-                return ShouldAbortResult::Abort(format!(
-                    "Too many frozen deployments in this block (max: {MAX_FROZEN_DEPLOYMENTS_PER_BLOCK})"
-                ));
-            }
             return match self.check_frozen_deployment_cheap(transaction, consensus_version) {
                 Ok(()) => ShouldAbortResult::RejectFrozen,
                 Err(error) => {

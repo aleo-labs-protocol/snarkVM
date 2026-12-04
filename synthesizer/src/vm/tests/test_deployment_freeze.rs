@@ -37,7 +37,6 @@ use snarkvm_synthesizer_process::{
         FreezeVote,
         FreezeWindow,
         MAX_FREEZE_BLOCKS,
-        MAX_FROZEN_DEPLOYMENTS_PER_BLOCK,
         NONCE_MAPPING,
         PROTOCOL_CONTROLS_PROGRAM_ID,
         SUBMIT_VOTES_FUNCTION,
@@ -759,17 +758,15 @@ fn test_deployment_freeze_consensus() {
     assert_eq!(env.public_balance(env.address(3)), balance_before - fee);
     assert!(!env.vm.contains_program(&ProgramID::from_str("freeze_test_frozen.aleo").unwrap()));
 
-    // The next two blocks: deployments that would fail verification, or whose stack cannot be built,
-    // are rejected with their fee charged. They are never verified, and their stack is never built.
-    // A block holds at most one frozen deployment, so each is in its own block.
+    // The next block: deployments that would fail verification, or whose stack cannot be built, are
+    // rejected with their fee charged. They are never verified, and their stack is never built.
     let unverifiable = deployment_with_swapped_certificates("freeze_test_badcert_b", rng);
     let unbuildable = deployment_without_stack("freeze_test_nostack_b", rng);
     let bad_certificate = env.deploy_with(0, unverifiable, |frozen_min| frozen_min, rng);
     let no_stack = env.deploy_with(1, unbuildable, |frozen_min| frozen_min, rng);
-    let block = env.add_block(std::slice::from_ref(&bad_certificate), rng);
-    assert_eq!(outcome(&block, &bad_certificate), "rejected");
     let balance_before = env.public_balance(env.address(1));
-    let block = env.add_block(std::slice::from_ref(&no_stack), rng);
+    let block = env.add_block(&[bad_certificate.clone(), no_stack.clone()], rng);
+    assert_eq!(outcome(&block, &bad_certificate), "rejected");
     assert_eq!(outcome(&block, &no_stack), "rejected");
     assert_eq!(env.public_balance(env.address(1)), balance_before - *no_stack.fee_amount().unwrap());
 
@@ -851,16 +848,16 @@ fn test_deployment_freeze_renewal_expiry_and_thaw() {
 }
 
 /// The per-block rules for frozen deployments. A frozen deployment does not count as a deployment of
-/// its program, so an execution of that program in the same block is accepted. A block holds at most
-/// `MAX_FROZEN_DEPLOYMENTS_PER_BLOCK` frozen deployments, whatever their fee payers, in both the block
-/// builder and the block checker. A frozen deployment whose verifying keys claim circuit sizes that
-/// overflow the frozen minimum is aborted. The freeze value is written directly into committed state.
+/// its program, so an execution of that program in the same block is accepted. A block rejects every
+/// frozen deployment it carries, with public and private fees, and the block checker accepts it. A
+/// second frozen deployment from the same public fee payer is aborted. A frozen deployment whose
+/// verifying keys claim circuit sizes that overflow the frozen minimum is aborted. The freeze value
+/// is written directly into committed state.
 #[test]
 #[ignore = "slow"]
 fn test_deployment_freeze_per_block_rules() {
     let rng = &mut TestRng::default();
     let env = env_at_activation(rng);
-    assert_eq!(MAX_FROZEN_DEPLOYMENTS_PER_BLOCK, 1);
 
     // Deploy the program, and give validators 1 and 2 a credits record each.
     let deploy = env.deploy(0, "freeze_test_existing", rng);
@@ -889,40 +886,39 @@ fn test_deployment_freeze_per_block_rules() {
     assert_eq!(outcome(&block, &frozen), "rejected");
     assert_eq!(outcome(&block, &execution), "accepted");
 
-    // Two frozen deployments paid with private fees, from different validators.
-    let first = sample_vm().process().deploy::<CurrentAleo, _>(&small_program("freeze_test_private_a"), rng).unwrap();
-    let second = sample_vm().process().deploy::<CurrentAleo, _>(&small_program("freeze_test_private_b"), rng).unwrap();
-    let first = env.deploy_private(1, first, credits_1, rng);
-    let second = env.deploy_private(2, second, credits_2, rng);
-    // The block checker refuses a block that rejects both: the second must be aborted. Each rejection
-    // is taken from a block that holds it alone, and a private fee has no finalize operations.
-    let (block_first, state) = env.next_block(std::slice::from_ref(&first), rng);
-    let (block_second, _) = env.next_block(std::slice::from_ref(&second), rng);
-    let first_rejected = block_first.transactions().iter().next().unwrap().clone();
-    let ConfirmedTransaction::RejectedDeploy(_, fee_transaction, rejected, finalize) =
-        block_second.transactions().iter().next().unwrap().clone()
-    else {
-        panic!("The second frozen deployment is not rejected");
-    };
-    assert!(finalize.is_empty());
-    let second_rejected = ConfirmedTransaction::rejected_deploy(1, fee_transaction, rejected, finalize).unwrap();
-    let forged = Transactions::from(&[first_rejected, second_rejected]);
-    let error = env
-        .vm
-        .check_speculate(
-            state,
-            CurrentNetwork::BLOCK_TIME as i64,
-            block_first.ratifications(),
-            block_first.solutions(),
-            &forged,
-            rng,
-        )
-        .unwrap_err();
-    assert!(error.to_string().contains("do not match"), "{error}");
-    // The block builder aborts the second.
-    let block = env.add_block(&[first.clone(), second.clone()], rng);
-    assert_eq!(outcome(&block, &first), "rejected");
-    assert_eq!(outcome(&block, &second), "aborted");
+    // Four frozen deployments in one block: two paid with private fees, from validators 1 and 2, and
+    // two paid publicly by validator 3. All but the second from validator 3 are rejected, with their
+    // fees charged; that one is aborted by the one-deployment-per-public-payer rule.
+    let mut make = |name: &str| sample_vm().process().deploy::<CurrentAleo, _>(&small_program(name), rng).unwrap();
+    let (d0, d1, d2, d3) = (
+        make("freeze_test_private_a"),
+        make("freeze_test_private_b"),
+        make("freeze_test_public_a"),
+        make("freeze_test_public_b"),
+    );
+    let private_a = env.deploy_private(1, d0, credits_1, rng);
+    let private_b = env.deploy_private(2, d1, credits_2, rng);
+    let public_a = env.deploy_with(3, d2, |frozen_min| frozen_min, rng);
+    let public_b = env.deploy_with(3, d3, |frozen_min| frozen_min, rng);
+    let balance_before = env.public_balance(env.address(3));
+    let rejected = [private_a, private_b, public_a.clone()];
+    let mut transactions = rejected.to_vec();
+    transactions.push(public_b.clone());
+    let block = env.add_block(&transactions, rng);
+    assert_eq!(block.transactions().num_rejected(), 3);
+    for transaction in &rejected {
+        assert_eq!(outcome(&block, transaction), "rejected");
+        let program_id = *transaction.deployment().unwrap().program_id();
+        assert!(!env.vm.contains_program(&program_id));
+    }
+    assert_eq!(outcome(&block, &public_b), "aborted");
+    // The public fee is charged, and each private fee spends its record.
+    assert_eq!(env.public_balance(env.address(3)), balance_before - *public_a.fee_amount().unwrap());
+    for transaction in &rejected[..2] {
+        for serial_number in transaction.serial_numbers() {
+            assert!(env.vm.transition_store().contains_serial_number(serial_number).unwrap());
+        }
+    }
 
     // A frozen deployment whose verifying key claims `u64::MAX / 25` variables and constraints: the
     // frozen minimum overflows, and the deployment is aborted.
