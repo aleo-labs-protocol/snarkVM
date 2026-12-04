@@ -68,6 +68,12 @@ impl<E: Environment> Inject for Scalar<E> {
     }
 }
 
+impl<E: Environment> InjectPlaceholder for Scalar<E> {
+    fn placeholder() -> Self::Primitive {
+        console::Scalar::zero()
+    }
+}
+
 impl<E: Environment> Eject for Scalar<E> {
     type Primitive = console::Scalar<E::Network>;
 
