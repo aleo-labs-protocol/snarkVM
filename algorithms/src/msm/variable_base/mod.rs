@@ -37,6 +37,11 @@ pub const CUDA_MIN_BASES_VAR: &str = "SNARKVM_MSM_CUDA_MIN_BASES";
 /// The default of [`VariableBase::cuda_min_bases`].
 const DEFAULT_CUDA_MIN_BASES: usize = 4096;
 
+/// The fewest scalars in a parallel piece of `VariableBase::msm_field`'s
+/// conversion to integers. A smaller piece costs more to hand to a thread of
+/// the pool than to convert.
+const FIELD_TO_BIGINT_MIN_LEN: usize = 1 << 14;
+
 /// Where [`VariableBase::bucket_min_bases`] or [`VariableBase::cuda_min_bases`]
 /// took its value from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,7 +191,7 @@ impl VariableBase {
             let result = snarkvm_algorithms_cuda::msm::<G, G::Projective, G::ScalarField>(bases, scalars);
             return crate::cuda_must_succeed!(result, "MSM");
         }
-        let bigints = cfg_iter!(scalars).map(|s| s.to_bigint()).collect::<Vec<_>>();
+        let bigints = cfg_iter!(scalars, FIELD_TO_BIGINT_MIN_LEN).map(|s| s.to_bigint()).collect::<Vec<_>>();
         Self::msm_with_cuda_min_bases(bases, &bigints, cuda_min_bases)
     }
 
