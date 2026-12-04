@@ -125,8 +125,9 @@ impl VariableBase {
 
     /// `msm` with the cutoff `cuda_min_bases` in place of
     /// [`Self::cuda_min_bases`].
+    #[doc(hidden)]
     #[cfg_attr(not(all(feature = "cuda", target_arch = "x86_64")), allow(unused_variables))]
-    fn msm_with_cuda_min_bases<G: AffineCurve>(
+    pub fn msm_with_cuda_min_bases<G: AffineCurve>(
         bases: &[G],
         scalars: &[<G::ScalarField as PrimeField>::BigInteger],
         cuda_min_bases: usize,
