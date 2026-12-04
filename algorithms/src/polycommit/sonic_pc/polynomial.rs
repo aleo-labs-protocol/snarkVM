@@ -55,7 +55,7 @@ impl PolynomialInfo {
 
     /// The device copy of the polynomial's coefficients, if any.
     #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
-    pub fn device(&self) -> &snarkvm_algorithms_cuda::DeviceCopy {
+    pub(crate) fn device(&self) -> &snarkvm_algorithms_cuda::DeviceCopy {
         &self.device
     }
 
