@@ -175,7 +175,8 @@ static RustError pool_refusal(const char* op, size_t domain_size, size_t limit) 
 
 // `d_out[i] = Σ coeffs[j] · srcs[j][i]` over `out_len` coefficients, from
 // terms already on the device. Each coefficient is written once, so `d_out`
-// need not be zeroed.
+// need not be zeroed. The three vectors are uploaded on `stream`, so they
+// must live until its next synchronisation.
 static void accumulate_terms(const stream_t& stream, int sm_count, fr_t* d_out,
                              size_t out_len, const std::vector<const fr_t*>& srcs,
                              const std::vector<size_t>& lens,
@@ -1050,13 +1051,14 @@ public:
                 d_owned.emplace(n, stream);
                 d_slots = &(*d_owned)[0];
             }
+            // Outlive the sync on either path, as `accumulate_terms` requires.
+            std::vector<const fr_t*> srcs;
+            std::vector<size_t> dlens;
+            std::vector<fr_t> dcoeffs;
             try {
                 // `d_polys[j]`, when set, is term `j` on device 0, read in
                 // place of uploading `polys[j]`. Those are accumulated in one
                 // pass, and the uploaded terms added after.
-                std::vector<const fr_t*> srcs;
-                std::vector<size_t> dlens;
-                std::vector<fr_t> dcoeffs;
                 bool uploads = false;
                 for (size_t j = 0; j < nterms; j++) {
                     if (lens[j] == 0)
@@ -1363,15 +1365,17 @@ public:
         try {
             auto& gpu = select_gpu(0);
             stream_t& stream = gpu[slot.stream()];
+            // Outlive the sync on either path, as `accumulate_terms` requires.
+            std::vector<const fr_t*> srcs(d_polys, d_polys + nterms);
+            std::vector<size_t> dlens(lens, lens + nterms);
+            std::vector<fr_t> dcoeffs(coeffs, coeffs + nterms);
             try {
                 pooled_t acc[1] = {{stream}};
                 if (!Retain(stream, acc, 1, out_len * sizeof(fr_t)))
                     return RustError{cudaSuccess};
                 fr_t* d_acc = (fr_t*)acc[0].p;
-                accumulate_terms(stream, gpu.sm_count(), d_acc, out_len,
-                                 std::vector<const fr_t*>(d_polys, d_polys + nterms),
-                                 std::vector<size_t>(lens, lens + nterms),
-                                 std::vector<fr_t>(coeffs, coeffs + nterms));
+                accumulate_terms(stream, gpu.sm_count(), d_acc, out_len, srcs,
+                                 dlens, dcoeffs);
                 dev_ptr_t<unsigned long long> d_len{1, stream};
                 CUDA_OK(cudaMemsetAsync(&d_len[0], 0, sizeof(unsigned long long), stream));
                 const fr_t* ps[1] = {d_acc};
