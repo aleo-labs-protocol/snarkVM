@@ -191,7 +191,7 @@ __global__ void d_scale_checked(fr_t* q, unsigned* nonzero, const fr_t* p,
         if (i < q_len)
             q[i] = p[i] * mult;
         else if (!p[i].is_zero())
-            *nonzero = 1;
+            atomicExch(nonzero, 1u);
     }
 }
 
