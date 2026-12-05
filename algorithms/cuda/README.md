@@ -50,10 +50,12 @@ With more than one usable GPU:
 - Every other device call runs whole on one GPU. The calls take their GPU and stream from a pool shared by all GPUs.
 - `resident::load_windows` returns `LoadError::Unsupported`, so every MSM uploads its bases.
 - The circuit evaluations are not kept on the device, so every fourth-round call uploads them.
+- Round four's `a`, `b`, `g` and selector quotient, and round five's `h_2`, are not kept on the device. They come back
+  to the host, and the commitments and the opening upload them.
 
-This configuration is not tested. The tests of the resident evaluations ask `resident_supported()`, which counts the
-usable GPUs as sppark does, and return without running unless it is exactly one. The tests of the resident windows fail
-because the windows do not load.
+This configuration is not tested. The tests of the resident evaluations and of the polynomials kept on the device ask
+`resident_supported()`, which counts the usable GPUs as sppark does, and return without running unless it is exactly
+one. The tests of the resident windows fail because the windows do not load.
 
 With no usable GPU, proving and indexing a circuit fail as [GPU Failures](#gpu-failures) describes. Proof verification
 does not use the device.

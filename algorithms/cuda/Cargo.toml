@@ -42,6 +42,10 @@ workspace = true
 [dependencies.sppark]
 version = "0.1.16"
 
+[dev-dependencies.snarkvm-utilities]
+workspace = true
+features = [ "test-helpers" ]
+
 [build-dependencies.cc]
 version = "^1.0.83"
 
