@@ -21,6 +21,9 @@ pub mod prefetch;
 
 use snarkvm_curves::{bls12_377::G1Affine, traits::AffineCurve};
 use snarkvm_fields::PrimeField;
+use snarkvm_utilities::cfg_iter;
+
+use rayon::prelude::*;
 
 use core::any::TypeId;
 use std::{ffi::OsStr, sync::OnceLock};
@@ -33,6 +36,11 @@ pub const CUDA_MIN_BASES_VAR: &str = "SNARKVM_MSM_CUDA_MIN_BASES";
 
 /// The default of [`VariableBase::cuda_min_bases`].
 const DEFAULT_CUDA_MIN_BASES: usize = 4096;
+
+/// The fewest scalars in a parallel piece of `VariableBase::msm_field`'s
+/// conversion to integers. A smaller piece costs more to hand to a thread of
+/// the pool than to convert.
+const FIELD_TO_BIGINT_MIN_LEN: usize = 1 << 14;
 
 /// Where [`VariableBase::bucket_min_bases`] or [`VariableBase::cuda_min_bases`]
 /// took its value from.
@@ -163,6 +171,31 @@ impl VariableBase {
         }
     }
 
+    /// Multi-scalar multiplication over field elements.
+    ///
+    /// On the GPU path the digit-extraction kernel reduces the scalars out of
+    /// Montgomery form. Elsewhere this converts them and calls [`Self::msm`].
+    /// It sends an MSM to the device exactly when [`Self::msm`] does.
+    pub fn msm_field<G: AffineCurve>(bases: &[G], scalars: &[G::ScalarField]) -> G::Projective {
+        Self::msm_field_with_cuda_min_bases(bases, scalars, Self::cuda_min_bases().0)
+    }
+
+    /// `msm_field` with the cutoff `cuda_min_bases` in place of
+    /// [`Self::cuda_min_bases`].
+    fn msm_field_with_cuda_min_bases<G: AffineCurve>(
+        bases: &[G],
+        scalars: &[G::ScalarField],
+        cuda_min_bases: usize,
+    ) -> G::Projective {
+        #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+        if TypeId::of::<G>() == TypeId::of::<G1Affine>() && uses_cuda(scalars.len(), cuda_min_bases) {
+            let result = snarkvm_algorithms_cuda::msm::<G, G::Projective, G::ScalarField>(bases, scalars);
+            return crate::cuda_must_succeed!(result, "MSM");
+        }
+        let bigints = cfg_iter!(scalars, FIELD_TO_BIGINT_MIN_LEN).map(|s| s.to_bigint()).collect::<Vec<_>>();
+        Self::msm_with_cuda_min_bases(bases, &bigints, cuda_min_bases)
+    }
+
     /// Multi-scalar multiplications over field elements, several at once.
     ///
     /// Returns the sum of `base * scalar` over each of `msms`, in their
@@ -285,6 +318,24 @@ mod tests {
 
             let candidate = batched::msm(bases.as_slice(), scalars.as_slice()).to_affine();
             assert_eq!(naive_a, candidate, "MSM size: {msm_size}");
+        }
+    }
+
+    /// `msm_field` on Montgomery-form scalars, at the cutoff 1 and so on the
+    /// device, matches the CPU's MSM on reduced ones, also at sizes below the
+    /// default cutoff.
+    #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+    #[test]
+    fn test_msm_field_matches_msm() {
+        let mut rng = TestRng::default();
+        for size in [1, 2, 1000, 1 << 11, 1 << 12, 1 << 13, 1 << 14] {
+            let bases = (0..size).map(|_| G1Affine::rand(&mut rng)).collect::<Vec<_>>();
+            let fields = (0..size).map(|_| Fr::rand(&mut rng)).collect::<Vec<_>>();
+            let bigints = fields.iter().map(|s| s.to_bigint()).collect::<Vec<_>>();
+
+            let reduced_on_the_cpu = VariableBase::msm_on_cpu::<G1Affine>(&bases, &bigints);
+            let reduced_on_the_gpu = VariableBase::msm_field_with_cuda_min_bases::<G1Affine>(&bases, &fields, 1);
+            assert_eq!(reduced_on_the_cpu.to_affine(), reduced_on_the_gpu.to_affine(), "size {size}");
         }
     }
 
