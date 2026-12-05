@@ -39,6 +39,25 @@ code as `[snarkvm-cuda: code=N]`. `snarkvm_algorithms::cuda_error_code` reads it
 With no usable GPU, every call panics with `cudaErrorNoDevice` (100), and the message says whether the runtime found no
 device, could not enumerate them, or found none of compute capability 7.0 or higher.
 
+## Number of GPUs
+
+One GPU is the supported configuration. sppark uses only the GPUs of compute capability 7.0 or later that support
+cooperative launch, and ignores the others. The GPU must also be of the architecture that `CUDA_ARCH` names, or newer.
+
+With more than one usable GPU:
+
+- An MSM splits its bases evenly across the GPUs and adds the partial sums.
+- Every other device call runs whole on one GPU. The calls take their GPU and stream from a pool shared by all GPUs.
+- `resident::load_windows` returns `LoadError::Unsupported`, so every MSM uploads its bases.
+- The circuit evaluations are not kept on the device, so every fourth-round call uploads them.
+
+This configuration is not tested. The tests of the resident evaluations ask `resident_supported()`, which counts the
+usable GPUs as sppark does, and return without running unless it is exactly one. The tests of the resident windows fail
+because the windows do not load.
+
+With no usable GPU, proving and indexing a circuit fail as [GPU Failures](#gpu-failures) describes. Proof verification
+does not use the device.
+
 ## Usage Guide
 
 - Simply enable the `cuda` feature in your command or snarkVM dependency

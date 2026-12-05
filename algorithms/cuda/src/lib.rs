@@ -49,6 +49,8 @@ unsafe extern "C" {
 
     fn snarkvm_cuda_pool_elements() -> usize;
 
+    fn snarkvm_cuda_device_memory(free: *mut usize, total: *mut usize) -> bool;
+
     #[allow(clippy::too_many_arguments)]
     fn snarkvm_lineval_interpolate_mul(
         out: *mut core::ffi::c_void,
@@ -70,6 +72,7 @@ unsafe extern "C" {
         row: *const core::ffi::c_void,
         col: *const core::ffi::c_void,
         rcv: *const core::ffi::c_void,
+        d_evals: *const core::ffi::c_void,
         len: usize,
         lg_domain_size: u32,
         lg_mul_domain: u32,
@@ -129,6 +132,8 @@ unsafe extern "C" {
         bases: *const core::ffi::c_void,
         nbases: usize,
         ffi_affine_size: usize,
+        d_bases: *const core::ffi::c_void,
+        d_offset: usize,
     ) -> cuda::Error;
 
     fn snarkvm_msm(
@@ -138,7 +143,32 @@ unsafe extern "C" {
         scalars: *const c_void,
         ffi_affine_sz: usize,
         mont: bool,
+        d_bases: *const c_void,
+        d_offset: usize,
     ) -> cuda::Error;
+
+    fn snarkvm_bases_status() -> cuda::Error;
+
+    fn snarkvm_bases_alloc(d_out: *mut *mut c_void, bytes_out: *mut usize, npoints: usize) -> cuda::Error;
+
+    fn snarkvm_bases_upload_at(
+        d: *mut c_void,
+        offset: usize,
+        points: *const c_void,
+        npoints: usize,
+        ffi_affine_sz: usize,
+    ) -> cuda::Error;
+
+    fn snarkvm_cuda_window_points() -> usize;
+
+    fn snarkvm_resident_upload(
+        d_out: *mut *mut c_void,
+        srcs: *const *const c_void,
+        count: usize,
+        bytes: usize,
+    ) -> cuda::Error;
+
+    fn snarkvm_bases_release(d: *mut c_void);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -185,6 +215,23 @@ pub const HAVE_NVCC: bool = cfg!(have_nvcc);
 /// capability 7.0 or later that support cooperative launch.
 pub fn device_count() -> usize {
     unsafe { snarkvm_cuda_device_count() }
+}
+
+/// Whether copies can be kept on the device: sppark uses exactly one GPU, and
+/// the device is set up. This sets the device up if it is not, and a failed
+/// setup is never retried.
+pub fn resident_supported() -> bool {
+    // SAFETY: no arguments.
+    unsafe { snarkvm_bases_status() }.code == 0
+}
+
+/// Free and total memory in bytes of the first device sppark uses, which holds
+/// the resident copies, or `None` if there is no such device or the runtime
+/// cannot say.
+pub fn device_memory() -> Option<(usize, usize)> {
+    let (mut free, mut total) = (0, 0);
+    // SAFETY: writes two `usize`s.
+    unsafe { snarkvm_cuda_device_memory(&mut free, &mut total) }.then_some((free, total))
 }
 
 /// The largest constraint domain a proof can multiply here, as an element
@@ -322,6 +369,7 @@ pub fn fourth_round_chain<T: 'static>(
     }
     // Below the early return: an empty input never reaches the transform.
     assert!(lg_domain_size > 0, "the interpolations fault on a one-element domain");
+    let hit = resident_evals::lookup([row, col, rcv]);
     let err = unsafe {
         snarkvm_fourth_round_chain(
             a_out.as_mut_ptr() as *mut core::ffi::c_void,
@@ -332,6 +380,7 @@ pub fn fourth_round_chain<T: 'static>(
             row.as_ptr() as *const core::ffi::c_void,
             col.as_ptr() as *const core::ffi::c_void,
             rcv.as_ptr() as *const core::ffi::c_void,
+            hit.ptr(),
             len,
             lg_domain_size,
             lg_mul_domain,
@@ -537,6 +586,7 @@ where
     assert!(out_len >= 2, "a quotient needs at least two coefficients");
     assert!(bases.len() >= out_len - 1, "{} bases for a quotient of {}", bases.len(), out_len - 1);
 
+    let hit = resident::lookup(&bases[..out_len - 1]);
     let mut polys: Vec<*const core::ffi::c_void> = Vec::with_capacity(terms.len());
     let mut lens: Vec<usize> = Vec::with_capacity(terms.len());
     let mut coeffs: Vec<F> = Vec::with_capacity(terms.len());
@@ -561,6 +611,8 @@ where
             bases as *const _ as *const core::ffi::c_void,
             bases.len(),
             std::mem::size_of::<Affine>(),
+            hit.ptr(),
+            hit.offset(),
         )
     };
     if err.code != 0 {
@@ -593,6 +645,7 @@ pub fn msm<Affine: 'static, Projective: 'static, Scalar: 'static>(
     if npoints > points.len() {
         panic!("length mismatch {} points < {} scalars", points.len(), scalars.len())
     }
+    let hit = resident::lookup(&points[..npoints]);
     let mut ret = std::mem::MaybeUninit::<Projective>::uninit();
     let err = unsafe {
         snarkvm_msm(
@@ -602,6 +655,8 @@ pub fn msm<Affine: 'static, Projective: 'static, Scalar: 'static>(
             scalars as *const _ as *const c_void,
             std::mem::size_of::<Affine>(),
             mont,
+            hit.ptr(),
+            hit.offset(),
         )
     };
     if err.code != 0 {
@@ -616,6 +671,10 @@ pub fn msm<Affine: 'static, Projective: 'static, Scalar: 'static>(
 pub fn blst_platform_cap() -> i32 {
     unsafe { snarkvm_blst_platform_cap() }
 }
+
+pub mod resident;
+
+pub mod resident_evals;
 
 /// Argument guards that a caller can trip.
 ///
@@ -864,5 +923,31 @@ mod argument_guards {
         let (mut a, mut b, mut f) = (vec![Fr::default(); 2], vec![Fr::default(); 2], vec![Fr::default(); 2]);
         let z = Fr::default();
         let _ = super::fourth_round_polys(&mut a, &mut b, &mut f, &one, &one, &one, 64, &z, &z, &z, &z, &z);
+    }
+}
+
+/// Calls that reach the device.
+#[cfg(all(test, have_nvcc))]
+mod device_calls {
+    use super::Fr;
+    use core::ffi::c_void;
+
+    /// The error of a failed runtime call stays as the thread's last error,
+    /// where the next call's launch checks would read it.
+    #[test]
+    fn a_failed_upload_does_not_fail_the_next_call_on_its_thread() {
+        if !super::resident_supported() {
+            return;
+        }
+        let evals = [Fr::default(); 16];
+        let mut out = vec![Fr::default(); 32];
+        let mut lineval = || super::lineval_interpolate_mul(&mut out, &evals, &evals[..1], 4, 5).map_err(|e| e.code);
+        lineval().expect("the first call runs");
+        let srcs = [evals.as_ptr() as *const c_void];
+        let mut d: *mut c_void = std::ptr::null_mut();
+        // SAFETY: the allocation of 2^40 bytes fails before `srcs` is read.
+        let err = unsafe { super::snarkvm_resident_upload(&mut d, srcs.as_ptr(), 1, 1 << 40) };
+        assert_ne!(err.code, 0, "an upload of 2^40 bytes succeeded");
+        lineval().expect("the call after a failed upload runs");
     }
 }
