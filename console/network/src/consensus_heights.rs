@@ -215,7 +215,8 @@ pub const TESTNET_V0_CONSENSUS_VERSION_HEIGHTS: [(ConsensusVersion, u32); NUM_CO
     (ConsensusVersion::V22, 20_415_000),
     // Target: December 2, 2026 at 09:00 UTC
     (ConsensusVersion::V23, 22_079_000),
-    (ConsensusVersion::V24, u32::MAX),
+    // Estimated activation: December 9, 2026 at ~05:08 UTC (December 8 at 9:08 PM PST)
+    (ConsensusVersion::V24, 22_366_000),
 ];
 
 /// The consensus version heights when the `dev-network` feature is enabled.
