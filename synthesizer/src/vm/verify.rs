@@ -1082,9 +1082,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         };
         timing_event!("Check the global state root");
 
-        // Record the fee only after every check above has passed. The proof of a public fee does not
-        // bind its global state root, so a record made before the root is found in the block store
-        // would let one proof fill the cache.
+        // Record the fee only after every check above has passed, so that the cache holds no fee whose
+        // global state root is not in the block store. The proof of a public fee does not bind that root.
         if let (Ok(()), false, Some(cache_key)) = (&result, is_fee_verified, cache_key) {
             self.verified_fees.write().push(cache_key, ());
         }
@@ -1674,25 +1673,41 @@ finalize verify:
         let rng = &mut TestRng::default();
         let vm = sample_vm_with_empty_caches();
 
-        // Construct a public fee with a valid proof, and a global state root that is not in the ledger.
-        let transaction = crate::vm::test_helpers::sample_execution_transaction_with_public_fee(rng);
-        let (execution_id, fee) = execution_id_and_fee(&transaction);
-        let unknown_root = <CurrentNetwork as Network>::StateRoot::from(Field::rand(rng));
-        let mutated_fee = Fee::from_unchecked(fee.transition().clone(), unknown_root, fee.proof().cloned());
+        // Another global state root that is in the ledger.
+        let other_root = vm.block_store().get_state_root(0).unwrap().unwrap();
 
-        // The fee fails for its global state root only, and is not recorded.
-        let error = vm.check_fee_internal(&mutated_fee, execution_id, false).unwrap_err();
-        assert!(error.to_string().contains("not found"), "{error}");
-        assert!(vm.verified_fees.read().is_empty());
-
-        // The record of the valid fee does not cover it.
+        // Record a private fee.
+        let (execution_id, fee) =
+            execution_id_and_fee(&crate::vm::test_helpers::sample_execution_transaction_with_private_fee(rng));
+        assert_ne!(fee.global_state_root(), other_root);
         vm.check_fee_internal(&fee, execution_id, false).unwrap();
         assert_eq!(vm.verified_fees.read().len(), 1);
+
+        // The proof of a private fee binds its global state root. The same fee with the other root
+        // misses the record, and fails.
+        let mutated_fee = Fee::from_unchecked(fee.transition().clone(), other_root, fee.proof().cloned());
         assert!(vm.check_fee_internal(&mutated_fee, execution_id, false).is_err());
-        assert_ne!(
-            create_fee_cache_key_for_test(&vm, &mutated_fee, execution_id),
-            create_fee_cache_key_for_test(&vm, &fee, execution_id)
-        );
+        assert_eq!(vm.verified_fees.read().len(), 1);
+
+        // Record a public fee.
+        let (execution_id, fee) =
+            execution_id_and_fee(&crate::vm::test_helpers::sample_execution_transaction_with_public_fee(rng));
+        assert_ne!(fee.global_state_root(), other_root);
+        vm.check_fee_internal(&fee, execution_id, false).unwrap();
+        assert_eq!(vm.verified_fees.read().len(), 2);
+
+        // The proof of a public fee does not bind its global state root. The same fee with the other
+        // root passes, with a record of its own.
+        let mutated_fee = Fee::from_unchecked(fee.transition().clone(), other_root, fee.proof().cloned());
+        vm.check_fee_internal(&mutated_fee, execution_id, false).unwrap();
+        assert_eq!(vm.verified_fees.read().len(), 3);
+
+        // With a global state root that is not in the ledger, it fails for that root only, and is not recorded.
+        let unknown_root = <CurrentNetwork as Network>::StateRoot::from(Field::rand(rng));
+        let mutated_fee = Fee::from_unchecked(fee.transition().clone(), unknown_root, fee.proof().cloned());
+        let error = vm.check_fee_internal(&mutated_fee, execution_id, false).unwrap_err();
+        assert!(error.to_string().contains("not found"), "{error}");
+        assert_eq!(vm.verified_fees.read().len(), 3);
     }
 
     #[test]

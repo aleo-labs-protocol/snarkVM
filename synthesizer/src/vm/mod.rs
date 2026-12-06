@@ -133,7 +133,7 @@ pub struct VM<N: Network, C: ConsensusStorage<N>> {
     store: ConsensusStore<N, C>,
     /// A cache containing the list of recent partially-verified transactions.
     partially_verified_transactions: Arc<RwLock<LruCache<TransactionCacheKey<N>, N::TransmissionChecksum>>>,
-    /// A cache containing the list of recent fees that passed `VM::check_fee`.
+    /// A cache containing the list of recent verified fees.
     verified_fees: Arc<RwLock<LruCache<FeeCacheKey<N>, ()>>>,
     /// The restrictions list.
     restrictions: Restrictions<N>,
