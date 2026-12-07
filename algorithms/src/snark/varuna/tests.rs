@@ -1716,7 +1716,7 @@ mod proof_vector {
                 after.device_reads >= before.device_reads + 34,
                 "each proof reads them for h_2, its commitments and its opening"
             );
-            assert_eq!(after.retain_failures, 0);
+            assert_eq!(after.retain_failures, before.retain_failures);
         }
     }
 }

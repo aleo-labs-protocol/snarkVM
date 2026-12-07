@@ -1053,7 +1053,7 @@ mod cuda_tests {
         use snarkvm_fields::PrimeField;
 
         let powers = match bound {
-            Some(bound) => ck.shifted_powers_of_beta_g(bound).unwrap(),
+            Some(bound) => ck.shifted_powers_of_beta_g(bound).expect("the key was trimmed for this bound"),
             None => ck.powers(),
         };
         let ints: Vec<_> = coeffs.iter().map(|c| c.to_bigint()).collect();
@@ -1114,19 +1114,21 @@ mod cuda_tests {
         let n = 1usize << LG;
         let ([.., g, _], [.., d_g, _]) = chain(LG);
 
-        let pp = PC::load_srs(n).unwrap();
+        let pp = PC::load_srs(n).expect("the bundled SRS holds these powers");
         let bound = n - 2;
-        let (ck, _) = PC::trim(&pp, n, [], 1, Some(&[bound])).unwrap();
+        let (ck, _) = PC::trim(&pp, n, [], 1, Some(&[bound])).expect("the SRS covers the trim");
         let ck = CommitterUnionKey::union(std::iter::once(&ck));
         let prover = UniversalProver::<Bls12_377> { max_degree: pp.max_degree(), _unused: None };
-        let commit = |p: &LabeledPolynomial<Fr>| *PC::commit(&prover, &ck, [p.into()], None).unwrap().0[0].commitment();
+        let commit = |p: &LabeledPolynomial<Fr>| {
+            *PC::commit(&prover, &ck, [p.into()], None).expect("the commitment runs").0[0].commitment()
+        };
 
         let want = commit_on_cpu(&ck, &g, Some(bound));
         let mut p = LabeledPolynomial::device_only("g", d_g, bound);
         let reads = stats().device_reads;
         assert_eq!(commit(&p), want);
         assert!(stats().device_reads > reads, "the MSM read the device copy");
-        let coeffs = &mut p.polynomial_mut().as_dense_mut().unwrap().coeffs;
+        let coeffs = &mut p.polynomial_mut().as_dense_mut().expect("the polynomial is dense").coeffs;
         coeffs[5] += Fr::rand(rng);
         let changed = commit_on_cpu(&ck, coeffs, Some(bound));
         assert_ne!(changed, want, "the change moves the commitment");
@@ -1164,14 +1166,16 @@ mod cuda_tests {
             (LabeledPolynomial::new("g", DensePolynomial::from_coefficients_vec(g), bound, None), d_g, Some(bound)),
         ];
 
-        let pp = PC::load_srs(n).unwrap();
-        let (ck, _) = PC::trim(&pp, n, [], 1, Some(&[bound])).unwrap();
+        let pp = PC::load_srs(n).expect("the bundled SRS holds these powers");
+        let (ck, _) = PC::trim(&pp, n, [], 1, Some(&[bound])).expect("the SRS covers the trim");
         let ck = CommitterUnionKey::union(std::iter::once(&ck));
         let prover = UniversalProver::<Bls12_377> { max_degree: pp.max_degree(), _unused: None };
-        let commit = |p: &LabeledPolynomial<Fr>| *PC::commit(&prover, &ck, [p.into()], None).unwrap().0[0].commitment();
+        let commit = |p: &LabeledPolynomial<Fr>| {
+            *PC::commit(&prover, &ck, [p.into()], None).expect("the commitment runs").0[0].commitment()
+        };
         let bytes = |p: &LabeledPolynomial<Fr>| {
             let mut out = Vec::new();
-            p.serialize_with_mode(&mut out, Compress::No).unwrap();
+            p.serialize_with_mode(&mut out, Compress::No).expect("a write to a Vec does not fail");
             assert_eq!(out.len(), p.serialized_size(Compress::No));
             out
         };
@@ -1194,12 +1198,16 @@ mod cuda_tests {
                 Polynomial::<'static, Fr>::from(DensePolynomial::zero())
             });
             assert!(!downloaded, "{label}: the evaluation downloaded");
-            let coeffs = &host.polynomial().as_dense().unwrap().coeffs;
+            let coeffs = &host.polynomial().as_dense().expect("the polynomial is dense").coeffs;
             assert_eq!(commit(&p), commit_on_cpu(&ck, coeffs, bound), "{label}");
             let lc = LinearCombination::new(label.as_str(), [(Fr::one(), label.as_str())]);
             let polys = vec![p.clone()];
             assert!(polys.has_lc_eval(&lc, z), "{label}");
-            assert_eq!(polys.get_lc_eval(&lc, z).unwrap(), host.evaluate(z), "{label}");
+            assert_eq!(
+                polys.get_lc_eval(&lc, z).expect("the map holds every label of the combination"),
+                host.evaluate(z),
+                "{label}"
+            );
             assert!(p.polynomial() == host.polynomial(), "{label}: polynomial()");
             assert!(*p == *host, "{label}: deref");
             assert!(p == host, "{label}: eq");
@@ -1276,15 +1284,15 @@ mod cuda_tests {
         let query_set: QuerySet<Fr> =
             ["g", "ab"].into_iter().map(|l| (l.to_string(), ("gamma".to_string(), z))).collect();
 
-        let pp = PC::load_srs(n).unwrap();
-        let (ck, _) = PC::trim(&pp, n, [], 1, Some(&[bound])).unwrap();
+        let pp = PC::load_srs(n).expect("the bundled SRS holds these powers");
+        let (ck, _) = PC::trim(&pp, n, [], 1, Some(&[bound])).expect("the SRS covers the trim");
         let ck = CommitterUnionKey::union(std::iter::once(&ck));
         let prover = UniversalProver::<Bls12_377> { max_degree: pp.max_degree(), _unused: None };
         let rands = vec![Randomness::<Bls12_377>::empty(); 3];
         let fs = FS::sample_parameters();
         let open = |polys: [LabeledPolynomial<Fr>; 3]| {
             let mut sponge = FS::new_with_parameters(&fs);
-            PC::open_combinations(&prover, &ck, &lcs, polys, &rands, &query_set, &mut sponge).unwrap()
+            PC::open_combinations(&prover, &ck, &lcs, polys, &rands, &query_set, &mut sponge).expect("the opening runs")
         };
         let want = open(host);
         let reads = stats().device_reads;
