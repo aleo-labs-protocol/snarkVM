@@ -75,17 +75,25 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     }
 
     /// Creates the cache key for a fee that is bound to the given deployment or execution ID.
+    /// Returns `None` if the process has no verifying key for the fee.
+    ///
     /// The fee is identified by a hash of all its bytes, because its transition ID does not commit
-    /// to its proof or to its global state root.
-    pub fn create_fee_cache_key(
+    /// to its proof or to its global state root. The hash also covers the verifying key that the
+    /// process holds for the fee at the time of this call.
+    fn create_fee_cache_key(
+        &self,
         fee: &Fee<N>,
         deployment_or_execution_id: Field<N>,
         consensus_version: ConsensusVersion,
         inclusion_version: InclusionVersion,
-    ) -> Result<FeeCacheKey<N>> {
+    ) -> Result<Option<FeeCacheKey<N>>> {
+        let Ok(verifying_key) = self.process.get_verifying_key(fee.program_id(), fee.function_name()) else {
+            return Ok(None);
+        };
         let mut hasher = Sha256Writer::default();
         fee.write_le(&mut hasher)?;
-        Ok((hasher.finalize(), deployment_or_execution_id, consensus_version, inclusion_version))
+        verifying_key.write_le(&mut hasher)?;
+        Ok(Some((hasher.finalize(), deployment_or_execution_id, consensus_version, inclusion_version)))
     }
 
     /// Verifies the list of transactions in the VM. On failure, returns an error.
@@ -1023,12 +1031,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let cache_key = match is_partially_verified {
             true => None,
             false => {
-                Some(Self::create_fee_cache_key(fee, deployment_or_execution_id, consensus_version, inclusion_version)?)
+                self.create_fee_cache_key(fee, deployment_or_execution_id, consensus_version, inclusion_version)?
             }
         };
         let is_fee_verified = match &cache_key {
             Some(cache_key) => self.verified_fees.read().contains(cache_key),
-            None => true,
+            None => is_partially_verified,
         };
 
         // Verify the fee, if neither the transaction nor the fee has been verified before.
@@ -1085,7 +1093,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // Record the fee only after every check above has passed, so that the cache holds no fee whose
         // global state root is not in the block store. The proof of a public fee does not bind that root.
         if let (Ok(()), false, Some(cache_key)) = (&result, is_fee_verified, cache_key) {
-            self.verified_fees.write().push(cache_key, ());
+            // Because the verifying key in the Process may have changed during the verification, recreate
+            // the cache key. Record the fee only against the same cache key.
+            let new_cache_key =
+                self.create_fee_cache_key(fee, deployment_or_execution_id, consensus_version, inclusion_version);
+            if matches!(new_cache_key, Ok(Some(new_cache_key)) if new_cache_key == cache_key) {
+                self.verified_fees.write().push(cache_key, ());
+            }
         }
         drop(timer);
         result
@@ -1542,7 +1556,7 @@ finalize verify:
                 true => InclusionVersion::V0,
                 false => InclusionVersion::V1,
             };
-        VM::<N, C>::create_fee_cache_key(fee, deployment_or_execution_id, consensus_version, inclusion_version).unwrap()
+        vm.create_fee_cache_key(fee, deployment_or_execution_id, consensus_version, inclusion_version).unwrap().unwrap()
     }
 
     /// Returns a VM past `ConsensusVersion::V8` whose verification caches are empty.
@@ -1585,8 +1599,10 @@ finalize verify:
             let fee_cache_key = create_fee_cache_key_for_test(&vm, &fee, execution_id);
             let cache_key = create_cache_key_for_test(&vm, &transaction);
 
-            // The key holds the SHA-256 hash of the fee bytes.
-            assert_eq!(fee_cache_key.0, snarkvm_algorithms::crypto_hash::sha256(&fee.to_bytes_le().unwrap()));
+            // The key holds the SHA-256 hash of the bytes of the fee and of its verifying key.
+            let verifying_key = vm.process().get_verifying_key(fee.program_id(), fee.function_name()).unwrap();
+            let bytes = [fee.to_bytes_le().unwrap(), verifying_key.to_bytes_le().unwrap()].concat();
+            assert_eq!(fee_cache_key.0, snarkvm_algorithms::crypto_hash::sha256(&bytes));
 
             // The fee check records the fee, and not the transaction.
             vm.check_fee(&transaction, None, false).unwrap();
@@ -1711,6 +1727,38 @@ finalize verify:
         let error = vm.check_fee_internal(&mutated_fee, execution_id, false).unwrap_err();
         assert!(error.to_string().contains("not found"), "{error}");
         assert_eq!(vm.verified_fees.read().len(), 3);
+    }
+
+    #[test]
+    fn test_verified_fee_is_bound_to_the_verifying_key() {
+        let rng = &mut TestRng::default();
+        let vm = sample_vm_with_empty_caches();
+
+        // Record a public fee.
+        let (execution_id, fee) =
+            execution_id_and_fee(&crate::vm::test_helpers::sample_execution_transaction_with_public_fee(rng));
+        vm.check_fee_internal(&fee, execution_id, false).unwrap();
+        assert_eq!(vm.verified_fees.read().len(), 1);
+
+        // Replace the verifying key of the fee function with the key of another function.
+        let credits = ProgramID::<CurrentNetwork>::credits();
+        let verifying_key = vm.process().get_verifying_key(credits, *fee.function_name()).unwrap();
+        let other_verifying_key = vm.process().get_verifying_key(credits, "fee_private").unwrap();
+        assert!(verifying_key != other_verifying_key);
+        vm.process().insert_verifying_key(&credits, fee.function_name(), other_verifying_key).unwrap();
+
+        // The fee misses the record, and fails.
+        assert!(vm.check_fee_internal(&fee, execution_id, false).is_err());
+        assert_eq!(vm.verified_fees.read().len(), 1);
+
+        // Without a verifying key, the fee fails.
+        vm.process().remove_verifying_key(&credits, fee.function_name()).unwrap();
+        assert!(vm.check_fee_internal(&fee, execution_id, false).is_err());
+
+        // With the first verifying key, the fee finds the record.
+        vm.process().insert_verifying_key(&credits, fee.function_name(), verifying_key).unwrap();
+        vm.check_fee_internal(&fee, execution_id, false).unwrap();
+        assert_eq!(vm.verified_fees.read().len(), 1);
     }
 
     #[test]
