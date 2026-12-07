@@ -79,8 +79,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// the proof of the fee do not match the proof.
     ///
     /// The fee is identified by a hash of all its bytes, because its transition ID does not commit
-    /// to its proof or to its global state root. The hash also covers the sender ciphertext of each
-    /// output, and the verifying key that the process holds for the fee at the time of this call.
+    /// to its proof or to its global state root. The hash also covers the y-coordinate of the
+    /// transition public key, the sender ciphertext of each output, and the verifying key that the
+    /// process holds for the fee at the time of this call.
     fn create_fee_cache_key(
         &self,
         fee: &Fee<N>,
@@ -97,6 +98,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         }
         let mut hasher = Sha256Writer::default();
         fee.write_le(&mut hasher)?;
+        // The bytes of a group hold only its x-coordinate.
+        fee.tpk().to_y_coordinate().write_le(&mut hasher)?;
         // The bytes of a record output hold its sender ciphertext only if its record is past Version 0.
         for sender_ciphertext in fee.transition().outputs().iter().map(|output| output.sender_ciphertext()) {
             sender_ciphertext.is_some().write_le(&mut hasher)?;
@@ -1612,10 +1615,11 @@ finalize verify:
             let fee_cache_key = create_fee_cache_key_for_test(&vm, &fee, execution_id);
             let cache_key = create_cache_key_for_test(&vm, &transaction);
 
-            // The key holds the SHA-256 hash of the bytes of the fee, of the sender ciphertext of each output,
-            // and of the verifying key.
+            // The key holds the SHA-256 hash of the bytes of the fee, of the y-coordinate of the transition
+            // public key, of the sender ciphertext of each output, and of the verifying key.
             let verifying_key = vm.process().get_verifying_key(fee.program_id(), fee.function_name()).unwrap();
             let mut bytes = fee.to_bytes_le().unwrap();
+            bytes.extend(fee.tpk().to_y_coordinate().to_bytes_le().unwrap());
             for output in fee.transition().outputs() {
                 match output.sender_ciphertext() {
                     Some(sender_ciphertext) => {
@@ -1802,6 +1806,39 @@ finalize verify:
         assert!(varuna_proof.check_batch_sizes().is_err());
         let mutated_fee =
             Fee::from_unchecked(fee.transition().clone(), fee.global_state_root(), Some(Proof::new(varuna_proof)));
+        assert_eq!(mutated_fee.to_bytes_le().unwrap(), fee.to_bytes_le().unwrap());
+
+        // The mutated fee misses the record, and fails.
+        assert!(vm.check_fee_internal(&mutated_fee, execution_id, false).is_err());
+        assert_eq!(vm.verified_fees.read().len(), 1);
+    }
+
+    #[test]
+    fn test_verified_fee_is_bound_to_the_transition_public_key() {
+        let rng = &mut TestRng::default();
+        let vm = sample_vm_with_empty_caches();
+
+        // Record a public fee.
+        let (execution_id, fee) =
+            execution_id_and_fee(&crate::vm::test_helpers::sample_execution_transaction_with_public_fee(rng));
+        vm.check_fee_internal(&fee, execution_id, false).unwrap();
+        assert_eq!(vm.verified_fees.read().len(), 1);
+
+        // Negate the y-coordinate of the transition public key. The bytes of a group hold only its x-coordinate.
+        let transition = fee.transition();
+        let (tpk_x, tpk_y) = transition.tpk().to_xy_coordinates();
+        let transition = Transition::new(
+            *transition.program_id(),
+            *transition.function_name(),
+            transition.inputs().to_vec(),
+            transition.outputs().to_vec(),
+            Group::from_xy_coordinates_unchecked(tpk_x, -tpk_y),
+            *transition.tcm(),
+            *transition.scm(),
+        )
+        .unwrap();
+        let mutated_fee = Fee::from_unchecked(transition, fee.global_state_root(), fee.proof().cloned());
+        assert_ne!(mutated_fee.tpk().to_y_coordinate(), fee.tpk().to_y_coordinate());
         assert_eq!(mutated_fee.to_bytes_le().unwrap(), fee.to_bytes_le().unwrap());
 
         // The mutated fee misses the record, and fails.
