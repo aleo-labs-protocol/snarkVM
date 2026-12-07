@@ -123,7 +123,6 @@ __global__ void d_widen(uint64_t* dst, const uint64_t* src, size_t npoints,
     }
 }
 
-
 // `h = a_poly - b*f`, where `a` is the shorter of the two.
 //
 // `DensePolynomial`'s `Sub` zero-extends the shorter operand, so coefficients
@@ -295,8 +294,7 @@ void fourth_round_evals_device(const stream_t& stream, int sm_count,
                                         d_row, d_col, alpha, beta, b_scale, len);
     CUDA_OK(cudaGetLastError());
 
-    // a_evals is independent of the inversion chain, so it is issued here and
-    // overlaps the two scans below rather than waiting for them.
+    // a_evals does not depend on the inversion chain.
     d_scale<<<grid, block, 0, stream>>>(d_a, d_rcv, a_scale, len);
     CUDA_OK(cudaGetLastError());
 
@@ -333,7 +331,6 @@ void widen_points_device(const stream_t& stream, int sm_count, uint64_t* d_dst,
     d_widen<<<grid, block, 0, stream>>>(d_dst, d_src, npoints, src_words, dst_words);
     CUDA_OK(cudaGetLastError());
 }
-
 
 // Launchers for the round-4 chain's tail, kept in this translation unit so the
 // kernels stay out of the one holding the NTT and MSM kernels.

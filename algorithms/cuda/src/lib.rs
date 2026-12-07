@@ -51,7 +51,6 @@ unsafe extern "C" {
 
     fn snarkvm_cuda_device_memory(free: *mut usize, total: *mut usize) -> bool;
 
-    #[allow(clippy::too_many_arguments)]
     fn snarkvm_lineval_interpolate_mul(
         out: *mut core::ffi::c_void,
         evals: *const core::ffi::c_void,
@@ -296,7 +295,6 @@ pub fn pool_elements() -> usize {
 ///
 /// The result is the product over the multiply's domain, untrimmed: the caller
 /// trims it.
-#[allow(clippy::too_many_arguments)]
 pub fn lineval_interpolate_mul<T: 'static>(
     out: &mut [T],
     evals: &[T],

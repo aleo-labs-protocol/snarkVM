@@ -195,11 +195,12 @@ fn fetch_windows_of<S: Srs>(pp: &S, w: usize) -> anyhow::Result<()> {
 ///
 /// Fails before fetching anything when windows are already loaded at
 /// another length or from another instance of the SRS
-/// ([`LoadError::OtherSrs`]). A failed allocation or upload frees what it
-/// allocated and leaves nothing loaded, so a later call starts again. A
-/// [`LoadError::Device`] from a device that did not build is final for the
-/// process, as it is for every entry point: the caller should end the
-/// process.
+/// ([`LoadError::OtherSrs`]), and when the device cannot hold windows
+/// ([`LoadError::Unsupported`], [`LoadError::Device`]). A failed allocation or
+/// upload frees what it allocated and leaves nothing loaded, so a later call
+/// starts again. A [`LoadError::Device`] from a device that did not build is
+/// final for the process, as it is for every entry point: the caller should end
+/// the process.
 pub fn load_windows<S: Srs>(pp: &S) -> Result<(), LoadError<anyhow::Error>> {
     load_windows_of(pp, window_points())
 }
@@ -213,18 +214,18 @@ pub fn load_windows_of<S: Srs>(pp: &S, w: usize) -> Result<(), LoadError<anyhow:
     if preflight(w, &srs)? {
         return Ok(());
     }
+    // SAFETY: no arguments; builds the device singleton if it is not built.
+    match unsafe { super::snarkvm_bases_status() }.code {
+        0 => {}
+        CUDA_ERROR_NOT_SUPPORTED => return Err(LoadError::Unsupported),
+        code => return Err(LoadError::Device(code)),
+    }
     fetch_windows_of(pp, w).map_err(LoadError::Fill)?;
     let n = pp.max_degree() + 1;
     let snapshots = pp.shared_powers([0..w, n - w..n]).map_err(LoadError::Fill)?;
     let _loading = LOADING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if preflight(w, &srs)? {
         return Ok(());
-    }
-    // SAFETY: no arguments; builds the device singleton if it is not built.
-    match unsafe { super::snarkvm_bases_status() }.code {
-        0 => {}
-        CUDA_ERROR_NOT_SUPPORTED => return Err(LoadError::Unsupported),
-        code => return Err(LoadError::Device(code)),
     }
     let point_size = std::mem::size_of::<S::Point>();
     let mut ends = Vec::with_capacity(2);

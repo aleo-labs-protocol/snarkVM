@@ -834,7 +834,7 @@ mod gpu_resident_evals {
 
     impl Key {
         fn arrays(&self) -> RwLockReadGuard<'_, [[Vec<Fr>; 3]; 3]> {
-            self.0.read().unwrap()
+            self.0.read().expect("each test has its own key, so the lock is not poisoned")
         }
     }
 
@@ -914,7 +914,9 @@ mod gpu_resident_evals {
         }
         let key = key(&mut TestRng::default(), 1 << LG);
         let want = chain(LG, &key.arrays()[0]);
-        key.0.write().unwrap()[0][0].iter_mut().for_each(|r| *r += Fr::one());
+        key.0.write().expect("each test has its own key, so the lock is not poisoned")[0][0]
+            .iter_mut()
+            .for_each(|r| *r += Fr::one());
         assert!(chain(LG, &key.arrays()[0].clone()) != want, "the change moves the host path");
         assert!(chain(LG, &key.arrays()[0]) == want, "the chain read the host arrays");
     }
@@ -933,7 +935,8 @@ mod gpu_resident_evals {
             chain(LG, &key.arrays()[0]);
             let bytes = resident_evals::resident_bytes_of(&key);
             assert_eq!(bytes, 3 * len * 32, "new len {new_len}: the matrix was resident");
-            key.0.write().unwrap()[0] = [(); 3].map(|_| (0..new_len).map(|_| Fr::rand(rng)).collect());
+            key.0.write().expect("each test has its own key, so the lock is not poisoned")[0] =
+                [(); 3].map(|_| (0..new_len).map(|_| Fr::rand(rng)).collect());
             let want = chain(LG, &key.arrays()[0].clone());
             assert!(chain(LG, &key.arrays()[0]) == want, "new len {new_len}: the chain read the old copy");
             assert_eq!(resident_evals::resident_bytes_of(&key), bytes, "new len {new_len}: the old copy was replaced");
