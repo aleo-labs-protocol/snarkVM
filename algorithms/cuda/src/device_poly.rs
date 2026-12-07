@@ -400,7 +400,7 @@ pub fn stats() -> Stats {
 /// Each consumer against the host path on the same inputs. Retention needs
 /// exactly one GPU, so each test returns early on any other count. The tests
 /// hold `SERIAL`, so the counters and `fail_retains` move only with them.
-#[cfg(test)]
+#[cfg(all(test, have_nvcc))]
 mod tests {
     use super::{DeviceCopy, DevicePoly, combine, evaluate, fail_retains, stats};
     use crate::{G1Affine, G1Projective, accumulate_open, fourth_round_chain, msm, msm_device};
@@ -477,6 +477,7 @@ mod tests {
             device.out.expect("one GPU keeps the outputs"),
         )
     }
+
     fn bases(rng: &mut TestRng, n: usize) -> Vec<G1Affine> {
         G1Projective::batch_normalization_into_affine((0..n).map(|_| G1Projective::rand(rng)).collect())
     }
@@ -672,9 +673,12 @@ mod tests {
         let ([.., g, _], [.., d_g, _]) = both(9, LG, 1 << LG);
         let copy = DeviceCopy::only(d_g);
         let mut bytes = Vec::new();
-        copy.serialize_with_mode(&mut bytes, Compress::Yes).unwrap();
+        copy.serialize_with_mode(&mut bytes, Compress::Yes).expect("a write to a Vec does not fail");
         assert!(bytes.is_empty() && copy.serialized_size(Compress::No) == 0);
-        assert!(DeviceCopy::deserialize_compressed(&[][..]).unwrap() == copy, "any two compare equal");
+        assert!(
+            DeviceCopy::deserialize_compressed(&[][..]).expect("a device copy reads no bytes") == copy,
+            "any two compare equal"
+        );
         assert_eq!(format!("{copy:?}"), format!("DeviceOnly({})", g.len()));
     }
 

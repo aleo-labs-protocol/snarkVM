@@ -51,18 +51,26 @@ struct Setup {
 fn setup() -> Setup {
     let rng = &mut TestRng::fixed(1);
     let (circuit, inputs) = TestCircuit::gen_rand(1, N, N, rng);
-    let srs = Inst::universal_setup(AHPForR1CS::<Fr, VarunaHidingMode>::max_degree(N, N, N).unwrap()).unwrap();
-    let (prover, verifier) = (srs.to_universal_prover().unwrap(), srs.to_universal_verifier().unwrap());
-    let (pk, vk) = Inst::circuit_setup(&srs, &circuit).unwrap();
+    let srs = Inst::universal_setup(AHPForR1CS::<Fr, VarunaHidingMode>::max_degree(N, N, N).expect("the degree fits"))
+        .expect("the setup runs");
+    let (prover, verifier) = (
+        srs.to_universal_prover().expect("the SRS holds the powers"),
+        srs.to_universal_verifier().expect("the SRS holds the powers"),
+    );
+    let (pk, vk) = Inst::circuit_setup(&srs, &circuit).expect("the circuit sets up");
     Setup { circuit, inputs, prover, verifier, fs: FS::sample_parameters(), pk, vk }
 }
 
 /// A verified proof's bytes and the counters' movement while proving.
 fn prove(s: &Setup, version: VarunaVersion) -> (Vec<u8>, Stats) {
     let before = stats();
-    let proof = Inst::prove(&s.prover, &s.fs, &s.pk, version, &s.circuit, &mut TestRng::fixed(2)).unwrap();
+    let proof =
+        Inst::prove(&s.prover, &s.fs, &s.pk, version, &s.circuit, &mut TestRng::fixed(2)).expect("the proof runs");
     let after = stats();
-    assert!(Inst::verify(&s.verifier, &s.fs, &s.vk, version, s.inputs.as_slice(), &proof).unwrap(), "{version:?}");
+    assert!(
+        Inst::verify(&s.verifier, &s.fs, &s.vk, version, s.inputs.as_slice(), &proof).expect("the verifier runs"),
+        "{version:?}"
+    );
     assert_eq!(after.held_bytes, before.held_bytes, "{version:?}: the proof left device copies behind");
     let moved = Stats {
         retained: after.retained - before.retained,
@@ -72,7 +80,7 @@ fn prove(s: &Setup, version: VarunaVersion) -> (Vec<u8>, Stats) {
         downloaded_bytes: after.downloaded_bytes - before.downloaded_bytes,
         held_bytes: 0,
     };
-    (proof.to_bytes_le().unwrap(), moved)
+    (proof.to_bytes_le().expect("a write to a Vec does not fail"), moved)
 }
 
 /// Each proof keeps `a`, `b`, `g` and `lhs` for its three matrices and builds
