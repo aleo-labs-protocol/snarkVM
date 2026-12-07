@@ -39,11 +39,11 @@ pub fn sha256d_to_u64(data: &[u8]) -> u64 {
 
 /// Feeds the bytes written to it into a SHA-256 hash.
 #[derive(Default)]
-pub(crate) struct Sha256Writer(Sha256);
+pub struct Sha256Writer(Sha256);
 
 impl Sha256Writer {
     /// The hash of every byte written so far.
-    pub(crate) fn finalize(self) -> [u8; 32] {
+    pub fn finalize(self) -> [u8; 32] {
         self.0.finalize().into()
     }
 }

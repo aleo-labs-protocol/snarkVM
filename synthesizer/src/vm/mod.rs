@@ -118,7 +118,7 @@ use rayon::prelude::*;
 pub type TransactionCacheKey<N> = (<N as Network>::TransactionID, Vec<([U8<N>; 32], u16, u64, ConsensusVersion)>);
 
 // The key for the verified-fees cache.
-// The key is a tuple of the SHA3-256 hash of the fee, the deployment or execution ID, the consensus version and the inclusion version.
+// The key is a tuple of the SHA-256 hash of the fee, the deployment or execution ID, the consensus version and the inclusion version.
 // These, with `credits.aleo`, are all that `Process::verify_fee` reads. `credits.aleo` cannot be deployed, upgraded or amended,
 // and its verifying keys change only at a new consensus version.
 pub type FeeCacheKey<N> = ([u8; 32], Field<N>, ConsensusVersion, InclusionVersion);

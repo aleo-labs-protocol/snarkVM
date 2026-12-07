@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use console::network::varuna_version_from_consensus;
+use snarkvm_algorithms::crypto_hash::Sha256Writer;
 use snarkvm_synthesizer_process::aleo_protocol_controls::{
     DEPLOYMENT_FREEZE_CONSENSUS_VERSION,
     PROTOCOL_CONTROLS_PROGRAM_ID,
@@ -82,10 +83,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         consensus_version: ConsensusVersion,
         inclusion_version: InclusionVersion,
     ) -> Result<FeeCacheKey<N>> {
-        let hash = N::hash_sha3_256(&fee.to_bytes_le()?.to_bits_le())?;
-        let hash = <[u8; 32]>::try_from(snarkvm_utilities::bytes_from_bits_le(&hash))
-            .map_err(|_| anyhow!("The fee hash is not 32 bytes"))?;
-        Ok((hash, deployment_or_execution_id, consensus_version, inclusion_version))
+        let mut hasher = Sha256Writer::default();
+        fee.write_le(&mut hasher)?;
+        Ok((hasher.finalize(), deployment_or_execution_id, consensus_version, inclusion_version))
     }
 
     /// Verifies the list of transactions in the VM. On failure, returns an error.
@@ -1584,6 +1584,9 @@ finalize verify:
             let (execution_id, fee) = execution_id_and_fee(&transaction);
             let fee_cache_key = create_fee_cache_key_for_test(&vm, &fee, execution_id);
             let cache_key = create_cache_key_for_test(&vm, &transaction);
+
+            // The key holds the SHA-256 hash of the fee bytes.
+            assert_eq!(fee_cache_key.0, snarkvm_algorithms::crypto_hash::sha256(&fee.to_bytes_le().unwrap()));
 
             // The fee check records the fee, and not the transaction.
             vm.check_fee(&transaction, None, false).unwrap();
