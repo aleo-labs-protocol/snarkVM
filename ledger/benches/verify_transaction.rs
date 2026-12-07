@@ -19,7 +19,7 @@
 //! `VM::check_transaction` records every transaction it accepts in
 //! `VM::partially_verified_transactions`, and skips both proof verifications for a transaction it
 //! finds there. `VM::check_fee` and `VM::check_transaction` record every fee they verify in
-//! `VM::verified_fees`, and skip the fee proof verification for a fee they find there. A benchmark
+//! a second cache, and skip the fee proof verification for a fee they find there. A benchmark
 //! that checks the same transaction repeatedly therefore measures one real verification followed by
 //! cache hits. Every benchmark here clears both caches at the start of each iteration, except
 //! `uncleared cache`, the control showing what a cache hit costs. In `check_fee, then
@@ -139,7 +139,7 @@ fn transfer_public<R: Rng + CryptoRng>(
 /// Clears the caches of verified transactions and verified fees.
 fn clear_caches(vm: &VM<MainnetV0, LedgerType>) {
     vm.partially_verified_transactions().write().clear();
-    vm.verified_fees().write().clear();
+    vm.clear_verified_fees();
 }
 
 fn verify(c: &mut Criterion) {

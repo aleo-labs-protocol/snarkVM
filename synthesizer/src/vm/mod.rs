@@ -292,10 +292,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         self.partially_verified_transactions.clone()
     }
 
-    /// Returns the verified fees.
+    /// Clears the verified fees.
     #[inline]
-    pub fn verified_fees(&self) -> Arc<RwLock<LruCache<FeeCacheKey<N>, ()>>> {
-        self.verified_fees.clone()
+    pub fn clear_verified_fees(&self) {
+        self.verified_fees.write().clear();
     }
 
     /// Returns the restrictions.
@@ -580,7 +580,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     height == &block.height()
                 }) {
                     self.partially_verified_transactions().write().clear();
-                    self.verified_fees().write().clear();
+                    self.clear_verified_fees();
                 }
                 Ok(())
             }
