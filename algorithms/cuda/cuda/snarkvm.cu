@@ -512,10 +512,14 @@ public:
                 size_t pad = (mul_domain - domain_size) * sizeof(fr_t);
                 CUDA_OK(cudaMemcpyAsync(&d_m0[0], &d_b[0], domain_size * sizeof(fr_t),
                                         cudaMemcpyDeviceToDevice, stream));
-                CUDA_OK(cudaMemsetAsync(&d_m0[domain_size], 0, pad, stream));
+                if (pad) {
+                    CUDA_OK(cudaMemsetAsync(&d_m0[domain_size], 0, pad, stream));
+                }
                 CUDA_OK(cudaMemcpyAsync(&d_m1[0], &d_f[0], domain_size * sizeof(fr_t),
                                         cudaMemcpyDeviceToDevice, stream));
-                CUDA_OK(cudaMemsetAsync(&d_m1[domain_size], 0, pad, stream));
+                if (pad) {
+                    CUDA_OK(cudaMemsetAsync(&d_m1[domain_size], 0, pad, stream));
+                }
 
                 Polynomial::MulDev(stream, &d_prod[0], &d_m0[0], &d_m1[0],
                                    lg_mul_domain,
@@ -691,11 +695,15 @@ public:
                                 d_prod{domain_size, stream};
 
                 stream.HtoD(&d_a[0], a, a_len);
-                CUDA_OK(cudaMemsetAsync(&d_a[a_len], 0,
-                                        (domain_size - a_len) * sizeof(fr_t), stream));
+                if (a_len < domain_size) {
+                    CUDA_OK(cudaMemsetAsync(&d_a[a_len], 0,
+                                            (domain_size - a_len) * sizeof(fr_t), stream));
+                }
                 stream.HtoD(&d_b[0], b, b_len);
-                CUDA_OK(cudaMemsetAsync(&d_b[b_len], 0,
-                                        (domain_size - b_len) * sizeof(fr_t), stream));
+                if (b_len < domain_size) {
+                    CUDA_OK(cudaMemsetAsync(&d_b[b_len], 0,
+                                            (domain_size - b_len) * sizeof(fr_t), stream));
+                }
 
                 Polynomial::MulDev(stream, &d_prod[0], &d_a[0], &d_b[0],
                                    lg_domain_size, NTT::Type::coset);
