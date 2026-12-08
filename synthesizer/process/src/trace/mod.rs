@@ -388,6 +388,14 @@ impl<N: Network> Trace<N> {
             bail!("Inclusion expected the global state root in the execution to *not* be zero")
         }
 
+        // The pool returns one result per inclusion, then one per translation. Each is unwrapped where the serial path
+        // synthesizes it, so the first error is the one the serial path reports, and `expect` cannot panic.
+        let mut pooled = synthesize_on_pool::<A, N>(inclusion_assignments, translation_assignments).map(Vec::into_iter);
+        let mut synthesize = |task: Synthesis<N>| match pooled.as_mut() {
+            Some(results) => results.next().expect("one result per task"),
+            None => task.run::<A>(),
+        };
+
         // Initialize a vector for the batch inclusion assignments.
         let mut batch_inclusions = Vec::with_capacity(inclusion_assignments.len());
 
@@ -399,24 +407,16 @@ impl<N: Network> Trace<N> {
                 Some(expected) if std::mem::discriminant(expected) == std::mem::discriminant(&assignment) => {}
                 Some(_) => bail!("Inclusion version expected to be the same across iterations."),
             }
-            // Add the assignment to the assignments.
-            let assignment = match assignment {
-                InclusionAssignmentWrapper::V0(assignment_v0) => {
-                    // Ensure the global state root is the same across iterations.
-                    if global_state_root != assignment_v0.state_path.global_state_root() {
-                        bail!("Inclusion expected the global state root to be the same across iterations")
-                    }
-                    assignment_v0.to_circuit_assignment::<A>()?
-                }
-                InclusionAssignmentWrapper::V1(assignment_v1) => {
-                    // Ensure the global state root is the same across iterations.
-                    if global_state_root != assignment_v1.state_path.global_state_root() {
-                        bail!("Inclusion expected the global state root to be the same across iterations")
-                    }
-                    assignment_v1.to_circuit_assignment::<A>()?
-                }
+            let state_root = match assignment {
+                InclusionAssignmentWrapper::V0(assignment_v0) => assignment_v0.state_path.global_state_root(),
+                InclusionAssignmentWrapper::V1(assignment_v1) => assignment_v1.state_path.global_state_root(),
             };
-            batch_inclusions.push(assignment);
+            // Ensure the global state root is the same across iterations.
+            if global_state_root != state_root {
+                bail!("Inclusion expected the global state root to be the same across iterations")
+            }
+            // Add the assignment to the assignments.
+            batch_inclusions.push(synthesize(Synthesis::Inclusion(assignment))?);
         }
 
         if !batch_inclusions.is_empty() {
@@ -445,7 +445,7 @@ impl<N: Network> Trace<N> {
             let circuit_assignments = assignments
                 .iter()
                 .map(|(assignment, translation_index)| {
-                    assignment.to_circuit_assignment::<A>(*translation_index, None, None, None)
+                    synthesize(Synthesis::Translation(assignment, *translation_index))
                 })
                 .collect::<Result<Vec<Assignment<N::Field>>>>()?;
             // Note that the `ProvingKey` contains an `Arc` to the underlying proving key, so cloning is cheap.
@@ -506,5 +506,229 @@ impl<N: Network> Trace<N> {
         // Verify the proof.
         VerifyingKey::verify_batch(locator, varuna_version, verifier_inputs, proof)
             .map_err(|e| anyhow!("Failed to verify proof - {e}"))
+    }
+}
+
+/// An inclusion or translation circuit for `prove_batch` to synthesize.
+enum Synthesis<'a, N: Network> {
+    Inclusion(&'a InclusionAssignmentWrapper<N>),
+    Translation(&'a TranslationAssignment<N>, u16),
+}
+
+impl<N: Network> Synthesis<'_, N> {
+    fn run<A: circuit::Aleo<Network = N>>(&self) -> Result<Assignment<N::Field>> {
+        match self {
+            Self::Inclusion(InclusionAssignmentWrapper::V0(assignment)) => assignment.to_circuit_assignment::<A>(),
+            Self::Inclusion(InclusionAssignmentWrapper::V1(assignment)) => assignment.to_circuit_assignment::<A>(),
+            Self::Translation(assignment, index) => assignment.to_circuit_assignment::<A>(*index, None, None, None),
+        }
+    }
+}
+
+/// Synthesizes every inclusion, then every translation, on the caller's rayon pool, or returns `None` for the caller
+/// to synthesize them serially when it is not a rayon worker.
+fn synthesize_on_pool<A: circuit::Aleo<Network = N>, N: Network>(
+    inclusions: &[InclusionAssignmentWrapper<N>],
+    translations: &[(ProvingKey<N>, Vec<(TranslationAssignment<N>, u16)>)],
+) -> Option<Vec<Result<Assignment<N::Field>>>> {
+    use rayon::prelude::*;
+
+    rayon::current_thread_index()?;
+    let tasks = inclusions
+        .iter()
+        .map(Synthesis::Inclusion)
+        .chain(translations.iter().flat_map(|(_, assignments)| {
+            assignments.iter().map(|(assignment, index)| Synthesis::Translation(assignment, *index))
+        }))
+        .collect::<Vec<_>>();
+    let results = tasks
+        .par_iter()
+        .map(|task| {
+            // A worker that waits in rayon can run this task in the middle of another synthesis, so the task must not
+            // touch the worker's circuit outside `with_fresh_circuit`. Synthesis must not wait in rayon.
+            // Lazily built constants count in the circuit that builds them, so they are built in a discarded one.
+            A::with_fresh_circuit(A::initialize_global_constants);
+            task.run::<A>()
+        })
+        .collect();
+    Some(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::test_utils::{CurrentAleo, CurrentNetwork, circuit_snapshot, start_callers_synthesis};
+    use console::{
+        program::{Plaintext, Record, StatePath, TransactionLeaf, TransactionTree, TransitionLeaf, TransitionTree},
+        types::{Field, Group},
+    };
+
+    /// Returns a local state path to the record with the given commitment, and its local state root.
+    fn sample_local_state_path(
+        commitment: Field<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Result<(StatePath<CurrentNetwork>, <CurrentNetwork as Network>::TransactionID)> {
+        type N = CurrentNetwork;
+
+        let tcm = Field::rand(rng);
+        let transition_leaf = TransitionLeaf::new(0, 3, commitment);
+        let transition_tree: TransitionTree<N> = N::merkle_tree_bhp(&[transition_leaf.to_bits_le()])?;
+        let transition_root = *transition_tree.root();
+        let transition_path = transition_tree.prove(0, &transition_leaf.to_bits_le())?;
+        let transition_id = N::hash_bhp512(&(transition_root, tcm).to_bits_le())?;
+        let transaction_leaf = TransactionLeaf::new_execution(0, transition_id);
+        let transaction_tree: TransactionTree<N> = N::merkle_tree_bhp(&[transaction_leaf.to_bits_le()])?;
+        let local_state_root = (*transaction_tree.root()).into();
+        let transaction_path = transaction_tree.prove(0, &transaction_leaf.to_bits_le())?;
+        let state_path = StatePath::new_local(
+            Field::<N>::rand(rng).into(),
+            local_state_root,
+            transaction_path,
+            transaction_leaf,
+            transition_root,
+            tcm,
+            transition_path,
+            transition_leaf,
+        )?;
+        Ok((state_path, local_state_root))
+    }
+
+    /// A halt in a pooled synthesis task skips the host's panic hook and leaves its worker's circuit fresh. A later
+    /// halt outside `try_vm_runtime` reaches the host's panic hook.
+    #[test]
+    fn test_pooled_synthesis_halt_skips_host_hook() -> Result<()> {
+        use snarkvm_utilities::{VmHalt, try_vm_runtime, vm_halt};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        type N = CurrentNetwork;
+
+        const CHILD_PROCESS_ENV: &str = "SNARKVM_POOLED_SYNTHESIS_HALT_CHILD";
+        const TEST_NAME: &str = "trace::tests::test_pooled_synthesis_halt_skips_host_hook";
+        // Enough tasks that workers other than the calling thread run some of them.
+        const NUM_TASKS: usize = 16;
+
+        if std::env::var_os(CHILD_PROCESS_ENV).is_none() {
+            // Run this test in a fresh process because panic hooks are process-global.
+            let output =
+                std::process::Command::new(std::env::current_exe().expect("Failed to locate the test executable"))
+                    .args([TEST_NAME, "--exact", "--nocapture"])
+                    .env(CHILD_PROCESS_ENV, "1")
+                    .output()
+                    .expect("Failed to launch the child test process");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "Child test failed.\nstdout:\n{stdout}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        let host_hook_calls = Arc::new(AtomicUsize::new(0));
+        let host_hook_calls_ = host_hook_calls.clone();
+        std::panic::set_hook(Box::new(move |info| {
+            // The message shows in the parent's failure output, including a failed assertion of this test.
+            eprintln!("host hook: {info}");
+            host_hook_calls_.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        // `(x, 0)` is off the curve, and injecting it as `gamma` panics in `enforce_in_group` for this `x`.
+        let x =
+            Field::<N>::from_str("7647702037709885229845698841124471395615470129800647510314961670563126650261field")?;
+        let gamma = Group::<N>::from_xy_coordinates_unchecked(x, Field::zero());
+        let rng = &mut TestRng::default();
+        let commitment = Field::<N>::rand(rng);
+        let (state_path, local_state_root) = sample_local_state_path(commitment, rng)?;
+        let inclusion = InclusionAssignmentWrapper::V1(InclusionAssignment::new(
+            state_path,
+            commitment,
+            gamma,
+            Field::rand(rng),
+            true,
+            0,
+            local_state_root,
+            false,
+        ));
+        let inclusions = vec![inclusion; NUM_TASKS];
+
+        // `synthesize_on_pool` uses the pool only when the calling thread is a rayon worker.
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
+        let result = pool.install(|| try_vm_runtime(|| synthesize_on_pool::<CurrentAleo, N>(&inclusions, &[])));
+        assert!(result.is_err(), "the synthesis must halt");
+        assert_eq!(host_hook_calls.load(Ordering::SeqCst), 0, "the halts must not reach the host hook");
+
+        let is_fresh = pool.broadcast(|_| <CurrentAleo as circuit::Environment>::count() == (0, 1, 0, 0, (0, 0, 0)));
+        assert!(is_fresh.into_iter().all(|is_fresh| is_fresh), "every worker's circuit must be fresh");
+
+        // No `try_vm_runtime` call is running.
+        let result = pool.install(|| std::panic::catch_unwind(|| vm_halt("uncaught halt on a worker".to_string())));
+        assert!(result.is_err_and(|payload| payload.is::<VmHalt>()), "the probe must unwind with a VmHalt payload");
+        assert_eq!(host_hook_calls.load(Ordering::SeqCst), 1, "the uncaught halt must reach the host hook");
+        Ok(())
+    }
+
+    /// Pooled synthesis on workers that are part way through their own synthesis matches serial synthesis, and leaves
+    /// each worker's circuit as it was.
+    #[test]
+    fn test_pooled_synthesis_on_workers_in_use() -> Result<()> {
+        use circuit::Environment as _;
+
+        type N = CurrentNetwork;
+
+        // Enough tasks that every worker runs some of them.
+        const NUM_TASKS: usize = 16;
+
+        let rng = &mut TestRng::default();
+        let inclusions = (0..NUM_TASKS)
+            .map(|_| {
+                let commitment = Field::<N>::rand(rng);
+                let gamma = Group::<N>::rand(rng);
+                let serial_number = Record::<N, Plaintext<N>>::serial_number_from_gamma(&gamma, commitment)?;
+                let (state_path, local_state_root) = sample_local_state_path(commitment, rng)?;
+                Ok(InclusionAssignmentWrapper::V1(InclusionAssignment::new(
+                    state_path,
+                    commitment,
+                    gamma,
+                    serial_number,
+                    true,
+                    0,
+                    local_state_root,
+                    false,
+                )))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        // The test thread is not a rayon worker.
+        assert!(synthesize_on_pool::<CurrentAleo, N>(&inclusions, &[]).is_none());
+
+        // The workers have not built the global constants, so a task that builds them in its own circuit counts them
+        // in its assignment.
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
+        let in_use = pool.broadcast(|_| start_callers_synthesis());
+        let pooled = pool.install(|| synthesize_on_pool::<CurrentAleo, N>(&inclusions, &[]));
+        let pooled = pooled.expect("the caller is a rayon worker").into_iter().collect::<Result<Vec<_>>>()?;
+        assert_eq!(pool.broadcast(|_| circuit_snapshot()), in_use);
+
+        CurrentAleo::with_fresh_circuit(<CurrentAleo as circuit::Aleo>::initialize_global_constants);
+        let values = |assignment: &Assignment<<N as Environment>::Field>| {
+            assignment
+                .public_inputs()
+                .iter()
+                .chain(assignment.private_inputs().iter())
+                .map(|v| v.index_value())
+                .collect::<Vec<_>>()
+        };
+        for (i, (inclusion, pooled)) in inclusions.iter().zip_eq(&pooled).enumerate() {
+            let serial = Synthesis::Inclusion(inclusion).run::<CurrentAleo>()?;
+            let counts = |a: &Assignment<_>| {
+                (a.num_public(), a.num_private(), a.num_constraints(), a.num_variables(), a.num_nonzeros())
+            };
+            assert_eq!(counts(&serial), counts(pooled), "the counts of inclusion {i}");
+            assert!(values(&serial) == values(pooled), "the values of inclusion {i}");
+        }
+        Ok(())
     }
 }

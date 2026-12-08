@@ -273,6 +273,7 @@ impl<E: Environment, const NUM_WINDOWS: u8, const WINDOW_SIZE: u8> BHPHasher<E, 
 
     /// Inverts every element in place with one shared inversion, or returns `None` if any element is zero.
     /// `prefixes` is scratch space, reused across calls.
+    // No rayon here: synthesis runs in rayon tasks (`Trace::prove_batch`) that must never block.
     fn batch_invert(
         values: &mut [console::Field<E::Network>],
         prefixes: &mut Vec<console::Field<E::Network>>,
