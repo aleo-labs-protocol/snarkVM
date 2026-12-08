@@ -99,6 +99,13 @@ fn main() {
         if let Some(include) = env::var_os("DEP_SPPARK_ROOT") {
             nvcc.include(include);
         }
+        // Stabilize nvcc's generated module IDs and embedded temporary paths.
+        // Both flags must reach cc-rs's device-link invocation as well as the
+        // per-file compiles, and `.flag()` values reach both. One `cc::Build`
+        // compiles all its files with one argv, so the seed is shared.
+        nvcc.flag("-frandom-seed").flag("snarkvm-algorithms-cuda");
+        nvcc.flag("--objdir-as-tempdir");
+
         // Separate translation units: ptxas optimises per module, so a kernel
         // added beside the NTT and MSM kernels perturbs their register
         // allocation.
