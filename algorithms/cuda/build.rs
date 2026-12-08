@@ -13,7 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{env, path::PathBuf};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 fn main() {
     // Set below once the kernels compile. `HAVE_NVCC` and the tests that call
@@ -59,7 +63,9 @@ fn main() {
         Err(_) => which::which("nvcc"),
     };
 
-    if nvcc.is_ok() {
+    if let Ok(nvcc) = nvcc {
+        check_nvcc_version(&nvcc);
+
         let mut nvcc = cc::Build::new();
         nvcc.cuda(true);
         // Host debug info only. cc-rs adds device debug (-G) when the profile has
@@ -105,6 +111,44 @@ fn main() {
     } else {
         println!(
             "cargo:warning=nvcc not found: the CUDA kernels are not built. Put nvcc on PATH or set NVCC to its path."
+        );
+    }
+}
+
+/// Panics unless the nvcc at `nvcc` is 12.9 or newer, the first release with
+/// `-frandom-seed`.
+fn check_nvcc_version(nvcc: &Path) {
+    let version_output = Command::new(nvcc)
+        .arg("--version")
+        .output()
+        .unwrap_or_else(|e| panic!("querying the nvcc version at {}: {e}", nvcc.display()));
+    if !version_output.status.success() {
+        panic!(
+            "nvcc at {} failed to report its version ({}): {}",
+            nvcc.display(),
+            version_output.status,
+            String::from_utf8_lossy(&version_output.stderr).trim()
+        );
+    }
+    let version_text = String::from_utf8_lossy(&version_output.stdout);
+    let version = version_text
+        .lines()
+        .find_map(|line| line.split_once("release ").map(|(_, release)| release))
+        .and_then(|release| release.split(',').next())
+        .and_then(|release| {
+            let (major, minor) = release.trim().split_once('.')?;
+            Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?))
+        })
+        .unwrap_or_else(|| {
+            panic!("could not determine the nvcc version at {} from:\n{}", nvcc.display(), version_text.trim())
+        });
+    if version < (12, 9) {
+        panic!(
+            "the CUDA kernels need nvcc 12.9 or newer for `-frandom-seed`, but {} reports {}.{}.\n\
+             Install CUDA Toolkit 12.9 or newer and set NVCC to its nvcc.",
+            nvcc.display(),
+            version.0,
+            version.1
         );
     }
 }

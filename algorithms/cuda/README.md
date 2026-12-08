@@ -7,7 +7,10 @@
 ## Build Requirements
 
 - Cuda `sm_86` or later
-- [Cuda Toolkit (nvcc)](https://docs.nvidia.com/cuda/index.html#installation-guides)
+- [Cuda Toolkit (nvcc) 12.9 or later](https://docs.nvidia.com/cuda/index.html#installation-guides)
+
+Ubuntu 24.04's `nvidia-cuda-toolkit` package provides CUDA 12.0. Install a current toolkit from NVIDIA's apt
+repository instead.
 
 ## ADX
 
@@ -19,7 +22,8 @@ the ADX instructions at run time, from CPUID, so one binary runs on any x86_64 C
 - `CUDA_ARCH` sets the target architecture, such as `sm_89` or `sm_90`. The default is `sm_86`. A binary built for a
   newer architecture than the GPU fails every kernel launch.
 - `NVCC` sets the path to nvcc. The default is `nvcc` on `PATH`. Without nvcc, the kernels are not built, and a build
-  with `cuda` fails to compile `snarkvm-algorithms`, with a message that says so.
+  with `cuda` fails to compile `snarkvm-algorithms`, with a message that says so. An nvcc older than 12.9 fails the
+  build.
 - `MAX_LG_DOMAIN`, as a define in `CXXFLAGS`, sets the device pool's size. The default, 23, holds a circuit of at most
   2^22 constraints, and costs 3 GiB of device memory and 3 GiB of pinned host memory per GPU. Rounds three and four and
   the opening allocate outside the pool, so the device's free memory bounds the variable and non-zero domains.
