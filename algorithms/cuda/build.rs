@@ -63,11 +63,11 @@ fn main() {
         Err(_) => which::which("nvcc"),
     };
 
-    if let Ok(nvcc) = nvcc {
-        check_nvcc_version(&nvcc);
-
+    if nvcc.is_ok() {
         let mut nvcc = cc::Build::new();
         nvcc.cuda(true);
+        // cc-rs prefers `NVCC_<target>` and `HOST_NVCC` to `NVCC`.
+        check_nvcc_version(nvcc.get_compiler().path());
         // Host debug info only. cc-rs adds device debug (-G) when the profile has
         // debug on, and -G stops `xyzz_t::add` being inlined into `accumulate`.
         // nvlink then rejects the cross-module call: `accumulate` is
