@@ -114,6 +114,8 @@ fn main() {
             .file("cuda/div.cu")
             .compile("snarkvm_algorithms_cuda");
 
+        normalise_nvcc_temp_names(&PathBuf::from(env::var("OUT_DIR").expect("cargo sets OUT_DIR")));
+
         println!("cargo:rustc-cfg=have_nvcc");
     } else {
         println!(
@@ -158,4 +160,54 @@ fn check_nvcc_version(nvcc: &Path) {
             version.1
         );
     }
+}
+
+/// Normalizes temporary names embedded by nvcc's device-link step.
+///
+/// nvcc includes its process ID in generated names such as
+/// `tmpxft_<pid>_...reg.c` and writes those names into the device-link object,
+/// making the object differ between builds. `--objdir-as-tempdir` applies only
+/// to compilation, not device linking, so the eight hexadecimal PID bytes are
+/// replaced with zeros. The equal-length replacement preserves object and
+/// archive offsets.
+fn normalise_nvcc_temp_names(dir: &Path) {
+    let entries = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("reading directory {}: {e}", dir.display()));
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|e| panic!("reading an entry in {}: {e}", dir.display()));
+        let path = entry.path();
+        let file_type = entry.file_type().unwrap_or_else(|e| panic!("reading the type of {}: {e}", path.display()));
+        if file_type.is_dir() {
+            normalise_nvcc_temp_names(&path);
+        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("o") | Some("a")) {
+            let mut bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+            if rewrite_pids(&mut bytes) > 0 {
+                std::fs::write(&path, &bytes).unwrap_or_else(|e| panic!("rewriting {}: {e}", path.display()));
+            }
+        }
+    }
+}
+
+/// Replaces eight hexadecimal pid bytes after `tmpxft_` with zeros in place.
+fn rewrite_pids(bytes: &mut [u8]) -> usize {
+    const NEEDLE: &[u8] = b"tmpxft_";
+    const WIDTH: usize = 8;
+
+    let mut count = 0;
+    let mut i = 0;
+    while i + NEEDLE.len() + WIDTH <= bytes.len() {
+        if &bytes[i..i + NEEDLE.len()] != NEEDLE {
+            i += 1;
+            continue;
+        }
+        let start = i + NEEDLE.len();
+        let digits = &bytes[start..start + WIDTH];
+        if digits.iter().all(u8::is_ascii_hexdigit) {
+            bytes[start..start + WIDTH].fill(b'0');
+            count += 1;
+            i = start + WIDTH;
+        } else {
+            i += 1;
+        }
+    }
+    count
 }
