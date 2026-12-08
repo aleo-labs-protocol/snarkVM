@@ -762,6 +762,42 @@ mod gpu_fourth_round_chain_contract {
         }
     }
 
+    /// A remainder with no term at `n - 1` must be refused at both sizes.
+    ///
+    /// A constant `rcv` and an `a_scale` that is off by one make `a - b*f`
+    /// one on the domain, so the remainder is the constant one.
+    #[test]
+    fn a_constant_remainder_is_refused() {
+        let rng = &mut TestRng::default();
+        let lg = 10u32;
+        let n = 1usize << lg;
+        let mut array = || (0..n).map(|_| Fr::rand(rng)).collect::<Vec<_>>();
+        let (row, col) = (array(), array());
+        let rcv = vec![Fr::one(); n];
+        let [alpha, beta, coeff, b_scale] = [(); 4].map(|_| Fr::rand(rng));
+        for lg_mul in [lg, lg + 1] {
+            let mut f0 = Fr::zero();
+            let code = snarkvm_algorithms_cuda::fourth_round_chain(
+                n - 1,
+                &mut f0,
+                &row,
+                &col,
+                &rcv,
+                lg,
+                lg_mul,
+                &alpha,
+                &beta,
+                &coeff,
+                &b_scale,
+                &(b_scale * coeff + Fr::one()),
+                &Fr::one(),
+            )
+            .err()
+            .map(|e| e.code);
+            assert_eq!(code, Some(CUDA_ERROR_ASSERT), "lg_mul {lg_mul}");
+        }
+    }
+
     /// A short `q_len` whose only witness is above the quotient.
     ///
     /// The remainder and tail checks of `d_vanishing_scaled` are independent.

@@ -392,7 +392,7 @@ pub fn mul_coset<T: 'static>(out: &mut [T], a: &[T], b: &[T], lg_domain_size: u3
 /// a non-zero remainder, or a quotient with terms above `q_len`. With
 /// `lg_mul_domain == lg_domain_size` the chain multiplies on the device's coset
 /// and does not divide, so `selector_mult` must also carry `1 / (g^n - 1)`, and
-/// only the terms above `q_len` are checked.
+/// the check is `a = b * f` on the domain, with no term above `q_len`.
 /// `cudaErrorInvalidValue` means a shape was invalid.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn fourth_round_chain<T: 'static>(

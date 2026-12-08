@@ -194,6 +194,19 @@ __global__ void d_scale_checked(fr_t* q, unsigned* nonzero, const fr_t* p,
     }
 }
 
+// The identity of the half-size fourth round, on evaluations: a thread sets
+// `nonzero` if its `a[i]` is not `b[i] * f[i]`.
+__global__ void d_product_checked(unsigned* nonzero, const fr_t* a,
+                                  const fr_t* b, const fr_t* f, size_t len)
+{
+    size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < len; i += stride) {
+        fr_t r = a[i] - b[i] * f[i];
+        if (!r.is_zero())
+            atomicExch(nonzero, 1u);
+    }
+}
+
 // a_evals for the fourth round: row_col_val scaled, here because `rcv` is
 // already on the device.
 template<class T>
@@ -365,6 +378,16 @@ void round4_vanishing_device(const stream_t& stream, int sm_count,
     int grid = (int)std::min((total + block - 1) / block, (size_t)sm_count * 8);
     d_vanishing_scaled<<<grid, block, 0, stream>>>(d_q, d_nonzero, d_p, n, q_len,
                                                    total, mult);
+    CUDA_OK(cudaGetLastError());
+}
+
+void round4_product_device(const stream_t& stream, int sm_count,
+                           unsigned* d_nonzero, const fr_t* d_a,
+                           const fr_t* d_b, const fr_t* d_f, size_t len)
+{
+    int block = 256;
+    int grid = (int)std::min((len + block - 1) / block, (size_t)sm_count * 8);
+    d_product_checked<<<grid, block, 0, stream>>>(d_nonzero, d_a, d_b, d_f, len);
     CUDA_OK(cudaGetLastError());
 }
 

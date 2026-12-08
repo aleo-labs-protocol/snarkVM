@@ -144,6 +144,9 @@ void round4_sub_device(const stream_t& stream, int sm_count, fr_t* d_out,
 void round4_vanishing_device(const stream_t& stream, int sm_count,
                              fr_t* d_q, unsigned* d_nonzero, const fr_t* d_p,
                              size_t n, size_t q_len, size_t total, fr_t mult);
+void round4_product_device(const stream_t& stream, int sm_count,
+                           unsigned* d_nonzero, const fr_t* d_a,
+                           const fr_t* d_b, const fr_t* d_f, size_t len);
 void round4_scale_device(const stream_t& stream, int sm_count, fr_t* d_q,
                          unsigned* d_nonzero, const fr_t* d_p, size_t n,
                          size_t q_len, fr_t mult);
@@ -376,7 +379,8 @@ public:
     //   applies. A wrong value is not detected.
     // - `lg_mul_domain` equal to `lg_domain_size` multiplies on the coset with
     //   shift `g` and skips the division, so `selector_mult` must also carry
-    //   `1 / (g^n - 1)`, and only the quotient's top coefficient is checked.
+    //   `1 / (g^n - 1)`. The check is `a = b * f` on the domain, and that
+    //   the quotient has no term above `q_len`.
     // - `q_len` is an upper bound on the quotient's length, below
     //   `domain_size` at the half size; the caller passes `domain_size - 1`,
     //   which always holds. Too small a bound strands
@@ -455,6 +459,11 @@ public:
                     CUDA_OK(cudaMemsetAsync(&d_f[len], 0, tail, stream));
                 }
 
+                // The first flag reports a quotient that is not exact, and the
+                // other four are the trimmed lengths.
+                dev_ptr_t<unsigned long long> d_flags{5, stream};
+                CUDA_OK(cudaMemsetAsync(&d_flags[0], 0, 5 * sizeof(unsigned long long), stream));
+
                 // Scoped, so these buffers are freed before the multiply's
                 // `mul_domain` buffers are allocated.
                 {
@@ -478,6 +487,11 @@ public:
                                               &d_scan[0], &d_scan_rev[0], &d_t[0],
                                               *alpha, *beta, *coeff, *b_scale,
                                               *a_scale, len);
+                    // The interpolations below overwrite the evaluations.
+                    if (half)
+                        round4_product_device(stream, gpu.sm_count(),
+                                              (unsigned*)&d_flags[0],
+                                              &d_a[0], &d_b[0], &d_f[0], len);
                 }
 
                 NTT::Base_dev_ptr(stream, &d_a[0], lg_domain_size,
@@ -513,11 +527,7 @@ public:
                                   &d_a[0], domain_size, &d_prod[0], mul_domain);
 
                 // The vanishing divide, or at the half size the coset's
-                // constant, with the selector's scaling. The first flag reports
-                // a quotient that is not exact, and the other four are the
-                // trimmed lengths.
-                dev_ptr_t<unsigned long long> d_flags{5, stream};
-                CUDA_OK(cudaMemsetAsync(&d_flags[0], 0, 5 * sizeof(unsigned long long), stream));
+                // constant, with the selector's scaling.
                 if (half)
                     round4_scale_device(stream, gpu.sm_count(), d_lhs,
                                         (unsigned*)&d_flags[0], &d_prod[0],
