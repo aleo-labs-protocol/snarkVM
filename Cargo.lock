@@ -2837,6 +2837,7 @@ dependencies = [
 name = "snarkvm-algorithms-cuda"
 version = "5.1.0"
 dependencies = [
+ "anyhow",
  "blst",
  "cc",
  "snarkvm-curves",
