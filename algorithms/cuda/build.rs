@@ -99,10 +99,11 @@ fn main() {
         if let Some(include) = env::var_os("DEP_SPPARK_ROOT") {
             nvcc.include(include);
         }
-        // Stabilize nvcc's generated module IDs and embedded temporary paths.
-        // Both flags must reach cc-rs's device-link invocation as well as the
-        // per-file compiles, and `.flag()` values reach both. One `cc::Build`
-        // compiles all its files with one argv, so the seed is shared.
+        // Stabilize nvcc's generated symbol names and embedded temporary names
+        // in the per-file compiles. One `cc::Build` compiles all its files with
+        // one argv, so the seed is shared. cc-rs passes the same flags to the
+        // device link, where the process id still varies:
+        // `normalise_nvcc_temp_names` removes it.
         nvcc.flag("-frandom-seed").flag("snarkvm-algorithms-cuda");
         nvcc.flag("--objdir-as-tempdir");
 
