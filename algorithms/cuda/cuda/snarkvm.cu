@@ -521,8 +521,8 @@ public:
                                    lg_mul_domain,
                                    half ? NTT::Type::coset : NTT::Type::standard);
 
-                // h = a - b*f, in place over the product. a is the shorter, and
-                // its tail is zeros rather than absent.
+                // h = a - b*f, in place over the product. Past the end of a, its
+                // coefficients are zeros.
                 round4_sub_device(stream, gpu.sm_count(), &d_prod[0],
                                   &d_a[0], domain_size, &d_prod[0], mul_domain);
 

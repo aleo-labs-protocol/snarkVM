@@ -670,7 +670,7 @@ mod gpu_fourth_round_chain_contract {
 
     /// A `q_len` short of the quotient must be refused, not silently truncated.
     ///
-    /// Both the remainder and the tail checks fire here;
+    /// At the full size both the remainder and the tail checks fire;
     /// `a_truncated_quotient_is_refused` separates them.
     #[test]
     fn a_short_q_len_is_refused() {
@@ -728,15 +728,13 @@ mod gpu_fourth_round_chain_contract {
     /// outputs, once the selector carries the coset's constant.
     #[test]
     fn the_half_size_multiply_matches_the_full_size_multiply() {
-        use crate::fft::EvaluationDomain;
-
         let rng = &mut TestRng::default();
-        for lg in [5u32, 10] {
+        for lg in [5u32, 10, 19] {
             let n = 1usize << lg;
             let mut array = || (0..n).map(|_| Fr::rand(rng)).collect::<Vec<_>>();
             let (row, col, rcv) = (array(), array(), array());
             let [alpha, beta, coeff, b_scale, selector_mult] = [(); 5].map(|_| Fr::rand(rng));
-            let coset_inv = EvaluationDomain::<Fr>::new(n).unwrap().coset_vanishing_inv();
+            let coset_inv = EvaluationDomain::<Fr>::new(n).expect("the field has this domain").coset_vanishing_inv();
             let chain = |lg_mul: u32, selector_mult: Fr| {
                 let mut f0 = Fr::zero();
                 let out = snarkvm_algorithms_cuda::fourth_round_chain(
