@@ -71,10 +71,16 @@ pub trait PoseidonDefaultField {
                 }
             }
 
-            // A qualifying matrix must satisfy the following requirements:
-            // - There is no duplication among the elements in x or y.
-            // - There is no i and j such that x[i] + y[j] = p.
-            // - There resultant MDS passes all three tests.
+            // The reference generator draws `xs` and `ys` again until the matrix `1 / (xs[i] + ys[j])` qualifies:
+            // - No two elements of `xs` and `ys` are equal.
+            // - No `xs[i] + ys[j]` is zero.
+            // - The matrix passes the three subspace trail algorithms of the reference generator.
+            //
+            // This function checks none of these requirements. It takes the candidate that follows the first
+            // `skip_matrices` candidates, and `skip_matrices` is a precomputed constant. For every default
+            // entry, the tests in `fields/tests/poseidon_default_matrices.rs` port these requirements and check
+            // that the skipped candidates fail them, that this candidate meets them, and that its matrix is MDS.
+            // A different number of rounds seeds the LFSR differently, so it gives different candidates.
 
             let xs = lfsr.get_field_elements_mod_p::<F>(RATE + 1)?;
             let ys = lfsr.get_field_elements_mod_p::<F>(RATE + 1)?;
