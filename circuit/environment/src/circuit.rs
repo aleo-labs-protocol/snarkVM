@@ -438,6 +438,18 @@ mod tests {
         // With values, `a == b` gives a different circuit.
         assert_ne!(expected, count(1, 1, SynthesisMode::Full));
 
+        // Without values, the multiplier of a non-constant `a - b` holds zero, whatever the values are.
+        for (a, b) in [(1, 1), (1, 2)] {
+            Circuit::reset();
+            Circuit::set_synthesis_mode(SynthesisMode::WithoutValues);
+            let a = Field::<Circuit>::new(Mode::Private, snarkvm_console_types::Field::from_u64(a));
+            let b = Field::<Circuit>::new(Mode::Private, snarkvm_console_types::Field::from_u64(b));
+            Circuit::assert_neq(&a, &b).unwrap();
+            let r1cs = Circuit::eject_r1cs_and_reset();
+            let multiplier = r1cs.to_private_variables().last().map(|variable| variable.value());
+            assert_eq!(Some(<Circuit as Environment>::BaseField::zero()), multiplier);
+        }
+
         // A constant `a - b` of zero is unsatisfiable in both modes.
         for mode in [SynthesisMode::Full, SynthesisMode::WithoutValues] {
             Circuit::reset();
