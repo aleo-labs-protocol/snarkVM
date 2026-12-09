@@ -1385,6 +1385,57 @@ finalize verify:
     }
 
     #[test]
+    fn test_check_transaction_with_padded_proofs() {
+        use snarkvm_synthesizer_snark::pq_padding::{PaddingKind, verification_counters};
+
+        let rng = &mut TestRng::default();
+        let (vm, _) = crate::vm::test_helpers::sample_vm_past_v8();
+
+        // An execution whose public fee is exactly the minimum, as `VM::execute` computes it.
+        let private_key = crate::vm::test_helpers::sample_genesis_private_key();
+        let address = Address::try_from(&private_key).unwrap();
+        let inputs =
+            [Value::<CurrentNetwork>::from_str(&format!("{address}")).unwrap(), Value::from_str("1u64").unwrap()];
+        let minimum_fee_transaction = vm
+            .execute(&private_key, ("credits.aleo", "transfer_public"), inputs.into_iter(), None, 0, None, rng)
+            .unwrap();
+
+        for transaction in
+            [minimum_fee_transaction, crate::vm::test_helpers::sample_execution_transaction_with_private_fee(rng)]
+        {
+            // The unpadded transaction verifies, and is cached.
+            vm.check_transaction(&transaction, None, rng).unwrap();
+            let cache_key = create_cache_key_for_test(&vm, &transaction);
+            assert!(vm.partially_verified_transactions.read().peek(&cache_key).is_some());
+
+            // Padding only the fee proof, which is not priced, leaves a transaction that verifies: the fee
+            // still binds to the execution ID. Its checksum differs from the cached one, so its proofs are
+            // verified again rather than taken from the cache.
+            let fee_padded = transaction.with_padded_proofs(0, 50_000, PaddingKind::Field, rng).unwrap();
+            assert_eq!(fee_padded.id(), transaction.id());
+            let before = verification_counters();
+            vm.check_transaction(&fee_padded, None, rng).unwrap();
+            let after = verification_counters();
+            // Other tests may verify concurrently, so the counters are lower bounds.
+            assert!(after.execution_proofs > before.execution_proofs);
+            assert!(after.fee_proofs > before.fee_proofs);
+
+            // Padding the execution proof as well verifies on a development network, where the padding is
+            // not priced, and otherwise fails the fee check. The sizes fit the transaction size limit of
+            // the test VM's consensus version, 128,000 bytes.
+            let padded = transaction.with_padded_proofs(110_000, 5_000, PaddingKind::Field, rng).unwrap();
+            let result = vm.check_transaction(&padded, None, rng);
+            match cfg!(feature = "dev-network") {
+                true => result.unwrap(),
+                false => {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("insufficient base fee"), "{error}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_verify_deployment() {
         let rng = &mut TestRng::default();
         let vm = crate::vm::test_helpers::sample_vm();
