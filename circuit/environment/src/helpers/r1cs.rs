@@ -22,11 +22,11 @@ use snarkvm_fields::PrimeField;
 
 #[cfg(any(feature = "save_r1cs_hashes", feature = "test-helpers"))]
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
 #[cfg(feature = "save_r1cs_hashes")]
+use std::sync::Mutex;
 use std::{
     hash::{Hash, Hasher},
-    sync::Mutex,
+    sync::Arc,
 };
 
 #[cfg(feature = "save_r1cs_hashes")]
@@ -60,7 +60,7 @@ pub type Scope = String;
 #[cfg(feature = "save_r1cs_hashes")]
 pub static R1CS_HASHES: Mutex<Vec<[u8; 32]>> = Mutex::new(Vec::new());
 
-#[derive(Debug, Hash)]
+#[derive(Debug)]
 pub struct R1CS<F: PrimeField> {
     constants: Vec<Variable<F>>,
     pub(crate) public: Vec<Variable<F>>,
@@ -70,6 +70,21 @@ pub struct R1CS<F: PrimeField> {
     pub(crate) num_variables: u64,
     nonzeros: (u64, u64, u64),
     synthesis_mode: SynthesisMode,
+}
+
+impl<F: PrimeField> Hash for R1CS<F> {
+    /// Hashes the circuit. The synthesis mode is not part of it.
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let Self { constants, public, private, constraints, counter, num_variables, nonzeros, synthesis_mode: _ } =
+            self;
+        constants.hash(state);
+        public.hash(state);
+        private.hash(state);
+        constraints.hash(state);
+        counter.hash(state);
+        num_variables.hash(state);
+        nonzeros.hash(state);
+    }
 }
 
 impl<F: PrimeField> R1CS<F> {
@@ -326,5 +341,31 @@ impl<F: PrimeField> Display for R1CS<F> {
         output += "\n";
 
         write!(f, "{output}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snarkvm_curves::bls12_377::Fr;
+
+    use std::hash::DefaultHasher;
+
+    #[test]
+    fn test_hash_excludes_synthesis_mode() {
+        let hash = |r1cs: &R1CS<Fr>| {
+            let mut hasher = DefaultHasher::new();
+            r1cs.hash(&mut hasher);
+            hasher.finish()
+        };
+
+        let mut r1cs = R1CS::<Fr>::new();
+        let expected = hash(&r1cs);
+        r1cs.set_synthesis_mode(SynthesisMode::WithoutValues);
+        assert_eq!(expected, hash(&r1cs));
+
+        // The hash covers the variables.
+        r1cs.new_private(Fr::from(2u64));
+        assert_ne!(expected, hash(&r1cs));
     }
 }
