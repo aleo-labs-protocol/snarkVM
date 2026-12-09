@@ -18,12 +18,12 @@
 //!
 //! `VM::check_transaction` records every transaction it accepts in
 //! `VM::partially_verified_transactions`, and skips both proof verifications for a transaction it
-//! finds there. `VM::check_fee` and `VM::check_transaction` record every fee they verify in
+//! finds there. `VM::check_fee` and `VM::check_transaction` record every fee proof they verify in
 //! a second cache, and skip the fee proof verification for a fee they find there. A benchmark
 //! that checks the same transaction repeatedly therefore measures one real verification followed by
-//! cache hits. Every benchmark here clears both caches at the start of each iteration, except
-//! `uncleared cache`, the control showing what a cache hit costs. In `check_fee, then
-//! check_transaction`, the full check therefore finds the fee that the fee check recorded.
+//! cache hits. Every benchmark here clears both caches before each iteration, outside the timed
+//! section, except the `uncleared cache` controls, which show what a cache hit costs. In `check_fee,
+//! then check_transaction`, the full check therefore finds the fee proof that the fee check recorded.
 
 #![allow(clippy::type_complexity)]
 
@@ -40,7 +40,7 @@ use snarkvm_ledger_block::{Transaction, Transition};
 use snarkvm_ledger_store::{ConsensusStore, StorageMode};
 use snarkvm_synthesizer::VM;
 
-use criterion::{Criterion, Throughput};
+use criterion::{BatchSize, Criterion, Throughput};
 use rayon::prelude::*;
 
 type LedgerType = snarkvm_ledger_store::helpers::memory::ConsensusMemory<MainnetV0>;
@@ -166,28 +166,36 @@ fn verify(c: &mut Criterion) {
 
         // `check_fee` never touches the execution proof.
         group.bench_function(format!("check_fee ({name})"), |b| {
-            b.iter(|| {
-                clear_caches(vm);
-                vm.check_fee(tx, None, false).unwrap()
-            })
+            b.iter_batched(|| clear_caches(vm), |()| vm.check_fee(tx, None, false).unwrap(), BatchSize::PerIteration)
+        });
+
+        // The fee check finds the fee proof that the fee check before it verified.
+        vm.check_fee(tx, None, false).unwrap();
+        group.bench_function(format!("check_fee ({name}, uncleared cache)"), |b| {
+            b.iter(|| vm.check_fee(tx, None, false).unwrap())
         });
 
         group.bench_function(format!("check_transaction (transfer_public, {name})"), |b| {
-            b.iter(|| {
-                clear_caches(vm);
-                vm.check_transaction(tx, None, rng).unwrap()
-            })
+            b.iter_batched(
+                || clear_caches(vm),
+                |()| vm.check_transaction(tx, None, rng).unwrap(),
+                BatchSize::PerIteration,
+            )
         });
 
-        // The full check finds the fee that the fee check verified.
+        // The full check finds the fee proof that the fee check verified.
         group.bench_function(format!("check_fee, then check_transaction (transfer_public, {name})"), |b| {
-            b.iter(|| {
-                clear_caches(vm);
-                vm.check_fee(tx, None, false).unwrap();
-                vm.check_transaction(tx, None, rng).unwrap()
-            })
+            b.iter_batched(
+                || clear_caches(vm),
+                |()| {
+                    vm.check_fee(tx, None, false).unwrap();
+                    vm.check_transaction(tx, None, rng).unwrap()
+                },
+                BatchSize::PerIteration,
+            )
         });
     }
+    vm.check_transaction(&public_fee_txs[0], None, rng).unwrap();
     group.bench_function("check_transaction (transfer_public, fee_public, uncleared cache)", |b| {
         b.iter(|| vm.check_transaction(&public_fee_txs[0], None, rng).unwrap())
     });
@@ -197,10 +205,11 @@ fn verify(c: &mut Criterion) {
     group.throughput(Throughput::Elements(batch_size as u64));
     for (name, txs) in cases {
         group.bench_function(format!("check_transaction x{batch_size} (transfer_public, {name})"), |b| {
-            b.iter(|| {
-                clear_caches(vm);
-                txs.par_iter().for_each(|tx| vm.check_transaction(tx, None, &mut rand::rng()).unwrap())
-            })
+            b.iter_batched(
+                || clear_caches(vm),
+                |()| txs.par_iter().for_each(|tx| vm.check_transaction(tx, None, &mut rand::rng()).unwrap()),
+                BatchSize::PerIteration,
+            )
         });
     }
     group.finish();
