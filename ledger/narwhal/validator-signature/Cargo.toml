@@ -1,0 +1,66 @@
+[package]
+name = "snarkvm-ledger-narwhal-validator-signature"
+version = "5.1.0"
+authors = [ "The Aleo Team <hello@aleo.org>" ]
+description = "Post-quantum validator signatures for a Narwhal-style memory pool in a decentralized virtual machine"
+homepage = "https://aleo.org"
+repository = "https://github.com/ProvableHQ/snarkVM"
+keywords = [
+  "aleo",
+  "cryptography",
+  "blockchain",
+  "decentralized",
+  "zero-knowledge"
+]
+categories = [
+  "compilers",
+  "cryptography",
+  "mathematics",
+  "wasm",
+  "web-programming"
+]
+include = [ "Cargo.toml", "src", "README.md", "LICENSE.md" ]
+license = "Apache-2.0"
+edition = "2024"
+
+[features]
+default = [ ]
+# Helpers for tests. They are not part of the API, and semver does not cover them.
+test-helpers = [ "snarkvm-console/test-helpers" ]
+
+[dependencies.snarkvm-console]
+workspace = true
+features = [ "account", "network", "types" ]
+
+[dependencies.hex]
+workspace = true
+
+[dependencies.libcrux-ml-dsa]
+version = "=0.0.13"
+default-features = false
+features = [ "std", "mldsa44", "simd256" ]
+
+[dependencies.snarkvm-utilities]
+workspace = true
+
+[dependencies.serde_json]
+workspace = true
+features = [ "preserve_order" ]
+
+[dependencies.sha2]
+workspace = true
+
+[dev-dependencies.bincode]
+workspace = true
+
+[dev-dependencies.criterion]
+workspace = true
+
+[dev-dependencies.snarkvm-ledger-narwhal-validator-signature]
+path = "."
+features = [ "test-helpers" ]
+
+[[bench]]
+name = "signatures"
+path = "benches/signatures.rs"
+harness = false

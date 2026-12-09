@@ -72,6 +72,7 @@ members = [
   "ledger/narwhal/subdag",
   "ledger/narwhal/transmission",
   "ledger/narwhal/transmission-id",
+  "ledger/narwhal/validator-signature",
   "ledger/puzzle",
   "ledger/puzzle/epoch",
   "ledger/query",
@@ -344,6 +345,10 @@ version = "=5.1.0"
 
 [workspace.dependencies.snarkvm-ledger-narwhal-transmission]
 path = "ledger/narwhal/transmission"
+version = "=5.1.0"
+
+[workspace.dependencies.snarkvm-ledger-narwhal-validator-signature]
+path = "ledger/narwhal/validator-signature"
 version = "=5.1.0"
 
 [workspace.dependencies.snarkvm-ledger-narwhal-transmission-id]
