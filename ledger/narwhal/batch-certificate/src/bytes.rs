@@ -16,53 +16,31 @@
 use super::*;
 
 impl<N: Network> BatchCertificate<N> {
-    /// Reads the batch certificate either with or without checks on the data, decoding each
-    /// compute key only if `cache` holds no earlier decode of the same bytes.
-    pub fn read_le_with_cache<R: Read>(reader: R, unchecked: bool, cache: &mut ComputeKeyCache<N>) -> IoResult<Self> {
-        Self::read_le_internal(reader, unchecked, Some(cache))
-    }
-
-    /// Reads the batch certificate either with or without checks on the data, through `cache` if there is one.
-    fn read_le_internal<R: Read>(
-        mut reader: R,
-        unchecked: bool,
-        mut cache: Option<&mut ComputeKeyCache<N>>,
-    ) -> IoResult<Self> {
+    /// Reads the batch certificate either with or without checks on the data.
+    fn read_le_internal<R: Read>(mut reader: R, unchecked: bool) -> IoResult<Self> {
         // Read the version.
         let version = u8::read_le(&mut reader)?;
         // Ensure the version is valid.
-        if version != 1 {
+        if version != 2 {
             return Err(error("Invalid batch certificate version"));
         }
 
         // Read the batch header and signatures.
-        let batch_header = match cache.as_deref_mut() {
-            Some(cache) => BatchHeader::read_le_with_cache_uncounted(&mut reader, unchecked, cache)?,
-            None => BatchHeader::read_le_with_unchecked(&mut reader, unchecked)?,
-        };
-        let signatures = Self::read_signatures(&mut reader, unchecked, cache.as_deref_mut())?;
+        let batch_header = BatchHeader::read_le_with_unchecked(&mut reader, unchecked)?;
+        let signatures = Self::read_signatures(&mut reader, unchecked)?;
 
         // Return the batch certificate, performing the additional checks only if `unchecked` is false.
-        if unchecked {
-            return Self::from_unchecked(batch_header, signatures).map_err(error);
+        match unchecked {
+            true => Self::from_unchecked(batch_header, signatures).map_err(error),
+            false => Self::from(batch_header, signatures).map_err(error),
         }
-        let certificate = Self::from_internal(batch_header, signatures, cache.as_deref()).map_err(error)?;
-        // Count the verified signatures in the cache.
-        if let Some(cache) = cache {
-            cache.count_verification(&certificate.batch_header().signature().compute_key());
-            for signature in certificate.signatures() {
-                cache.count_verification(&signature.compute_key());
-            }
-        }
-        Ok(certificate)
     }
 
-    /// Reads the signatures of a batch certificate, through `cache` if there is one.
-    fn read_signatures<R: Read>(
-        mut reader: R,
-        unchecked: bool,
-        cache: Option<&mut ComputeKeyCache<N>>,
-    ) -> IoResult<IndexSet<Signature<N>>> {
+    /// Reads the endorsements of a batch certificate.
+    ///
+    /// Each signer's address resolves through the validator key registry, and is decoded only if it
+    /// is not registered.
+    fn read_signatures<R: Read>(mut reader: R, unchecked: bool) -> IoResult<IndexMap<Address<N>, ValidatorSignature>> {
         // Read the number of signatures.
         let num_signatures = u16::read_le(&mut reader)?;
         // Ensure the number of signatures is within bounds.
@@ -72,27 +50,17 @@ impl<N: Network> BatchCertificate<N> {
                 Self::max_signatures()
             )));
         }
-        // Read the signature bytes.
-        let mut signature_bytes = vec![0u8; num_signatures as usize * Signature::<N>::size_in_bytes()];
-        reader.read_exact(&mut signature_bytes)?;
-        // Read the signatures. A cached read is serial, because a rayon fork-join costs more than
-        // reads whose compute keys are cached. Without a cache, every read decodes its compute key.
-        let signatures = match cache {
-            Some(cache) => {
-                let mut signatures = IndexSet::with_capacity(num_signatures as usize);
-                for data in signature_bytes.chunks_exact(Signature::<N>::size_in_bytes()) {
-                    signatures.insert(Signature::read_le_with_cache(data, unchecked, cache)?);
-                }
-                signatures
+        // Read the signers and their signatures.
+        let registry = ValidatorKeyRegistry::<N>::global();
+        let mut signatures = IndexMap::with_capacity(num_signatures as usize);
+        for _ in 0..num_signatures {
+            let signer = registry.read_address(&mut reader, unchecked)?;
+            let signature = ValidatorSignature::read_le(&mut reader)?;
+            // Ensure no signer was repeated. The map keeps one signature per signer, so a repeat would
+            // otherwise give one certificate a second encoding, or count one signer twice.
+            if signatures.insert(signer, signature).is_some() {
+                return Err(error(format!("Duplicate signer '{signer}' in batch certificate")));
             }
-            None => cfg_chunks!(signature_bytes, Signature::<N>::size_in_bytes())
-                .map(|data| Signature::read_le_with_unchecked(data, unchecked))
-                .collect::<Result<IndexSet<_>, _>>()?,
-        };
-        // Ensure no signature was repeated. The set absorbs a repeat, so it would
-        // otherwise give one certificate a second encoding.
-        if signatures.len() != num_signatures as usize {
-            return Err(error("Duplicate signature in batch certificate"));
         }
         Ok(signatures)
     }
@@ -101,12 +69,12 @@ impl<N: Network> BatchCertificate<N> {
 impl<N: Network> FromBytes for BatchCertificate<N> {
     /// Reads the batch certificate from the buffer.
     fn read_le<R: Read>(reader: R) -> IoResult<Self> {
-        Self::read_le_internal(reader, false, None)
+        Self::read_le_internal(reader, false)
     }
 
     /// Reads the batch certificate from the buffer.
     fn read_le_unchecked<R: Read>(reader: R) -> IoResult<Self> {
-        Self::read_le_internal(reader, true, None)
+        Self::read_le_internal(reader, true)
     }
 }
 
@@ -114,14 +82,14 @@ impl<N: Network> ToBytes for BatchCertificate<N> {
     /// Writes the batch certificate to the buffer.
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         // Write the version.
-        1u8.write_le(&mut writer)?;
+        2u8.write_le(&mut writer)?;
         // Write the batch header.
         self.batch_header.write_le(&mut writer)?;
         // Write the number of signatures.
         u16::try_from(self.signatures.len()).map_err(error)?.write_le(&mut writer)?;
-        // Write the signatures.
-        for signature in self.signatures.iter() {
-            // Write the signature.
+        // Write each signer and its signature.
+        for (signer, signature) in &self.signatures {
+            signer.write_le(&mut writer)?;
             signature.write_le(&mut writer)?;
         }
         Ok(())
@@ -134,7 +102,12 @@ mod tests {
 
     type CurrentNetwork = console::network::MainnetV0;
 
-    /// Offset of the first signature: version, batch header, signature count.
+    /// The size of one endorsement: the signer's address and the signature.
+    fn endorsement_size() -> usize {
+        Address::<CurrentNetwork>::size_in_bytes() + ValidatorSignature::size_in_bytes()
+    }
+
+    /// Offset of the first endorsement: version, batch header, signature count.
     fn signatures_offset(certificate: &BatchCertificate<CurrentNetwork>) -> usize {
         1 + certificate.batch_header().to_bytes_le().unwrap().len() + 2
     }
@@ -146,143 +119,48 @@ mod tests {
         for expected in crate::test_helpers::sample_batch_certificates(rng) {
             // Check the byte representation.
             let expected_bytes = expected.to_bytes_le().unwrap();
+            assert_eq!(
+                expected_bytes.len(),
+                signatures_offset(&expected) + expected.signatures().len() * endorsement_size()
+            );
             assert_eq!(expected, BatchCertificate::read_le(&expected_bytes[..]).unwrap());
             assert_eq!(expected, BatchCertificate::read_le_unchecked(&expected_bytes[..]).unwrap());
         }
     }
 
-    /// Returns the `Debug` output of every compute key in `certificate`, which shows `sk_prf`.
-    fn compute_key_debug(certificate: &BatchCertificate<CurrentNetwork>) -> Vec<String> {
-        std::iter::once(certificate.batch_header().signature())
-            .chain(certificate.signatures())
-            .map(|signature| format!("{:?}", signature.compute_key()))
-            .collect()
-    }
-
     #[test]
-    fn test_bytes_with_cache() {
-        use console::account::PrivateKey;
-
-        let rng = &mut TestRng::default();
-        let committee: Vec<_> = (0..5).map(|_| PrivateKey::new(rng).unwrap()).collect();
-        // Each member authors one certificate, and the others sign it.
-        let certificates: Vec<_> = (0..committee.len())
-            .map(|i| {
-                let signers: Vec<_> = committee.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, k)| *k).collect();
-                crate::test_helpers::sample_batch_certificate_for_round_with_committee(
-                    rng.random(),
-                    (0..10).map(|_| Field::rand(rng)).collect(),
-                    &committee[i],
-                    &signers,
-                    rng,
-                )
-            })
-            .collect();
-
-        let mut cache = ComputeKeyCache::default();
-        for unchecked in [false, true, false, true] {
-            for certificate in &certificates {
-                let bytes = certificate.to_bytes_le().unwrap();
-                let cold = BatchCertificate::read_le_with_unchecked(&bytes[..], unchecked).unwrap();
-                let cached = BatchCertificate::read_le_with_cache(&bytes[..], unchecked, &mut cache).unwrap();
-                assert_eq!(certificate, &cached);
-                assert_eq!(compute_key_debug(&cold), compute_key_debug(&cached));
-            }
-        }
-        // One entry per committee member.
-        assert_eq!(cache.len(), committee.len());
-        // Each member signed enough checked reads for the cache to build its `pk_sig` table.
-        for private_key in &committee {
-            let compute_key = console::account::ComputeKey::try_from(private_key).unwrap();
-            assert!(cache.has_pk_sig_table(&compute_key));
-        }
-
-        // A warm cache still rejects a wrong signature on the checked path and a bad compute key on both paths.
-        let exact = certificates[0].to_bytes_le().unwrap();
-        let signatures_at = signatures_offset(&certificates[0]);
-        let mut bad_response = exact.clone();
-        bad_response[signatures_at + 32] ^= 1;
-        let mut bad_compute_key = exact.clone();
-        bad_compute_key[signatures_at + 64..signatures_at + 96].fill(0xFF);
-        assert!(BatchCertificate::read_le_with_cache(&bad_response[..], false, &mut cache).is_err());
-        assert!(BatchCertificate::read_le_with_cache(&bad_response[..], true, &mut cache).is_ok());
-        assert!(BatchCertificate::read_le_with_cache(&bad_compute_key[..], false, &mut cache).is_err());
-        assert!(BatchCertificate::read_le_with_cache(&bad_compute_key[..], true, &mut cache).is_err());
-        assert_eq!(cache.len(), committee.len());
-    }
-
-    #[test]
-    fn test_rejected_certificates_build_no_tables() {
-        let rng = &mut TestRng::default();
-        let certificate = crate::test_helpers::sample_batch_certificate(rng);
-        let mut bad_response = certificate.to_bytes_le().unwrap();
-        let signatures_at = signatures_offset(&certificate);
-        // The last signature's response, so every other signature verifies.
-        let last_at = bad_response.len() - Signature::<CurrentNetwork>::size_in_bytes();
-        assert!(last_at > signatures_at, "a sampled certificate carries several signatures");
-        bad_response[last_at + 32] ^= 1;
-
-        let mut cache = ComputeKeyCache::default();
-        for _ in 0..8 {
-            assert!(
-                BatchCertificate::<CurrentNetwork>::read_le_with_cache(&bad_response[..], false, &mut cache).is_err()
-            );
-        }
-        for signature in certificate.signatures() {
-            assert!(!cache.has_pk_sig_table(&signature.compute_key()));
-        }
-        // The header passes its own checks on every read.
-        assert!(!cache.has_pk_sig_table(&certificate.batch_header().signature().compute_key()));
-    }
-
-    #[test]
-    fn test_first_invalid_signature_sets_the_cached_error() {
+    fn test_reads_reject_bad_signatures() {
         let rng = &mut TestRng::default();
         let certificate = crate::test_helpers::sample_batch_certificate(rng);
         let exact = certificate.to_bytes_le().unwrap();
-        let width = Signature::<CurrentNetwork>::size_in_bytes();
         let signatures_at = signatures_offset(&certificate);
-        let last_at = exact.len() - width;
-        assert!(last_at > signatures_at, "a sampled certificate carries several signatures");
+        let address_size = Address::<CurrentNetwork>::size_in_bytes();
 
-        // Two x-coordinates with no point in the subgroup, which fail with different messages.
-        let mut invalid = (1u64..)
-            .map(Field::<CurrentNetwork>::from_u64)
-            .filter(|x| console::types::Group::<CurrentNetwork>::from_x_coordinate(*x).is_err());
-        // The filter is over an unbounded range in which most x-coordinates are invalid, so the `unwrap`s cannot panic.
-        let (x, y) = (invalid.next().unwrap().to_bytes_le().unwrap(), invalid.next().unwrap().to_bytes_le().unwrap());
-
-        // An invalid `pk_sig` in the first signature and in the last.
-        let mut bytes = exact.clone();
-        bytes[signatures_at + 64..signatures_at + 96].copy_from_slice(&x);
-        bytes[last_at + 64..last_at + 96].copy_from_slice(&y);
-
-        for unchecked in [false, true] {
-            let read = |at: usize| {
-                Signature::<CurrentNetwork>::read_le_with_unchecked(&bytes[at..at + width], unchecked)
-                    .unwrap_err()
-                    .to_string()
-            };
-            let (first, last) = (read(signatures_at), read(last_at));
-            assert_ne!(first, last);
-            let error = BatchCertificate::<CurrentNetwork>::read_le_with_cache(
-                &bytes[..],
-                unchecked,
-                &mut ComputeKeyCache::default(),
-            )
-            .unwrap_err()
-            .to_string();
-            assert_eq!(error, first);
-            // The parallel read without a cache may report either error.
-            let error = BatchCertificate::<CurrentNetwork>::read_le_with_unchecked(&bytes[..], unchecked)
-                .unwrap_err()
-                .to_string();
-            assert!(error == first || error == last);
+        // A flipped bit in the first or the last signature fails a checked read only.
+        for signature_at in [signatures_at + address_size, exact.len() - ValidatorSignature::size_in_bytes()] {
+            let mut tampered = exact.clone();
+            tampered[signature_at + 7] ^= 1;
+            assert!(BatchCertificate::<CurrentNetwork>::read_le(&tampered[..]).is_err());
+            assert!(BatchCertificate::<CurrentNetwork>::read_le_unchecked(&tampered[..]).is_ok());
         }
+
+        // Swapping the signers of two endorsements attributes each signature to the wrong signer.
+        let mut swapped = exact.clone();
+        let second_at = signatures_at + endorsement_size();
+        let first_signer = exact[signatures_at..signatures_at + address_size].to_vec();
+        swapped[signatures_at..signatures_at + address_size]
+            .copy_from_slice(&exact[second_at..second_at + address_size]);
+        swapped[second_at..second_at + address_size].copy_from_slice(&first_signer);
+        assert!(BatchCertificate::<CurrentNetwork>::read_le(&swapped[..]).is_err());
+
+        // An old version is rejected.
+        let mut old_version = exact;
+        old_version[0] = 1;
+        assert!(BatchCertificate::<CurrentNetwork>::read_le_unchecked(&old_version[..]).is_err());
     }
 
     #[test]
-    fn test_duplicate_signature_is_rejected() {
+    fn test_duplicate_signer_is_rejected() {
         let rng = &mut TestRng::default();
         let certificate = crate::test_helpers::sample_batch_certificate(rng);
         let exact = certificate.to_bytes_le().unwrap();
@@ -290,25 +168,55 @@ mod tests {
         // The honest encoding must keep working.
         assert_eq!(certificate, BatchCertificate::read_le(&exact[..]).unwrap());
 
-        // The two-byte signature count precedes the signatures.
+        // The two-byte signature count precedes the endorsements.
         let signatures_at = signatures_offset(&certificate);
         let count_at = signatures_at - 2;
         let count = u16::from_le_bytes([exact[count_at], exact[count_at + 1]]) as usize;
         assert_eq!(count, certificate.signatures().count(), "offset arithmetic is wrong if this fails");
         assert!(count > 0, "a sampled certificate carries signatures");
 
-        let width = certificate.signatures().next().unwrap().to_bytes_le().unwrap().len();
+        // Repeat the first endorsement byte for byte.
+        let first = exact[signatures_at..signatures_at + endorsement_size()].to_vec();
         let mut padded = exact.clone();
         padded[count_at..count_at + 2].copy_from_slice(&(u16::try_from(count).unwrap() + 1).to_le_bytes());
-        let first = exact[signatures_at..signatures_at + width].to_vec();
-        padded.splice(signatures_at + width..signatures_at + width, first);
+        padded.extend_from_slice(&first);
         assert_ne!(padded, exact);
 
-        // The set absorbs the repeat, so the certificate is unchanged and only
-        // its bytes differ.
-        assert!(
-            BatchCertificate::<CurrentNetwork>::read_le(&padded[..]).is_err(),
-            "a certificate repeating a signature must be rejected"
+        for unchecked in [false, true] {
+            assert!(
+                BatchCertificate::<CurrentNetwork>::read_le_with_unchecked(&padded[..], unchecked).is_err(),
+                "a certificate repeating a signer must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_duplicate_signer_with_distinct_signatures_is_rejected() {
+        use console::account::PrivateKey;
+
+        let rng = &mut TestRng::default();
+        let committee: Vec<_> = (0..4).map(|_| PrivateKey::<CurrentNetwork>::new(rng).unwrap()).collect();
+        let certificate = crate::test_helpers::sample_batch_certificate_for_round_with_committee(
+            rng.random(),
+            (0..10).map(|_| Field::rand(rng)).collect(),
+            &committee[0],
+            &committee[1..],
+            rng,
         );
+        let exact = certificate.to_bytes_le().unwrap();
+        let count_at = signatures_offset(&certificate) - 2;
+
+        // A second valid signature by the first endorser, which differs from its first because signing is randomized.
+        let (signer, signature) = crate::test_helpers::endorse(&committee[1], certificate.batch_id(), rng);
+        assert_ne!(certificate.signatures().find(|(address, _)| **address == signer).unwrap().1, &signature);
+        let mut padded = exact.clone();
+        let count = certificate.signatures().len();
+        padded[count_at..count_at + 2].copy_from_slice(&(u16::try_from(count).unwrap() + 1).to_le_bytes());
+        signer.write_le(&mut padded).unwrap();
+        signature.write_le(&mut padded).unwrap();
+
+        for unchecked in [false, true] {
+            assert!(BatchCertificate::<CurrentNetwork>::read_le_with_unchecked(&padded[..], unchecked).is_err());
+        }
     }
 }

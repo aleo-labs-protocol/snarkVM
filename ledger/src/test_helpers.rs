@@ -205,8 +205,8 @@ pub fn prepare_quorum_block<N: Network, C: ConsensusStorage<N>>(
             let signatures = keys
                 .iter()
                 .filter(|(address, _)| **address != author && committee.is_committee_member(**address))
-                .map(|(_, key)| key.sign(&[header.batch_id()], rng))
-                .collect::<Result<_>>()?;
+                .map(|(_, key)| crate::narwhal::batch_certificate::test_helpers::endorse(key, header.batch_id(), rng))
+                .collect();
             certificates.insert(BatchCertificate::from(header, signatures)?);
         }
         previous_ids = certificates.iter().map(BatchCertificate::id).collect();

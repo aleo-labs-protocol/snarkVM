@@ -15,38 +15,23 @@
 
 use super::*;
 
-impl<N: Network> BatchHeader<N> {
-    /// Reads the batch header either with or without checks on the data, decoding the
-    /// signature's compute key only if `cache` holds no earlier decode of the same bytes.
-    pub fn read_le_with_cache<R: Read>(reader: R, unchecked: bool, cache: &mut ComputeKeyCache<N>) -> IoResult<Self> {
-        let batch = Self::read_le_with_cache_uncounted(reader, unchecked, cache)?;
-        // Count the verified signature in the cache.
-        if !unchecked {
-            cache.count_verification(&batch.signature.compute_key());
-        }
-        Ok(batch)
-    }
-
-    /// Reads the batch header as `read_le_with_cache` does, but leaves its signature uncounted in `cache`.
+impl<N: Network> FromBytes for BatchHeader<N> {
+    /// Reads the batch header either with or without checks on the data.
     ///
-    /// A reader of data that encloses the header calls it, and counts the signature once that data passes its
-    /// remaining checks.
-    pub fn read_le_with_cache_uncounted<R: Read>(
-        mut reader: R,
-        unchecked: bool,
-        cache: &mut ComputeKeyCache<N>,
-    ) -> IoResult<Self> {
+    /// The author's address resolves through the validator key registry, and is decoded only if
+    /// it is not registered.
+    fn read_le_with_unchecked<R: Read>(mut reader: R, unchecked: bool) -> IoResult<Self> {
         // Read the version.
         let version = u8::read_le(&mut reader)?;
         // Ensure the version is valid.
-        if version != 1 {
+        if version != 2 {
             return Err(error("Invalid batch header version"));
         }
 
         // Read the batch ID.
         let batch_id = Field::read_le(&mut reader)?;
         // Read the author.
-        let author = Address::read_le(&mut reader)?;
+        let author = ValidatorKeyRegistry::<N>::global().read_address(&mut reader, unchecked)?;
         // Read the round number.
         let round = u64::read_le(&mut reader)?;
         // Read the timestamp.
@@ -97,7 +82,7 @@ impl<N: Network> BatchHeader<N> {
         }
 
         // Read the signature.
-        let signature = Signature::read_le_with_cache(&mut reader, unchecked, cache)?;
+        let signature = ValidatorSignature::read_le(&mut reader)?;
 
         // Construct the batch.
         let batch = if unchecked {
@@ -112,17 +97,8 @@ impl<N: Network> BatchHeader<N> {
                 signature,
             )
         } else {
-            Self::from_internal(
-                author,
-                round,
-                timestamp,
-                committee_id,
-                transmission_ids,
-                previous_certificate_ids,
-                signature,
-                Some(cache),
-            )
-            .map_err(io_error)?
+            Self::from(author, round, timestamp, committee_id, transmission_ids, previous_certificate_ids, signature)
+                .map_err(io_error)?
         };
 
         // Ensure the batch ID matches.
@@ -130,13 +106,6 @@ impl<N: Network> BatchHeader<N> {
             return Err(error("Invalid batch ID"));
         }
         Ok(batch)
-    }
-}
-
-impl<N: Network> FromBytes for BatchHeader<N> {
-    /// Read the batch header either with or without checks on the data.
-    fn read_le_with_unchecked<R: Read>(reader: R, unchecked: bool) -> IoResult<Self> {
-        Self::read_le_with_cache(reader, unchecked, &mut ComputeKeyCache::default())
     }
 
     /// Reads the batch header from the buffer.
@@ -155,7 +124,7 @@ impl<N: Network> ToBytes for BatchHeader<N> {
     /// Writes the batch header to the buffer.
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         // Write the version.
-        1u8.write_le(&mut writer)?;
+        2u8.write_le(&mut writer)?;
         // Write the batch ID.
         self.batch_id.write_le(&mut writer)?;
         // Write the author.
@@ -188,7 +157,7 @@ impl<N: Network> ToBytes for BatchHeader<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use console::account::ComputeKey;
+    use console::account::PrivateKey;
 
     #[test]
     fn test_bytes() {
@@ -204,96 +173,80 @@ mod tests {
 
     type CurrentNetwork = console::network::MainnetV0;
 
-    #[test]
-    fn test_cached_reads_reject_bad_signatures() {
-        let rng = &mut TestRng::default();
-        let author = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
-        let headers: Vec<_> = (0..8)
-            .map(|_| {
-                crate::test_helpers::sample_batch_header_for_round_and_key_with_previous_certificate_ids(
-                    2,
-                    &author,
-                    (0..4).map(|_| Field::rand(rng)).collect(),
-                    rng,
-                )
-            })
-            .collect();
-        let mut cache = ComputeKeyCache::default();
-        for header in &headers {
-            let bytes = header.to_bytes_le().unwrap();
-            assert_eq!(header, &BatchHeader::read_le_with_cache(&bytes[..], false, &mut cache).unwrap());
-        }
-        assert!(cache.has_pk_sig_table(&ComputeKey::try_from(&author).unwrap()));
-
-        // With the author's table built, a bad response and another signer are still rejected.
-        let header = &headers[0];
-        let exact = header.to_bytes_le().unwrap();
-        let signature_at = exact.len() - Signature::<CurrentNetwork>::size_in_bytes();
-        let mut bad_response = exact.clone();
-        bad_response[signature_at + 32] ^= 1;
-        let mut other_signer = exact.clone();
-        let other = PrivateKey::<CurrentNetwork>::new(rng).unwrap().sign(&[header.batch_id()], rng).unwrap();
-        other_signer[signature_at..].copy_from_slice(&other.to_bytes_le().unwrap());
-        for bytes in [bad_response, other_signer] {
-            assert!(BatchHeader::<CurrentNetwork>::read_le_with_cache(&bytes[..], false, &mut cache).is_err());
-        }
-    }
-
-    #[test]
-    fn test_rejected_headers_build_no_tables() {
-        let rng = &mut TestRng::default();
-        let author = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
-        let header = crate::test_helpers::sample_batch_header_for_round_and_key_with_previous_certificate_ids(
+    /// Returns a header by a fresh author whose signing key is not in the registry.
+    fn sample_unregistered_header(rng: &mut TestRng) -> BatchHeader<CurrentNetwork> {
+        let author = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap();
+        let signing_key = ValidatorSigningKey::from_seed(rng.random());
+        let transmission_ids = snarkvm_ledger_narwhal_transmission_id::test_helpers::sample_transmission_ids(rng)
+            .into_iter()
+            .collect::<IndexSet<_>>();
+        BatchHeader::new_with_signing_key(
+            author,
+            &signing_key,
             2,
-            &author,
+            0,
+            Field::rand(rng),
+            transmission_ids,
             (0..4).map(|_| Field::rand(rng)).collect(),
             rng,
-        );
-        // A wrong serialized batch ID, after the version byte. The signature still covers the computed ID.
-        let mut bad_batch_id = header.to_bytes_le().unwrap();
-        bad_batch_id[1..33].copy_from_slice(&Field::<CurrentNetwork>::rand(rng).to_bytes_le().unwrap());
-
-        let mut cache = ComputeKeyCache::default();
-        for _ in 0..8 {
-            assert!(BatchHeader::<CurrentNetwork>::read_le_with_cache(&bad_batch_id[..], false, &mut cache).is_err());
-        }
-        assert!(!cache.has_pk_sig_table(&ComputeKey::try_from(&author).unwrap()));
+        )
+        .unwrap()
     }
 
     #[test]
-    fn test_signature_errors_with_cache_match_signature_reader() {
+    fn test_reads_reject_bad_signatures() {
         let rng = &mut TestRng::default();
         let header = crate::test_helpers::sample_batch_header(rng);
         let exact = header.to_bytes_le().unwrap();
-        let signature_at = exact.len() - Signature::<CurrentNetwork>::size_in_bytes();
+        let signature_at = exact.len() - ValidatorSignature::size_in_bytes();
+        assert_eq!(&exact[signature_at..], header.signature().as_bytes());
 
-        // A non-canonical challenge, and an x-coordinate past the field modulus in `pk_sig`.
-        let mut bad_challenge = exact.clone();
-        bad_challenge[signature_at..signature_at + 32].fill(0xFF);
-        let mut bad_compute_key = exact.clone();
-        bad_compute_key[signature_at + 64..signature_at + 96].fill(0xFF);
-
-        for unchecked in [false, true] {
-            // The cache holds the author's compute key before any bad read.
-            let mut cache = ComputeKeyCache::default();
-            assert_eq!(header, BatchHeader::read_le_with_cache(&exact[..], unchecked, &mut cache).unwrap());
-            for bytes in [&exact, &bad_challenge, &bad_compute_key] {
-                for end in [signature_at, signature_at + 1, signature_at + 65, signature_at + 96, bytes.len()] {
-                    if bytes == &exact && end == bytes.len() {
-                        continue;
-                    }
-                    let header_error =
-                        BatchHeader::<CurrentNetwork>::read_le_with_cache(&bytes[..end], unchecked, &mut cache)
-                            .unwrap_err();
-                    let signature_error =
-                        Signature::<CurrentNetwork>::read_le_with_unchecked(&bytes[signature_at..end], unchecked)
-                            .unwrap_err();
-                    assert_eq!(header_error.kind(), signature_error.kind());
-                    assert_eq!(header_error.to_string(), signature_error.to_string());
-                }
-            }
-            assert_eq!(cache.len(), 1);
+        // A flipped bit anywhere in the signature is rejected by a checked read.
+        for offset in [0, 1, 100, ValidatorSignature::size_in_bytes() - 1] {
+            let mut tampered = exact.clone();
+            tampered[signature_at + offset] ^= 1;
+            assert!(BatchHeader::<CurrentNetwork>::read_le(&tampered[..]).is_err(), "offset {offset}");
+            // An unchecked read does not verify.
+            assert!(BatchHeader::<CurrentNetwork>::read_le_unchecked(&tampered[..]).is_ok());
         }
+
+        // A valid signature on the same batch ID by another registered validator is rejected.
+        let other = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+        let other_signature =
+            ValidatorSigningKey::from_private_key(&other).unwrap().sign_batch_id(header.batch_id(), rng).unwrap();
+        let mut other_signer = exact.clone();
+        other_signer[signature_at..].copy_from_slice(other_signature.as_bytes());
+        assert!(BatchHeader::<CurrentNetwork>::read_le(&other_signer[..]).is_err());
+        assert!(
+            BatchHeader::<CurrentNetwork>::from(
+                header.author(),
+                header.round(),
+                header.timestamp(),
+                header.committee_id(),
+                header.transmission_ids().clone(),
+                header.previous_certificate_ids().clone(),
+                other_signature,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_unregistered_author_is_rejected() {
+        let rng = &mut TestRng::default();
+        let header = sample_unregistered_header(rng);
+        let bytes = header.to_bytes_le().unwrap();
+        assert!(BatchHeader::<CurrentNetwork>::read_le(&bytes[..]).is_err());
+        assert_eq!(header, BatchHeader::read_le_unchecked(&bytes[..]).unwrap());
+    }
+
+    #[test]
+    fn test_old_version_is_rejected() {
+        let rng = &mut TestRng::default();
+        let mut bytes = crate::test_helpers::sample_batch_header(rng).to_bytes_le().unwrap();
+        bytes[0] = 1;
+        assert!(BatchHeader::<CurrentNetwork>::read_le(&bytes[..]).is_err());
+        assert!(BatchHeader::<CurrentNetwork>::read_le_unchecked(&bytes[..]).is_err());
     }
 
     /// Offset of the transmission-ID count: version, batch ID, author, round,

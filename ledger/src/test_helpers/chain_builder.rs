@@ -409,7 +409,13 @@ impl<N: Network> TestChainBuilder<N> {
                     .iter()
                     .enumerate()
                     .filter(|&(key2_idx, _)| key1_idx != key2_idx)
-                    .map(|(_, private_key_2)| private_key_2.sign(&[batch_header.batch_id()], rng).unwrap())
+                    .map(|(_, private_key_2)| {
+                        crate::narwhal::batch_certificate::test_helpers::endorse(
+                            private_key_2,
+                            batch_header.batch_id(),
+                            rng,
+                        )
+                    })
                     .collect();
 
                 // Update the round at which this validator last created a batch.

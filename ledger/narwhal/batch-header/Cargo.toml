@@ -26,12 +26,19 @@ edition = "2024"
 [features]
 default = [ ]
 # Helpers for tests. They are not part of the API, and semver does not cover them.
-test-helpers = [ "snarkvm-ledger-narwhal-transmission-id/test-helpers", "snarkvm-console/test-helpers" ]
+test-helpers = [
+  "snarkvm-ledger-narwhal-transmission-id/test-helpers",
+  "snarkvm-ledger-narwhal-validator-signature/test-helpers",
+  "snarkvm-console/test-helpers"
+]
 
 [dependencies.snarkvm-console]
 workspace = true
 
 [dependencies.snarkvm-ledger-narwhal-transmission-id]
+workspace = true
+
+[dependencies.snarkvm-ledger-narwhal-validator-signature]
 workspace = true
 
 [dependencies.indexmap]

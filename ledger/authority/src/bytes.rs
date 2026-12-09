@@ -16,8 +16,8 @@
 use super::*;
 
 impl<N: Network> Authority<N> {
-    /// Reads the authority either with or without checks on the data, decoding each compute key
-    /// only if `cache` holds no earlier decode of the same bytes.
+    /// Reads the authority either with or without checks on the data, decoding the compute key of a
+    /// beacon signature only if `cache` holds no earlier decode of the same bytes.
     pub fn read_le_with_cache<R: Read>(
         mut reader: R,
         unchecked: bool,
@@ -28,7 +28,7 @@ impl<N: Network> Authority<N> {
         // Match the variant.
         match variant {
             0 => Ok(Self::Beacon(Signature::read_le_with_cache(&mut reader, unchecked, cache)?)),
-            1 => Ok(Self::Quorum(Subdag::read_le_with_cache(&mut reader, unchecked, cache)?)),
+            1 => Ok(Self::Quorum(Subdag::read_le_with_unchecked(&mut reader, unchecked)?)),
             2.. => Err(error("Invalid authority variant")),
         }
     }
@@ -84,19 +84,11 @@ mod tests {
         }
     }
 
-    /// Returns the `Debug` output of every compute key in `authority`, which shows `sk_prf`.
+    /// Returns the `Debug` output of the compute key of a beacon signature, which shows `sk_prf`.
     fn compute_key_debug(authority: &Authority<console::network::MainnetV0>) -> Vec<String> {
-        let debug = |signature: &Signature<_>| format!("{:?}", signature.compute_key());
         match authority {
-            Authority::Beacon(signature) => vec![debug(signature)],
-            Authority::Quorum(subdag) => subdag
-                .values()
-                .flatten()
-                .flat_map(|certificate| {
-                    std::iter::once(certificate.batch_header().signature()).chain(certificate.signatures())
-                })
-                .map(debug)
-                .collect(),
+            Authority::Beacon(signature) => vec![format!("{:?}", signature.compute_key())],
+            Authority::Quorum(_) => vec![],
         }
     }
 

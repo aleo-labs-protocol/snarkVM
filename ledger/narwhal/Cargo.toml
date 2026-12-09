@@ -31,7 +31,8 @@ test-helpers = [
   "snarkvm-ledger-narwhal-batch-header/test-helpers",
   "snarkvm-ledger-narwhal-subdag/test-helpers",
   "snarkvm-ledger-narwhal-transmission/test-helpers",
-  "snarkvm-ledger-narwhal-transmission-id/test-helpers"
+  "snarkvm-ledger-narwhal-transmission-id/test-helpers",
+  "snarkvm-ledger-narwhal-validator-signature/test-helpers"
 ]
 
 [dependencies.snarkvm-ledger-narwhal-batch-certificate]
@@ -50,6 +51,9 @@ workspace = true
 workspace = true
 
 [dependencies.snarkvm-ledger-narwhal-transmission-id]
+workspace = true
+
+[dependencies.snarkvm-ledger-narwhal-validator-signature]
 workspace = true
 
 [dev-dependencies.snarkvm-ledger-narwhal]

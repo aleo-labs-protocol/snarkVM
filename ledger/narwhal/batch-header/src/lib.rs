@@ -25,11 +25,12 @@ mod string;
 mod to_id;
 
 use console::{
-    account::{Address, ComputeKeyCache, PrivateKey, Signature},
+    account::{Address, PrivateKey},
     prelude::*,
     types::Field,
 };
 use snarkvm_ledger_narwhal_transmission_id::TransmissionID;
+use snarkvm_ledger_narwhal_validator_signature::{ValidatorKeyRegistry, ValidatorSignature, ValidatorSigningKey};
 
 use indexmap::IndexSet;
 
@@ -50,8 +51,8 @@ pub struct BatchHeader<N: Network> {
     transmission_ids: IndexSet<TransmissionID<N>>,
     /// The batch certificate IDs of the previous round.
     previous_certificate_ids: IndexSet<Field<N>>,
-    /// The signature of the batch ID from the creator.
-    signature: Signature<N>,
+    /// The signature of the batch ID by the author.
+    signature: ValidatorSignature,
 }
 
 impl<N: Network> BatchHeader<N> {
@@ -81,9 +82,32 @@ impl<N: Network> BatchHeader<N> {
 }
 
 impl<N: Network> BatchHeader<N> {
-    /// Initializes a new batch header.
+    /// Initializes a new batch header, signed by the validator signing key that `private_key` derives.
     pub fn new<R: Rng + CryptoRng>(
         private_key: &PrivateKey<N>,
+        round: u64,
+        timestamp: i64,
+        committee_id: Field<N>,
+        transmission_ids: IndexSet<TransmissionID<N>>,
+        previous_certificate_ids: IndexSet<Field<N>>,
+        rng: &mut R,
+    ) -> Result<Self> {
+        Self::new_with_signing_key(
+            Address::try_from(private_key)?,
+            &ValidatorSigningKey::from_private_key(private_key)?,
+            round,
+            timestamp,
+            committee_id,
+            transmission_ids,
+            previous_certificate_ids,
+            rng,
+        )
+    }
+
+    /// Initializes a new batch header by `author`, signed with `signing_key`.
+    pub fn new_with_signing_key<R: Rng + CryptoRng>(
+        author: Address<N>,
+        signing_key: &ValidatorSigningKey,
         round: u64,
         timestamp: i64,
         committee_id: Field<N>,
@@ -113,8 +137,6 @@ impl<N: Network> BatchHeader<N> {
             previous_certificate_ids.len()
         );
 
-        // Retrieve the address.
-        let author = Address::try_from(private_key)?;
         // Compute the batch ID.
         let batch_id = Self::compute_batch_id(
             author,
@@ -124,8 +146,8 @@ impl<N: Network> BatchHeader<N> {
             &transmission_ids,
             &previous_certificate_ids,
         )?;
-        // Sign the preimage.
-        let signature = private_key.sign(&[batch_id], rng)?;
+        // Sign the batch ID.
+        let signature = signing_key.sign_batch_id(batch_id, rng)?;
         // Return the batch header.
         Ok(Self {
             batch_id,
@@ -139,7 +161,7 @@ impl<N: Network> BatchHeader<N> {
         })
     }
 
-    /// Initializes a new batch header.
+    /// Initializes a new batch header, verifying the author's signature against the validator key registry.
     pub fn from(
         author: Address<N>,
         round: u64,
@@ -147,33 +169,7 @@ impl<N: Network> BatchHeader<N> {
         committee_id: Field<N>,
         transmission_ids: IndexSet<TransmissionID<N>>,
         previous_certificate_ids: IndexSet<Field<N>>,
-        signature: Signature<N>,
-    ) -> Result<Self> {
-        Self::from_internal(
-            author,
-            round,
-            timestamp,
-            committee_id,
-            transmission_ids,
-            previous_certificate_ids,
-            signature,
-            None,
-        )
-    }
-
-    /// Initializes a new batch header, verifying its signature through `cache` if there is one.
-    ///
-    /// The caller counts the verification in `cache` once the header passes its remaining checks.
-    #[allow(clippy::too_many_arguments)]
-    fn from_internal(
-        author: Address<N>,
-        round: u64,
-        timestamp: i64,
-        committee_id: Field<N>,
-        transmission_ids: IndexSet<TransmissionID<N>>,
-        previous_certificate_ids: IndexSet<Field<N>>,
-        signature: Signature<N>,
-        cache: Option<&ComputeKeyCache<N>>,
+        signature: ValidatorSignature,
     ) -> Result<Self> {
         match round {
             0 | 1 => {
@@ -207,11 +203,9 @@ impl<N: Network> BatchHeader<N> {
             &previous_certificate_ids,
         )?;
         // Verify the signature.
-        let signer = match cache {
-            Some(cache) => cache.verify_and_recover_signer(&signature, &[batch_id]),
-            None => signature.verify_and_recover_signer(&[batch_id]),
-        };
-        ensure!(signer == Some(author), "Invalid signature for the batch header");
+        ValidatorKeyRegistry::<N>::global()
+            .verify_batch_id(&author, batch_id, &signature)
+            .map_err(|error| anyhow!("Invalid signature for the batch header: {error}"))?;
         // Return the batch header.
         Ok(Self::from_unchecked(
             author,
@@ -235,7 +229,7 @@ impl<N: Network> BatchHeader<N> {
         committee_id: Field<N>,
         transmission_ids: IndexSet<TransmissionID<N>>,
         previous_certificate_ids: IndexSet<Field<N>>,
-        signature: Signature<N>,
+        signature: ValidatorSignature,
     ) -> Self {
         // Return the batch header.
         Self { author, batch_id, round, timestamp, committee_id, transmission_ids, previous_certificate_ids, signature }
@@ -278,8 +272,8 @@ impl<N: Network> BatchHeader<N> {
         &self.previous_certificate_ids
     }
 
-    /// Returns the signature.
-    pub const fn signature(&self) -> &Signature<N> {
+    /// Returns the author's signature of the batch ID.
+    pub const fn signature(&self) -> &ValidatorSignature {
         &self.signature
     }
 }

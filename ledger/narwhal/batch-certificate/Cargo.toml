@@ -36,6 +36,9 @@ workspace = true
 [dependencies.snarkvm-ledger-narwhal-transmission-id]
 workspace = true
 
+[dependencies.snarkvm-ledger-narwhal-validator-signature]
+workspace = true
+
 [dependencies.indexmap]
 workspace = true
 features = [ "serde" ]

@@ -33,3 +33,11 @@ pub use snarkvm_ledger_narwhal_transmission::Transmission;
 
 pub use snarkvm_ledger_narwhal_transmission_id as transmission_id;
 pub use snarkvm_ledger_narwhal_transmission_id::TransmissionID;
+
+pub use snarkvm_ledger_narwhal_validator_signature as validator_signature;
+pub use snarkvm_ledger_narwhal_validator_signature::{
+    ValidatorKeyRegistry,
+    ValidatorSignature,
+    ValidatorSigningKey,
+    ValidatorVerifyingKey,
+};
