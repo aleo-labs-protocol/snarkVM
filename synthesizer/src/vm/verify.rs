@@ -14,13 +14,14 @@
 // limitations under the License.
 
 use console::network::varuna_version_from_consensus;
-use snarkvm_algorithms::crypto_hash::Sha256Writer;
+use snarkvm_algorithms::{crypto_hash::Sha256Writer, snark::varuna::VarunaVersion};
 use snarkvm_synthesizer_process::aleo_protocol_controls::{
     DEPLOYMENT_FREEZE_CONSENSUS_VERSION,
     PROTOCOL_CONTROLS_PROGRAM_ID,
     is_built_in_program,
     protocol_controls_program_id,
 };
+use snarkvm_synthesizer_snark::VerifyingKey;
 
 use super::*;
 
@@ -74,41 +75,54 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         Ok((transaction.id(), program_checksums))
     }
 
-    /// Creates the cache key for a fee that is bound to the given deployment or execution ID.
-    /// Returns `None` if the process has no verifying key for the fee, or if the batch sizes of
-    /// the proof of the fee do not match the proof.
+    /// Creates the cache key for the proof of a fee, given the verifying key and the public inputs
+    /// that `Process::verify_fee_transition` returns for the fee.
+    /// Returns `None` if the batch sizes of the proof do not match the proof.
     ///
-    /// The fee is identified by a hash of all its bytes, because its transition ID does not commit
-    /// to its proof or to its global state root. The hash also covers the y-coordinate of the
-    /// transition public key, the sender ciphertext of each output, and the verifying key that the
-    /// process holds for the fee at the time of this call.
+    /// The hash covers the three arguments that `Trace::verify_fee_proof` takes with the versions:
+    /// the fee, the verifying key and the public inputs. It covers all the bytes of the fee, because
+    /// the transition ID of a fee does not commit to its proof or to its global state root.
     fn create_fee_cache_key(
-        &self,
         fee: &Fee<N>,
-        deployment_or_execution_id: Field<N>,
+        verifying_key: &VerifyingKey<N>,
+        inputs: &[N::Field],
         consensus_version: ConsensusVersion,
         inclusion_version: InclusionVersion,
-    ) -> Result<Option<FeeCacheKey<N>>> {
-        let Ok(verifying_key) = self.process.get_verifying_key(fee.program_id(), fee.function_name()) else {
-            return Ok(None);
-        };
+    ) -> Result<Option<FeeCacheKey>> {
         // The bytes of a proof hold its batch sizes in place of the lengths of its vectors.
         if fee.proof().is_some_and(|proof| proof.check_batch_sizes().is_err()) {
             return Ok(None);
         }
         let mut hasher = Sha256Writer::default();
         fee.write_le(&mut hasher)?;
-        // The bytes of a group hold only its x-coordinate.
-        fee.tpk().to_y_coordinate().write_le(&mut hasher)?;
-        // The bytes of a record output hold its sender ciphertext only if its record is past Version 0.
-        for sender_ciphertext in fee.transition().outputs().iter().map(|output| output.sender_ciphertext()) {
-            sender_ciphertext.is_some().write_le(&mut hasher)?;
-            if let Some(sender_ciphertext) = sender_ciphertext {
-                sender_ciphertext.write_le(&mut hasher)?;
-            }
-        }
         verifying_key.write_le(&mut hasher)?;
-        Ok(Some((hasher.finalize(), deployment_or_execution_id, consensus_version, inclusion_version)))
+        u64::try_from(inputs.len())?.write_le(&mut hasher)?;
+        inputs.write_le(&mut hasher)?;
+        Ok(Some((hasher.finalize(), consensus_version, inclusion_version)))
+    }
+
+    /// Verifies the given fee. The proof is not verified if `verified_fees` holds it.
+    /// Returns the cache key of the proof, if this call verified the proof and the proof has a cache key.
+    fn verify_fee_with_cache(
+        &self,
+        consensus_version: ConsensusVersion,
+        varuna_version: VarunaVersion,
+        inclusion_version: InclusionVersion,
+        fee: &Fee<N>,
+        deployment_or_execution_id: Field<N>,
+    ) -> Result<Option<FeeCacheKey>> {
+        // Verify the fee transition, and retrieve the verifying key and the public inputs for the fee proof.
+        let (verifying_key, inputs) =
+            self.process.verify_fee_transition(consensus_version, fee, deployment_or_execution_id)?;
+        // Find the fee proof in the verified-fees cache. A fee proof that has no cache key is verified.
+        let cache_key = Self::create_fee_cache_key(fee, &verifying_key, &inputs, consensus_version, inclusion_version)
+            .unwrap_or(None);
+        if cache_key.as_ref().is_some_and(|cache_key| self.verified_fees.read().contains(cache_key)) {
+            return Ok(None);
+        }
+        // Verify the fee proof with the verifying key and the public inputs that the cache key covers.
+        Trace::verify_fee_proof(varuna_version, inclusion_version, (verifying_key, vec![inputs]), fee)?;
+        Ok(cache_key)
     }
 
     /// Verifies the list of transactions in the VM. On failure, returns an error.
@@ -814,8 +828,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 
     /// Verifies the `fee` in the given transaction. On failure, returns an error.
     ///
-    /// `Process::verify_fee` does not run if `is_partially_verified` is set, or if `verified_fees`
-    /// holds the fee. Every check that depends on the ledger still runs.
+    /// If `is_partially_verified` is set, the fee transition and the fee proof are not verified. If
+    /// `verified_fees` holds the fee, only the fee proof is not verified. Every check that depends on
+    /// the ledger still runs.
     #[inline]
     pub fn check_fee(
         &self,
@@ -1042,23 +1057,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             false => InclusionVersion::V1,
         };
 
-        // Find the fee in the verified-fees cache, if the transaction has not been partially-verified before.
-        let cache_key = match is_partially_verified {
-            true => None,
-            false => {
-                self.create_fee_cache_key(fee, deployment_or_execution_id, consensus_version, inclusion_version)?
-            }
-        };
-        let is_fee_verified = match &cache_key {
-            Some(cache_key) => self.verified_fees.read().contains(cache_key),
-            None => is_partially_verified,
-        };
-
-        // Verify the fee, if neither the transaction nor the fee has been verified before.
-        let verification = match is_fee_verified {
-            true => Ok(()),
+        // Verify the fee, if the transaction has not been partially-verified before.
+        // `cache_key` is `Some` only if this call verified the fee proof.
+        let (verification, cache_key) = match is_partially_verified {
+            true => (Ok(()), None),
             false => match try_vm_runtime(|| {
-                self.process.verify_fee(
+                self.verify_fee_with_cache(
                     consensus_version,
                     varuna_version,
                     inclusion_version,
@@ -1066,7 +1070,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     deployment_or_execution_id,
                 )
             }) {
-                Ok(result) => result,
+                Ok(Ok(cache_key)) => (Ok(()), cache_key),
+                Ok(Err(error)) => (Err(error), None),
                 Err(_) => bail!("VM safely halted during fee verification"),
             },
         };
@@ -1105,16 +1110,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         };
         timing_event!("Check the global state root");
 
-        // Record the fee only after every check above has passed, so that the cache holds no fee whose
-        // global state root is not in the block store. The proof of a public fee does not bind that root.
-        if let (Ok(()), false, Some(cache_key)) = (&result, is_fee_verified, cache_key) {
-            // Because the verifying key in the Process may have changed during the verification, recreate
-            // the cache key. Record the fee only against the same cache key.
-            let new_cache_key =
-                self.create_fee_cache_key(fee, deployment_or_execution_id, consensus_version, inclusion_version);
-            if matches!(new_cache_key, Ok(Some(new_cache_key)) if new_cache_key == cache_key) {
-                self.verified_fees.write().push(cache_key, ());
-            }
+        // Record the fee proof only after every check above has passed. The proof of a public fee does not
+        // bind its global state root, so a record made before the root check lets one proof fill the cache.
+        if let (Ok(()), Some(cache_key)) = (&result, cache_key) {
+            self.verified_fees.write().push(cache_key, ());
         }
         drop(timer);
         result
@@ -1130,10 +1129,9 @@ mod tests {
     use console::{
         account::Address,
         algorithms::{ECDSASignature, Keccak256},
-        program::Ciphertext,
         types::Field,
     };
-    use snarkvm_ledger_block::{Transaction, Transition};
+    use snarkvm_ledger_block::{Input, Transaction, Transition};
     use snarkvm_synthesizer_snark::Proof;
     use snarkvm_utilities::bytes_from_bits_le;
 
@@ -1560,11 +1558,10 @@ finalize verify:
         }
     }
 
-    fn create_fee_cache_key_for_test<N: Network, C: ConsensusStorage<N>>(
+    /// Returns the consensus version and the inclusion version that the VM checks a fee with.
+    fn fee_versions_for_test<N: Network, C: ConsensusStorage<N>>(
         vm: &VM<N, C>,
-        fee: &Fee<N>,
-        deployment_or_execution_id: Field<N>,
-    ) -> FeeCacheKey<N> {
+    ) -> (ConsensusVersion, InclusionVersion) {
         let block_height = vm.block_store().current_block_height();
         let consensus_version = N::CONSENSUS_VERSION(block_height).unwrap();
         let inclusion_version =
@@ -1572,7 +1569,20 @@ finalize verify:
                 true => InclusionVersion::V0,
                 false => InclusionVersion::V1,
             };
-        vm.create_fee_cache_key(fee, deployment_or_execution_id, consensus_version, inclusion_version).unwrap().unwrap()
+        (consensus_version, inclusion_version)
+    }
+
+    fn create_fee_cache_key_for_test<N: Network, C: ConsensusStorage<N>>(
+        vm: &VM<N, C>,
+        fee: &Fee<N>,
+        deployment_or_execution_id: Field<N>,
+    ) -> FeeCacheKey {
+        let (consensus_version, inclusion_version) = fee_versions_for_test(vm);
+        let (verifying_key, inputs) =
+            vm.process().verify_fee_transition(consensus_version, fee, deployment_or_execution_id).unwrap();
+        VM::<N, C>::create_fee_cache_key(fee, &verifying_key, &inputs, consensus_version, inclusion_version)
+            .unwrap()
+            .unwrap()
     }
 
     /// Returns a VM past `ConsensusVersion::V8` whose verification caches are empty.
@@ -1615,21 +1625,18 @@ finalize verify:
             let fee_cache_key = create_fee_cache_key_for_test(&vm, &fee, execution_id);
             let cache_key = create_cache_key_for_test(&vm, &transaction);
 
-            // The key holds the SHA-256 hash of the bytes of the fee, of the y-coordinate of the transition
-            // public key, of the sender ciphertext of each output, and of the verifying key.
-            let verifying_key = vm.process().get_verifying_key(fee.program_id(), fee.function_name()).unwrap();
+            // The key holds the SHA-256 hash of the bytes of the fee, of the verifying key, and of the
+            // public inputs of the fee proof.
+            let consensus_version = CurrentNetwork::CONSENSUS_VERSION(vm.block_store().current_block_height()).unwrap();
+            let (verifying_key, inputs) =
+                vm.process().verify_fee_transition(consensus_version, &fee, execution_id).unwrap();
+            assert_eq!(verifying_key, vm.process().get_verifying_key(fee.program_id(), fee.function_name()).unwrap());
+            let (tpk_x, tpk_y) = fee.tpk().to_xy_coordinates();
+            assert_eq!(inputs[1..3], [*tpk_x, *tpk_y]);
             let mut bytes = fee.to_bytes_le().unwrap();
-            bytes.extend(fee.tpk().to_y_coordinate().to_bytes_le().unwrap());
-            for output in fee.transition().outputs() {
-                match output.sender_ciphertext() {
-                    Some(sender_ciphertext) => {
-                        bytes.push(1);
-                        bytes.extend(sender_ciphertext.to_bytes_le().unwrap());
-                    }
-                    None => bytes.push(0),
-                }
-            }
             bytes.extend(verifying_key.to_bytes_le().unwrap());
+            bytes.extend((inputs.len() as u64).to_bytes_le().unwrap());
+            bytes.extend(inputs.to_bytes_le().unwrap());
             assert_eq!(fee_cache_key.0, snarkvm_algorithms::crypto_hash::sha256(&bytes));
 
             // The fee check records the fee, and not the transaction.
@@ -1665,7 +1672,7 @@ finalize verify:
     }
 
     #[test]
-    fn test_verified_fee_skips_the_fee_verification() {
+    fn test_verified_fee_skips_the_fee_proof_verification() {
         let rng = &mut TestRng::default();
         let vm = sample_vm_with_empty_caches();
 
@@ -1685,7 +1692,7 @@ finalize verify:
         assert!(vm.check_transaction(&transaction, None, rng).is_err());
         assert!(vm.verified_fees.read().is_empty());
 
-        // With a record, the fee is not verified: the fee check and the full check pass.
+        // With a record, the fee proof is not verified: the fee check and the full check pass.
         vm.verified_fees.write().push(fee_cache_key, ());
         vm.check_fee_internal(&fee, execution_id, false).unwrap();
         vm.check_fee(&transaction, None, false).unwrap();
@@ -1847,60 +1854,65 @@ finalize verify:
     }
 
     #[test]
-    fn test_verified_fee_is_bound_to_the_sender_ciphertext() {
+    fn test_verified_fee_does_not_skip_the_input_checks() {
         let rng = &mut TestRng::default();
         let vm = sample_vm_with_empty_caches();
 
-        // Construct a private fee whose output record is on Version 0. The current prover does not
-        // write one, and the cache key does not need a valid fee.
+        // Record a public fee.
         let (execution_id, fee) =
-            execution_id_and_fee(&crate::vm::test_helpers::sample_execution_transaction_with_private_fee(rng));
+            execution_id_and_fee(&crate::vm::test_helpers::sample_execution_transaction_with_public_fee(rng));
+        vm.check_fee_internal(&fee, execution_id, false).unwrap();
+        assert_eq!(vm.verified_fees.read().len(), 1);
+
+        // Give the first input a plaintext whose cached bits are the bits of another amount.
+        // `Input::verify` reads the cached bits, and the bytes of a plaintext do not hold them.
         let transition = fee.transition();
-        let outputs = transition
-            .outputs()
-            .iter()
-            .map(|output| match output {
-                Output::Record(id, checksum, Some(record), _) => {
-                    let (owner, data, nonce) = (record.owner().clone(), record.data().clone(), *record.nonce());
-                    type RecordCiphertext = Record<CurrentNetwork, Ciphertext<CurrentNetwork>>;
-                    let record = RecordCiphertext::from_ciphertext(owner, data, nonce, U8::new(0)).unwrap();
-                    Output::Record(*id, *checksum, Some(record), None)
-                }
-                output => output.clone(),
-            })
-            .collect();
+        let mut inputs = transition.inputs().to_vec();
+        let Input::Public(id, Some(Plaintext::Literal(Literal::U64(amount), _))) = &inputs[0] else {
+            panic!("Expected a public `u64` input");
+        };
+        let other_bits = Plaintext::<CurrentNetwork>::from(Literal::U64(*amount + U64::one())).to_bits_le();
+        inputs[0] = Input::Public(*id, Some(Plaintext::Literal(Literal::U64(*amount), OnceLock::from(other_bits))));
         let transition = Transition::new(
             *transition.program_id(),
             *transition.function_name(),
-            transition.inputs().to_vec(),
-            outputs,
+            inputs,
+            transition.outputs().to_vec(),
             *transition.tpk(),
             *transition.tcm(),
             *transition.scm(),
         )
         .unwrap();
-        let fee = Fee::from_unchecked(transition, fee.global_state_root(), fee.proof().cloned());
-        assert!(fee.transition().records().all(|(_, record)| record.version().is_zero()));
-
-        // Add a sender ciphertext to the output record. The bytes of a Version 0 record output do not hold one.
-        let mut json = serde_json::to_value(&fee).unwrap();
-        let output = &mut json["transition"]["outputs"][0];
-        assert_eq!(output["type"], "record");
-        assert!(output.get("sender_ciphertext").is_none());
-        output["sender_ciphertext"] = serde_json::Value::String(Field::<CurrentNetwork>::rand(rng).to_string());
-        let mutated_fee: Fee<CurrentNetwork> = serde_json::from_value(json).unwrap();
-        assert!(mutated_fee.transition().outputs()[0].sender_ciphertext().is_some());
+        let mutated_fee = Fee::from_unchecked(transition, fee.global_state_root(), fee.proof().cloned());
         assert_eq!(mutated_fee.to_bytes_le().unwrap(), fee.to_bytes_le().unwrap());
 
-        // The mutated fee has another cache key.
-        assert_ne!(
-            create_fee_cache_key_for_test(&vm, &mutated_fee, execution_id),
-            create_fee_cache_key_for_test(&vm, &fee, execution_id)
-        );
+        // The mutated fee has the cache key of the record.
+        let (consensus_version, inclusion_version) = fee_versions_for_test(&vm);
+        let (verifying_key, public_inputs) =
+            vm.process().verify_fee_transition(consensus_version, &fee, execution_id).unwrap();
+        type CurrentVM = VM<CurrentNetwork, crate::vm::test_helpers::LedgerType>;
+        let mutated_fee_cache_key = CurrentVM::create_fee_cache_key(
+            &mutated_fee,
+            &verifying_key,
+            &public_inputs,
+            consensus_version,
+            inclusion_version,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(vm.verified_fees.read().contains(&mutated_fee_cache_key));
+
+        // The mutated fee fails the input check, with and without the record.
+        let error = vm.check_fee_internal(&mutated_fee, execution_id, false).unwrap_err();
+        assert!(error.to_string().contains("Failed to verify a fee input"), "{error}");
+        vm.clear_verified_fees();
+        let error = vm.check_fee_internal(&mutated_fee, execution_id, false).unwrap_err();
+        assert!(error.to_string().contains("Failed to verify a fee input"), "{error}");
+        assert!(vm.verified_fees.read().is_empty());
     }
 
     #[test]
-    fn test_verified_fee_is_bound_to_the_deployment_or_execution_id() {
+    fn test_verified_fee_does_not_skip_the_deployment_or_execution_id_check() {
         let rng = &mut TestRng::default();
         let vm = sample_vm_with_empty_caches();
 
@@ -1910,11 +1922,12 @@ finalize verify:
         vm.check_fee(&transaction, None, false).unwrap();
         assert_eq!(vm.verified_fees.read().len(), 1);
 
-        // The same fee misses the record with another ID, and fails.
+        // The same fee fails with another ID.
         let other_id = execution_id + Field::one();
-        assert!(vm.check_fee_internal(&fee, other_id, false).is_err());
+        let error = vm.check_fee_internal(&fee, other_id, false).unwrap_err();
+        assert!(error.to_string().contains("Incorrect deployment or execution ID"), "{error}");
 
-        // The fee transaction of the rejected execution has the key of the record.
+        // The fee transaction of the rejected execution finds the record.
         let fee_transaction = Transaction::from_fee(fee).unwrap();
         vm.check_transaction(&fee_transaction, Some(execution_id), rng).unwrap();
         assert!(vm.check_transaction(&fee_transaction, Some(other_id), rng).is_err());

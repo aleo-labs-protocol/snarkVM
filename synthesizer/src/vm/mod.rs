@@ -118,9 +118,10 @@ use rayon::prelude::*;
 pub type TransactionCacheKey<N> = (<N as Network>::TransactionID, Vec<([U8<N>; 32], u16, u64, ConsensusVersion)>);
 
 // The key for the verified-fees cache.
-// The key is a tuple of the SHA-256 hash of the fee and of its verifying key, the deployment or execution ID, the consensus version
-// and the inclusion version. These are all that `Process::verify_fee` reads.
-type FeeCacheKey<N> = ([u8; 32], Field<N>, ConsensusVersion, InclusionVersion);
+// The key is a tuple of the SHA-256 hash of the fee, of its verifying key and of the public inputs of its proof,
+// the consensus version and the inclusion version. These fix every argument of `Trace::verify_fee_proof`.
+// The consensus version fixes the Varuna version.
+type FeeCacheKey = ([u8; 32], ConsensusVersion, InclusionVersion);
 
 #[derive(Clone)]
 pub struct VM<N: Network, C: ConsensusStorage<N>> {
@@ -132,8 +133,8 @@ pub struct VM<N: Network, C: ConsensusStorage<N>> {
     store: ConsensusStore<N, C>,
     /// A cache containing the list of recent partially-verified transactions.
     partially_verified_transactions: Arc<RwLock<LruCache<TransactionCacheKey<N>, N::TransmissionChecksum>>>,
-    /// A cache containing the list of recent verified fees.
-    verified_fees: Arc<RwLock<LruCache<FeeCacheKey<N>, ()>>>,
+    /// A cache containing the list of recent fees whose proof is verified.
+    verified_fees: Arc<RwLock<LruCache<FeeCacheKey, ()>>>,
     /// The restrictions list.
     restrictions: Restrictions<N>,
     /// The list of rejection reasons for pending confirmed transactions.

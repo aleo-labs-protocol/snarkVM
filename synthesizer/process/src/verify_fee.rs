@@ -29,6 +29,29 @@ impl<N: Network> Process<N> {
     ) -> Result<()> {
         let timer = timing_span!("Process::verify_fee").entered();
 
+        // Verify the fee transition.
+        let (verifying_key, inputs) = self.verify_fee_transition(consensus_version, fee, deployment_or_execution_id)?;
+        // Ensure the fee proof is valid.
+        Trace::verify_fee_proof(varuna_version, inclusion_version, (verifying_key, vec![inputs]), fee)?;
+        timing_event!("Verify the fee proof");
+        drop(timer);
+        Ok(())
+    }
+
+    /// Verifies the transition of the given fee is well-formed. This does *not* verify the fee proof.
+    /// Returns the verifying key and the public inputs that `Trace::verify_fee_proof` needs to verify the proof.
+    ///
+    /// It is public for other snarkVM crates, but it is not part of the API, and semver does not cover it.
+    #[doc(hidden)]
+    #[inline]
+    pub fn verify_fee_transition(
+        &self,
+        consensus_version: ConsensusVersion,
+        fee: &Fee<N>,
+        deployment_or_execution_id: Field<N>,
+    ) -> Result<(VerifyingKey<N>, Vec<N::Field>)> {
+        let timer = timing_span!("Process::verify_fee_transition").entered();
+
         // Retrieve the stack.
         let stack = self.get_stack(fee.program_id())?;
         // Retrieve the function from the stack.
@@ -95,26 +118,25 @@ impl<N: Network> Process<N> {
         timing_event!("Verify the deployment or execution ID");
 
         // Verify the fee transition is well-formed.
-        match is_fee_private {
-            true => self.verify_fee_private(consensus_version, varuna_version, inclusion_version, &fee)?,
-            false => self.verify_fee_public(varuna_version, inclusion_version, &fee)?,
-        }
+        let verifier_inputs = match is_fee_private {
+            true => self.verify_fee_private_transition(consensus_version, &fee)?,
+            false => self.verify_fee_public_transition(&fee)?,
+        };
         timing_event!("Verify the fee transition");
         drop(timer);
-        Ok(())
+        Ok(verifier_inputs)
     }
 }
 
 impl<N: Network> Process<N> {
     /// Verifies the transition for `credits.aleo/fee_private` is well-formed.
-    fn verify_fee_private(
+    /// Returns the verifying key and the public inputs for the fee proof.
+    fn verify_fee_private_transition(
         &self,
         consensus_version: ConsensusVersion,
-        varuna_version: VarunaVersion,
-        inclusion_version: InclusionVersion,
         fee: &&Fee<N>,
-    ) -> Result<()> {
-        let timer = timing_span!("Process::verify_fee_private").entered();
+    ) -> Result<(VerifyingKey<N>, Vec<N::Field>)> {
+        let timer = timing_span!("Process::verify_fee_private_transition").entered();
 
         // Retrieve the network ID.
         let network_id = U16::new(N::ID);
@@ -183,23 +205,15 @@ impl<N: Network> Process<N> {
 
         // Retrieve the verifying key.
         let verifying_key = stack.get_verifying_key(fee.function_name())?;
-
-        // Ensure the fee proof is valid.
-        Trace::verify_fee_proof(varuna_version, inclusion_version, (verifying_key, vec![inputs]), fee)?;
-        timing_event!("Verify the fee proof");
         drop(timer);
-        Ok(())
+        Ok((verifying_key, inputs))
     }
 
     /// Verifies the transition for `credits.aleo/fee_public` is well-formed.
+    /// Returns the verifying key and the public inputs for the fee proof.
     /// Attention: This method does *not* verify the account balance is sufficient.
-    fn verify_fee_public(
-        &self,
-        varuna_version: VarunaVersion,
-        inclusion_version: InclusionVersion,
-        fee: &&Fee<N>,
-    ) -> Result<()> {
-        let timer = timing_span!("Process::verify_fee_public").entered();
+    fn verify_fee_public_transition(&self, fee: &&Fee<N>) -> Result<(VerifyingKey<N>, Vec<N::Field>)> {
+        let timer = timing_span!("Process::verify_fee_public_transition").entered();
 
         // Retrieve the network ID.
         let network_id = U16::new(N::ID);
@@ -261,12 +275,8 @@ impl<N: Network> Process<N> {
 
         // Retrieve the verifying key.
         let verifying_key = stack.get_verifying_key(fee.function_name())?;
-
-        // Ensure the fee proof is valid.
-        Trace::verify_fee_proof(varuna_version, inclusion_version, (verifying_key, vec![inputs]), fee)?;
-        timing_event!("Verify the fee proof");
         drop(timer);
-        Ok(())
+        Ok((verifying_key, inputs))
     }
 }
 
@@ -321,12 +331,14 @@ mod tests {
                         )
                         .unwrap();
                 }
-                Transaction::Fee(_, fee) => match fee.is_fee_private() {
-                    true => process
-                        .verify_fee_private(ConsensusVersion::V8, VarunaVersion::V1, InclusionVersion::V0, &&fee)
-                        .unwrap(),
-                    false => process.verify_fee_public(VarunaVersion::V1, InclusionVersion::V0, &&fee).unwrap(),
-                },
+                Transaction::Fee(_, fee) => {
+                    let (verifying_key, inputs) = match fee.is_fee_private() {
+                        true => process.verify_fee_private_transition(ConsensusVersion::V8, &&fee).unwrap(),
+                        false => process.verify_fee_public_transition(&&fee).unwrap(),
+                    };
+                    let verifier_inputs = (verifying_key, vec![inputs]);
+                    Trace::verify_fee_proof(VarunaVersion::V1, InclusionVersion::V0, verifier_inputs, &fee).unwrap();
+                }
             }
         }
     }
