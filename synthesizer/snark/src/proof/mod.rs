@@ -16,23 +16,74 @@
 use snarkvm_algorithms::snark::varuna::{VarunaVersion, proof_size as varuna_proof_size};
 
 use super::*;
+use crate::pq_padding::{PaddingKind, sample_padding};
 
 mod bytes;
 mod parse;
 mod serialize;
 
+/// A proof: a Varuna proof, and for a version 2 proof a padding blob that verification ignores.
+///
+/// The padding stands in for the bytes of a larger proof in load tests; see [`crate::pq_padding`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct Proof<N: Network> {
     /// The proof.
     proof: varuna::Proof<N::PairingCurve>,
+    /// The padding blob. `None` is a version 1 proof, and `Some` a version 2 proof.
+    padding: Option<Vec<u8>>,
 }
 
 impl<N: Network> Proof<N> {
-    /// Initializes a new proof.
+    /// Initializes a new version 1 proof.
     pub const fn new(proof: varuna::Proof<N::PairingCurve>) -> Self {
-        Self { proof }
+        Self { proof, padding: None }
+    }
+
+    /// Returns the padding blob, if this is a version 2 proof.
+    pub fn padding(&self) -> Option<&[u8]> {
+        self.padding.as_deref()
+    }
+
+    /// Returns the number of bytes the padding adds to the serialized proof: the blob and its length prefix.
+    /// It is zero for a version 1 proof.
+    pub fn padding_size_in_bytes(&self) -> usize {
+        self.padding.as_ref().map_or(0, |padding| PADDING_LENGTH_PREFIX_SIZE + padding.len())
+    }
+
+    /// Returns this proof as a version 2 proof with the given padding blob.
+    pub fn with_padding(self, padding: Vec<u8>) -> Self {
+        Self { proof: self.proof, padding: Some(padding) }
+    }
+
+    /// Returns this proof as a version 1 proof, without padding.
+    pub fn without_padding(self) -> Self {
+        Self { proof: self.proof, padding: None }
+    }
+
+    /// Returns this proof padded so that it serializes to about `target_size` bytes.
+    ///
+    /// The blob is as large as fits within `target_size`, rounded down to whole field elements for
+    /// [`PaddingKind::Field`]. If the unpadded proof already reaches `target_size`, it is returned unpadded.
+    pub fn padded_to_size<R: Rng + CryptoRng>(
+        self,
+        target_size: usize,
+        kind: PaddingKind,
+        rng: &mut R,
+    ) -> Result<Self> {
+        let proof = self.without_padding();
+        let unpadded_size = proof.to_bytes_le()?.len();
+        match target_size.checked_sub(unpadded_size + PADDING_LENGTH_PREFIX_SIZE) {
+            Some(blob_size) if target_size > unpadded_size => {
+                let padding = sample_padding::<N, R>(blob_size, kind, rng);
+                Ok(proof.with_padding(padding))
+            }
+            _ => Ok(proof),
+        }
     }
 }
+
+/// The size of the little-endian `u32` length prefix on a version 2 proof's padding blob.
+pub const PADDING_LENGTH_PREFIX_SIZE: usize = 4;
 
 impl<N: Network> Deref for Proof<N> {
     type Target = varuna::Proof<N::PairingCurve>;

@@ -32,7 +32,9 @@ mod certificate;
 pub use certificate::Certificate;
 
 mod proof;
-pub use proof::{Proof, proof_size};
+pub use proof::{PADDING_LENGTH_PREFIX_SIZE, Proof, proof_size};
+
+pub mod pq_padding;
 
 mod proving_key;
 pub use proving_key::ProvingKey;
