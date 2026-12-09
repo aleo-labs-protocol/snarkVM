@@ -29,7 +29,7 @@ use super::*;
 
 use std::str::FromStr;
 
-fn translation_assignment_from_record_str(
+pub(crate) fn translation_assignment_from_record_str(
     record_str: &str,
     is_to_static: bool,
     is_external_record: bool,

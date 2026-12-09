@@ -52,12 +52,25 @@ impl<N: Network> InclusionV0Assignment<N> {
     /// [[ serial_number ]] := Commit( commitment || Hash( COFACTOR * gamma ) )
     /// ```
     pub fn to_circuit_assignment<A: circuit::Aleo<Network = N>>(&self) -> Result<circuit::Assignment<N::Field>> {
-        A::with_fresh_circuit(|| self.to_circuit_assignment_inner::<A>())
+        self.to_circuit_assignment_with_mode::<A>(circuit::SynthesisMode::Full)
+    }
+
+    /// Returns the circuit assignment for state path verification, synthesized in `synthesis_mode`.
+    pub(crate) fn to_circuit_assignment_with_mode<A: circuit::Aleo<Network = N>>(
+        &self,
+        synthesis_mode: circuit::SynthesisMode,
+    ) -> Result<circuit::Assignment<N::Field>> {
+        A::with_fresh_circuit(|| self.to_circuit_assignment_inner::<A>(synthesis_mode))
     }
 
     /// Synthesizes the circuit for state path verification in the current circuit state, and ejects its assignment.
-    fn to_circuit_assignment_inner<A: circuit::Aleo<Network = N>>(&self) -> Result<circuit::Assignment<N::Field>> {
+    fn to_circuit_assignment_inner<A: circuit::Aleo<Network = N>>(
+        &self,
+        synthesis_mode: circuit::SynthesisMode,
+    ) -> Result<circuit::Assignment<N::Field>> {
         use circuit::Inject;
+
+        A::set_synthesis_mode(synthesis_mode);
 
         // Inject the state path as `Mode::Private` (with a global state root as `Mode::Public`).
         let state_path = circuit::StatePath::<A>::new(circuit::Mode::Private, self.state_path.clone());
