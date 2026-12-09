@@ -24,16 +24,51 @@
 ///
 /// A witness whose length depends on its value would change the circuit,
 /// so a `Vec` witness states its length as `witness!([len] |..| ..)`.
+///
+/// The caller names its environment `E`:
+/// ```
+/// use snarkvm_circuit_environment::{Circuit, Eject, Environment, Inject, Mode};
+/// # use snarkvm_circuit_environment::InjectPlaceholder;
+/// # struct Foo(Mode, u8);
+/// # impl Inject for Foo {
+/// #     type Primitive = u8;
+/// #     fn new(mode: Mode, value: u8) -> Self {
+/// #         Self(mode, value)
+/// #     }
+/// # }
+/// # impl InjectPlaceholder for Foo {
+/// #     fn placeholder() -> u8 {
+/// #         0
+/// #     }
+/// # }
+/// # impl Eject for Foo {
+/// #     type Primitive = u8;
+/// #     fn eject_mode(&self) -> Mode {
+/// #         self.0
+/// #     }
+/// #     fn eject_value(&self) -> u8 {
+/// #         self.1
+/// #     }
+/// # }
+/// type E = Circuit;
+///
+/// let (x, y) = (Foo::new(Mode::Private, 3), Foo::new(Mode::Constant, 5));
+/// let z: Foo = snarkvm_circuit_environment::witness!(|x, y| x + y);
+/// assert_eq!((Mode::Private, 8), (z.eject_mode(), z.eject_value()));
+///
+/// let bits: Vec<Foo> = snarkvm_circuit_environment::witness!([2] | x, y | vec![x, y]);
+/// assert_eq!(vec![3, 5], bits.iter().map(Eject::eject_value).collect::<Vec<_>>());
+/// ```
 #[macro_export]
 macro_rules! witness {
     ([$len:expr] | $($circuit:ident),* | $logic:expr) => {{
         // Determine the witness mode, by checking if all given circuits are constant.
-        let mode = witness_mode!($( $circuit ),*);
+        let mode = $crate::witness_mode!($( $circuit ),*);
         let len: usize = $len;
 
         match E::computes_values(mode) {
             true => {
-                let output: Vec<_> = witness!(@logic mode, | $($circuit),* | { $logic });
+                let output: Vec<_> = $crate::witness!(@logic mode, | $($circuit),* | { $logic });
                 if output.len() != len {
                     E::halt(format!("The witness length {} does not match its stated length {len}", output.len()))
                 }
@@ -45,22 +80,22 @@ macro_rules! witness {
     (@logic $mode:ident, | $($circuit:ident),* | $block:block) => {
         E::new_witness($mode, || {
             // Reassign each circuit to its primitive type.
-            $( let rename_selfs!($circuit) = $circuit.eject_value(); )*
+            $( let $crate::rename_selfs!($circuit) = $circuit.eject_value(); )*
             // Execute the code block, returning the primitive to be injected.
-            rename_selfs!($block)
+            $crate::rename_selfs!($block)
         })
     };
     (| $($circuit:ident),* | $block:block) => {{
         // Determine the witness mode, by checking if all given circuits are constant.
-        let mode = witness_mode!($( $circuit ),*);
+        let mode = $crate::witness_mode!($( $circuit ),*);
 
         match E::computes_values(mode) {
-            true => witness!(@logic mode, | $($circuit),* | $block),
+            true => $crate::witness!(@logic mode, | $($circuit),* | $block),
             false => $crate::InjectPlaceholder::new_placeholder(mode),
         }
     }};
     (| $($circuit:ident),* | $logic:expr) => {{
-        witness!(| $($circuit),* | { $logic })
+        $crate::witness!(| $($circuit),* | { $logic })
     }};
 }
 
@@ -70,8 +105,8 @@ macro_rules! witness_mode {
     ($($circuit:ident),*) => {{
         // Determine the witness mode, by checking if all given circuits are constant.
         match $( $circuit.is_constant() & )* true {
-            true => Mode::Constant,
-            false => Mode::Private
+            true => $crate::Mode::Constant,
+            false => $crate::Mode::Private
         }
     }}
 }
