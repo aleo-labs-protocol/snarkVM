@@ -157,6 +157,7 @@ pub trait StackTrait<N: Network>: crate::sealed_execution::Sealed {
     fn contains_dynamic_call(&self, function_name: &Identifier<N>) -> Result<bool>;
 
     /// Samples a value for the given value_type.
+    #[deprecated(since = "5.2.0", note = "The VM does not sample values. Build the value in the caller.")]
     fn sample_value<R: Rng + CryptoRng>(
         &self,
         burner_address: &Address<N>,
@@ -164,22 +165,17 @@ pub trait StackTrait<N: Network>: crate::sealed_execution::Sealed {
         rng: &mut R,
     ) -> Result<Value<N>>;
 
+    /// Returns the placeholder value of the given register type. Each literal in it is
+    /// `Literal::placeholder`, and the zero address owns a record.
+    fn placeholder_value(&self, register_type: &RegisterType<N>) -> Result<Value<N>>;
+
     /// Returns a record for the given record name, with the given burner address and nonce.
+    #[deprecated(since = "5.2.0", note = "The VM does not sample records. Build the record in the caller.")]
     fn sample_record<R: Rng + CryptoRng>(
         &self,
         burner_address: &Address<N>,
         record_name: &Identifier<N>,
         record_nonce: Group<N>,
-        rng: &mut R,
-    ) -> Result<Record<N, Plaintext<N>>>;
-
-    /// Returns a record for the given record name, deriving the nonce from tvk and index.
-    fn sample_record_using_tvk<R: Rng + CryptoRng>(
-        &self,
-        burner_address: &Address<N>,
-        record_name: &Identifier<N>,
-        tvk: Field<N>,
-        index: Field<N>,
         rng: &mut R,
     ) -> Result<Record<N, Plaintext<N>>>;
 

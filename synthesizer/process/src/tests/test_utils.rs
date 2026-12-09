@@ -13,9 +13,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::Process;
-use circuit::network::AleoV0;
-use console::network::MainnetV0;
+use crate::{Assignments, CallStack, CheckDeploymentSettings, Process, Stack};
+use circuit::{Assignment, network::AleoV0};
+use console::{
+    account::{Address, PrivateKey},
+    network::{MainnetV0, prelude::*},
+    program::{Identifier, Request, Value},
+    types::Field,
+};
+use snarkvm_synthesizer_program::StackTrait;
 
 use std::sync::OnceLock;
 
@@ -54,4 +60,73 @@ pub fn start_callers_synthesis() -> CircuitSnapshot {
 pub fn shared_process() -> &'static Process<CurrentNetwork> {
     static PROCESS: OnceLock<Process<CurrentNetwork>> = OnceLock::new();
     PROCESS.get_or_init(|| Process::load().unwrap())
+}
+
+/// Returns a `CheckDeployment` call stack for one root call to `function_name`, and its assignments.
+pub fn check_deployment_call_stack<N: Network>(
+    stack: &Stack<N>,
+    function_name: Identifier<N>,
+    settings: CheckDeploymentSettings,
+) -> (CallStack<N>, Assignments<N>) {
+    // Retrieve the input types.
+    let input_types = stack.program().get_function(&function_name).unwrap().input_types();
+    // Compute the root request from placeholders, as in deployment verification.
+    let request = Request::placeholder(
+        Address::zero(),
+        *stack.program_id(),
+        function_name,
+        stack.placeholder_inputs(&input_types).unwrap(),
+        &input_types,
+        false,
+    )
+    .unwrap();
+    let private_key = PrivateKey::try_from(Field::zero()).unwrap();
+    let assignments = Assignments::<N>::default();
+    (CallStack::CheckDeployment(vec![request], private_key, assignments.clone(), settings), assignments)
+}
+
+/// Synthesizes the `CheckDeployment` circuit of `function_name`, and returns its assignment.
+pub fn check_deployment_assignment<N: Network, A: circuit::Aleo<Network = N>>(
+    stack: &Stack<N>,
+    function_name: Identifier<N>,
+) -> Assignment<N::Field> {
+    let settings = CheckDeploymentSettings { limits_hold_after_calls: true, ..Default::default() };
+    let (call_stack, assignments) = check_deployment_call_stack(stack, function_name, settings);
+    stack.execute_function::<A, _>(call_stack, None, None, &mut TestRng::default()).unwrap();
+    assignments.write().pop().unwrap().0
+}
+
+/// Executes `function_name` on the given inputs in `PackageRun` mode, and returns the assignment of its circuit.
+pub fn execution_assignment<N: Network, A: circuit::Aleo<Network = N>>(
+    stack: &Stack<N>,
+    private_key: &PrivateKey<N>,
+    function_name: Identifier<N>,
+    inputs: &[Value<N>],
+    rng: &mut TestRng,
+) -> Result<Assignment<N::Field>> {
+    // Retrieve the input types.
+    let input_types = stack.program().get_function(&function_name)?.input_types();
+    // Retrieve the program checksum, if the program has a constructor.
+    let program_checksum = match stack.program().contains_constructor() {
+        true => Some(stack.program_checksum_as_field()?),
+        false => None,
+    };
+    let request = Request::sign(
+        private_key,
+        *stack.program_id(),
+        function_name,
+        inputs.iter(),
+        &input_types,
+        None,
+        true,
+        program_checksum,
+        false,
+        rng,
+    )?;
+    let assignments = Assignments::<N>::default();
+    let call_stack = CallStack::PackageRun(vec![request], *private_key, assignments.clone());
+    stack.execute_function::<A, _>(call_stack, None, None, rng)?;
+    // The root call finishes last.
+    let (assignment, _) = assignments.write().pop().ok_or_else(|| anyhow!("Missing the assignment"))?;
+    Ok(assignment)
 }

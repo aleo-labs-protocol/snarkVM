@@ -17,9 +17,8 @@ use super::*;
 
 use console::program::DynamicRecord;
 
-// Since |scalar field| ~ |base field|/4, we deploy each program template enough times N = 3 that a
-// value which does not fit inside a Scalar will be sampled with a high enough probability 1 - 1/4^N.
-const NUM_DEPLOYMENTS: usize = 3;
+// The deployment check draws no values, so one deployment of each program template decides its verdict.
+const NUM_DEPLOYMENTS: usize = 1;
 
 // Tests that a function which receives a Field/Group/Address input, casts it to
 // a Scalar and outputs the latter, deploys correctly.

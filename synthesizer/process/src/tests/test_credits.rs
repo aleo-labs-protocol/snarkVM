@@ -2844,95 +2844,32 @@ fn test_bond_validator_with_different_commission_fails() {
 mod sanity_checks {
     use super::*;
     use crate::{
-        Assignments,
-        CallStack,
         CheckDeploymentSettings,
-        Stack,
-        tests::test_utils::{circuit_snapshot, shared_process, start_callers_synthesis},
+        tests::test_utils::{
+            check_deployment_assignment,
+            check_deployment_call_stack,
+            circuit_snapshot,
+            execution_assignment,
+            shared_process,
+            start_callers_synthesis,
+        },
     };
-    use circuit::Assignment;
-    use console::{program::Request, types::Field};
-    use snarkvm_synthesizer_program::StackTrait;
-
-    /// Returns a `CheckDeployment` call stack for one root call to the given function, and its assignments.
-    fn check_deployment_call_stack<N: Network>(
-        stack: &Stack<N>,
-        private_key: &PrivateKey<N>,
-        function_name: Identifier<N>,
-        inputs: &[Value<N>],
-        constraint_limit: Option<u64>,
-        rng: &mut TestRng,
-    ) -> (CallStack<N>, Assignments<N>) {
-        // Retrieve the program.
-        let program = stack.program();
-        // Get the program ID.
-        let program_id = *program.id();
-        // Retrieve the input types.
-        let input_types = program.get_function(&function_name).unwrap().input_types();
-        // Retrieve the program checksum, if the program has a constructor.
-        let program_checksum = match stack.program().contains_constructor() {
-            true => Some(stack.program_checksum_as_field().unwrap()),
-            false => None,
-        };
-        // Sample 'root_tvk'.
-        let root_tvk = None;
-        // Set 'is_root' to true.
-        let is_root = true;
-        // Compute the request.
-        let request = Request::sign(
-            private_key,
-            program_id,
-            function_name,
-            inputs.iter(),
-            &input_types,
-            root_tvk,
-            is_root,
-            program_checksum,
-            false,
-            rng,
-        )
-        .unwrap();
-        // Initialize the assignments.
-        let assignments = Assignments::<N>::default();
-        // Initialize the call stack.
-        let call_stack =
-            CallStack::CheckDeployment(vec![request], *private_key, assignments.clone(), CheckDeploymentSettings {
-                constraint_limit,
-                variable_limit: None,
-                non_zero_limit: None,
-                limits_hold_after_calls: true,
-            });
-        (call_stack, assignments)
-    }
-
-    fn get_assignment<N: Network, A: circuit::Aleo<Network = N>>(
-        stack: &Stack<N>,
-        private_key: &PrivateKey<N>,
-        function_name: Identifier<N>,
-        inputs: &[Value<N>],
-        rng: &mut TestRng,
-    ) -> Assignment<<N as Environment>::Field> {
-        let (call_stack, assignments) =
-            check_deployment_call_stack(stack, private_key, function_name, inputs, None, rng);
-        // Synthesize the circuit.
-        let _response = stack.execute_function::<A, _>(call_stack, None, None, rng).unwrap();
-        // Retrieve the assignment.
-        assignments.read().last().unwrap().0.clone()
-    }
+    use console::types::Field;
 
     #[test]
     fn test_execute_function_leaves_the_callers_circuit() {
         use circuit::Environment;
 
         let rng = &mut TestRng::default();
-        let private_key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
-        let caller = Address::try_from(&private_key).unwrap();
         let stack = shared_process().get_stack(ProgramID::from_str("credits.aleo").unwrap()).unwrap();
         let function_name = Identifier::from_str("transfer_public").unwrap();
-        let inputs =
-            [Value::<CurrentNetwork>::from_str(&format!("{caller}")).unwrap(), Value::from_str("1u64").unwrap()];
-        let (succeeds, _) = check_deployment_call_stack(&stack, &private_key, function_name, &inputs, None, rng);
-        let (halts, _) = check_deployment_call_stack(&stack, &private_key, function_name, &inputs, Some(1), rng);
+        let settings = |constraint_limit| CheckDeploymentSettings {
+            constraint_limit,
+            limits_hold_after_calls: true,
+            ..Default::default()
+        };
+        let (succeeds, _) = check_deployment_call_stack(&stack, function_name, settings(None));
+        let (halts, _) = check_deployment_call_stack(&stack, function_name, settings(Some(1)));
 
         CurrentAleo::with_fresh_circuit(|| {
             let callers = start_callers_synthesis();
@@ -2971,8 +2908,11 @@ mod sanity_checks {
         let r1 = Value::<CurrentNetwork>::from_str(&format!("{caller}")).unwrap();
         let r2 = Value::<CurrentNetwork>::from_str("1_500_000_000_000_000_u64").unwrap();
 
-        // Compute the assignment.
-        let assignment = get_assignment::<_, CurrentAleo>(&stack, &private_key, function_name, &[r0, r1, r2], rng);
+        // Compute the assignment of an execution, and the assignment of the deployment check.
+        let assignment =
+            execution_assignment::<_, CurrentAleo>(&stack, &private_key, function_name, &[r0, r1, r2], rng).unwrap();
+        let without_values = check_deployment_assignment::<_, CurrentAleo>(&stack, function_name);
+        circuit::environment::compare_constraints(&assignment, &without_values).unwrap();
         assert_eq!(18, assignment.num_public());
         assert_eq!(62398, assignment.num_private());
         assert_eq!(62461, assignment.num_constraints());
@@ -2997,8 +2937,11 @@ mod sanity_checks {
         let r0 = Value::<CurrentNetwork>::from_str(&format!("{caller}")).unwrap();
         let r1 = Value::<CurrentNetwork>::from_str("1_500_000_000_000_000_u64").unwrap();
 
-        // Compute the assignment.
-        let assignment = get_assignment::<_, CurrentAleo>(&stack, &private_key, function_name, &[r0, r1], rng);
+        // Compute the assignment of an execution, and the assignment of the deployment check.
+        let assignment =
+            execution_assignment::<_, CurrentAleo>(&stack, &private_key, function_name, &[r0, r1], rng).unwrap();
+        let without_values = check_deployment_assignment::<_, CurrentAleo>(&stack, function_name);
+        circuit::environment::compare_constraints(&assignment, &without_values).unwrap();
         assert_eq!(11, assignment.num_public());
         assert_eq!(12318, assignment.num_private());
         assert_eq!(12325, assignment.num_constraints());
@@ -3023,8 +2966,11 @@ mod sanity_checks {
         let r0 = Value::<CurrentNetwork>::from_str(&format!("{signer}")).unwrap();
         let r1 = Value::<CurrentNetwork>::from_str("1_500_000_000_000_000_u64").unwrap();
 
-        // Compute the assignment.
-        let assignment = get_assignment::<_, CurrentAleo>(&stack, &private_key, function_name, &[r0, r1], rng);
+        // Compute the assignment of an execution, and the assignment of the deployment check.
+        let assignment =
+            execution_assignment::<_, CurrentAleo>(&stack, &private_key, function_name, &[r0, r1], rng).unwrap();
+        let without_values = check_deployment_assignment::<_, CurrentAleo>(&stack, function_name);
+        circuit::environment::compare_constraints(&assignment, &without_values).unwrap();
         assert_eq!(11, assignment.num_public());
         assert_eq!(12323, assignment.num_private());
         assert_eq!(12330, assignment.num_constraints());
@@ -3055,8 +3001,12 @@ mod sanity_checks {
         let r2 = Value::<CurrentNetwork>::from_str("500_000_000_000_000_u64").unwrap();
         let r3 = Value::<CurrentNetwork>::from_str(&Field::<CurrentNetwork>::rand(rng).to_string()).unwrap();
 
-        // Compute the assignment.
-        let assignment = get_assignment::<_, CurrentAleo>(&stack, &private_key, function_name, &[r0, r1, r2, r3], rng);
+        // Compute the assignment of an execution, and the assignment of the deployment check.
+        let assignment =
+            execution_assignment::<_, CurrentAleo>(&stack, &private_key, function_name, &[r0, r1, r2, r3], rng)
+                .unwrap();
+        let without_values = check_deployment_assignment::<_, CurrentAleo>(&stack, function_name);
+        circuit::environment::compare_constraints(&assignment, &without_values).unwrap();
         assert_eq!(16, assignment.num_public());
         assert_eq!(45456, assignment.num_private());
         assert_eq!(45502, assignment.num_constraints());
@@ -3081,8 +3031,11 @@ mod sanity_checks {
         let r1 = Value::<CurrentNetwork>::from_str("500_000_000_000_000_u64").unwrap();
         let r2 = Value::<CurrentNetwork>::from_str(&Field::<CurrentNetwork>::rand(rng).to_string()).unwrap();
 
-        // Compute the assignment.
-        let assignment = get_assignment::<_, CurrentAleo>(&stack, &private_key, function_name, &[r0, r1, r2], rng);
+        // Compute the assignment of an execution, and the assignment of the deployment check.
+        let assignment =
+            execution_assignment::<_, CurrentAleo>(&stack, &private_key, function_name, &[r0, r1, r2], rng).unwrap();
+        let without_values = check_deployment_assignment::<_, CurrentAleo>(&stack, function_name);
+        circuit::environment::compare_constraints(&assignment, &without_values).unwrap();
         assert_eq!(12, assignment.num_public());
         assert_eq!(12920, assignment.num_private());
         assert_eq!(12930, assignment.num_constraints());

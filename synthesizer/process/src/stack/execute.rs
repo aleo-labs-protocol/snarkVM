@@ -221,9 +221,10 @@ impl<N: Network> Stack<N> {
         // Discard the constants that the first initialization on a thread adds to the circuit.
         A::reset();
 
-        // If in 'CheckDeployment' mode, set the synthesis limits. A `call` ejects the circuit, which clears them, and
-        // restores them if the call stack says that the limits hold after calls.
-        call_stack.set_synthesis_limits::<A>(false);
+        // Apply the synthesis settings: the mode of a synthesis without values, and the limits of 'CheckDeployment'
+        // mode. A `call` ejects the circuit, which clears them. It restores the mode, and the limits if the settings
+        // say that they hold after calls.
+        call_stack.set_synthesis_settings::<A>(false);
 
         // Retrieve the next request.
         let console_request = call_stack.pop()?;
@@ -289,8 +290,8 @@ impl<N: Network> Stack<N> {
 
         let call_stack_type = call_stack.type_as_string();
 
-        // Ensure the request is well-formed.
-        if !console_request.verify(&input_types, console_is_root, program_checksum) {
+        // Ensure the request is well-formed. Without values, the request is an unsigned placeholder.
+        if !call_stack.without_values() && !console_request.verify(&input_types, console_is_root, program_checksum) {
             return Err(anyhow!("[Execute] Request is invalid").into());
         }
         timing_event!("Verify the console request");
