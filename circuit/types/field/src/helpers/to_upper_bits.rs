@@ -50,7 +50,7 @@ impl<E: Environment> ToUpperBits for Field<E> {
         }
 
         // Construct a vector of `Boolean`s comprising the bits of the field value.
-        let bits: Vec<Boolean<E>> = witness!(|self| self.to_bits_be().into_iter().take(k).collect());
+        let bits: Vec<Boolean<E>> = witness!([k] | self | self.to_bits_be().into_iter().take(k).collect());
 
         // Reconstruct the bits as a linear combination representing the original field value.
         let mut accumulator = Field::zero();
