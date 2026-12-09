@@ -24,6 +24,7 @@ pub use fee::*;
 
 mod bytes;
 mod merkle;
+mod pq_padding;
 mod serialize;
 mod string;
 
