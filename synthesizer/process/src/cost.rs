@@ -64,6 +64,12 @@ pub fn execution_cost<N: Network>(
     consensus_version: ConsensusVersion,
 ) -> Result<(MinimumCost, ExecuteCostDetails)> {
     let execution_size = execution.size_in_bytes()?;
+    // On a development network, the padding of a version 2 proof is not priced: the execution costs
+    // exactly what it would with the unpadded proof, so the padding can be added after proving.
+    #[cfg(feature = "dev-network")]
+    let execution_size = execution_size
+        .checked_sub(u64::try_from(execution.proof().map_or(0, |proof| proof.padding_size_in_bytes()))?)
+        .ok_or_else(|| anyhow!("The execution is smaller than its proof padding"))?;
 
     execution_cost_given_size(process, execution, execution_size, consensus_version)
 }
@@ -1759,6 +1765,41 @@ finalize price:
         // Ensure storage costs compute correctly.
         assert_eq!(storage_cost_under_5000, execution_storage_cost::<MainnetV0>(execution_size_under_5000));
         assert_eq!(storage_cost_over_5000, execution_storage_cost::<MainnetV0>(execution_size_over_5000));
+    }
+
+    #[test]
+    fn test_execution_cost_of_padded_proof() {
+        use snarkvm_synthesizer_snark::{PADDING_LENGTH_PREFIX_SIZE, pq_padding::PaddingKind};
+
+        let rng = &mut TestRng::default();
+        let consensus_version = ConsensusVersion::latest();
+        let mut process = Process::load().unwrap();
+        let program = Program::from_str(SIZE_BOUNDARY_PROGRAM).unwrap();
+        let function_name = Identifier::from_str("under_five_thousand").unwrap();
+        let execution = get_execution(&mut process, &program, &function_name, ["2group"].into_iter());
+        let (unpadded_cost, unpadded_details) = execution_cost(&process, &execution, consensus_version).unwrap();
+
+        // Pad the proof to 100 KB, well into the quadratic region of the storage cost.
+        let proof = execution.proof().unwrap().clone().padded_to_size(100_000, PaddingKind::Field, rng).unwrap();
+        let padding_size = proof.padding_size_in_bytes();
+        assert!(padding_size > 90_000);
+        assert_eq!(padding_size, proof.padding().unwrap().len() + PADDING_LENGTH_PREFIX_SIZE);
+        let padded =
+            Execution::from(execution.transitions().cloned(), execution.global_state_root(), Some(proof)).unwrap();
+        assert_eq!(padded.size_in_bytes().unwrap(), execution.size_in_bytes().unwrap() + padding_size as u64);
+        assert_eq!(padded.to_execution_id().unwrap(), execution.to_execution_id().unwrap());
+        let (padded_cost, padded_details) = execution_cost(&process, &padded, consensus_version).unwrap();
+
+        if cfg!(feature = "dev-network") {
+            // A development network prices the padded execution exactly as the unpadded one.
+            assert_eq!(padded_cost, unpadded_cost);
+            assert_eq!(padded_details, unpadded_details);
+        } else {
+            // Otherwise the padding is priced by the quadratic storage term.
+            let padded_size = padded.size_in_bytes().unwrap();
+            assert_eq!(padded_details.0, execution_storage_cost::<MainnetV0>(padded_size));
+            assert!(padded_cost > unpadded_cost);
+        }
     }
 
     #[test]

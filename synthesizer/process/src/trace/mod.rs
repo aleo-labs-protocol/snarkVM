@@ -30,7 +30,7 @@ use console::{
 use snarkvm_algorithms::snark::varuna::VarunaVersion;
 use snarkvm_ledger_block::{Execution, Fee, Transition};
 use snarkvm_ledger_query::QueryTrait;
-use snarkvm_synthesizer_snark::{Proof, ProvingKey, VerifyingKey};
+use snarkvm_synthesizer_snark::{Proof, ProvingKey, VerifyingKey, pq_padding};
 
 use std::{collections::HashMap, sync::OnceLock};
 
@@ -318,7 +318,7 @@ impl<N: Network> Trace<N> {
         // Retrieve the proof.
         let Some(proof) = execution.proof() else { bail!("Expected the execution to contain a proof") };
         // Verify the execution proof.
-        match Self::verify_batch(
+        let result = Self::verify_batch(
             locator,
             varuna_version,
             inclusion_version,
@@ -326,7 +326,10 @@ impl<N: Network> Trace<N> {
             global_state_root,
             execution.transitions(),
             proof,
-        ) {
+        );
+        // Spend the configured extra verification time, whatever the result.
+        pq_padding::after_execution_proof_verification();
+        match result {
             Ok(()) => Ok(()),
             Err(e) => bail!("Execution is invalid - {e}"),
         }
@@ -352,7 +355,7 @@ impl<N: Network> Trace<N> {
         // Retrieve the proof.
         let Some(proof) = fee.proof() else { bail!("Expected the fee to contain a proof") };
         // Verify the fee proof.
-        match Self::verify_batch(
+        let result = Self::verify_batch(
             "credits.aleo/fee (private or public)",
             varuna_version,
             inclusion_version,
@@ -360,7 +363,10 @@ impl<N: Network> Trace<N> {
             global_state_root,
             [fee.transition()].into_iter(),
             proof,
-        ) {
+        );
+        // Spend the configured extra verification time, whatever the result.
+        pq_padding::after_fee_proof_verification();
+        match result {
             Ok(()) => Ok(()),
             Err(e) => bail!("Fee is invalid - {e}"),
         }
