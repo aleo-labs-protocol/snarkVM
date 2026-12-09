@@ -262,6 +262,19 @@ impl<N: Network> Stack<N> {
 
         // Retrieve the function from the program.
         let function = self.get_function(console_request.function_name())?;
+
+        // The prover takes the constraints from the proving key, so an execution that has one only counts its own.
+        // It holds the key to the end, so an eviction meanwhile cannot leave an unstored assignment without one.
+        let is_execute = matches!(call_stack, CallStack::Execute(..));
+        let held_proving_key = match is_execute {
+            true => self.proving_keys.read().get(function.name()).cloned(),
+            false => None,
+        };
+        let stores_constraints = held_proving_key.is_none();
+        if !stores_constraints {
+            A::set_synthesis_mode(circuit::SynthesisMode::WithoutStoredConstraints);
+        }
+
         // Retrieve the number of inputs.
         let num_inputs = function.inputs().len();
         // Ensure the number of inputs matches the number of input statements.
@@ -609,8 +622,8 @@ impl<N: Network> Stack<N> {
 
         // If the circuit is in `Synthesize` or `Execute` mode, synthesize the circuit key, if it does not exist.
         if matches!(registers.call_stack_ref(), CallStack::Synthesize(..) | CallStack::Execute(..)) {
-            // If the proving key does not exist, then synthesize it.
-            if !self.contains_proving_key(function.name()) {
+            // If the proving key does not exist, then synthesize it. An unstored assignment cannot index a key.
+            if stores_constraints && !self.contains_proving_key(function.name()) {
                 // Add the circuit key to the mapping.
                 self.synthesize_from_assignment(function.name(), &assignment)?;
                 timing_event!("Synthesize the {} circuit key", function.name());
@@ -666,7 +679,10 @@ impl<N: Network> Stack<N> {
             )?;
 
             // Retrieve the proving key.
-            let proving_key = self.get_proving_key(function.name())?;
+            let proving_key = match held_proving_key {
+                Some(proving_key) => proving_key,
+                None => self.get_proving_key(function.name())?,
+            };
             // Construct the call metrics.
             let metrics = CallMetrics {
                 program_id: *self.program_id(),

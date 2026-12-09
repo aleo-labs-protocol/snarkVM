@@ -35,6 +35,8 @@ pub struct Assignment<F: PrimeField> {
     constraints: Arc<[Arc<Constraint<F>>]>,
     /// The number of constants, public, and private variables in the assignment.
     num_variables: u64,
+    /// The number of constraints counted but not stored.
+    num_unstored_constraints: u64,
 }
 
 impl<F: PrimeField> From<crate::R1CS<F>> for Assignment<F> {
@@ -43,9 +45,15 @@ impl<F: PrimeField> From<crate::R1CS<F>> for Assignment<F> {
         #[cfg(feature = "save_r1cs_hashes")]
         r1cs.save_hash();
 
-        let R1CS { public, private, constraints, num_variables, .. } = r1cs;
+        let R1CS { public, private, constraints, num_variables, num_unstored_constraints, .. } = r1cs;
 
-        Self { public: public.into(), private: private.into(), constraints: constraints.into(), num_variables }
+        Self {
+            public: public.into(),
+            private: private.into(),
+            constraints: constraints.into(),
+            num_variables,
+            num_unstored_constraints,
+        }
     }
 }
 
@@ -60,7 +68,8 @@ impl<F: PrimeField> Assignment<F> {
         &self.private
     }
 
-    /// Returns the constraints of the assignment.
+    /// Returns the stored constraints of the assignment.
+    /// An assignment synthesized without storing its constraints has none, even when `num_constraints` is not zero.
     pub const fn constraints(&self) -> &Arc<[Arc<Constraint<F>>]> {
         &self.constraints
     }
@@ -82,10 +91,11 @@ impl<F: PrimeField> Assignment<F> {
 
     /// Returns the number of constraints in the assignment.
     pub fn num_constraints(&self) -> u64 {
-        self.constraints.len() as u64
+        self.constraints.len() as u64 + self.num_unstored_constraints
     }
 
-    /// Returns the number of nonzeros in the assignment.
+    /// Returns the number of nonzeros in the stored constraints of the assignment.
+    /// An assignment synthesized without storing its constraints returns `(0, 0, 0)`.
     pub fn num_nonzeros(&self) -> (u64, u64, u64) {
         self.constraints
             .iter()
@@ -107,6 +117,12 @@ impl<F: PrimeField> snarkvm_algorithms::r1cs::ConstraintSynthesizer<F> for Assig
         assert_eq!(1, cs.num_public_variables());
         assert_eq!(0, cs.num_private_variables());
         assert_eq!(0, cs.num_constraints());
+
+        if self.num_unstored_constraints > 0 && cs.is_in_setup_mode() {
+            return Err(
+                anyhow::anyhow!("An assignment without its constraints cannot be synthesized in setup mode").into()
+            );
+        }
 
         // Allocate the public variables.
         // NOTE: we skip the first public `One` variable because we already allocated it in the `ConstraintSystem` constructor.
@@ -200,6 +216,11 @@ impl<F: PrimeField> snarkvm_algorithms::r1cs::ConstraintSynthesizer<F> for Assig
             );
         }
 
+        // `0 * 0 = 1`: a constraint system that checks satisfaction rejects these, and the prover only counts them.
+        for i in 0..self.num_unstored_constraints {
+            cs.enforce(|| format!("Unstored constraint {i}"), |lc| lc, |lc| lc, |lc| lc + CS::one());
+        }
+
         // Ensure the given `cs` matches in size with the first system.
         assert_eq!(self.num_public(), cs.num_public_variables() as u64);
         assert_eq!(self.num_private(), cs.num_private_variables() as u64);
@@ -214,6 +235,10 @@ impl<F: PrimeField> snarkvm_algorithms::r1cs::ConstraintSynthesizer<F> for Assig
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)]
 pub fn compare_constraints<F: PrimeField>(assignment_1: &Assignment<F>, assignment_2: &Assignment<F>) -> Result<()> {
+    ensure!(
+        assignment_1.num_unstored_constraints == 0 && assignment_2.num_unstored_constraints == 0,
+        "Assignments without their constraints cannot be compared"
+    );
     ensure!(
         assignment_1.num_public() == assignment_2.num_public(),
         "Number of public variables in the assignments do not match: {} vs. {}",
@@ -445,8 +470,10 @@ mod tests {
     }
 
     /// Synthesizes satisfied constraints over random linear combinations of public and private variables.
-    fn create_random_circuit(rng: &mut TestRng) -> crate::Assignment<Fr> {
+    fn create_random_circuit(rng: &mut TestRng, mode: crate::SynthesisMode) -> crate::Assignment<Fr> {
         use crate::{Circuit, Environment, LinearCombination, Mode};
+
+        Circuit::set_synthesis_mode(mode);
 
         const NUM_PUBLIC: usize = 8;
         const NUM_PRIVATE: usize = 32;
@@ -474,6 +501,7 @@ mod tests {
             assert!(Circuit::enforce(|| (a, b, c)).is_ok());
         }
         assert!(Circuit::is_satisfied());
+        assert_eq!(mode.stores_constraints(), Circuit::is_satisfied_in_scope());
 
         Circuit::eject_assignment_and_reset()
     }
@@ -483,7 +511,7 @@ mod tests {
         use snarkvm_algorithms::r1cs::Index;
 
         let rng = &mut TestRng::default();
-        let assignment = create_random_circuit(rng);
+        let assignment = create_random_circuit(rng, crate::SynthesisMode::Full);
 
         let mut expected = ConstraintSystem::<Fr>::new();
         generate_constraints_with_index_map(&assignment, &mut expected)?;
@@ -508,6 +536,151 @@ mod tests {
         let private: Vec<_> = assignment.private_inputs().iter().map(|variable| variable.value()).collect();
         assert!(candidate.is_satisfied(&public, &private));
         Ok(())
+    }
+
+    #[test]
+    fn test_unstored_constraints_prove() -> Result<()> {
+        use snarkvm_algorithms::{
+            crypto_hash::PoseidonSponge,
+            snark::varuna::{VarunaHidingMode, VarunaSNARK, ahp::AHPForR1CS},
+        };
+        use snarkvm_curves::bls12_377::{Bls12_377, Fq};
+
+        type FS = PoseidonSponge<Fq, 2, 1>;
+        type VarunaInst = VarunaSNARK<Bls12_377, FS, VarunaHidingMode>;
+
+        let rng = &mut TestRng::default();
+        let seed = u64::rand(rng);
+        let stored = create_random_circuit(&mut TestRng::from_seed(seed), crate::SynthesisMode::Full);
+        let unstored =
+            create_random_circuit(&mut TestRng::from_seed(seed), crate::SynthesisMode::WithoutStoredConstraints);
+        assert!(unstored.constraints().is_empty());
+        assert_eq!(stored.num_constraints(), unstored.num_constraints());
+        assert!(super::compare_constraints(&unstored, &unstored).is_err());
+        let mut checker = snarkvm_algorithms::r1cs::TestConstraintSystem::new();
+        unstored.generate_constraints(&mut checker)?;
+        assert!(!checker.is_satisfied());
+
+        let (a, b, c) = stored.num_nonzeros();
+        let max_degree = AHPForR1CS::<Fr, VarunaHidingMode>::max_degree(
+            usize::try_from(stored.num_constraints())?,
+            usize::try_from(stored.num_variables())?,
+            usize::try_from(a.max(b).max(c))?,
+        )?;
+        let universal_srs = VarunaInst::universal_setup(max_degree)?;
+        let fs_pp = FS::sample_parameters();
+        let setup_error = VarunaInst::circuit_setup(&universal_srs, &unstored).err().map(|error| error.to_string());
+        assert!(setup_error.is_some_and(|error| error.contains("cannot be synthesized in setup mode")));
+        let (index_pk, index_vk) = VarunaInst::circuit_setup(&universal_srs, &stored)?;
+
+        let varuna_version = VarunaVersion::V2;
+        let proof = VarunaInst::prove(
+            &universal_srs.to_universal_prover()?,
+            &fs_pp,
+            &index_pk,
+            varuna_version,
+            &unstored,
+            rng,
+        )?;
+        let public: Vec<_> = unstored.public_inputs().iter().map(|variable| variable.value()).collect();
+        assert!(VarunaInst::verify(
+            &universal_srs.to_universal_verifier()?,
+            &fs_pp,
+            &index_vk,
+            varuna_version,
+            public,
+            &proof
+        )?);
+        Ok(())
+    }
+
+    /// Checks that `SynthesisMode::WithoutStoredConstraints` belongs to the circuit of `E`, and that a circuit with
+    /// constraints keeps whether it stores them.
+    fn check_unstored_mode_ends_at_eject_and_reset<E: crate::Environment>() {
+        use crate::Mode;
+
+        let enforce = || {
+            let one = E::new_variable(Mode::Private, E::BaseField::one());
+            E::enforce(|| (&one, &one, &one))
+        };
+        // Enforces one constraint, ejects the circuit, and returns how many constraints it stored and how many it has.
+        let eject = || {
+            assert!(enforce().is_ok());
+            let r1cs = E::eject_r1cs_and_reset();
+            (r1cs.to_constraints().len(), r1cs.num_constraints())
+        };
+
+        E::set_synthesis_mode(crate::SynthesisMode::WithoutStoredConstraints);
+        assert_eq!((0, 1), eject());
+        assert_eq!((1, 1), eject());
+
+        E::set_synthesis_mode(crate::SynthesisMode::WithoutStoredConstraints);
+        E::eject_assignment_and_reset();
+        assert_eq!((1, 1), eject());
+
+        E::set_synthesis_mode(crate::SynthesisMode::WithoutStoredConstraints);
+        assert!(enforce().is_ok());
+        E::inject_r1cs(E::eject_r1cs_and_reset());
+        assert_eq!((0, 2), eject());
+
+        assert!(enforce().is_ok());
+        assert!(
+            std::panic::catch_unwind(|| E::set_synthesis_mode(crate::SynthesisMode::WithoutStoredConstraints)).is_err()
+        );
+        E::reset();
+
+        E::set_synthesis_mode(crate::SynthesisMode::WithoutStoredConstraints);
+        E::set_non_zero_limit(Some((u64::MAX, u64::MAX, u64::MAX)));
+        assert!(std::panic::catch_unwind(enforce).is_err());
+        E::reset();
+        assert_eq!((1, 1), eject());
+    }
+
+    #[test]
+    fn test_unstored_mode_ends_at_eject_and_reset() {
+        check_unstored_mode_ends_at_eject_and_reset::<crate::Circuit>();
+        check_unstored_mode_ends_at_eject_and_reset::<crate::TestnetCircuit>();
+    }
+
+    /// An unstored constraint's satisfaction is recorded as it is enforced, and moves with the circuit.
+    fn check_unstored_constraints_are_checked<E: crate::Environment>() {
+        use crate::Mode;
+
+        E::reset();
+        E::set_synthesis_mode(crate::SynthesisMode::WithoutStoredConstraints);
+        let one = E::new_variable(Mode::Private, E::BaseField::one());
+        let two = E::new_variable(Mode::Private, E::BaseField::one().double());
+        assert!(E::enforce(|| (&one, &two, &two)).is_ok());
+        assert!(E::is_satisfied());
+        assert!(E::enforce(|| (&one, &one, &two)).is_ok());
+        assert!(E::enforce(|| (&one, &two, &two)).is_ok());
+        assert!(!E::is_satisfied());
+        E::inject_r1cs(E::eject_r1cs_and_reset());
+        assert!(!E::is_satisfied());
+        E::reset();
+        assert!(E::is_satisfied());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn test_unstored_constraint_with_an_undeclared_variable_is_unsatisfied() {
+        use crate::{Circuit as E, Environment as _, Mode};
+        type F = <E as crate::Environment>::BaseField;
+
+        E::reset();
+        let stale = E::new_variable(Mode::Private, F::one().double());
+        E::reset();
+        E::set_synthesis_mode(crate::SynthesisMode::WithoutStoredConstraints);
+        let one = E::new_variable(Mode::Private, F::one());
+        assert!(E::enforce(|| (&stale, &one, &stale)).is_ok());
+        assert!(!E::is_satisfied());
+        E::reset();
+    }
+
+    #[test]
+    fn test_unstored_constraints_are_checked() {
+        check_unstored_constraints_are_checked::<crate::Circuit>();
+        check_unstored_constraints_are_checked::<crate::TestnetCircuit>();
     }
 
     /// A circuit, and private variable values that an adversarial prover substitutes into its witness.

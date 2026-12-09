@@ -188,6 +188,12 @@ impl Environment for Circuit {
                                 });
                             }
                         }
+                        false if !circuit.borrow().stores_constraints() => {
+                            if NON_ZERO_LIMIT.with(|limit| limit.get()).is_some() {
+                                Self::halt("Cannot check the density limit without storing constraints")
+                            }
+                            circuit.borrow_mut().enforce_unstored(&a, &b, &c)
+                        }
                         false => {
                             // Construct the constraint object.
                             let constraint = Constraint(circuit.borrow().scope(), a, b, c);
