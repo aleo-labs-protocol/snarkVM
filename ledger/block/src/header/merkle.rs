@@ -108,6 +108,14 @@ mod tests {
     }
 
     #[test]
+    fn test_pinned_v1_root() -> Result<()> {
+        use crate::header::test_helpers::{PINNED_V1_HEADER_ROOT, pinned_v1_header};
+
+        assert_eq!(PINNED_V1_HEADER_ROOT, pinned_v1_header().to_root()?.to_string());
+        Ok(())
+    }
+
+    #[test]
     fn test_merkle() -> Result<()> {
         let rng = &mut TestRng::default();
 

@@ -86,4 +86,20 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn test_pinned_v1_bytes() -> Result<()> {
+        use crate::header::test_helpers::{PINNED_V1_HEADER_HEX, decode_hex, pinned_v1_header};
+
+        let expected_bytes = decode_hex(PINNED_V1_HEADER_HEX);
+        let header = pinned_v1_header();
+
+        // Check the decoded fields, and that the header re-encodes to the pinned bytes.
+        assert_eq!(expected_bytes[0], 1);
+        assert_eq!(header.height(), 1_000_000);
+        assert_eq!(header.round(), 1_000_017);
+        assert_eq!(header.timestamp(), CurrentNetwork::GENESIS_TIMESTAMP + 7_200);
+        assert_eq!(expected_bytes, header.to_bytes_le()?);
+        Ok(())
+    }
 }

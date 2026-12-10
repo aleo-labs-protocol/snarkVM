@@ -200,4 +200,23 @@ pub mod test_helpers {
     pub(crate) fn sample_block_header(rng: &mut TestRng) -> Header<CurrentNetwork> {
         *crate::test_helpers::sample_genesis_block(rng).header()
     }
+
+    /// The bytes of a version 1 header at height 1,000,000 with random roots, encoded as hex.
+    pub(crate) const PINNED_V1_HEADER_HEX: &str = "015ab9f3f9cc24632dad1e73e44b36a278f2d3cbfdeab143c43fb2c75fa2588d0ef95102c558bb8aba146cc7ac42603651046895714c7f63a457610324cb659a0c46e02b0d9a525a6b06c7cfbda41fb2183decacc559cbd8e4bd5ae83aa934f609bc9d12ad81a060d27784caaa9d4399527da8deb39e286503528c838897a305096a626b605cb62038e928692e0d9a85d5caf0a40228f271b1f97e39932803d203b28f1942e9fb7a3ff6f8624fbae5fb228d30716ae07911ea3d2650971644710501000051420f000000000040420f0079df0d86487000000000000000000000b168de3a00000000000000000000000000000040000000000000001000000000fbffff3f000000000084d866000000001092d86600000000";
+
+    /// The header root of the header in [`PINNED_V1_HEADER_HEX`].
+    pub(crate) const PINNED_V1_HEADER_ROOT: &str =
+        "640923598981203231823416050480109508142196817828750392974948059160262885621field";
+
+    /// Returns the bytes encoded by the hex string `hex`.
+    pub(crate) fn decode_hex(hex: &str) -> Vec<u8> {
+        // The hex constants in these tests are well-formed, so `unwrap` does not panic.
+        (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// Returns the header in [`PINNED_V1_HEADER_HEX`].
+    pub(crate) fn pinned_v1_header() -> Header<CurrentNetwork> {
+        // The pinned bytes encode a valid header, so `unwrap` does not panic.
+        Header::read_le(&decode_hex(PINNED_V1_HEADER_HEX)[..]).unwrap()
+    }
 }
