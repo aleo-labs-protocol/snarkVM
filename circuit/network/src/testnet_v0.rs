@@ -44,7 +44,7 @@ use snarkvm_circuit_types::{
     Field,
     Group,
     Scalar,
-    environment::{Assignment, CircuitState, R1CS, TestnetCircuit, prelude::*},
+    environment::{Assignment, CircuitState, R1CS, SynthesisMode, TestnetCircuit, prelude::*},
 };
 
 use core::fmt;
@@ -535,6 +535,16 @@ impl Environment for AleoTestnetV0 {
     /// Sets the density limit for the circuit.
     fn set_non_zero_limit(limit: Option<(u64, u64, u64)>) {
         E::set_non_zero_limit(limit)
+    }
+
+    /// Returns the synthesis mode of the circuit.
+    fn synthesis_mode() -> SynthesisMode {
+        E::synthesis_mode()
+    }
+
+    /// Sets the synthesis mode of the circuit.
+    fn set_synthesis_mode(mode: SynthesisMode) {
+        E::set_synthesis_mode(mode)
     }
 
     /// Halts the program from further synthesis, evaluation, and execution in the current environment.

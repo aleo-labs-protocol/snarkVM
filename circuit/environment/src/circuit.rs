@@ -315,6 +315,16 @@ impl Environment for Circuit {
         NON_ZERO_LIMIT.with(|current_limit| current_limit.replace(limit));
     }
 
+    /// Returns the synthesis mode of the circuit.
+    fn synthesis_mode() -> SynthesisMode {
+        CIRCUIT.with(|circuit| circuit.borrow().synthesis_mode())
+    }
+
+    /// Sets the synthesis mode of the circuit.
+    fn set_synthesis_mode(mode: SynthesisMode) {
+        CIRCUIT.with(|circuit| circuit.borrow_mut().set_synthesis_mode(mode));
+    }
+
     /// Halts the program from further synthesis, evaluation, and execution in the current environment.
     #[track_caller]
     fn halt<S: Into<String>, T>(message: S) -> T {
@@ -400,6 +410,48 @@ mod tests {
         assert!(E::is_satisfied());
 
         candidate
+    }
+
+    #[test]
+    fn test_assert_neq_without_values() {
+        let count = |a: u64, b: u64, mode: SynthesisMode| {
+            Circuit::reset();
+            Circuit::set_synthesis_mode(mode);
+            let a = Field::<Circuit>::new(Mode::Private, snarkvm_console_types::Field::from_u64(a));
+            let b = Field::<Circuit>::new(Mode::Private, snarkvm_console_types::Field::from_u64(b));
+            Circuit::assert_neq(&a, &b).unwrap();
+            let count = Circuit::count();
+            Circuit::reset();
+            count
+        };
+
+        // Without values, the circuit is the one for `a != b`, whatever the values are.
+        let expected = count(1, 2, SynthesisMode::Full);
+        assert_eq!(expected, count(1, 2, SynthesisMode::WithoutValues));
+        assert_eq!(expected, count(1, 1, SynthesisMode::WithoutValues));
+        // With values, `a == b` gives a different circuit.
+        assert_ne!(expected, count(1, 1, SynthesisMode::Full));
+
+        // Without values, the multiplier of a non-constant `a - b` holds zero, whatever the values are.
+        for (a, b) in [(1, 1), (1, 2)] {
+            Circuit::reset();
+            Circuit::set_synthesis_mode(SynthesisMode::WithoutValues);
+            let a = Field::<Circuit>::new(Mode::Private, snarkvm_console_types::Field::from_u64(a));
+            let b = Field::<Circuit>::new(Mode::Private, snarkvm_console_types::Field::from_u64(b));
+            Circuit::assert_neq(&a, &b).unwrap();
+            let r1cs = Circuit::eject_r1cs_and_reset();
+            let multiplier = r1cs.to_private_variables().last().map(|variable| variable.value());
+            assert_eq!(Some(<Circuit as Environment>::BaseField::zero()), multiplier);
+        }
+
+        // A constant `a - b` of zero is unsatisfiable in both modes.
+        for mode in [SynthesisMode::Full, SynthesisMode::WithoutValues] {
+            Circuit::reset();
+            Circuit::set_synthesis_mode(mode);
+            let a = Field::<Circuit>::new(Mode::Private, snarkvm_console_types::Field::from_u64(1));
+            assert!(Circuit::assert_neq(&a, &a).is_err());
+            Circuit::reset();
+        }
     }
 
     #[test]
