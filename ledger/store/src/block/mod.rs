@@ -61,7 +61,7 @@ use anyhow::{Context, Result};
 use std::{borrow::Cow, sync::Arc};
 #[cfg(feature = "rocks")]
 use std::{fs, io::BufWriter};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use rayon::prelude::*;
 
@@ -1480,6 +1480,21 @@ pub struct BlockStore<N: Network, B: BlockStorage<N>> {
     /// The block tree root after the block stored by `insert_deferring_block_tree`, not yet installed.
     prepared_block_tree_root: Arc<Mutex<Option<Field<N>>>>,
     /// Cache of the most recent blocks.
+    ///
+    /// The cache holds only blocks that are in confirmed storage: `cache_block` adds a block after
+    /// its storage write, and `remove_last_n` pops blocks before their storage removal. A reader
+    /// that misses the cache, or fails to take its lock, falls through to confirmed storage and
+    /// gets the same answer.
+    ///
+    /// Hazard: `get_block_cache` must keep using `try_read`. A blocking read can stall or deadlock a
+    /// rayon worker (<https://github.com/rayon-rs/rayon/issues/1205>), and the fall-through is
+    /// correct only while the cache holds no block that confirmed storage lacks.
+    ///
+    /// Hazard: `insert` caches its block at once. Calling it while atomic writes are paused, or
+    /// while an atomic batch is in progress, caches a block before its storage write.
+    ///
+    /// Hazard: a secondary instance reads storage that its primary writes. Its cache is cleared at
+    /// each `catch_up_with_primary`, since the primary can have removed or replaced cached blocks.
     block_cache: Arc<Option<RwLock<BlockCache<N>>>>,
     /// The authority retention window in blocks if this store prunes authority data.
     authority_retention: Option<u32>,
@@ -1579,7 +1594,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             .or_else(|error| Self::undo_append(&mut tree, error))?;
         self.compact_if_due(block.height());
         // Add the block to the block cache.
-        self.cache_block(block)
+        self.cache_block(block);
+        Ok(())
     }
 
     /// Stores `block` and retains the block tree root that contains it.
@@ -1626,7 +1642,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         self.storage.unpause_atomic_writes::<false>().or_else(|error| Self::undo_append(&mut tree, error))?;
         self.compact_if_due(block.height());
         // Add the block to the block cache.
-        self.cache_block(block)
+        self.cache_block(block);
+        Ok(())
     }
 
     /// Drops a block tree root retained by `insert_deferring_block_tree`.
@@ -1649,14 +1666,33 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     }
 
     /// Adds the block to the block cache.
-    fn cache_block(&self, block: &Block<N>) -> Result<()> {
+    ///
+    /// The block is already in storage, so this does not fail. If the block is not the successor of
+    /// the last cached block, this logs it, clears the cache, and leaves the block uncached.
+    fn cache_block(&self, block: &Block<N>) {
         // Genesis is not cached.
-        if block.height() != 0
-            && let Some(block_cache) = &*self.block_cache
-        {
-            block_cache.write().insert(block.clone())?;
+        if block.height() == 0 {
+            return;
         }
-        Ok(())
+        let Some(block_cache) = &*self.block_cache else {
+            return;
+        };
+        let block = block.clone();
+        let height = block.height();
+        let mut cache = block_cache.write();
+        match cache.insert(block) {
+            Ok(evicted) => {
+                // Free the evicted block after the cache lock is released, so that readers of the
+                // cache do not wait for it.
+                drop(cache);
+                drop(evicted);
+            }
+            Err(error) => {
+                cache.clear();
+                drop(cache);
+                warn!("Cleared the block cache, as it could not cache block {height}: {error}");
+            }
+        }
     }
 
     /// Returns the size of the block cache (or `None` if the block cache is not enabled).
@@ -1689,6 +1725,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             }
             None => bail!("Failed to remove last '{n}' blocks: no blocks in storage"),
         };
+        let start_height = *heights.start();
         // Fetch the block hashes to remove.
         let hashes = cfg_into_iter!(heights)
             .map(|height| match self.storage.get_block_hash(height)? {
@@ -1700,6 +1737,12 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         // Prepare an updated Merkle tree removing the last 'n' block hashes.
         let updated_tree = tree.prepare_remove_last_n(usize::try_from(n)?)?;
 
+        // Remove the blocks from the cache before they leave storage. Only the removed heights are
+        // popped, so a failed removal followed by a retry does not pop blocks that stay in storage.
+        if let Some(block_cache) = &*self.block_cache {
+            block_cache.write().remove_from_height(start_height);
+        }
+
         atomic_batch_scope!(self, {
             // Remove the blocks, in descending order.
             for block_hash in hashes.iter().rev() {
@@ -1710,10 +1753,6 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 
         // Update the block tree.
         *tree = updated_tree;
-        // Also remove the last n blocks from the cache.
-        if let Some(block_cache) = &*self.block_cache {
-            block_cache.write().remove_last_n(n)?;
-        }
         // Return success.
         Ok(())
     }
@@ -1792,7 +1831,11 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     /// block tree), so the latest block height should be obtained via [`Self::max_height`].
     #[cfg(feature = "rocks")]
     pub fn catch_up_with_primary(&self) -> Result<()> {
-        self.storage.catch_up_with_primary()
+        self.storage.catch_up_with_primary()?;
+        if let Some(block_cache) = &*self.block_cache {
+            block_cache.write().clear();
+        }
+        Ok(())
     }
 
     /// Serializes and persists the current block tree.
@@ -2032,10 +2075,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 
     /// Returns the block for the given `block hash`.
     pub fn get_block(&self, block_hash: &N::BlockHash) -> Result<Option<Block<N>>> {
-        if let Some(cache) = self.block_cache.as_ref()
-            && let Some(block) = cache.read().get_block_by_hash(block_hash)
-        {
-            return Ok(Some(block.clone()));
+        if let Some(block) = self.get_block_cache().and_then(|cache| cache.get_block_by_hash(block_hash).cloned()) {
+            return Ok(Some(block));
         }
         self.storage.get_block(block_hash)
     }
@@ -3653,5 +3694,128 @@ mod tests {
         block_store.get_state_path_for_commitment(commitment).unwrap();
         assert!(block_store.get_state_root(successor.height()).unwrap().is_none());
         assert!(block_store.commit_paused_writes_and_publish_block_tree(&successor).is_err());
+    }
+
+    /// Returns the block cache of `block_store`.
+    fn block_cache_of<B: BlockStorage<CurrentNetwork>>(
+        block_store: &BlockStore<CurrentNetwork, B>,
+    ) -> &RwLock<BlockCache<CurrentNetwork>> {
+        block_store.block_cache.as_ref().as_ref().expect("`open` enables the block cache")
+    }
+
+    /// While `remove_last_n` runs, the block cache holds no block that confirmed storage lacks.
+    /// Afterwards, neither the cache nor storage returns the removed height.
+    fn assert_remove_last_n_keeps_the_cache_within_storage<B: BlockStorage<CurrentNetwork>>(
+        block_store: &BlockStore<CurrentNetwork, B>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_block_chain(5, rng);
+        for block in &blocks {
+            block_store.insert(block).expect("failed to insert a block");
+        }
+        let removed = &blocks[4];
+        let kept = &blocks[3];
+        let block_cache = block_cache_of(block_store);
+        assert!(block_cache.read().get_block(removed.height()).is_some());
+
+        std::thread::scope(|scope| {
+            // Hold a read guard, so that `remove_last_n` stops when it takes the cache write lock.
+            let cache = block_cache.read();
+            let remover = scope.spawn(|| block_store.remove_last_n(1));
+            // `try_read` fails once a writer waits for the lock.
+            while block_cache.try_read().is_some() {
+                assert!(!remover.is_finished(), "`remove_last_n` returned without the cache write lock");
+                std::thread::yield_now();
+            }
+            assert!(cache.get_block(removed.height()).is_some(), "the removed block is not cached");
+            assert_eq!(
+                block_store.storage.get_block_hash(removed.height()).expect("failed to read storage"),
+                Some(removed.hash())
+            );
+            drop(cache);
+            remover.join().expect("the removing thread panicked").expect("failed to remove the last block");
+        });
+
+        assert!(block_cache.read().get_block(removed.height()).is_none());
+        assert_eq!(block_store.get_block_hash(removed.height()).expect("failed to read the block hash"), None);
+        assert_eq!(block_store.get_block(&removed.hash()).expect("failed to read the block"), None);
+        assert_eq!(
+            block_store.get_block_hash(kept.height()).expect("failed to read the block hash"),
+            Some(kept.hash())
+        );
+        assert_eq!(block_store.get_block(&kept.hash()).expect("failed to read the block").as_ref(), Some(kept));
+    }
+
+    #[test]
+    fn test_remove_last_n_keeps_the_cache_within_storage() {
+        let block_store = BlockStore::<CurrentNetwork, BlockMemory<_>>::open(StorageMode::new_test(None))
+            .expect("failed to open the store");
+        assert_remove_last_n_keeps_the_cache_within_storage(&block_store);
+    }
+
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_remove_last_n_keeps_the_cache_within_storage_rocksdb() {
+        let block_store = BlockStore::<CurrentNetwork, BlockDB<_>>::open(StorageMode::new_test(None))
+            .expect("failed to open the store");
+        assert_remove_last_n_keeps_the_cache_within_storage(&block_store);
+    }
+
+    /// A stored block that the cache refuses stays readable from storage. The cache is cleared, and
+    /// caches the next block again. `paused` stores each block as the VM does with RocksDB.
+    fn assert_failed_cache_insert_keeps_the_block<B: BlockStorage<CurrentNetwork>>(
+        block_store: &BlockStore<CurrentNetwork, B>,
+        paused: bool,
+    ) {
+        let insert = |block: &Block<CurrentNetwork>| {
+            if paused {
+                block_store.pause_atomic_writes()?;
+                block_store.insert_deferring_block_tree(block)?;
+                block_store.commit_paused_writes_and_publish_block_tree(block)
+            } else {
+                block_store.insert(block)
+            }
+        };
+
+        let rng = &mut TestRng::default();
+        let blocks = sample_block_chain(5, rng);
+        block_store.insert(&blocks[0]).expect("failed to insert the genesis block");
+        for block in &blocks[1..3] {
+            insert(block).expect("failed to insert a block");
+        }
+        let block_cache = block_cache_of(block_store);
+        // Make the cache end below the storage tip, so that it refuses the next block.
+        block_cache.write().remove_from_height(blocks[2].height());
+
+        let refused = &blocks[3];
+        insert(refused).expect("a refused cache insert failed the insert");
+        assert_eq!(block_store.current_block_height(), refused.height());
+        for block in &blocks[1..=3] {
+            assert!(block_cache.read().get_block(block.height()).is_none());
+            assert_eq!(
+                block_store.get_block_hash(block.height()).expect("failed to read the block hash"),
+                Some(block.hash())
+            );
+            assert_eq!(block_store.get_block(&block.hash()).expect("failed to read the block").as_ref(), Some(block));
+        }
+
+        let next = &blocks[4];
+        insert(next).expect("failed to insert a block");
+        assert_eq!(block_cache.read().get_block(next.height()).map(Block::hash), Some(next.hash()));
+    }
+
+    #[test]
+    fn test_failed_cache_insert_keeps_the_block() {
+        let block_store = BlockStore::<CurrentNetwork, BlockMemory<_>>::open(StorageMode::new_test(None))
+            .expect("failed to open the store");
+        assert_failed_cache_insert_keeps_the_block(&block_store, false);
+    }
+
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_failed_cache_insert_keeps_the_block_rocksdb() {
+        let block_store = BlockStore::<CurrentNetwork, BlockDB<_>>::open(StorageMode::new_test(None))
+            .expect("failed to open the store");
+        assert_failed_cache_insert_keeps_the_block(&block_store, true);
     }
 }
