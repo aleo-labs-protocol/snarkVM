@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use console::network::varuna_version_from_consensus;
+use snarkvm_ledger_block::Transition;
 use snarkvm_synthesizer_process::aleo_protocol_controls::{
     DEPLOYMENT_FREEZE_CONSENSUS_VERSION,
     PROTOCOL_CONTROLS_PROGRAM_ID,
@@ -920,7 +921,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // Determine which Varuna version to use.
         let varuna_version = varuna_version_from_consensus(consensus_version);
         // Determine the inclusion version to use.
-        let inclusion_version = self.inclusion_version(block_height, consensus_version)?;
+        let inclusion_version = self.inclusion_version(block_height, consensus_version, execution.transitions())?;
 
         // Perform checks if the execution contains `credits.aleo/upgrade`.
         if execution.transitions().any(|t| t.is_upgrade()) {
@@ -989,7 +990,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let consensus_version = N::CONSENSUS_VERSION(block_height)?;
         let varuna_version = varuna_version_from_consensus(consensus_version);
         // Determine the inclusion version to use.
-        let inclusion_version = self.inclusion_version(block_height, consensus_version)?;
+        let inclusion_version = self.inclusion_version(block_height, consensus_version, [fee.transition()])?;
 
         // Verify the fee, if it has not been partially-verified before.
         let verification = match is_partially_verified {
@@ -1047,14 +1048,43 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         result
     }
 
-    /// Returns the inclusion version of a transaction for the block after the latest block, at `block_height`, whose
-    /// consensus version is `consensus_version`.
-    fn inclusion_version(&self, block_height: u32, consensus_version: ConsensusVersion) -> Result<InclusionVersion> {
+    /// Returns the inclusion version that `transitions`, of a transaction for the block after the latest block, at
+    /// `block_height`, are verified with. `consensus_version` is the consensus version of `block_height`.
+    ///
+    /// The inclusion V2 upgrade leaf index is read from the block store only if a `credits.aleo` transition spends a
+    /// record, the only input it is a public input of. If the read fails, so does this.
+    fn inclusion_version<'a>(
+        &self,
+        block_height: u32,
+        consensus_version: ConsensusVersion,
+        transitions: impl IntoIterator<Item = &'a Transition<N>>,
+    ) -> Result<InclusionVersion> {
+        Self::select_inclusion_version(block_height, consensus_version, transitions, || {
+            Query::<N, C::BlockStorage>::upgrade_leaf_index_from_block_store(self.block_store())
+        })
+    }
+
+    /// Returns the inclusion version that `transitions`, of a transaction for the block after the block at
+    /// `block_height`, are verified with. `consensus_version` is the consensus version of `block_height`.
+    /// `upgrade_leaf_index` is called only for inclusion V2, if a `credits.aleo` transition spends a record.
+    fn select_inclusion_version<'a>(
+        block_height: u32,
+        consensus_version: ConsensusVersion,
+        transitions: impl IntoIterator<Item = &'a Transition<N>>,
+        upgrade_leaf_index: impl FnOnce() -> Result<u32>,
+    ) -> Result<InclusionVersion> {
         // From `ConsensusVersion::V25`, inclusion is proven in the record commitments tree.
         if InclusionVersion::is_v2_for_next_block::<N>(block_height)? {
-            let upgrade_leaf_index =
-                Query::<N, C::BlockStorage>::upgrade_leaf_index_from_block_store(self.block_store())?;
-            return Ok(InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) });
+            let spends_credits_record = transitions.into_iter().any(|transition| {
+                transition.is_credits() && transition.inputs().iter().any(|input| input.serial_number().is_some())
+            });
+            let upgrade_leaf_index = match spends_credits_record {
+                true => Some(upgrade_leaf_index().map_err(|error| {
+                    anyhow!("Cannot verify a record spent by 'credits.aleo' without the upgrade leaf index - {error}")
+                })?),
+                false => None,
+            };
+            return Ok(InclusionVersion::V2 { upgrade_leaf_index });
         }
         let is_network_behind_upgrade_height = block_height < N::INCLUSION_UPGRADE_HEIGHT()?;
         match (ConsensusVersion::V1..=ConsensusVersion::V7).contains(&consensus_version)
@@ -2995,6 +3025,84 @@ mod inclusion_v2_tests {
         assert_anchored_at_current_root(&vm, &new_transfer);
         assert_eq!(*later_transfer.execution().unwrap().anchor(), older_root);
         add_block(&vm, &private_key, &[new_transfer, later_transfer], rng);
+    }
+
+    /// Ensures that from `V25` on, the VM reads the upgrade leaf index only to verify a record spent by `credits.aleo`.
+    /// With the index unreadable, the fee of a deployment, a public transfer and its public fee, and an execution of
+    /// another program are verified with no index, and a `credits.aleo` record spend fails with an error that names it.
+    #[test]
+    #[ignore = "slow"]
+    fn test_inclusion_v2_reads_upgrade_leaf_index_only_for_credits_records() {
+        let rng = &mut TestRng::default();
+        let (mut vm, records_block) = test_helpers::sample_vm_past_v8();
+        let private_key = test_helpers::sample_genesis_private_key();
+        let records = records_in(records_block.transitions(), &private_key);
+        test_helpers::advance_vm_to_height(&mut vm, private_key, activation_height() - 1, rng);
+
+        // Deploy a program in the first `V25` block.
+        let program = Program::<CurrentNetwork>::from_str(
+            r"
+program inclusion_other.aleo;
+
+constructor:
+    assert.eq edition 0u16;
+
+function add_one:
+    input r0 as u64.public;
+    add r0 1u64 into r1;
+    output r1 as u64.public;",
+        )
+        .unwrap();
+        let deployment = vm.deploy(&private_key, &program, None, 0, None, rng).unwrap();
+        add_block(&vm, &private_key, std::slice::from_ref(&deployment), rng);
+
+        let execute = |locator: (&str, &str), inputs: Vec<Value<CurrentNetwork>>, rng: &mut TestRng| {
+            vm.execute(&private_key, locator, inputs.into_iter(), None, 0, None, rng).unwrap()
+        };
+        let address = Value::from_str(&Address::try_from(&private_key).unwrap().to_string()).unwrap();
+        let other_execution = execute(("inclusion_other.aleo", "add_one"), vec![Value::from_str("1u64").unwrap()], rng);
+        let public_transfer =
+            execute(("credits.aleo", "transfer_public"), vec![address, Value::from_str("1u64").unwrap()], rng);
+        let record_spend =
+            spend_credits(&vm, &private_key, "transfer_private", &records[0].1, None, None, rng).unwrap();
+        for transaction in [&other_execution, &public_transfer, &record_spend] {
+            vm.check_transaction(transaction, None, rng).unwrap();
+        }
+
+        // Select the inclusion version with an upgrade leaf index that cannot be read, and verify with it.
+        let height = vm.block_store().current_block_height();
+        let consensus_version = CurrentNetwork::CONSENSUS_VERSION(height).unwrap();
+        let varuna_version = varuna_version_from_consensus(consensus_version);
+        let select = |transitions: Vec<&Transition<CurrentNetwork>>| {
+            CurrentVM::select_inclusion_version(height, consensus_version, transitions, || {
+                bail!("the index is unreadable in this test")
+            })
+        };
+        let verify_fee = |transaction: &Transaction<CurrentNetwork>, id: Field<CurrentNetwork>| {
+            let fee = transaction.fee_transition().unwrap();
+            assert!(fee.is_fee_public());
+            let inclusion_version = select(vec![fee.transition()]).unwrap();
+            assert!(matches!(inclusion_version, InclusionVersion::V2 { upgrade_leaf_index: None }));
+            vm.process().verify_fee(consensus_version, varuna_version, inclusion_version, &fee, id).unwrap();
+        };
+        let Transaction::Deploy(_, deployment_id, ..) = &deployment else { panic!("Expected a deployment") };
+        verify_fee(&deployment, *deployment_id);
+        for transaction in [&other_execution, &public_transfer] {
+            let Transaction::Execute(_, execution_id, execution, _) = transaction else {
+                panic!("Expected an execution")
+            };
+            verify_fee(transaction, *execution_id);
+            let inclusion_version = select(execution.transitions().collect()).unwrap();
+            assert!(matches!(inclusion_version, InclusionVersion::V2 { upgrade_leaf_index: None }));
+            let stacks = vm.process().get_stacks(execution.transitions(), true).unwrap();
+            Process::verify_execution(consensus_version, varuna_version, inclusion_version, execution, &stacks)
+                .unwrap();
+        }
+
+        // A record spent by `credits.aleo` needs the index.
+        let error = select(record_spend.execution().unwrap().transitions().collect()).unwrap_err().to_string();
+        assert!(error.contains("without the upgrade leaf index"), "{error}");
+        assert!(error.contains("the index is unreadable in this test"), "{error}");
     }
 
     /// Ensures that from `V25` on, a `credits.aleo` record from a block up to `INCLUSION_UPGRADE_HEIGHT` can be spent by
