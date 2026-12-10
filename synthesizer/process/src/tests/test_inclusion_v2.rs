@@ -275,6 +275,61 @@ function local_transfer:
     Ok(())
 }
 
+/// A `credits.aleo` transition whose only record input is local still takes the upgrade leaf index as a public
+/// input, because the verifier cannot tell a local record from a global one. Its prover must therefore get the
+/// index from its query, and its proof verifies only with the index the verifier has.
+#[test]
+fn test_local_credits_spend_needs_upgrade_leaf_index_inclusion_v2() -> Result<()> {
+    let rng = &mut TestRng::default();
+    let program = Program::<CurrentNetwork>::from_str(
+        r"
+import credits.aleo;
+program local_credits.aleo;
+function mint_and_transfer:
+    input r0 as address.private;
+    input r1 as u64.public;
+    call credits.aleo/transfer_public_to_private r0 r1 into r2 r3;
+    call credits.aleo/transfer_private r2 r0 r1 into r4 r5;
+    async mint_and_transfer r3 into r6;
+    output r4 as credits.aleo/credits.record;
+    output r5 as credits.aleo/credits.record;
+    output r6 as local_credits.aleo/mint_and_transfer.future;
+finalize mint_and_transfer:
+    input r0 as credits.aleo/transfer_public_to_private.future;
+    await r0;",
+    )?;
+    let process = crate::test_helpers::sample_process(&program);
+    let private_key = PrivateKey::<CurrentNetwork>::new(rng)?;
+    let inputs = [Value::from_str(&Address::try_from(&private_key)?.to_string())?, Value::from_str("100u64")?];
+    let function = Identifier::from_str("mint_and_transfer")?;
+
+    // The query cannot serve the upgrade leaf index, so the prover cannot prove the local spend.
+    let authorization =
+        process.authorize::<CurrentAleo, _>(&private_key, *program.id(), function, inputs.iter(), rng)?;
+    let (mut trace, global) = execute(&process, authorization, rng)?;
+    assert!(global.is_empty());
+    let (query, _) = root_only_query(rng)?;
+    let error = trace.prepare_v2(&query).unwrap_err();
+    assert!(error.to_string().contains("upgrade leaf index"), "{error}");
+
+    // With the index, the proof verifies with that index only.
+    let authorization =
+        process.authorize::<CurrentAleo, _>(&private_key, *program.id(), function, inputs.iter(), rng)?;
+    let (mut trace, _) = execute(&process, authorization, rng)?;
+    let upgrade_leaf_index = 2;
+    let (query, _) = sample_query(&[], 0, 3, upgrade_leaf_index, rng)?;
+    trace.prepare_v2(&query)?;
+    let execution =
+        trace.prove_execution::<CurrentAleo, _>("local_credits.aleo/mint_and_transfer", VARUNA_VERSION, rng)?;
+    verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) })?;
+    for other in [0, 1, 3, u32::MAX] {
+        assert!(verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index: Some(other) }).is_err());
+    }
+    let error = verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index: None }).unwrap_err();
+    assert!(error.to_string().contains("needs the upgrade leaf index"), "{error}");
+    Ok(())
+}
+
 #[test]
 fn test_fee_private_inclusion_v2() -> Result<()> {
     let rng = &mut TestRng::default();
