@@ -61,7 +61,7 @@ use anyhow::{Context, Result};
 use std::{borrow::Cow, sync::Arc};
 #[cfg(feature = "rocks")]
 use std::{fs, io::BufWriter};
-use tracing::{debug, error, info};
+use tracing::{debug, info, warn};
 
 use rayon::prelude::*;
 
@@ -1490,8 +1490,11 @@ pub struct BlockStore<N: Network, B: BlockStorage<N>> {
     /// rayon worker (<https://github.com/rayon-rs/rayon/issues/1205>), and the fall-through is
     /// correct only while the cache holds no block that confirmed storage lacks.
     ///
-    /// Hazard: `insert` caches its block at once. Calling it while atomic writes are paused caches
-    /// a block before its storage write.
+    /// Hazard: `insert` caches its block at once. Calling it while atomic writes are paused, or
+    /// while an atomic batch is in progress, caches a block before its storage write.
+    ///
+    /// Hazard: a secondary instance reads storage that its primary writes. Its cache is cleared at
+    /// each `catch_up_with_primary`, since the primary can have removed or replaced cached blocks.
     block_cache: Arc<Option<RwLock<BlockCache<N>>>>,
     /// The authority retention window in blocks if this store prunes authority data.
     authority_retention: Option<u32>,
@@ -1679,14 +1682,15 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         let mut cache = block_cache.write();
         match cache.insert(block) {
             Ok(evicted) => {
-                // Drop the evicted block after the lock is released.
+                // Free the evicted block after the cache lock is released, so that readers of the
+                // cache do not wait for it.
                 drop(cache);
                 drop(evicted);
             }
             Err(error) => {
                 cache.clear();
                 drop(cache);
-                error!("Cleared the block cache, as it could not cache block {height}: {error}");
+                warn!("Cleared the block cache, as it could not cache block {height}: {error}");
             }
         }
     }
@@ -1721,6 +1725,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             }
             None => bail!("Failed to remove last '{n}' blocks: no blocks in storage"),
         };
+        let start_height = *heights.start();
         // Fetch the block hashes to remove.
         let hashes = cfg_into_iter!(heights)
             .map(|height| match self.storage.get_block_hash(height)? {
@@ -1732,9 +1737,10 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         // Prepare an updated Merkle tree removing the last 'n' block hashes.
         let updated_tree = tree.prepare_remove_last_n(usize::try_from(n)?)?;
 
-        // Remove the last n blocks from the cache before they leave storage.
+        // Remove the blocks from the cache before they leave storage. Only the removed heights are
+        // popped, so a failed removal followed by a retry does not pop blocks that stay in storage.
         if let Some(block_cache) = &*self.block_cache {
-            block_cache.write().remove_last_n(n)?;
+            block_cache.write().remove_from_height(start_height);
         }
 
         atomic_batch_scope!(self, {
@@ -1825,7 +1831,11 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     /// block tree), so the latest block height should be obtained via [`Self::max_height`].
     #[cfg(feature = "rocks")]
     pub fn catch_up_with_primary(&self) -> Result<()> {
-        self.storage.catch_up_with_primary()
+        self.storage.catch_up_with_primary()?;
+        if let Some(block_cache) = &*self.block_cache {
+            block_cache.write().clear();
+        }
+        Ok(())
     }
 
     /// Serializes and persists the current block tree.
@@ -2065,10 +2075,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 
     /// Returns the block for the given `block hash`.
     pub fn get_block(&self, block_hash: &N::BlockHash) -> Result<Option<Block<N>>> {
-        if let Some(cache) = self.block_cache.as_ref()
-            && let Some(block) = cache.read().get_block_by_hash(block_hash)
-        {
-            return Ok(Some(block.clone()));
+        if let Some(block) = self.get_block_cache().and_then(|cache| cache.get_block_by_hash(block_hash).cloned()) {
+            return Ok(Some(block));
         }
         self.storage.get_block(block_hash)
     }
@@ -3719,12 +3727,11 @@ mod tests {
                 assert!(!remover.is_finished(), "`remove_last_n` returned without the cache write lock");
                 std::thread::yield_now();
             }
-            if cache.get_block(removed.height()).is_some() {
-                assert_eq!(
-                    block_store.storage.get_block_hash(removed.height()).expect("failed to read storage"),
-                    Some(removed.hash())
-                );
-            }
+            assert!(cache.get_block(removed.height()).is_some(), "the removed block is not cached");
+            assert_eq!(
+                block_store.storage.get_block_hash(removed.height()).expect("failed to read storage"),
+                Some(removed.hash())
+            );
             drop(cache);
             remover.join().expect("the removing thread panicked").expect("failed to remove the last block");
         });
@@ -3778,7 +3785,7 @@ mod tests {
         }
         let block_cache = block_cache_of(block_store);
         // Make the cache end below the storage tip, so that it refuses the next block.
-        block_cache.write().remove_last_n(1).expect("failed to remove a cached block");
+        block_cache.write().remove_from_height(blocks[2].height());
 
         let refused = &blocks[3];
         insert(refused).expect("a refused cache insert failed the insert");

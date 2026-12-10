@@ -96,13 +96,12 @@ impl<N: Network> BlockCache<N> {
         self.blocks.iter().find(|block| &block.hash() == block_hash)
     }
 
-    /// Remove the last `n` blocks from the cache.
+    /// Removes the cached blocks at `height` and above.
     #[inline]
-    pub fn remove_last_n(&mut self, n: u32) -> Result<()> {
-        for _ in 0..n {
+    pub fn remove_from_height(&mut self, height: u32) {
+        while self.blocks.back().is_some_and(|block| block.height() >= height) {
             self.blocks.pop_back();
         }
-        Ok(())
     }
 }
 
