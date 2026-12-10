@@ -3925,3 +3925,409 @@ fn test_store_open_error_advice() {
     let error = crate::store_open_error(anyhow::anyhow!("Corruption: bad block")).to_string();
     assert!(error.contains("snarkos clean"), "{error}");
 }
+
+/// Tests of the record commitments root that block headers hold from `ConsensusVersion::V25` on.
+mod commitments_root {
+    use super::*;
+    use crate::test_helpers::{TestEnv, sample_funded_test_env};
+    use console::{program::CommitmentsTree, types::Field};
+    use snarkvm_ledger_block::{Header, Output, Transition};
+
+    /// The program whose function `fail` outputs a record and is rejected in finalize.
+    const PROGRAM_ID: &str = "commitments_root_test.aleo";
+
+    /// Returns the height from which block headers hold the record commitments root.
+    fn activation_height() -> u32 {
+        CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap()
+    }
+
+    /// Returns the record commitments of `block`: the record outputs of the transitions it keeps, which
+    /// are every transition of an accepted transaction and only the fee transition of a rejected one.
+    fn record_commitments(block: &Block<CurrentNetwork>) -> Vec<Field<CurrentNetwork>> {
+        block
+            .transactions()
+            .iter()
+            .flat_map(|confirmed| match confirmed.is_rejected() {
+                true => {
+                    confirmed.transaction().fee_transition().map(|fee| fee.transition().clone()).into_iter().collect()
+                }
+                false => confirmed.transaction().transitions().cloned().collect::<Vec<_>>(),
+            })
+            .flat_map(|transition: Transition<CurrentNetwork>| transition.outputs().to_vec())
+            .filter_map(|output| match output {
+                Output::Record(commitment, ..) | Output::RecordWithDynamicID(commitment, ..) => Some(commitment),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Returns the root of a record commitments tree built from scratch over the record commitments of `blocks`.
+    fn root_from_scratch(blocks: &[Block<CurrentNetwork>]) -> Field<CurrentNetwork> {
+        let leaves = blocks.iter().flat_map(record_commitments).map(|commitment| commitment.to_bits_le()).collect_vec();
+        let tree: CommitmentsTree<CurrentNetwork> = CurrentNetwork::merkle_tree_bhp(&leaves).unwrap();
+        *tree.root()
+    }
+
+    /// Returns `block` with `commitments_root` in its header, and otherwise the same.
+    fn with_commitments_root(
+        block: &Block<CurrentNetwork>,
+        commitments_root: Option<Field<CurrentNetwork>>,
+    ) -> Block<CurrentNetwork> {
+        let header = block.header();
+        let header = Header::from(
+            header.previous_state_root(),
+            header.transactions_root(),
+            header.finalize_root(),
+            header.ratifications_root(),
+            header.solutions_root(),
+            header.subdag_root(),
+            commitments_root,
+            *header.metadata(),
+        )
+        .unwrap();
+        let Authority::Quorum(subdag) = block.authority() else { panic!("Expected a quorum block") };
+        Block::new_quorum(
+            block.previous_hash(),
+            header,
+            subdag.clone(),
+            block.ratifications().clone(),
+            block.solutions().clone(),
+            block.aborted_solution_ids().clone(),
+            block.transactions().clone(),
+            block.aborted_transaction_ids().clone(),
+        )
+        .unwrap()
+    }
+
+    /// Ensures `ledger` refuses `block`, the next block with a wrong header, both in `check_next_block` with
+    /// `check_error` and at store insert with `store_error`, and that the refused insert writes nothing.
+    fn assert_refused(
+        ledger: &CurrentLedger,
+        block: &Block<CurrentNetwork>,
+        check_error: &str,
+        store_error: &str,
+        rng: &mut TestRng,
+    ) {
+        let block_store = ledger.vm().block_store();
+        let height = block.height();
+        let root_before = block_store.current_commitments_root().unwrap();
+
+        let error = format!("{:#}", ledger.check_next_block(block, rng).unwrap_err());
+        assert!(error.contains(check_error), "{error}");
+
+        // Synced blocks skip `check_next_block`, so the store refuses the block itself.
+        let error = format!("{:#}", ledger.advance_to_next_block(block).unwrap_err());
+        assert!(error.contains(store_error), "{error}");
+        assert_eq!(ledger.latest_height(), height - 1);
+        assert_eq!(block_store.current_block_height(), height - 1);
+        assert_eq!(block_store.current_commitments_root().unwrap(), root_before);
+        assert_eq!(block_store.get_block_hash(height).unwrap(), None);
+        assert_eq!(block_store.get_commitment_count(height).unwrap(), None);
+        assert_eq!(block_store.get_commitments_root(height).unwrap(), None);
+    }
+
+    /// Checks `block` and adds it to `ledger`, and ensures its header, the tree and its maps agree with
+    /// `blocks`, the blocks below it, and a tree built from scratch.
+    fn advance(
+        ledger: &CurrentLedger,
+        block: Block<CurrentNetwork>,
+        blocks: &mut Vec<Block<CurrentNetwork>>,
+        rng: &mut TestRng,
+    ) {
+        let height = block.height();
+        assert_eq!(u32::try_from(blocks.len()).unwrap(), height);
+        ledger.check_next_block(&block, rng).unwrap();
+        ledger.advance_to_next_block(&block).unwrap();
+        blocks.push(block);
+        assert_consistent(ledger, blocks);
+    }
+
+    /// Ensures the headers of `blocks`, the ledger's chain, hold the record commitments root from `V25` on,
+    /// and that it agrees with the store's tree, its maps, and a tree built from scratch.
+    fn assert_consistent(ledger: &CurrentLedger, blocks: &[Block<CurrentNetwork>]) {
+        let block_store = ledger.vm().block_store();
+        let anchor_height = activation_height() - 1;
+        assert_eq!(block_store.commitments_anchor_height(), Some(anchor_height));
+        let mut leaves = 0;
+        for (height, block) in (0..).zip(blocks) {
+            let root = root_from_scratch(&blocks[..=height as usize]);
+            leaves += u64::try_from(record_commitments(block).len()).unwrap();
+            assert_eq!(block_store.get_commitment_count(height).unwrap(), Some(leaves), "block {height}");
+            match height >= activation_height() {
+                true => {
+                    assert_eq!(block.header().version(), 2, "block {height}");
+                    assert_eq!(block.header().commitments_root(), Some(root), "block {height}");
+                }
+                false => {
+                    assert_eq!(block.header().version(), 1, "block {height}");
+                    assert_eq!(block.header().commitments_root(), None, "block {height}");
+                }
+            }
+            // The roots from the block before `V25` on are anchors, the first one although its header has none.
+            match height >= anchor_height {
+                true => {
+                    assert_eq!(block_store.get_commitments_root(height).unwrap(), Some(root), "block {height}");
+                    assert!(block_store.contains_commitments_root(&root).unwrap(), "block {height}");
+                    let first = block_store.find_block_height_from_commitments_root(&root).unwrap().unwrap();
+                    assert!(
+                        first <= height
+                            && blocks[first as usize..=height as usize]
+                                .iter()
+                                .skip(1)
+                                .all(|block| record_commitments(block).is_empty())
+                    );
+                }
+                false => assert_eq!(block_store.get_commitments_root(height).unwrap(), None, "block {height}"),
+            }
+        }
+        let tip = blocks.last().unwrap();
+        let root = root_from_scratch(blocks);
+        assert_eq!(block_store.current_commitments_root().unwrap(), root);
+        if tip.height() >= activation_height() {
+            assert_eq!(tip.header().commitments_root(), Some(block_store.current_commitments_root().unwrap()));
+        }
+    }
+
+    /// Returns the unspent records of `private_key` that `block` creates.
+    fn records_in(
+        ledger: &CurrentLedger,
+        private_key: &PrivateKey<CurrentNetwork>,
+        block: &Block<CurrentNetwork>,
+    ) -> Vec<console::program::Record<CurrentNetwork, Plaintext<CurrentNetwork>>> {
+        let view_key = ViewKey::try_from(private_key).unwrap();
+        let commitments = record_commitments(block);
+        ledger
+            .find_records(&view_key, RecordsFilter::SlowUnspent(*private_key))
+            .unwrap()
+            .filter(|(commitment, _)| commitments.contains(commitment))
+            .map(|(_, record)| record)
+            .collect()
+    }
+
+    /// Builds a chain across `V25` and returns its ledger and blocks, by height:
+    /// - the block two below `V25` funds an account with two credits records;
+    /// - the block before `V25` deploys a program and pays the fee with one of them;
+    /// - the `V25` block rejects an execution of the program, whose fee spends the other record, and
+    ///   creates a record with a public fee;
+    /// - the next block holds no transaction;
+    /// - the next block spends the change record of the deployment fee.
+    ///
+    /// With `refuse_wrong_headers`, before it adds each of the last blocks but one, it ensures the ledger
+    /// refuses the block with a wrong commitments root.
+    fn sample_chain_across_v25(refuse_wrong_headers: bool, rng: &mut TestRng) -> (TestEnv, Vec<Block<CurrentNetwork>>) {
+        let activation_height = activation_height();
+        // `sample_funded_test_env` adds the block that funds the account after the height of the version.
+        let funded_version = CurrentNetwork::CONSENSUS_VERSION(activation_height - 3).unwrap();
+        let env = sample_funded_test_env(funded_version, rng);
+        let TestEnv { ledger, private_key, validators, address, .. } = &env;
+        let mut blocks = (0..=ledger.latest_height()).map(|height| ledger.get_block(height).unwrap()).collect_vec();
+        assert_eq!(blocks.len(), activation_height as usize - 1);
+        assert_consistent(ledger, &blocks);
+        let funding_records = records_in(ledger, private_key, blocks.last().unwrap());
+        assert_eq!(funding_records.len(), 2);
+
+        // The block before `V25` deploys the program, with a private fee.
+        let program = Program::<CurrentNetwork>::from_str(&format!(
+            "
+program {PROGRAM_ID};
+
+record token:
+    owner as address.private;
+    amount as u64.private;
+
+constructor:
+    assert.eq edition 0u16;
+
+function fail:
+    cast self.caller 1u64 into r0 as token.record;
+    async fail into r1;
+    output r0 as token.record;
+    output r1 as {PROGRAM_ID}/fail.future;
+
+finalize fail:
+    assert.eq false true;"
+        ))
+        .unwrap();
+        let deployment =
+            ledger.vm().deploy(private_key, &program, Some(funding_records[0].clone()), 0, None, rng).unwrap();
+        let block = prepare_quorum_block(ledger, validators, vec![], vec![deployment], rng).unwrap();
+        assert_eq!(block.height(), activation_height - 1);
+        assert_eq!(block.transactions().num_accepted(), 1);
+        if refuse_wrong_headers {
+            // Even the root after the block is refused below `V25`.
+            let root_after = ledger.vm().block_store().commitments_root_after(block.height(), block.transactions());
+            let tampered = with_commitments_root(&block, Some(root_after.unwrap()));
+            assert_refused(ledger, &tampered, "Commitments root is present", "must have none", rng);
+        }
+        advance(ledger, block, &mut blocks, rng);
+
+        // The `V25` block rejects an execution that pays a private fee, and creates a record.
+        let rejected = ledger
+            .vm()
+            .execute(
+                private_key,
+                (PROGRAM_ID, "fail"),
+                Vec::<Value<_>>::new().into_iter(),
+                Some(funding_records[1].clone()),
+                0,
+                None,
+                rng,
+            )
+            .unwrap();
+        let inputs =
+            [Value::<CurrentNetwork>::from_str(&address.to_string()).unwrap(), Value::from_str("1_000u64").unwrap()];
+        let transfer = ledger
+            .vm()
+            .execute(private_key, ("credits.aleo", "transfer_public_to_private"), inputs.iter(), None, 0, None, rng)
+            .unwrap();
+        let block = prepare_quorum_block(ledger, validators, vec![], vec![rejected.clone(), transfer], rng).unwrap();
+        assert_eq!(block.height(), activation_height);
+        assert_eq!((block.transactions().num_rejected(), block.transactions().num_accepted()), (1, 1));
+        // The rejected execution adds the change record of its fee, and not the record of `fail`.
+        let fee_commitments = rejected
+            .fee_transition()
+            .unwrap()
+            .transition()
+            .outputs()
+            .iter()
+            .filter_map(Output::commitment)
+            .copied()
+            .collect_vec();
+        assert_eq!(fee_commitments.len(), 1);
+        assert_eq!(rejected.commitments().count(), 2);
+        let leaves = record_commitments(&block);
+        assert_eq!(leaves.len(), 2);
+        assert_eq!(leaves[0], fee_commitments[0]);
+        assert_eq!(block.commitments().copied().collect_vec(), leaves);
+        if refuse_wrong_headers {
+            assert_refused(
+                ledger,
+                &with_commitments_root(&block, None),
+                "Commitments root is missing",
+                "has no record commitments root",
+                rng,
+            );
+            let wrong = with_commitments_root(&block, Some(Field::rand(rng)));
+            assert_refused(
+                ledger,
+                &wrong,
+                "Commitments root is incorrect",
+                "but the record commitments tree has the root",
+                rng,
+            );
+        }
+        advance(ledger, block, &mut blocks, rng);
+
+        // A block without transactions repeats the root.
+        let block = prepare_quorum_block(ledger, validators, vec![], vec![], rng).unwrap();
+        assert!(block.transactions().is_empty());
+        if refuse_wrong_headers {
+            assert_refused(
+                ledger,
+                &with_commitments_root(&block, None),
+                "Commitments root is missing",
+                "has no record commitments root",
+                rng,
+            );
+        }
+        advance(ledger, block, &mut blocks, rng);
+        let (previous, tip) = (&blocks[blocks.len() - 2], &blocks[blocks.len() - 1]);
+        assert_eq!(tip.header().commitments_root(), previous.header().commitments_root());
+        let root = tip.header().commitments_root().unwrap();
+        assert_eq!(
+            ledger.vm().block_store().find_block_height_from_commitments_root(&root).unwrap(),
+            Some(activation_height)
+        );
+
+        // The next block spends a record from below `V25`.
+        let change = records_in(ledger, private_key, &blocks[activation_height as usize - 1]);
+        assert_eq!(change.len(), 1);
+        let inputs = [
+            Value::Record(change[0].clone()),
+            Value::<CurrentNetwork>::from_str(&address.to_string()).unwrap(),
+            Value::from_str("1_000u64").unwrap(),
+        ];
+        let transfer = ledger
+            .vm()
+            .execute(private_key, ("credits.aleo", "transfer_private"), inputs.iter(), None, 0, None, rng)
+            .unwrap();
+        let block = prepare_quorum_block(ledger, validators, vec![], vec![transfer], rng).unwrap();
+        assert_eq!(block.transactions().num_accepted(), 1);
+        assert_eq!(record_commitments(&block).len(), 2);
+        advance(ledger, block, &mut blocks, rng);
+
+        (env, blocks)
+    }
+
+    /// Ensures block headers hold the record commitments root from `V25` on and none below, that the root
+    /// matches a tree built from scratch, and that a block with a wrong root is refused, both by
+    /// `check_next_block` and by the store.
+    #[test]
+    fn test_commitments_root_across_v25() {
+        let rng = &mut TestRng::default();
+        let (_, blocks) = sample_chain_across_v25(true, rng);
+        assert_eq!(blocks.len(), activation_height() as usize + 3);
+    }
+
+    /// Ensures removing blocks across `V25` and inserting them again restores the same roots, and a new
+    /// ledger that adds the same blocks gets the same roots.
+    #[test]
+    fn test_commitments_root_rollback_across_v25() {
+        let rng = &mut TestRng::default();
+        let (env, blocks) = sample_chain_across_v25(false, rng);
+        let ledger = &env.ledger;
+        let block_store = ledger.vm().block_store();
+        let tip = blocks.last().unwrap().height();
+        let roots = (0..=tip).map(|height| block_store.get_commitments_root(height).unwrap()).collect_vec();
+
+        // Remove the blocks from the one before the anchor height on.
+        let keep = activation_height() - 3;
+        block_store.remove_last_n(tip - keep).unwrap();
+        assert_eq!(block_store.current_block_height(), keep);
+        assert_eq!(block_store.current_commitments_root().unwrap(), root_from_scratch(&blocks[..=keep as usize]));
+        for height in keep + 1..=tip {
+            assert_eq!(block_store.get_commitments_root(height).unwrap(), None);
+            assert_eq!(block_store.get_commitment_count(height).unwrap(), None);
+        }
+        for root in roots[keep as usize + 1..].iter().flatten() {
+            assert!(!block_store.contains_commitments_root(root).unwrap());
+        }
+
+        // Inserting them again restores the roots, and each header agrees with the tree.
+        for block in &blocks[keep as usize + 1..] {
+            block_store.insert(block).unwrap();
+            assert_eq!(block_store.get_commitments_root(block.height()).unwrap(), roots[block.height() as usize]);
+        }
+        assert_consistent(ledger, &blocks);
+
+        // A new ledger on the same genesis block accepts the blocks and gets the same roots.
+        let other = CurrentLedger::load(blocks[0].clone(), StorageMode::new_test(None)).unwrap();
+        for block in &blocks[1..] {
+            other.check_next_block(block, rng).unwrap();
+            other.advance_to_next_block(block).unwrap();
+        }
+        assert_consistent(&other, &blocks);
+    }
+
+    /// Ensures a RocksDB ledger reopened past `V25` reloads a record commitments tree whose root is the one in
+    /// the latest header, and keeps its anchors.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_commitments_root_reopen_past_v25() {
+        let rng = &mut TestRng::default();
+        let (TestEnv { ledger, validators, .. }, mut blocks) = sample_chain_across_v25(false, rng);
+        let storage_mode = ledger.vm().block_store().storage_mode().clone();
+        let tip_root = blocks.last().unwrap().header().commitments_root().unwrap();
+        drop(ledger);
+
+        let ledger = CurrentLedger::load(blocks[0].clone(), storage_mode).unwrap();
+        assert_eq!(ledger.latest_height(), blocks.last().unwrap().height());
+        assert_eq!(ledger.vm().block_store().current_commitments_root().unwrap(), tip_root);
+        assert_consistent(&ledger, &blocks);
+
+        // The reopened ledger adds the next block.
+        let block = prepare_quorum_block(&ledger, &validators, vec![], vec![], rng).unwrap();
+        assert_eq!(block.header().commitments_root(), Some(tip_root));
+        advance(&ledger, block, &mut blocks, rng);
+    }
+}
