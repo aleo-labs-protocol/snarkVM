@@ -3926,9 +3926,10 @@ fn test_store_open_error_advice() {
 /// Tests of the record commitments root that block headers hold from `ConsensusVersion::V25` on.
 mod commitments_root {
     use super::*;
-    use crate::test_helpers::{TestEnv, sample_funded_test_env};
+    use crate::test_helpers::{TestEnv, sample_funded_test_env, sample_test_env};
     use console::{program::CommitmentsTree, types::Field};
     use snarkvm_ledger_block::{Header, Output, Transition};
+    use snarkvm_ledger_query::{Query, QueryTrait};
 
     /// The program whose function `fail` outputs a record and is rejected in finalize.
     const PROGRAM_ID: &str = "commitments_root_test.aleo";
@@ -4327,4 +4328,146 @@ finalize fail:
         assert_eq!(block.header().commitments_root(), Some(tip_root));
         advance(&ledger, block, &mut blocks, rng);
     }
+
+    /// Ensures a local block store serves the record commitments tree as a query: the root, paths once the root is
+    /// an anchor, and the upgrade leaf index once the store holds `INCLUSION_UPGRADE_HEIGHT`.
+    #[test]
+    fn test_query_serves_commitments_tree() {
+        let rng = &mut TestRng::default();
+        let TestEnv { ledger, validators, .. } = sample_test_env(rng);
+        let query = Query::from(ledger.vm().block_store());
+        let error = query.upgrade_leaf_index().unwrap_err().to_string();
+        assert!(error.contains("holds no record commitment count"), "{error}");
+
+        // Below the anchor height, the store serves the root, and no path.
+        let genesis = ledger.get_block(0).unwrap();
+        let commitment = *genesis.commitments().next().unwrap();
+        crate::test_helpers::advance_to_height(&ledger, &validators, activation_height() - 2, rng);
+        let block_store = ledger.vm().block_store();
+        assert_eq!(query.current_commitments_root().unwrap(), block_store.current_commitments_root().unwrap());
+        let error = query.get_commitment_paths(&[commitment]).unwrap_err().to_string();
+        assert!(error.contains("is not an anchor"), "{error}");
+        let upgrade_height = CurrentNetwork::INCLUSION_UPGRADE_HEIGHT().unwrap();
+        let count = block_store.get_commitment_count(upgrade_height).unwrap().unwrap();
+        assert_eq!(u64::from(query.upgrade_leaf_index().unwrap()), count);
+
+        // From the anchor height on, it serves paths against the current root.
+        crate::test_helpers::advance_to_height(&ledger, &validators, activation_height() - 1, rng);
+        let (root, paths) = query.get_commitment_paths(&[commitment]).unwrap();
+        assert_eq!(root, block_store.current_commitments_root().unwrap());
+        assert!(block_store.contains_commitments_root(&root).unwrap());
+        assert!(CurrentNetwork::verify_merkle_path_bhp(&paths[0], &root, &commitment.to_bits_le()));
+        let unknown = Field::rand(rng);
+        assert!(query.get_commitment_paths(&[commitment, unknown]).is_err());
+    }
+
+    /// Ensures a transaction proven with inclusion V1 for the block before `V25` is aborted in the first `V25` block,
+    /// whose transactions prove inclusion V2: two transactions spend records from below `V25`, one of them in the
+    /// private fee of a rejected execution. The change record of that fee is spent later, and the record output of the
+    /// rejected execution is in no tree, so no proof can spend it.
+    #[test]
+    fn test_inclusion_v2_in_blocks() {
+        let rng = &mut TestRng::default();
+        let activation_height = activation_height();
+        let funded_version = CurrentNetwork::CONSENSUS_VERSION(activation_height - 3).unwrap();
+        let env = sample_funded_test_env(funded_version, rng);
+        let TestEnv { ledger, private_key, validators, address, .. } = &env;
+        let mut blocks = (0..=ledger.latest_height()).map(|height| ledger.get_block(height).unwrap()).collect_vec();
+        let funding_records = records_in(ledger, private_key, blocks.last().unwrap());
+        assert_eq!(funding_records.len(), 2);
+        let execute = |locator: (&str, &str), inputs: Vec<Value<CurrentNetwork>>, fee_record, rng: &mut TestRng| {
+            ledger.vm().execute(private_key, locator, inputs.into_iter(), fee_record, 0, None, rng).unwrap()
+        };
+        let transfer_private = |record: &console::program::Record<_, _>, fee_record, rng: &mut TestRng| {
+            let inputs = vec![
+                Value::Record(record.clone()),
+                Value::from_str(&address.to_string()).unwrap(),
+                Value::from_str("1u64").unwrap(),
+            ];
+            execute(("credits.aleo", "transfer_private"), inputs, fee_record, rng)
+        };
+
+        // For the block before `V25`, a transaction proves inclusion V1, against a global state root.
+        let v1_transfer = transfer_private(&funding_records[0], None, rng);
+        let v1_anchor = v1_transfer.execution().unwrap().anchor();
+        assert!(ledger.vm().block_store().contains_state_root(&v1_anchor).unwrap());
+        ledger.check_transaction_basic(&v1_transfer, None, rng).unwrap();
+
+        // The block before `V25` deploys a program and creates records.
+        let program = Program::<CurrentNetwork>::from_str(
+            "
+program inclusion_v2_test.aleo;
+
+record token:
+    owner as address.private;
+    amount as u64.private;
+
+constructor:
+    assert.eq edition 0u16;
+
+function fail:
+    cast self.caller 1u64 into r0 as token.record;
+    async fail into r1;
+    output r0 as token.record;
+    output r1 as inclusion_v2_test.aleo/fail.future;
+
+finalize fail:
+    assert.eq false true;
+
+function spend:
+    input r0 as token.record;
+    add r0.amount 0u64 into r1;
+    output r1 as u64.private;",
+        )
+        .unwrap();
+        let deployment = ledger.vm().deploy(private_key, &program, None, 0, None, rng).unwrap();
+        let inputs = vec![Value::from_str(&address.to_string()).unwrap(), Value::from_str("1_000u64").unwrap()];
+        let mint = execute(("credits.aleo", "transfer_public_to_private"), inputs, None, rng);
+        let block = prepare_quorum_block(ledger, validators, vec![], vec![deployment, mint.clone()], rng).unwrap();
+        assert_eq!(block.height(), activation_height - 1);
+        assert_eq!(block.transactions().num_accepted(), 2);
+        advance(ledger, block, &mut blocks, rng);
+        let minted = records_in(ledger, private_key, blocks.last().unwrap());
+        assert_eq!(minted.len(), 1);
+
+        // From here on, the transaction proven with inclusion V1 is invalid.
+        assert!(ledger.check_transaction_basic(&v1_transfer, None, rng).is_err());
+
+        // The first `V25` block aborts it, accepts a transaction that spends a record from below `V25`, and rejects an
+        // execution whose private fee spends another.
+        let transfer = transfer_private(&minted[0], None, rng);
+        let rejected = execute((PROGRAM_ID_V2, "fail"), vec![], Some(funding_records[1].clone()), rng);
+        let root = ledger.vm().block_store().current_commitments_root().unwrap();
+        for transaction in [&transfer, &rejected] {
+            assert_eq!(*transaction.execution().unwrap().anchor(), root);
+            assert_eq!(*transaction.fee_transition().unwrap().anchor(), root);
+        }
+        assert!(rejected.fee_transition().unwrap().is_fee_private());
+        let transactions = vec![v1_transfer.clone(), transfer, rejected.clone()];
+        let block = prepare_quorum_block(ledger, validators, vec![], transactions, rng).unwrap();
+        assert_eq!(block.height(), activation_height);
+        assert_eq!(block.aborted_transaction_ids(), &vec![v1_transfer.id()]);
+        assert_eq!((block.transactions().num_accepted(), block.transactions().num_rejected()), (1, 1));
+        advance(ledger, block, &mut blocks, rng);
+
+        // The change record of the rejected execution's fee is spent.
+        let view_key = ViewKey::try_from(private_key).unwrap();
+        let fee_change = rejected.fee_transition().unwrap().transition().clone().into_records().next().unwrap();
+        let change = transfer_private(&fee_change.1.decrypt(&view_key).unwrap(), None, rng);
+        let block = prepare_quorum_block(ledger, validators, vec![], vec![change], rng).unwrap();
+        assert_eq!(block.transactions().num_accepted(), 1);
+        advance(ledger, block, &mut blocks, rng);
+
+        // The record output of the rejected execution is in no tree, so no proof can spend it.
+        let (commitment, token) =
+            rejected.execution().unwrap().transitions().cloned().flat_map(Transition::into_records).next().unwrap();
+        let block_store = ledger.vm().block_store();
+        assert_eq!(block_store.find_commitment_leaf_index(&commitment).unwrap(), None);
+        assert!(block_store.get_commitment_paths(&[commitment]).is_err());
+        let inputs = [Value::Record(token.decrypt(&view_key).unwrap())];
+        assert!(ledger.vm().execute(private_key, (PROGRAM_ID_V2, "spend"), inputs.iter(), None, 0, None, rng).is_err());
+    }
+
+    /// The program that `test_inclusion_v2_in_blocks` deploys.
+    const PROGRAM_ID_V2: &str = "inclusion_v2_test.aleo";
 }
