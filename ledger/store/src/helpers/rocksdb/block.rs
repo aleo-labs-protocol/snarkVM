@@ -82,6 +82,14 @@ pub struct BlockDB<N: Network> {
     rejected_deployment_or_execution_map: DataMap<Field<N>, Rejected<N>>,
     /// The block metadata map.
     block_metadata_map: DataMap<BlockMetadataKey, Vec<u8>>,
+    /// The commitment leaf map.
+    commitment_leaf_map: DataMap<u32, Field<N>>,
+    /// The commitment count map.
+    commitment_count_map: DataMap<u32, u64>,
+    /// The commitments root map.
+    commitments_root_map: DataMap<u32, Field<N>>,
+    /// The reverse commitments root map.
+    reverse_commitments_root_map: DataMap<Field<N>, u32>,
     /// The transaction store.
     transaction_store: TransactionStore<N, TransactionDB<N>>,
 }
@@ -108,6 +116,10 @@ impl<N: Network> BlockStorage<N> for BlockDB<N> {
     type ConfirmedTransactionsMap = DataMap<N::TransactionID, (N::BlockHash, ConfirmedTxType<N>, Vec<FinalizeOperation<N>>)>;
     type RejectedDeploymentOrExecutionMap = DataMap<Field<N>, Rejected<N>>;
     type BlockMetadataMap = DataMap<BlockMetadataKey, Vec<u8>>;
+    type CommitmentLeafMap = DataMap<u32, Field<N>>;
+    type CommitmentCountMap = DataMap<u32, u64>;
+    type CommitmentsRootMap = DataMap<u32, Field<N>>;
+    type ReverseCommitmentsRootMap = DataMap<Field<N>, u32>;
     type TransactionStorage = TransactionDB<N>;
     type TransitionStorage = TransitionDB<N>;
 
@@ -137,7 +149,11 @@ impl<N: Network> BlockStorage<N> for BlockDB<N> {
             rejected_or_aborted_transaction_id_map: internal::RocksDB::open_map(N::ID, storage.clone(), MapID::Block(BlockMap::RejectedOrAbortedTransactionID))?,
             confirmed_transactions_map: internal::RocksDB::open_map(N::ID, storage.clone(), MapID::Block(BlockMap::ConfirmedTransactions))?,
             rejected_deployment_or_execution_map: internal::RocksDB::open_map(N::ID, storage.clone(), MapID::Block(BlockMap::RejectedDeploymentOrExecution))?,
-            block_metadata_map: internal::RocksDB::open_map(N::ID, storage, MapID::Block(BlockMap::Metadata))?,
+            block_metadata_map: internal::RocksDB::open_map(N::ID, storage.clone(), MapID::Block(BlockMap::Metadata))?,
+            commitment_leaf_map: internal::RocksDB::open_map(N::ID, storage.clone(), MapID::Block(BlockMap::CommitmentLeaf))?,
+            commitment_count_map: internal::RocksDB::open_map(N::ID, storage.clone(), MapID::Block(BlockMap::CommitmentCount))?,
+            commitments_root_map: internal::RocksDB::open_map(N::ID, storage.clone(), MapID::Block(BlockMap::CommitmentsRoot))?,
+            reverse_commitments_root_map: internal::RocksDB::open_map(N::ID, storage, MapID::Block(BlockMap::ReverseCommitmentsRoot))?,
             transaction_store,
         })
     }
@@ -266,6 +282,26 @@ impl<N: Network> BlockStorage<N> for BlockDB<N> {
     /// Returns the block metadata map.
     fn block_metadata_map(&self) -> &Self::BlockMetadataMap {
         &self.block_metadata_map
+    }
+
+    /// Returns the commitment leaf map.
+    fn commitment_leaf_map(&self) -> &Self::CommitmentLeafMap {
+        &self.commitment_leaf_map
+    }
+
+    /// Returns the commitment count map.
+    fn commitment_count_map(&self) -> &Self::CommitmentCountMap {
+        &self.commitment_count_map
+    }
+
+    /// Returns the commitments root map.
+    fn commitments_root_map(&self) -> &Self::CommitmentsRootMap {
+        &self.commitments_root_map
+    }
+
+    /// Returns the reverse commitments root map.
+    fn reverse_commitments_root_map(&self) -> &Self::ReverseCommitmentsRootMap {
+        &self.reverse_commitments_root_map
     }
 
     /// Returns the transaction store.

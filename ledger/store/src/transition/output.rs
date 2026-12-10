@@ -634,6 +634,11 @@ impl<N: Network, O: OutputStorage<N>> OutputStore<N, O> {
         self.record.keys_confirmed()
     }
 
+    /// Returns the number of record commitments.
+    pub(crate) fn num_commitments(&self) -> usize {
+        self.record.len_confirmed()
+    }
+
     /// Returns an iterator over the external record output IDs, for all transition outputs that are external records.
     pub(crate) fn external_output_ids(&self) -> impl '_ + Iterator<Item = Cow<'_, Field<N>>> {
         self.external_record.keys_confirmed()
