@@ -57,6 +57,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         transaction: &Transaction<N>,
         execution_stacks: &IndexMap<ProgramID<N>, Arc<Stack<N>>>,
         consensus_version: ConsensusVersion,
+        is_inclusion_v2: bool,
     ) -> Result<TransactionCacheKey<N>> {
         // Get the program checksums.
         let program_checksums = transaction
@@ -71,7 +72,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             })
             .collect::<Result<Vec<_>>>()?;
         // Return the cache key.
-        Ok((transaction.id(), program_checksums))
+        Ok((transaction.id(), program_checksums, is_inclusion_v2))
     }
 
     /// Verifies the list of transactions in the VM. On failure, returns an error.
@@ -252,7 +253,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let checksum = Data::<Transaction<N>>::Buffer(transaction.to_bytes_le()?.into()).to_checksum::<N>()?;
 
         // Prepare the cache key.
-        let cache_key = Self::create_cache_key_with_stacks(transaction, &execution_stacks, consensus_version)?;
+        let is_inclusion_v2 = InclusionVersion::is_v2_for_next_block::<N>(current_block_height)?;
+        let cache_key =
+            Self::create_cache_key_with_stacks(transaction, &execution_stacks, consensus_version, is_inclusion_v2)?;
 
         // Check if the transaction exists in the partially-verified cache.
         let is_partially_verified = self.partially_verified_transactions.read().peek(&cache_key) == Some(&checksum)
@@ -760,7 +763,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             .collect::<Result<IndexMap<_, _>>>()?;
         let current_block_height = self.block_store().current_block_height();
         let consensus_version = N::CONSENSUS_VERSION(current_block_height).unwrap();
-        let new_cache_key = Self::create_cache_key_with_stacks(transaction, &execution_stacks, consensus_version)?;
+        let is_inclusion_v2 = InclusionVersion::is_v2_for_next_block::<N>(current_block_height)?;
+        let new_cache_key =
+            Self::create_cache_key_with_stacks(transaction, &execution_stacks, consensus_version, is_inclusion_v2)?;
         let cache_key_unchanged = cache_key == new_cache_key;
 
         // If the above checks have passed, against the same cache key, and this
@@ -1408,7 +1413,9 @@ finalize verify:
         }
         let current_block_height = vm.block_store().current_block_height();
         let consensus_version = N::CONSENSUS_VERSION(current_block_height).unwrap();
-        VM::<N, C>::create_cache_key_with_stacks(transaction, &execution_stacks, consensus_version).unwrap()
+        let is_inclusion_v2 = InclusionVersion::is_v2_for_next_block::<N>(current_block_height).unwrap();
+        VM::<N, C>::create_cache_key_with_stacks(transaction, &execution_stacks, consensus_version, is_inclusion_v2)
+            .unwrap()
     }
 
     #[test]
@@ -2959,7 +2966,35 @@ mod inclusion_v2_tests {
         // In the first `V25` block, the transaction proven with inclusion V1 is rejected.
         test_helpers::advance_vm_to_height(&mut vm, private_key, activation_height() - 1, rng);
         assert!(InclusionVersion::is_v2_for_next_block::<CurrentNetwork>(activation_height() - 1).unwrap());
-        assert!(vm.check_transaction(&v1_transfer, None, rng).is_err());
+        // Its public fee, which is checked first, is rejected by its anchor, a global state root.
+        let error = vm.check_transaction(&v1_transfer, None, rng).unwrap_err().to_string();
+        assert!(error.contains("Fee verification failed - record commitments root"), "{error}");
+        assert!(error.contains("not found"), "{error}");
+        // Its execution is rejected by the inclusion V2 proof check, and it would be by the anchor check alone if its
+        // proof were taken as verified.
+        let execution = v1_transfer.execution().unwrap();
+        let stacks = vm.process().get_stacks(execution.transitions(), true).unwrap();
+        let error = vm.check_execution_internal(execution, &stacks, false).unwrap_err().to_string();
+        assert!(error.contains("Execution is invalid"), "{error}");
+        let error = vm.check_execution_internal(execution, &stacks, true).unwrap_err().to_string();
+        assert!(error.contains("record commitments root does not exist"), "{error}");
+        // So the verification cached below `V25` is not reused: its cache key is specific to the inclusion version.
+        // At the test heights, `V24` starts at this block, so the consensus version in the key changes here too. Where
+        // it does not, the key of a verification cached at the block before differs from today's in the inclusion
+        // version only.
+        let consensus_version = CurrentNetwork::CONSENSUS_VERSION(activation_height() - 1).unwrap();
+        let cached_key =
+            CurrentVM::create_cache_key_with_stacks(&v1_transfer, &stacks, consensus_version, false).unwrap();
+        let checksum = Data::<Transaction<CurrentNetwork>>::Buffer(v1_transfer.to_bytes_le().unwrap().into())
+            .to_checksum::<CurrentNetwork>()
+            .unwrap();
+        vm.partially_verified_transactions().write().push(cached_key.clone(), checksum);
+        let key = CurrentVM::create_cache_key_with_stacks(&v1_transfer, &stacks, consensus_version, true).unwrap();
+        assert_ne!(key, cached_key);
+        assert!(vm.partially_verified_transactions().read().peek(&key).is_none());
+        let error = vm.check_transaction(&v1_transfer, None, rng).unwrap_err().to_string();
+        assert!(error.contains("not found"), "{error}");
+        assert!(vm.partially_verified_transactions().read().peek(&key).is_none());
         let block =
             test_helpers::sample_next_block(&vm, &private_key, std::slice::from_ref(&v1_transfer), rng).unwrap();
         assert_eq!(block.height(), activation_height());

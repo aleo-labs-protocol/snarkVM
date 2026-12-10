@@ -42,6 +42,7 @@ use snarkvm_ledger_narwhal::{BatchHeader, Data, Subdag, Transmission, Transmissi
 use snarkvm_ledger_store::ConsensusStore;
 
 use snarkvm_synthesizer::{
+    process::InclusionVersion,
     program::Program,
     vm::{TransactionCacheKey, VM},
 };
@@ -87,7 +88,13 @@ fn create_cache_key(
     }
     let current_block_height = vm.block_store().current_block_height();
     let consensus_version = CurrentNetwork::CONSENSUS_VERSION(current_block_height)?;
-    VM::<CurrentNetwork, LedgerType>::create_cache_key_with_stacks(transaction, &execution_stacks, consensus_version)
+    let is_inclusion_v2 = InclusionVersion::is_v2_for_next_block::<CurrentNetwork>(current_block_height)?;
+    VM::<CurrentNetwork, LedgerType>::create_cache_key_with_stacks(
+        transaction,
+        &execution_stacks,
+        consensus_version,
+        is_inclusion_v2,
+    )
 }
 
 #[test]
