@@ -538,17 +538,42 @@ pub(super) fn backfill_commitments_tree<N: Network, B: BlockStorage<N>>(
 
 /// Checks that the tree has one leaf per record commitment in the store. On a mismatch, clears the maps,
 /// so that the next start builds them again and fails again, instead of using them.
+///
+/// The check assumes that no record commitment occurs twice in the chain: the tree has a leaf per record
+/// output, and the transition store a record per distinct commitment. The VM and block verification reject
+/// a repeated commitment, but the store accepts one. Only the startup pass runs this check, so a repeat in
+/// the stored history stops a node that builds the maps at startup, and not one that synced the blocks.
 fn check_commitments_tree_size<N: Network, B: BlockStorage<N>>(storage: &B, tree: &CommitmentsTree<N>) -> Result<()> {
+    let leaves = tree.number_of_leaves();
     let num_commitments = storage.transition_store().num_commitments();
-    if tree.number_of_leaves() != num_commitments {
-        clear_commitments_maps(storage)?;
-        bail!(
-            "The record commitments tree has {} leaves, but the store holds {num_commitments} record commitments: \
-             the block store is inconsistent. Resync the store.",
-            tree.number_of_leaves()
+    if leaves == num_commitments {
+        return Ok(());
+    }
+    // The reverse leaf map has an entry per distinct commitment of the leaves.
+    let distinct = storage.reverse_commitment_leaf_map().len_confirmed();
+    clear_commitments_maps(storage)?;
+    let mut findings = Vec::with_capacity(2);
+    if leaves != distinct {
+        findings.push(format!(
+            "The number of leaves that repeat the commitment of an earlier leaf: {}. The VM and block \
+             verification reject such a chain.",
+            leaves.saturating_sub(distinct)
+        ));
+    }
+    if distinct != num_commitments {
+        findings.push(
+            "The transition store and the blocks disagree on the record commitments: the block store is \
+             inconsistent."
+                .to_string(),
         );
     }
-    Ok(())
+    bail!(
+        "The record commitments tree's startup pass appended {leaves} leaves, one per record output of the \
+         stored blocks, with {distinct} distinct commitments, but the transition store holds {num_commitments} \
+         record commitments, one per distinct commitment. {} The maps were cleared, so the next start builds \
+         and checks them again. Resync the store.",
+        findings.join(" ")
+    )
 }
 
 #[cfg(test)]
@@ -1433,6 +1458,45 @@ mod tests {
         for _ in 0..2 {
             store.remove_last_n(1).unwrap();
             assert_eq!(store.find_commitment_leaf_index(&repeated).unwrap(), Some(first));
+        }
+    }
+
+    /// Ensures the startup pass's size check fails on a chain in which a record commitment occurs more than
+    /// once, says what it compared and found, and leaves no maps, so that the next start builds them again
+    /// and fails the same way.
+    #[test]
+    fn test_size_check_reports_a_repeated_commitment() {
+        let rng = &mut TestRng::default();
+        let (blocks, _) = sample_chain_with_a_repeated_commitment(rng);
+        let store = open_memory(Some(0));
+        for block in &blocks {
+            store.insert(block).unwrap();
+        }
+        let leaves = leaves_of(&blocks).len();
+        // A store written without the maps, as by an earlier version.
+        clear_commitments_maps(&store.storage).unwrap();
+        for _ in 0..2 {
+            let Err(error) = BlockStore::from_storage(store.storage.clone(), None, Some(0)) else {
+                panic!("The open must fail the size check");
+            };
+            let error = error.to_string();
+            for expected in [
+                format!("appended {leaves} leaves"),
+                format!("{} distinct commitments", leaves - 2),
+                format!("holds {} record commitments", leaves - 2),
+                "leaves that repeat the commitment of an earlier leaf: 2".to_string(),
+            ] {
+                assert!(error.contains(&expected), "'{expected}' is missing from: {error}");
+            }
+            // The transition store agrees with the leaves' distinct commitments.
+            assert!(!error.contains("disagree"), "{error}");
+            let storage = &store.storage;
+            assert!(get_commitments_watermark::<CurrentNetwork, _>(storage).unwrap().is_none());
+            assert_eq!(storage.commitment_leaf_map().len_confirmed(), 0);
+            assert_eq!(storage.commitment_count_map().len_confirmed(), 0);
+            assert_eq!(storage.commitments_root_map().len_confirmed(), 0);
+            assert_eq!(storage.reverse_commitments_root_map().len_confirmed(), 0);
+            assert_eq!(storage.reverse_commitment_leaf_map().len_confirmed(), 0);
         }
     }
 
