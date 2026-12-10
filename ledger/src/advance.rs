@@ -573,8 +573,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             None => Field::zero(),
         };
 
-        // Determine the commitments root for the header. No header contains one.
-        let commitments_root = None;
+        // Compute the record commitments root for the header from the speculated transactions. The caller
+        // holds the lock on the previous block, so the tree holds the blocks up to it.
+        let commitments_root = self.vm.block_store().commitments_root_for_header(next_height, &transactions)?;
 
         // Construct the metadata.
         let metadata = Metadata::new(

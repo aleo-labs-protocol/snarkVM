@@ -50,6 +50,12 @@ pub fn commitments_anchor_height<N: Network>() -> Result<Option<u32>> {
     Ok((activation_height != u32::MAX).then(|| activation_height.saturating_sub(1)))
 }
 
+/// Returns `true` if the header of the block at `height` must hold the record commitments root after the
+/// block, and `false` if it must hold none. Headers hold it from `ConsensusVersion::V25` on.
+pub(super) fn header_holds_commitments_root<N: Network>(height: u32) -> Result<bool> {
+    Ok(N::CONSENSUS_VERSION(height)? >= ConsensusVersion::V25)
+}
+
 /// How storing a block changes the maps of the record commitments tree, besides adding the block's
 /// record commitments as leaves. `BlockStore` computes it from its in-memory tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -864,6 +870,7 @@ mod tests {
 
     /// A retention window small enough to prune in a short chain.
     const TEST_RETENTION_FOR_FAILURE: u32 = 5;
+
 
     /// Ensures a block discarded from a paused batch, as the VM discards a block that fails to finalize,
     /// leaves the trees and the maps unchanged.

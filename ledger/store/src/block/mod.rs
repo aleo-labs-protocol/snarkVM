@@ -25,6 +25,7 @@ pub use commitments_tree::{CommitmentsTreeUpdate, commitments_anchor_height};
 use commitments_tree::{
     OpenedCommitmentsTree,
     commitment_leaves,
+    header_holds_commitments_root,
     insert_block_commitments,
     open_commitments_tree,
     remove_block_commitments,
@@ -2140,6 +2141,16 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         ensure!(trees.commitments_complete, "The record commitments tree is incomplete");
         let leaves = transactions.commitments().map(|commitment| commitment.to_bits_le()).collect::<Vec<_>>();
         trees.commitments.append_root(&leaves)
+    }
+
+    /// Returns the record commitments root that the header of a block at `height` with `transactions` must
+    /// hold: none below `ConsensusVersion::V25`, and the root after the block from it on. From `V25` on, fails
+    /// unless `height` is the next height.
+    pub fn commitments_root_for_header(&self, height: u32, transactions: &Transactions<N>) -> Result<Option<Field<N>>> {
+        match header_holds_commitments_root::<N>(height)? {
+            true => self.commitments_root_after(height, transactions).map(Some),
+            false => Ok(None),
+        }
     }
 }
 

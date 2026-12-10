@@ -684,7 +684,7 @@ fn construct_next_block<C: ConsensusStorage<CurrentNetwork>, R: Rng + CryptoRng>
         ratifications.to_ratifications_root().unwrap(),
         Field::zero(),
         Field::zero(),
-        None,
+        vm.block_store().commitments_root_for_header(previous_block.height() + 1, &transactions)?,
         metadata,
     )?;
 

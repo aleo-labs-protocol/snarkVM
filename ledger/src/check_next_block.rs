@@ -250,8 +250,11 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             None => self.get_epoch_hash(latest_block.height())?,
         };
 
-        // Determine the commitments root that the block header must contain. No header contains one.
-        let expected_commitments_root = None;
+        // Compute the record commitments root that the block header must hold. The lock on the latest block
+        // keeps the tree at the blocks up to it. `VM::check_block_content_inner` ensures the block's
+        // transactions are the speculated ones before it compares the roots.
+        let expected_commitments_root =
+            self.vm.block_store().commitments_root_for_header(block.height(), block.transactions())?;
 
         let (expected_existing_solution_ids, expected_existing_transaction_ids) =
             match self.vm.check_block_content_inner(
