@@ -40,7 +40,11 @@ use tracing::warn;
 pub(super) const COMMITMENTS_BACKFILL_CHUNK_HEIGHTS: u32 = if cfg!(test) { 16 } else { 10_000 };
 
 /// The number of leaves read from the leaf map per append when the tree is rebuilt at startup.
-const COMMITMENTS_LOAD_CHUNK_LEAVES: u64 = if cfg!(test) { 8 } else { 1 << 18 };
+const COMMITMENTS_LOAD_CHUNK_LEAVES: u64 = 1 << 18;
+
+/// The number of leaves the open reads per append. Unit tests use a small chunk, so several chunks fit in
+/// a short chain.
+const COMMITMENTS_OPEN_LOAD_CHUNK_LEAVES: u64 = if cfg!(test) { 8 } else { COMMITMENTS_LOAD_CHUNK_LEAVES };
 
 /// The number of entries one batch removes when the maps are cleared.
 const COMMITMENTS_CLEAR_CHUNK: usize = 100_000;
@@ -289,7 +293,7 @@ pub(super) fn open_commitments_tree<N: Network, B: BlockStorage<N>>(
         watermark = None;
     }
     let mut tree = match watermark {
-        Some(found) => match load_commitments_tree(storage, &found) {
+        Some(found) => match load_commitments_tree(storage, &found, COMMITMENTS_OPEN_LOAD_CHUNK_LEAVES) {
             Ok(tree) => tree,
             Err(error) if writable => {
                 warn!("Failed to load the record commitments tree ({error}); rebuilding its maps");
@@ -364,17 +368,18 @@ fn root_map_matches_anchor_height<N: Network, B: BlockStorage<N>>(
     Ok(true)
 }
 
-/// Builds the tree from the leaf map up to `watermark`, a chunk of leaves at a time, and checks its root
-/// against the stored one, if the watermark's height has one.
+/// Builds the tree from the leaf map up to `watermark`, `chunk_leaves` leaves at a time, and checks its
+/// root against the stored one, if the watermark's height has one.
 fn load_commitments_tree<N: Network, B: BlockStorage<N>>(
     storage: &B,
     watermark: &CommitmentsWatermark<N>,
+    chunk_leaves: u64,
 ) -> Result<CommitmentsTree<N>> {
     let timer = Instant::now();
     let mut tree: CommitmentsTree<N> = N::merkle_tree_bhp(&[])?;
     let mut start = 0;
     while start < watermark.leaves {
-        let end = watermark.leaves.min(start + COMMITMENTS_LOAD_CHUNK_LEAVES);
+        let end = watermark.leaves.min(start + chunk_leaves);
         let leaves = cfg_into_iter!(start..end)
             .map(|index| match storage.commitment_leaf_map().get_confirmed(&leaf_key(index)?)? {
                 Some(commitment) => Ok(commitment.to_bits_le()),
@@ -770,15 +775,28 @@ mod tests {
         BlockStore::from_storage(BlockDB::open(storage_mode.clone())?, None, anchor_height)
     }
 
-    /// Inserts `block`, directly or as the VM does with RocksDB: deferred, in a paused batch.
+    /// Returns `true` if storage `B` holds a paused batch until it is written. In-memory storage writes it
+    /// at once: its `pause_atomic_writes` does nothing.
+    fn defers_paused_writes<B: BlockStorage<CurrentNetwork>>() -> bool {
+        std::any::TypeId::of::<B>() != std::any::TypeId::of::<BlockMemory<CurrentNetwork>>()
+    }
+
+    /// Inserts `block`, directly or as the VM does with RocksDB: deferred, in a paused batch. Between the two
+    /// steps of a deferred insert, checks that the trees wait for the commit, and that storage holds the
+    /// block only if it does not defer paused writes.
     fn insert<B: BlockStorage<CurrentNetwork>>(
         store: &BlockStore<CurrentNetwork, B>,
         block: &Block<CurrentNetwork>,
         paused: bool,
     ) {
         if paused {
+            let roots = (store.get_block_tree_root(), store.current_commitments_root().unwrap());
             store.pause_atomic_writes().unwrap();
             store.insert_deferring_block_tree(block).unwrap();
+            assert_eq!((store.get_block_tree_root(), store.current_commitments_root().unwrap()), roots);
+            let stored = store.storage.get_block_hash(block.height()).unwrap().is_some();
+            assert_eq!(stored, !defers_paused_writes::<B>(), "block {}", block.height());
+            assert_eq!(store.storage.commitment_count_map().contains_key_confirmed(&block.height()).unwrap(), stored);
             store.commit_paused_writes_and_publish_block_tree(block).unwrap();
         } else {
             store.insert(block).unwrap();
@@ -880,7 +898,8 @@ mod tests {
         }
     }
 
-    /// Ensures the tree and its maps match a tree built over every leaf, through inserts and removals.
+    /// Ensures the tree and its maps match a tree built over every leaf, through inserts and removals. The
+    /// paused run defers only the trees: in-memory storage writes a paused batch at once.
     #[test]
     fn test_commitments_tree_insert_and_remove() {
         for paused in [false, true] {
@@ -926,27 +945,30 @@ mod tests {
         assert_eq!(commitments_anchor_height::<CurrentNetwork>().unwrap(), expected);
     }
 
-    /// Ensures a failed insert, direct or deferred, leaves the trees and the maps unchanged.
-    #[test]
-    fn test_failed_insert_leaves_the_commitments_tree() {
+    /// Inserts 20 blocks of the chain, then checks that a failed insert, direct or deferred, leaves the trees,
+    /// the maps and the stored blocks unchanged. Then checks that a deferred block whose retained roots no
+    /// longer extend the live trees fails to commit and leaves the trees. Its paused batch is then discarded
+    /// if storage defers paused writes; in-memory storage has already written it.
+    fn check_failed_insert<B: BlockStorage<CurrentNetwork>>(store: BlockStore<CurrentNetwork, B>) {
         let rng = &mut TestRng::default();
         let blocks = sample_chain(rng);
-        let store = open_memory(Some(ANCHOR_HEIGHT));
         for block in &blocks[..20] {
             store.insert(block).unwrap();
         }
+        let next = sample_block(&blocks[19], &[3], rng);
         let before = snapshot(&store);
         let block_tree = store.trees.read().block.clone();
         let assert_unchanged = || {
             assert_eq!(snapshot(&store), before);
             assert_eq!(store.trees.read().block.tree(), block_tree.tree());
+            assert_eq!(store.storage.get_block_hash(20).unwrap(), None);
+            assert_eq!(store.storage.get_block_height(&next.hash()).unwrap(), None);
         };
 
         // A malformed authority-pruning watermark fails the storage write of a store that prunes.
         let metadata = store.storage.block_metadata_map();
         metadata.insert(BlockMetadataKey::AuthorityPruned, vec![1, 2, 3]).unwrap();
         let failing = BlockStore { authority_retention: Some(TEST_RETENTION_FOR_FAILURE), ..store.clone() };
-        let next = sample_block(&blocks[19], &[3], rng);
         assert!(failing.insert(&next).is_err());
         assert_unchanged();
         assert!(failing.insert_deferring_block_tree(&next).is_err());
@@ -954,6 +976,7 @@ mod tests {
         metadata.remove(&BlockMetadataKey::AuthorityPruned).unwrap();
 
         // A retained root that no longer extends the live tree fails to commit and leaves both trees.
+        store.pause_atomic_writes().unwrap();
         store.insert_deferring_block_tree(&blocks[20]).unwrap();
         let foreign = Field::<CurrentNetwork>::rand(rng).to_bits_le();
         store.trees.write().commitments.append(&[foreign]).unwrap();
@@ -961,6 +984,25 @@ mod tests {
         assert!(store.commit_paused_writes_and_publish_block_tree(&blocks[20]).is_err());
         assert_eq!(store.trees.read().block.tree(), tampered.block.tree());
         assert_eq!(store.trees.read().commitments.tree(), tampered.commitments.tree());
+        let stored = store.storage.get_block_hash(20).unwrap().is_some();
+        assert_eq!(stored, !defers_paused_writes::<B>());
+        assert_eq!(store.storage.commitment_count_map().contains_key_confirmed(&20).unwrap(), stored);
+    }
+
+    /// Ensures a failed insert, direct or deferred, leaves the trees, the maps and the stored blocks
+    /// unchanged, with in-memory storage.
+    #[test]
+    fn test_failed_insert_leaves_the_commitments_tree() {
+        check_failed_insert(open_memory(Some(ANCHOR_HEIGHT)));
+    }
+
+    /// Ensures a failed insert, direct or deferred, leaves the trees, the maps and the stored blocks
+    /// unchanged, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_failed_insert_leaves_the_commitments_tree_rocksdb() {
+        let temp_dir = Arc::new(tempfile::tempdir().unwrap());
+        check_failed_insert(open_rocks(&StorageMode::new_test(Some(temp_dir)), Some(ANCHOR_HEIGHT)).unwrap());
     }
 
     /// A retention window small enough to prune in a short chain.
@@ -1323,8 +1365,8 @@ mod tests {
     }
 
     /// Times the startup pass over a RocksDB chain of `CTREE_BENCH_BLOCKS` blocks with 3 record
-    /// commitments each, and the reload of the tree it builds. Does nothing without the variable. Run it
-    /// with `--ignored --nocapture`.
+    /// commitments each, and the open's reload of the tree it builds, both with the chunks production
+    /// uses. Does nothing without the variable. Run it with `--release --ignored --nocapture`.
     #[cfg(feature = "rocks")]
     #[test]
     #[ignore = "a timing, not a check"]
@@ -1358,11 +1400,15 @@ mod tests {
             timer.elapsed().as_secs_f64()
         );
         assert_eq!(*tree.root(), expected);
+
+        // The open reloads the tree with a small chunk of leaves in unit tests, so this reloads it directly.
         drop(store);
+        let storage = BlockDB::<CurrentNetwork>::open(storage_mode).unwrap();
+        let watermark = get_commitments_watermark(&storage).unwrap().unwrap();
         let timer = Instant::now();
-        let store = open_rocks(&storage_mode, Some(num_blocks / 2)).unwrap();
-        println!("Reopen, reloading the tree: {:.2} s", timer.elapsed().as_secs_f64());
-        assert_eq!(*store.trees.read().commitments.root(), expected);
+        let tree = load_commitments_tree(&storage, &watermark, COMMITMENTS_LOAD_CHUNK_LEAVES).unwrap();
+        println!("Reload of the tree of {} leaves: {:.2} s", watermark.leaves, timer.elapsed().as_secs_f64());
+        assert_eq!(*tree.root(), expected);
     }
 
     /// Ensures the paths for leaves at the edges of the tree, of blocks and of powers of two verify
@@ -1497,6 +1543,125 @@ mod tests {
             assert_eq!(storage.commitments_root_map().len_confirmed(), 0);
             assert_eq!(storage.reverse_commitments_root_map().len_confirmed(), 0);
             assert_eq!(storage.reverse_commitment_leaf_map().len_confirmed(), 0);
+        }
+    }
+
+    /// Ensures the leaf index and the path of every leaf of chains whose second block holds a private fee's
+    /// record: of a rejected execution, and of an accepted execution after its transition's records.
+    #[test]
+    fn test_leaf_index_of_fee_commitments() {
+        let rng = &mut TestRng::default();
+        let genesis = snarkvm_ledger_test_helpers::sample_genesis_block(rng);
+        // The two private fees are the same fee, so each goes in its own chain.
+        let fee = snarkvm_ledger_test_helpers::sample_fee_private_transaction(rng);
+        let rejected = snarkvm_ledger_test_helpers::sample_rejected_execution(rng);
+        let transactions =
+            Transactions::from_iter([ConfirmedTransaction::rejected_execute(0, fee, rejected, vec![]).unwrap()]);
+        let rejected_block = sample_successor_block_with_transactions(&genesis, transactions, vec![], rng);
+        let fee = snarkvm_ledger_test_helpers::sample_fee_private_hardcoded(rng);
+        let fee_commitment = *fee.transition().commitments().next().unwrap();
+        let execution = sample_execution(vec![sample_transition(sample_outputs(2, rng), rng)], Some(fee), rng);
+        let transactions =
+            Transactions::from_iter([ConfirmedTransaction::accepted_execute(0, execution, vec![]).unwrap()]);
+        let accepted_block = sample_successor_block_with_transactions(&genesis, transactions, vec![], rng);
+        assert_eq!(accepted_block.commitments().last(), Some(&fee_commitment));
+
+        for blocks in [[genesis.clone(), rejected_block], [genesis, accepted_block]] {
+            let store = open_memory(Some(0));
+            for block in &blocks {
+                store.insert(block).unwrap();
+            }
+            for (index, leaf) in (0..).zip(leaves_of(&blocks)) {
+                assert_eq!(store.find_commitment_leaf_index(&leaf).unwrap(), Some(index), "leaf {index}");
+                let (root, paths) = store.get_commitment_paths(&[leaf]).unwrap();
+                assert_eq!(*paths[0].leaf_index(), index);
+                assert!(CurrentNetwork::verify_merkle_path_bhp(&paths[0], &root, &leaf.to_bits_le()));
+            }
+        }
+    }
+
+    /// Ensures a secondary RocksDB instance opened while its primary has not finished the maps refuses every
+    /// read of the record commitments tree, every insert and every removal, instead of answering from the
+    /// maps it has. The maps are cleared, built up to a block below the tip, or cleared partway.
+    ///
+    /// Only one non-test database can be open per process, so each instance runs in its own.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_secondary_refuses_incomplete_commitments_maps() {
+        use std::{env, path::PathBuf, process::Command};
+
+        const ROLE: &str = "INCOMPLETE_MAPS_TEST_ROLE";
+        const STATE: &str = "INCOMPLETE_MAPS_TEST_STATE";
+        const PRIMARY: &str = "INCOMPLETE_MAPS_TEST_PRIMARY";
+        const SECONDARY: &str = "INCOMPLETE_MAPS_TEST_SECONDARY";
+
+        if let Ok(role) = env::var(ROLE) {
+            let rng = &mut TestRng::from_seed(1);
+            let blocks = sample_chain(rng);
+            let tip = u32::try_from(blocks.len() - 1).unwrap();
+            let primary = PathBuf::from(env::var(PRIMARY).unwrap());
+            if role == "primary" {
+                let storage = BlockDB::open(StorageMode::Custom(primary, None)).unwrap();
+                let store = BlockStore::from_storage(storage, None, Some(ANCHOR_HEIGHT)).unwrap();
+                for block in &blocks {
+                    store.insert(block).unwrap();
+                }
+                let storage = &store.storage;
+                match env::var(STATE).unwrap().as_str() {
+                    "cleared" => clear_commitments_maps(storage).unwrap(),
+                    "built partway" => {
+                        clear_commitments_maps(storage).unwrap();
+                        let mut tree: Tree = CurrentNetwork::merkle_tree_bhp(&[]).unwrap();
+                        backfill_commitments_tree(storage, &mut tree, 0..=tip - 4, Some(ANCHOR_HEIGHT), 4).unwrap();
+                    }
+                    _ => interrupt_clear(storage, 1),
+                }
+                return;
+            }
+            let secondary = PathBuf::from(env::var(SECONDARY).unwrap());
+            let storage = BlockDB::open(StorageMode::Custom(primary, Some(secondary))).unwrap();
+            let store = BlockStore::from_storage(storage, None, Some(ANCHOR_HEIGHT)).unwrap();
+            assert_eq!(store.current_block_height(), tip);
+            let leaf = leaves_of(&blocks)[0];
+            let root = Field::rand(rng);
+            let next = sample_block(&blocks[tip as usize], &[1], rng);
+            let errors = [
+                store.current_commitments_root().err(),
+                store.contains_commitments_root(&root).err(),
+                store.get_commitments_root(ANCHOR_HEIGHT).err(),
+                store.find_block_height_from_commitments_root(&root).err(),
+                store.get_commitment_count(0).err(),
+                store.find_commitment_leaf_index(&leaf).err(),
+                store.get_commitment_paths(&[leaf]).err(),
+                store.commitments_root_after(tip + 1, next.transactions()).err(),
+                store.insert(&next).err(),
+                store.insert_deferring_block_tree(&next).err(),
+                store.remove_last_n(1).err(),
+            ];
+            for (call, error) in errors.into_iter().enumerate() {
+                let Some(error) = error else { panic!("Call {call} succeeded") };
+                assert!(error.to_string().contains("incomplete"), "call {call}: {error}");
+            }
+            assert_eq!(store.current_block_height(), tip);
+            return;
+        }
+
+        for state in ["cleared", "built partway", "cleared partway"] {
+            let (primary, secondary) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            for role in ["primary", "secondary"] {
+                let status = Command::new(env::current_exe().unwrap())
+                    .args([
+                        "block::commitments_tree::tests::test_secondary_refuses_incomplete_commitments_maps",
+                        "--exact",
+                    ])
+                    .env(ROLE, role)
+                    .env(STATE, state)
+                    .env(PRIMARY, primary.path())
+                    .env(SECONDARY, secondary.path())
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "{role} failed with the maps {state}");
+            }
         }
     }
 

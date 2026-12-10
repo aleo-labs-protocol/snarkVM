@@ -2119,25 +2119,36 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         Ok(*trees.commitments.root())
     }
 
+    /// Fails if the record commitments tree is incomplete. Its maps then lack blocks the store holds, so
+    /// the methods that read them call this first.
+    fn ensure_commitments_complete(&self) -> Result<()> {
+        ensure!(self.trees.read().commitments_complete, "The record commitments tree is incomplete");
+        Ok(())
+    }
+
     /// Returns `true` if `root` is an anchor: the record commitments root after a block at or above the
     /// anchor height.
     pub fn contains_commitments_root(&self, root: &Field<N>) -> Result<bool> {
+        self.ensure_commitments_complete()?;
         self.storage.reverse_commitments_root_map().contains_key_confirmed(root)
     }
 
     /// Returns the record commitments root after the block at `height`, if that root is an anchor.
     pub fn get_commitments_root(&self, height: u32) -> Result<Option<Field<N>>> {
+        self.ensure_commitments_complete()?;
         Ok(self.storage.commitments_root_map().get_confirmed(&height)?.map(|root| *root))
     }
 
     /// Returns the first block height after which the anchor `root` is the record commitments root.
     pub fn find_block_height_from_commitments_root(&self, root: &Field<N>) -> Result<Option<u32>> {
+        self.ensure_commitments_complete()?;
         Ok(self.storage.reverse_commitments_root_map().get_confirmed(root)?.map(|height| *height))
     }
 
     /// Returns the number of leaves of the record commitments tree after the block at `height`: the
     /// number of record commitments in blocks `0..=height`.
     pub fn get_commitment_count(&self, height: u32) -> Result<Option<u64>> {
+        self.ensure_commitments_complete()?;
         Ok(self.storage.commitment_count_map().get_confirmed(&height)?.map(|count| *count))
     }
 
@@ -2166,7 +2177,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         let trees = self.trees.read();
         ensure!(trees.commitments_complete, "The record commitments tree is incomplete");
         let root = *trees.commitments.root();
-        if !self.contains_commitments_root(&root)? {
+        // Not `contains_commitments_root`: it takes the read lock again, which can deadlock behind a writer.
+        if !self.storage.reverse_commitments_root_map().contains_key_confirmed(&root)? {
             match self.commitments_anchor_height {
                 Some(height) => {
                     bail!("The record commitments root '{root}' is not an anchor: roots are from block {height} on")
