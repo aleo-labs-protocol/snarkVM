@@ -272,12 +272,13 @@ pub(super) fn open_commitments_tree<N: Network, B: BlockStorage<N>>(
     let mut watermark = get_commitments_watermark(storage)?;
     // A watermark that does not match the blocks cannot be trusted: its maps may hold other blocks.
     if let Some(found) = watermark
-        && !watermark_matches_blocks(storage, &found, latest_height)?
+        && !(watermark_matches_blocks(storage, &found, latest_height)?
+            && root_map_matches_anchor_height(storage, &found, anchor_height)?)
     {
         if !writable {
             return Ok(OpenedCommitmentsTree { tree: empty()?, complete: false });
         }
-        warn!("The record commitments tree's maps do not match the blocks; rebuilding them");
+        warn!("The record commitments tree's maps do not match the blocks or the anchor height; rebuilding them");
         clear_commitments_maps(storage)?;
         watermark = None;
     }
@@ -329,6 +330,32 @@ fn watermark_matches_blocks<N: Network, B: BlockStorage<N>>(
         return Ok(false);
     }
     Ok(storage.commitment_count_map().get_confirmed(&watermark.height)?.is_some_and(|count| *count == watermark.leaves))
+}
+
+/// Returns `true` if the root map holds the heights from `anchor_height` to the watermark, as the maps
+/// of a store with that anchor height do. A store whose maps were written with another anchor height,
+/// such as one synced past the block before `V25` by a release in which `V25` was unscheduled, lacks
+/// anchors other nodes have, or has anchors they lack.
+///
+/// The root map's heights are contiguous up to the watermark, so its ends decide: the watermark's
+/// height, and the anchor height and the height below it.
+fn root_map_matches_anchor_height<N: Network, B: BlockStorage<N>>(
+    storage: &B,
+    watermark: &CommitmentsWatermark<N>,
+    anchor_height: Option<u32>,
+) -> Result<bool> {
+    let mut heights = vec![watermark.height];
+    if let Some(anchor_height) = anchor_height.filter(|anchor_height| *anchor_height <= watermark.height) {
+        heights.push(anchor_height);
+        heights.extend(anchor_height.checked_sub(1));
+    }
+    for height in heights {
+        let is_anchor = anchor_height.is_some_and(|anchor_height| height >= anchor_height);
+        if storage.commitments_root_map().contains_key_confirmed(&height)? != is_anchor {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Builds the tree from the leaf map up to `watermark`, a chunk of leaves at a time, and checks its root
@@ -993,6 +1020,25 @@ mod tests {
         let store = reopen(store).unwrap();
         assert_eq!(snapshot(&store).watermark, None);
         assert_tree_holds(&store, &[], Some(ANCHOR_HEIGHT));
+    }
+
+    /// Ensures a store opened with another anchor height than its maps were written with rebuilds them
+    /// with its own: later, earlier, from none, to none, and at the watermark.
+    #[test]
+    fn test_commitments_maps_follow_the_anchor_height() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let tip = u32::try_from(blocks.len() - 1).unwrap();
+        let store = open_memory(None);
+        for block in &blocks {
+            store.insert(block).unwrap();
+        }
+        for anchor_height in
+            [Some(ANCHOR_HEIGHT), Some(15), Some(3), Some(0), Some(tip), Some(tip + 1), None, Some(tip)]
+        {
+            let store = BlockStore::from_storage(store.storage.clone(), None, anchor_height).unwrap();
+            assert_tree_holds(&store, &blocks, anchor_height);
+        }
     }
 
     /// Ensures the startup pass builds the same maps as live inserts, with in-memory storage.
