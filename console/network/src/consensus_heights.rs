@@ -185,7 +185,8 @@ pub const MAINNET_V0_CONSENSUS_VERSION_HEIGHTS: [(ConsensusVersion, u32); NUM_CO
     (ConsensusVersion::V22, 22_962_000),
     // Target: December 8, 2026 at ~16:00 UTC (8 AM PST)
     (ConsensusVersion::V23, 24_602_000),
-    (ConsensusVersion::V24, u32::MAX),
+    // Target: December 16, 2026 at ~00:00 UTC (December 15 at 4 PM PST)
+    (ConsensusVersion::V24, 24_951_000),
 ];
 
 /// The consensus version heights for `TestnetV0`.
