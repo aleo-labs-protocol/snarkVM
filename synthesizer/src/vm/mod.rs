@@ -117,6 +117,12 @@ use rayon::prelude::*;
 // This is because program upgrades, amendments and consensus version changes can change verification behavior.
 pub type TransactionCacheKey<N> = (<N as Network>::TransactionID, Vec<([U8<N>; 32], u16, u64, ConsensusVersion)>);
 
+// The key for the verified-fees cache.
+// The key is a tuple of the SHA-256 hash of the fee, of its verifying key and of the public inputs of its proof,
+// the consensus version and the inclusion version. These fix every argument of `Trace::verify_fee_proof`.
+// The consensus version fixes the Varuna version.
+type FeeCacheKey = ([u8; 32], ConsensusVersion, InclusionVersion);
+
 #[derive(Clone)]
 pub struct VM<N: Network, C: ConsensusStorage<N>> {
     /// The process.
@@ -127,6 +133,8 @@ pub struct VM<N: Network, C: ConsensusStorage<N>> {
     store: ConsensusStore<N, C>,
     /// A cache containing the list of recent partially-verified transactions.
     partially_verified_transactions: Arc<RwLock<LruCache<TransactionCacheKey<N>, N::TransmissionChecksum>>>,
+    /// A cache containing the list of recent fees whose proof is verified.
+    verified_fees: Arc<RwLock<LruCache<FeeCacheKey, ()>>>,
     /// The restrictions list.
     restrictions: Restrictions<N>,
     /// The list of rejection reasons for pending confirmed transactions.
@@ -231,6 +239,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             partially_verified_transactions: Arc::new(RwLock::new(LruCache::new(
                 NonZeroUsize::new(Transactions::<N>::MAX_TRANSACTIONS).unwrap(),
             ))),
+            verified_fees: Arc::new(RwLock::new(LruCache::new(
+                // `MAX_TRANSACTIONS` is `2^TRANSACTIONS_DEPTH - 1`, which is not zero.
+                NonZeroUsize::new(Transactions::<N>::MAX_TRANSACTIONS).unwrap(),
+            ))),
             restrictions: Restrictions::load()?,
             sequential_ops_tx: Default::default(),
             pending_rejected_reasons: Default::default(),
@@ -278,6 +290,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         &self,
     ) -> Arc<RwLock<LruCache<TransactionCacheKey<N>, N::TransmissionChecksum>>> {
         self.partially_verified_transactions.clone()
+    }
+
+    /// Clears the verified fees.
+    #[inline]
+    pub fn clear_verified_fees(&self) {
+        self.verified_fees.write().clear();
     }
 
     /// Returns the restrictions.
@@ -553,7 +571,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 // Append the block to the live block tree and write the paused batch.
                 #[cfg(feature = "rocks")]
                 self.block_store().commit_paused_writes_and_publish_block_tree(&block)?;
-                // If the block advances to a new consensus version, clear the partial verification cache.
+                // If the block advances to a new consensus version, clear the verification caches.
                 if N::CONSENSUS_VERSION_HEIGHTS().iter().rev().any(|(_, height)| {
                     if block.height() < *height {
                         // If the block height is less than the consensus version height, break early.
@@ -562,6 +580,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     height == &block.height()
                 }) {
                     self.partially_verified_transactions().write().clear();
+                    self.clear_verified_fees();
                 }
                 Ok(())
             }
