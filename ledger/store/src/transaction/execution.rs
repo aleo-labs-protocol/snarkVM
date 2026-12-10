@@ -133,7 +133,7 @@ pub trait ExecutionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + S
         // Retrieve the transition IDs.
         let transition_ids = execution.transitions().map(Transition::id).copied().collect();
         // Retrieve the global state root.
-        let global_state_root = execution.global_state_root();
+        let global_state_root = execution.anchor();
         // Retrieve the proof.
         let proof = execution.proof().cloned();
 

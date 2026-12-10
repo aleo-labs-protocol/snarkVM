@@ -318,8 +318,8 @@ impl<N: Network> Trace<N> {
         if cfg!(all(feature = "dev_skip_checks", feature = "dev-network")) {
             return Ok(());
         }
-        // Retrieve the global state root.
-        let global_state_root = execution.global_state_root();
+        // Retrieve the anchor, the global state root or record commitments root.
+        let global_state_root = execution.anchor();
         // Ensure the global state root is not zero.
         if global_state_root == N::StateRoot::default() {
             bail!("Inclusion expected the global state root in the execution to *not* be zero")
@@ -352,8 +352,8 @@ impl<N: Network> Trace<N> {
         if cfg!(all(feature = "dev_skip_checks", feature = "dev-network")) {
             return Ok(());
         }
-        // Retrieve the global state root.
-        let global_state_root = fee.global_state_root();
+        // Retrieve the anchor, the global state root or record commitments root.
+        let global_state_root = fee.anchor();
         // Ensure the global state root is not zero.
         if global_state_root == N::StateRoot::default() {
             bail!("Inclusion expected the global state root in the fee to *not* be zero")

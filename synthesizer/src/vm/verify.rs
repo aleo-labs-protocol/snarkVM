@@ -957,7 +957,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // Ensure the global state root exists in the block store.
         let result = match verification {
             // Ensure the global state root exists in the block store.
-            Ok(()) => match self.block_store().contains_state_root(&execution.global_state_root()) {
+            Ok(()) => match self.block_store().contains_state_root(&execution.anchor()) {
                 Ok(true) => Ok(()),
                 Ok(false) => bail!("Execution verification failed - global state root does not exist (yet)"),
                 Err(error) => bail!("Execution verification failed - {error}"),
@@ -1043,9 +1043,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 
         // Ensure the global state root exists in the block store.
         let result = match verification {
-            Ok(()) => match self.block_store().contains_state_root(&fee.global_state_root()) {
+            Ok(()) => match self.block_store().contains_state_root(&fee.anchor()) {
                 Ok(true) => Ok(()),
-                Ok(false) => bail!("Fee verification failed - State root {} not found", fee.global_state_root()),
+                Ok(false) => bail!("Fee verification failed - State root {} not found", fee.anchor()),
                 Err(error) => bail!("Fee verification failed - Storage error - {error}"),
             },
             Err(error) => bail!("Fee verification failed - {error}"),
@@ -1559,12 +1559,8 @@ function compute:
         .unwrap();
 
         // Construct the mutated execution.
-        let mutated_execution = Execution::from(
-            [mutated_transition].into_iter(),
-            execution.global_state_root(),
-            execution.proof().cloned(),
-        )
-        .unwrap();
+        let mutated_execution =
+            Execution::from([mutated_transition].into_iter(), execution.anchor(), execution.proof().cloned()).unwrap();
 
         // Authorize the fee.
         let authorization = vm

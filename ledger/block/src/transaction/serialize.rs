@@ -111,6 +111,30 @@ impl<'de, N: Network> Deserialize<'de> for Transaction<N> {
     }
 }
 
+/// The JSON key of the anchor of an execution or fee.
+pub(super) const ANCHOR_KEY: &str = "anchor";
+/// The other JSON key of the anchor of an execution or fee, which JSON serialization writes.
+pub(super) const LEGACY_ANCHOR_KEY: &str = "global_state_root";
+
+/// Takes the anchor of an execution or fee from its JSON object, under the key `anchor` or `global_state_root`.
+/// Fails if the object holds both keys, or neither.
+pub(super) fn take_anchor_from_value<'de, D: Deserializer<'de>, N: Network>(
+    value: &mut serde_json::Value,
+) -> Result<N::StateRoot, D::Error> {
+    let anchor = value.get_mut(ANCHOR_KEY).map(serde_json::Value::take);
+    let legacy_anchor = value.get_mut(LEGACY_ANCHOR_KEY).map(serde_json::Value::take);
+    let anchor = match (anchor, legacy_anchor) {
+        (Some(anchor), None) | (None, Some(anchor)) => anchor,
+        (Some(_), Some(_)) => {
+            return Err(de::Error::custom(format!(
+                "The \"{ANCHOR_KEY}\" and \"{LEGACY_ANCHOR_KEY}\" fields cannot both be present"
+            )));
+        }
+        (None, None) => return Err(de::Error::custom(format!("The \"{ANCHOR_KEY}\" field is missing"))),
+    };
+    serde_json::from_value(anchor).map_err(de::Error::custom)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

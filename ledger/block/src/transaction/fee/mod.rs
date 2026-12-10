@@ -29,29 +29,26 @@ use snarkvm_synthesizer_snark::Proof;
 pub struct Fee<N: Network> {
     /// The transition.
     transition: Transition<N>,
-    /// The global state root.
-    global_state_root: N::StateRoot,
+    /// The anchor, the root that the inclusion proof is against: a global state root before
+    /// `ConsensusVersion::V25`, and a record commitments root from it on.
+    anchor: N::StateRoot,
     /// The proof.
     proof: Option<Proof<N>>,
 }
 
 impl<N: Network> Fee<N> {
-    /// Initializes a new `Fee` instance with the given transition, global state root, and proof.
-    pub fn from(transition: Transition<N>, global_state_root: N::StateRoot, proof: Option<Proof<N>>) -> Result<Self> {
+    /// Initializes a new `Fee` instance with the given transition, anchor, and proof.
+    pub fn from(transition: Transition<N>, anchor: N::StateRoot, proof: Option<Proof<N>>) -> Result<Self> {
         // Ensure the transition is correct for a fee function.
         match transition.is_fee_private() || transition.is_fee_public() {
-            true => Ok(Self::from_unchecked(transition, global_state_root, proof)),
+            true => Ok(Self::from_unchecked(transition, anchor, proof)),
             false => bail!("Invalid fee transition locator"),
         }
     }
 
-    /// Initializes a new `Fee` instance with the given transition, global state root, and proof.
-    pub const fn from_unchecked(
-        transition: Transition<N>,
-        global_state_root: N::StateRoot,
-        proof: Option<Proof<N>>,
-    ) -> Self {
-        Self { transition, global_state_root, proof }
+    /// Initializes a new `Fee` instance with the given transition, anchor, and proof.
+    pub const fn from_unchecked(transition: Transition<N>, anchor: N::StateRoot, proof: Option<Proof<N>>) -> Self {
+        Self { transition, anchor, proof }
     }
 }
 
@@ -179,9 +176,15 @@ impl<N: Network> Fee<N> {
         self.transition
     }
 
-    /// Returns the global state root.
+    /// Returns the anchor, the root that the inclusion proof is against.
+    pub const fn anchor(&self) -> N::StateRoot {
+        self.anchor
+    }
+
+    /// Returns the anchor.
+    #[deprecated(note = "Use `Fee::anchor` instead")]
     pub const fn global_state_root(&self) -> N::StateRoot {
-        self.global_state_root
+        self.anchor()
     }
 
     /// Returns the proof.

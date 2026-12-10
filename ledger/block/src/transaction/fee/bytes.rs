@@ -26,8 +26,8 @@ impl<N: Network> FromBytes for Fee<N> {
         }
         // Read the transition.
         let transition = Transition::read_le_with_unchecked(&mut reader, unchecked)?;
-        // Read the global state root.
-        let global_state_root = N::StateRoot::read_le(&mut reader)?;
+        // Read the anchor.
+        let anchor = N::StateRoot::read_le(&mut reader)?;
         // Read the proof variant.
         let proof_variant = u8::read_le(&mut reader)?;
         // Read the proof.
@@ -37,7 +37,7 @@ impl<N: Network> FromBytes for Fee<N> {
             _ => return Err(error(format!("Invalid proof variant '{proof_variant}'"))),
         };
         // Return the new `Fee` instance.
-        Self::from(transition, global_state_root, proof).map_err(|e| error(e.to_string()))
+        Self::from(transition, anchor, proof).map_err(|e| error(e.to_string()))
     }
 
     /// Reads the fee from a buffer.
@@ -58,8 +58,8 @@ impl<N: Network> ToBytes for Fee<N> {
         1u8.write_le(&mut writer)?;
         // Write the transition.
         self.transition.write_le(&mut writer)?;
-        // Write the global state root.
-        self.global_state_root.write_le(&mut writer)?;
+        // Write the anchor.
+        self.anchor.write_le(&mut writer)?;
         // Write the proof.
         match self.proof {
             None => 0u8.write_le(&mut writer)?,

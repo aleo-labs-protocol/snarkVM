@@ -1133,12 +1133,9 @@ finalize foo:
     // Extend the transitions.
     let mutated_transitions = std::iter::once(sample).chain(execution_to_mutate.transitions().cloned());
     // Create a mutated execution.
-    let mutated_execution = Execution::from(
-        mutated_transitions,
-        execution_to_mutate.global_state_root(),
-        execution_to_mutate.proof().cloned(),
-    )
-    .unwrap();
+    let mutated_execution =
+        Execution::from(mutated_transitions, execution_to_mutate.anchor(), execution_to_mutate.proof().cloned())
+            .unwrap();
     // Create a new fee for the execution.
     let fee_authorization = ledger
         .vm

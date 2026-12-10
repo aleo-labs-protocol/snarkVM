@@ -1115,7 +1115,7 @@ fn test_malicious_dynamic_id_tampering() {
 
     // Find a child transition containing RecordWithDynamicID inputs.
     let transitions: Vec<_> = execution.transitions().cloned().collect();
-    let global_state_root = execution.global_state_root();
+    let global_state_root = execution.anchor();
     let proof = execution.proof().cloned();
 
     let mut found_dynamic_input = false;
@@ -1320,7 +1320,7 @@ fn test_malicious_external_record_dynamic_id_tampering() {
 
     // Find a transition containing ExternalRecordWithDynamicID inputs.
     let transitions: Vec<_> = execution.transitions().cloned().collect();
-    let global_state_root = execution.global_state_root();
+    let global_state_root = execution.anchor();
     let proof = execution.proof().cloned();
 
     let mut found_external_dynamic_input = false;
