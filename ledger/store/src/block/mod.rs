@@ -1689,6 +1689,10 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         let leaves_before = trees.commitments.number_of_leaves();
         // Append the block hash and the block's record commitments to the trees in place.
         Self::append(&mut trees, block, &leaves, None)?;
+        // Refuse a block whose header disagrees with the record commitments tree, removing the appended leaves.
+        if let Err(error) = Self::ensure_header_commitments_root(block, trees.commitments.root()) {
+            return Self::undo_append(&mut trees, leaves.len(), error);
+        }
         let commitments =
             self.commitments_update(block.height(), leaves_before, leaves.len(), *trees.commitments.root())?;
         // Insert the (state root, block height) pair, removing the appended leaves again if that fails.
@@ -1728,6 +1732,9 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             let leaves_before = trees.commitments.number_of_leaves();
             (roots, self.commitments_update(block.height(), leaves_before, leaves.len(), roots.commitments)?)
         };
+        // Refuse a block whose header disagrees with the record commitments tree. The commit appends the
+        // block only if the tree still reaches the retained root, which this checks.
+        Self::ensure_header_commitments_root(block, &roots.commitments)?;
         // Insert the (state root, block height) pair.
         self.storage.insert(
             stored_state_root(block.height(), roots.block),
@@ -1817,6 +1824,33 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         }
         ensure!(trees.commitments_complete, "Cannot insert a block: the record commitments tree is incomplete");
         Ok(())
+    }
+
+    /// Ensures the header of `block` holds the record commitments root that the consensus rules require,
+    /// given `commitments_root`, the root after the block: none below `ConsensusVersion::V25`, and
+    /// `commitments_root` from it on.
+    ///
+    /// Not every caller verifies a block's header before it inserts the block, so the store checks this
+    /// root itself.
+    fn ensure_header_commitments_root(block: &Block<N>, commitments_root: &Field<N>) -> Result<()> {
+        let height = block.height();
+        match (block.header().commitments_root(), header_holds_commitments_root::<N>(height)?) {
+            (None, false) => Ok(()),
+            (Some(found), false) => {
+                bail!("Block {height} has a record commitments root ('{found}') in its header, but must have none")
+            }
+            (None, true) => {
+                bail!("Block {height} has no record commitments root in its header (expected '{commitments_root}')")
+            }
+            (Some(found), true) => {
+                ensure!(
+                    found == *commitments_root,
+                    "Block {height} has the record commitments root '{found}' in its header, but the record \
+                     commitments tree has the root '{commitments_root}' after it"
+                );
+                Ok(())
+            }
+        }
     }
 
     /// Returns how inserting a block at `height`, with `num_leaves` record commitments, changes the maps

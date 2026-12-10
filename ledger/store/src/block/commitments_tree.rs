@@ -871,6 +871,100 @@ mod tests {
     /// A retention window small enough to prune in a short chain.
     const TEST_RETENTION_FOR_FAILURE: u32 = 5;
 
+    /// Returns `block` with `commitments_root` in its header, and otherwise the same.
+    fn with_header_commitments_root(
+        block: &Block<CurrentNetwork>,
+        commitments_root: Option<Field<CurrentNetwork>>,
+    ) -> Block<CurrentNetwork> {
+        let header = block.header();
+        let header = Header::from(
+            header.previous_state_root(),
+            header.transactions_root(),
+            header.finalize_root(),
+            header.ratifications_root(),
+            header.solutions_root(),
+            header.subdag_root(),
+            commitments_root,
+            *header.metadata(),
+        )
+        .unwrap();
+        Block::from_unchecked(
+            block.hash(),
+            block.previous_hash(),
+            header,
+            block.authority().clone(),
+            block.ratifications().clone(),
+            block.solutions().clone(),
+            block.aborted_solution_ids().clone(),
+            block.transactions().clone(),
+            block.aborted_transaction_ids().clone(),
+        )
+        .unwrap()
+    }
+
+    /// Inserts the blocks below `V25` of the chain, and checks that a block below `V25` whose header holds a
+    /// record commitments root, even the root after it, fails to insert and leaves the trees and the maps.
+    fn check_header_commitments_root_below_v25<B: BlockStorage<CurrentNetwork>>(
+        store: BlockStore<CurrentNetwork, B>,
+        paused: bool,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let activation_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap();
+        assert!(u32::try_from(blocks.len()).unwrap() <= activation_height, "The chain must end below V25");
+        let (last, below) = blocks.split_last().unwrap();
+        for block in below {
+            assert_eq!(store.commitments_root_for_header(block.height(), block.transactions()).unwrap(), None);
+            insert(&store, block, paused);
+        }
+        let before = snapshot(&store);
+        let block_tree = store.trees.read().block.clone();
+
+        let root_after = store.commitments_root_after(last.height(), last.transactions()).unwrap();
+        for root in [root_after, Field::rand(rng)] {
+            let tampered = with_header_commitments_root(last, Some(root));
+            let result = match paused {
+                true => {
+                    store.pause_atomic_writes().unwrap();
+                    let result = store.insert_deferring_block_tree(&tampered);
+                    store.abort_atomic();
+                    store.unpause_atomic_writes::<true>().unwrap();
+                    result
+                }
+                false => store.insert(&tampered),
+            };
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("must have none"), "{error}");
+            assert_eq!(snapshot(&store), before);
+            assert_eq!(store.trees.read().block.tree(), block_tree.tree());
+            assert!(store.get_block_hash(last.height()).unwrap().is_none());
+        }
+        // The block itself inserts.
+        insert(&store, last, paused);
+        assert_tree_holds(&store, &blocks, Some(ANCHOR_HEIGHT));
+    }
+
+    /// Ensures a block below `V25` whose header holds a record commitments root fails to insert.
+    #[test]
+    fn test_header_commitments_root_below_v25() {
+        for paused in [false, true] {
+            check_header_commitments_root_below_v25(open_memory(Some(ANCHOR_HEIGHT)), paused);
+        }
+    }
+
+    /// Ensures a block below `V25` whose header holds a record commitments root fails to insert, directly
+    /// and in a paused batch, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_header_commitments_root_below_v25_rocksdb() {
+        for paused in [false, true] {
+            let temp_dir = Arc::new(tempfile::tempdir().unwrap());
+            check_header_commitments_root_below_v25(
+                open_rocks(&StorageMode::new_test(Some(temp_dir)), Some(ANCHOR_HEIGHT)).unwrap(),
+                paused,
+            );
+        }
+    }
 
     /// Ensures a block discarded from a paused batch, as the VM discards a block that fails to finalize,
     /// leaves the trees and the maps unchanged.
