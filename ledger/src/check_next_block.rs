@@ -116,7 +116,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         let _advance_guard = self.advance_lock.read();
         // Note: The latest block in the ledger is not necessarily the direct predecessor of `block`.
         // If `prefix` is non-empty the direct predecessor is the last entry in the prefix.
-        let latest_block = self.latest_block_snapshot();
+        let snapshot = self.snapshot();
+        let latest_block = snapshot.block();
 
         // First check that the heights and hashes of the pending block sequence and of the new block are correct.
         // The hash checks should be redundant, but we perform them out of extra caution.
@@ -155,7 +156,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 
         // Check subDAG atomicity against the latest block in the prefix.
         // Only if the prefix is empty, check against the latest block in the ledger.
-        let predecessor = prefix.last().map_or(&*latest_block, |b| &**b);
+        let predecessor = prefix.last().map_or(latest_block, |b| &**b);
         self.check_block_subdag_atomicity(block, predecessor)?;
 
         // Ensure that all leaves of the subdag point to valid batches in other subdags/blocks.
@@ -214,7 +215,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     ) -> Result<(), CheckBlockError<N>> {
         // Hold this lock for the whole check, so that the ledger does not advance during it.
         let _advance_guard = self.advance_lock.read();
-        let latest_block = self.latest_block_snapshot();
+        let snapshot = self.snapshot();
+        let latest_block = snapshot.block();
         let latest_block_timestamp = latest_block.timestamp();
 
         // Ensure, again, that the ledger has not advanced yet. This prevents cryptic errors form appearing during the block check.
@@ -249,16 +251,12 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         };
 
         // Get the latest epoch hash.
-        let cached_epoch_hash = *self.current_epoch_hash.read();
-        let latest_epoch_hash = match cached_epoch_hash {
-            Some(epoch_hash) => epoch_hash,
-            None => self.get_epoch_hash(latest_block.height())?,
-        };
+        let latest_epoch_hash = snapshot.epoch_hash();
 
         let (expected_existing_solution_ids, expected_existing_transaction_ids) =
             match self.vm.check_block_content_inner(
                 block,
-                &latest_block,
+                latest_block,
                 latest_block_timestamp,
                 self.latest_state_root(),
                 &previous_committee_lookback,
@@ -284,11 +282,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
                 let prover_address = solution.address();
                 let num_accepted_solutions = *accepted_solutions.get(&prover_address).unwrap_or(&0);
                 // Check if the prover has reached their solution limit.
-                if self.is_solution_limit_reached_at_timestamp(
-                    &prover_address,
-                    num_accepted_solutions,
-                    latest_block_timestamp,
-                ) {
+                if self.num_remaining_solutions_in_snapshot(&snapshot, &prover_address, num_accepted_solutions) == 0 {
                     return Err(CheckBlockError::SolutionLimitReached { prover_address });
                 }
                 // Track the already accepted solutions.

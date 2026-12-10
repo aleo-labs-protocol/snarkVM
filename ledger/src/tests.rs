@@ -17,6 +17,7 @@ mod pending_blocks;
 
 use crate::{
     Ledger,
+    LedgerSnapshot,
     RecordsFilter,
     advance::split_candidate_solutions,
     test_helpers::{
@@ -33,7 +34,7 @@ use console::{
     account::{Address, PrivateKey, ViewKey},
     network::{MainnetV0, prelude::*},
     program::{Entry, Identifier, Literal, Plaintext, ProgramID, Value},
-    types::U16,
+    types::{Field, U16},
 };
 use snarkvm_ledger_authority::Authority;
 use snarkvm_ledger_block::{Block, ConfirmedTransaction, Execution, Ratify, Rejected, Transaction};
@@ -50,6 +51,7 @@ use snarkvm_utilities::try_vm_runtime;
 use anyhow::Context;
 use indexmap::IndexMap;
 use rand::seq::SliceRandom;
+use std::sync::Arc;
 
 use crate::test_helpers::{LedgerType, TestChainBuilder, chain_builder::GenerateBlocksOptions};
 
@@ -135,17 +137,29 @@ fn test_load_unchecked() {
     assert_eq!(ledger.latest_block(), genesis);
 }
 
+/// Asserts that `snapshot` holds `block`, and the committee and epoch hash that the stores hold for its height.
+fn assert_snapshot_matches_the_stores(
+    ledger: &CurrentLedger,
+    snapshot: &LedgerSnapshot<CurrentNetwork>,
+    block: &Block<CurrentNetwork>,
+) {
+    let height = block.height();
+    assert_eq!((snapshot.block().height(), snapshot.block().hash()), (height, block.hash()));
+    let committee = ledger
+        .get_committee(height)
+        .expect("failed to read the committee")
+        .expect("the stores have no committee for the height");
+    assert_eq!(**snapshot.committee(), committee);
+    assert_eq!(snapshot.epoch_hash(), ledger.get_epoch_hash(height).expect("failed to read the epoch hash"));
+}
+
 #[test]
 fn test_latest_getters_do_not_wait_for_advance() {
     let rng = &mut TestRng::default();
 
     let private_key = PrivateKey::<CurrentNetwork>::new(rng).expect("failed to sample a private key");
-    let store = ConsensusStore::<_, LedgerType>::open(StorageMode::new_test(None)).expect("failed to open the store");
-    let genesis = VM::from(store)
-        .expect("failed to create the VM")
-        .genesis_beacon(&private_key, rng)
-        .expect("failed to create the genesis block");
-    let ledger = CurrentLedger::load(genesis.clone(), StorageMode::new_test(None)).expect("failed to load the ledger");
+    let ledger = crate::test_helpers::sample_ledger(private_key, rng);
+    let genesis = ledger.latest_block();
     // Speculation takes the process lock, so prepare the block before the test holds that lock.
     let next_block = ledger
         .prepare_advance_to_next_beacon_block(&private_key, vec![], vec![], vec![], rng)
@@ -171,10 +185,12 @@ fn test_latest_getters_do_not_wait_for_advance() {
     {
         let ledger = ledger.clone();
         std::thread::spawn(move || {
-            sender.send((ledger.latest_height(), ledger.latest_hash())).expect("the test stopped receiving")
+            sender
+                .send((ledger.latest_height(), ledger.latest_hash(), ledger.snapshot()))
+                .expect("the test stopped receiving")
         });
     }
-    let (height, hash) = receiver
+    let (height, hash, snapshot) = receiver
         .recv_timeout(std::time::Duration::from_secs(60))
         .expect("the latest_* getters waited for advance_to_next_block");
     assert_eq!((height, hash), (genesis.height(), genesis.hash()));
@@ -182,6 +198,135 @@ fn test_latest_getters_do_not_wait_for_advance() {
     drop(process_guard);
     advancer.join().expect("the advancing thread panicked").expect("failed to advance to the next block");
     assert_eq!((ledger.latest_height(), ledger.latest_hash()), (next_block.height(), next_block.hash()));
+    // The stores keep the values of the genesis height after the advance, so compare them only now.
+    assert_snapshot_matches_the_stores(&ledger, &snapshot, &genesis);
+}
+
+#[test]
+fn test_snapshot_after_advance_matches_the_stores() {
+    let rng = &mut TestRng::default();
+
+    let private_key = PrivateKey::<CurrentNetwork>::new(rng).expect("failed to sample a private key");
+    let ledger = crate::test_helpers::sample_ledger(private_key, rng);
+    let genesis = ledger.latest_block();
+    assert_snapshot_matches_the_stores(&ledger, &ledger.snapshot(), &genesis);
+
+    let next_block = ledger
+        .prepare_advance_to_next_beacon_block(&private_key, vec![], vec![], vec![], rng)
+        .expect("failed to prepare the next block");
+    ledger.advance_to_next_block(&next_block).expect("failed to advance to the next block");
+
+    let snapshot = ledger.snapshot();
+    assert_snapshot_matches_the_stores(&ledger, &snapshot, &next_block);
+    assert_eq!((ledger.latest_height(), ledger.latest_hash()), (next_block.height(), next_block.hash()));
+    assert_eq!(ledger.latest_committee().expect("failed to read the latest committee"), **snapshot.committee());
+    assert_eq!(ledger.latest_epoch_hash().expect("failed to read the latest epoch hash"), snapshot.epoch_hash());
+    assert_eq!(**snapshot.epoch_provers(), ledger.load_epoch_provers().expect("failed to load the epoch provers"));
+}
+
+#[test]
+fn test_advance_to_genesis_again_fails() {
+    let rng = &mut TestRng::default();
+
+    let private_key = PrivateKey::<CurrentNetwork>::new(rng).expect("failed to sample a private key");
+    let ledger = crate::test_helpers::sample_ledger(private_key, rng);
+    let genesis = ledger.latest_block();
+    let snapshot = ledger.snapshot();
+    let state_root = ledger.latest_state_root();
+
+    assert!(ledger.advance_to_next_block(&genesis).is_err());
+    assert!(Arc::ptr_eq(&snapshot, &ledger.snapshot()));
+    assert_eq!(ledger.vm().block_store().max_height(), Some(0));
+    assert_eq!(ledger.latest_state_root(), state_root);
+    assert_eq!(ledger.get_block(0).expect("failed to read the genesis block"), genesis);
+}
+
+/// Returns `block` with `previous_hash` in place of its previous hash.
+fn with_previous_hash(
+    block: &Block<CurrentNetwork>,
+    previous_hash: <CurrentNetwork as Network>::BlockHash,
+) -> Block<CurrentNetwork> {
+    Block::from_unchecked(
+        block.hash(),
+        previous_hash,
+        *block.header(),
+        block.authority().clone(),
+        block.ratifications().clone(),
+        block.solutions().clone(),
+        block.aborted_solution_ids().clone(),
+        block.transactions().clone(),
+        block.aborted_transaction_ids().clone(),
+    )
+    .expect("failed to rebuild the block")
+}
+
+#[test]
+fn test_load_rejects_an_invalid_genesis_block() {
+    let rng = &mut TestRng::default();
+
+    let private_key = PrivateKey::<CurrentNetwork>::new(rng).expect("failed to sample a private key");
+    let ledger = crate::test_helpers::sample_ledger(private_key, rng);
+    let genesis = ledger.latest_block();
+
+    // A block at the genesis round with a previous hash fails `Block::is_genesis`.
+    let invalid_genesis = with_previous_hash(&genesis, Field::<CurrentNetwork>::one().into());
+    let error = match CurrentLedger::load(invalid_genesis, StorageMode::new_test(None)) {
+        Ok(_) => panic!("loaded a ledger from an invalid genesis block"),
+        Err(error) => error,
+    };
+    assert!(format!("{error:#}").contains("Invalid previous hash"), "{error:#}");
+
+    // A block that is not at the genesis round is not a genesis block.
+    let next_block = ledger
+        .prepare_advance_to_next_beacon_block(&private_key, vec![], vec![], vec![], rng)
+        .expect("failed to prepare the next block");
+    let error = match CurrentLedger::load(next_block, StorageMode::new_test(None)) {
+        Ok(_) => panic!("loaded a ledger from a block that is not a genesis block"),
+        Err(error) => error,
+    };
+    assert!(format!("{error:#}").contains("not the direct successor"), "{error:#}");
+}
+
+/// Drops `ledger`, loads it again from `storage_mode`, and asserts that the snapshot is the same.
+#[cfg(feature = "rocks")]
+fn assert_reload_keeps_the_snapshot(
+    ledger: CurrentLedger,
+    genesis: Block<CurrentNetwork>,
+    storage_mode: StorageMode,
+) -> Arc<LedgerSnapshot<CurrentNetwork>> {
+    let before = ledger.snapshot();
+    drop(ledger);
+    let ledger = CurrentLedger::load(genesis, storage_mode).expect("failed to load the ledger again");
+    let after = ledger.snapshot();
+    assert_eq!((after.block().height(), after.block().hash()), (before.block().height(), before.block().hash()));
+    assert_eq!(after.committee(), before.committee());
+    assert_eq!(after.epoch_hash(), before.epoch_hash());
+    assert_eq!(after.epoch_provers(), before.epoch_provers());
+    after
+}
+
+#[cfg(feature = "rocks")]
+#[test]
+fn test_reload_keeps_the_snapshot() {
+    let rng = &mut TestRng::default();
+
+    let private_key = PrivateKey::<CurrentNetwork>::new(rng).expect("failed to sample a private key");
+    let store = ConsensusStore::<_, LedgerType>::open(StorageMode::new_test(None)).expect("failed to open the store");
+    let genesis = VM::from(store)
+        .expect("failed to create the VM")
+        .genesis_beacon(&private_key, rng)
+        .expect("failed to create the genesis block");
+    let storage_mode = StorageMode::new_test(None);
+    let ledger = CurrentLedger::load(genesis.clone(), storage_mode.clone()).expect("failed to load the ledger");
+    for _ in 0..2 {
+        let next_block = ledger
+            .prepare_advance_to_next_beacon_block(&private_key, vec![], vec![], vec![], rng)
+            .expect("failed to prepare the next block");
+        ledger.advance_to_next_block(&next_block).expect("failed to advance to the next block");
+    }
+
+    let snapshot = assert_reload_keeps_the_snapshot(ledger, genesis, storage_mode);
+    assert_eq!(snapshot.block().height(), 2);
 }
 
 /// Loads a ledger whose genesis state root is `Field::one()`.
@@ -2827,10 +2972,13 @@ mod valid_solutions {
         assert_eq!(block.aborted_solution_ids().len(), 0)
     }
 
-    /// Asserts that the epoch provers cache holds `expected` solutions from `prover`, and matches the blocks.
+    /// Asserts that the epoch provers of the snapshot hold `expected` solutions from `prover`, and match the blocks,
+    /// and that the committee and epoch hash of the snapshot match the stores.
     fn assert_epoch_provers(ledger: &CurrentLedger, prover: Address<CurrentNetwork>, expected: u32) {
-        let epoch_provers = ledger.epoch_provers_cache.read();
-        assert_eq!(*epoch_provers, ledger.load_epoch_provers());
+        let snapshot = ledger.snapshot();
+        assert_snapshot_matches_the_stores(ledger, &snapshot, snapshot.block());
+        let epoch_provers = snapshot.epoch_provers();
+        assert_eq!(**epoch_provers, ledger.load_epoch_provers().expect("failed to load the epoch provers"));
         assert_eq!(epoch_provers.get(&prover).copied().unwrap_or(0), expected);
         assert_eq!(epoch_provers.values().sum::<u32>(), expected);
     }
@@ -2890,6 +3038,34 @@ mod valid_solutions {
             };
             assert_epoch_provers(&ledger, prover_address, epoch_solutions);
         }
+    }
+
+    /// A ledger loaded again from storage mid-epoch has the snapshot it had before, epoch provers included.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_reload_keeps_the_snapshot_mid_epoch() {
+        let rng = &mut TestRng::default();
+        let (validators, genesis) = crate::test_helpers::sample_genesis_committee();
+        let storage_mode = StorageMode::new_test(None);
+        let ledger = CurrentLedger::load(genesis.clone(), storage_mode.clone()).expect("failed to load the ledger");
+        let prover_private_key = PrivateKey::<CurrentNetwork>::new(rng).expect("failed to sample a private key");
+        let prover_address = Address::try_from(&prover_private_key).expect("failed to derive the prover address");
+        setup_prover_account(&ledger, &validators, &prover_private_key, rng);
+
+        let mut epoch_solutions = 0;
+        for _ in 0..2 {
+            let solutions = sample_solutions(&ledger, prover_address, rng);
+            let next_block =
+                prepare_quorum_block(&ledger, &validators, solutions, vec![], rng).expect("failed to prepare a block");
+            ledger.check_next_block(&next_block, rng).expect("the next block is invalid");
+            ledger.advance_to_next_block(&next_block).expect("failed to advance to the next block");
+            epoch_solutions += u32::try_from(next_block.solutions().len()).expect("too many solutions");
+        }
+        assert!(!ledger.latest_height().is_multiple_of(CurrentNetwork::NUM_BLOCKS_PER_EPOCH));
+        assert_epoch_provers(&ledger, prover_address, epoch_solutions);
+
+        let snapshot = assert_reload_keeps_the_snapshot(ledger, genesis, storage_mode);
+        assert_eq!(snapshot.epoch_provers().get(&prover_address).copied(), Some(epoch_solutions));
     }
 
     #[test]

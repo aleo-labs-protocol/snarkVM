@@ -41,7 +41,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         // Hold this lock while preparing the template, so that the ledger does not advance mid-speculation.
         let _advance_guard = self.advance_lock.read();
         // Retrieve the latest block as the previous block (for the next block).
-        let previous_block = self.latest_block_snapshot();
+        let snapshot = self.snapshot();
+        let previous_block = snapshot.block();
 
         // Decouple the transmissions into ratifications, solutions, and transactions.
         let (ratifications, solutions, transactions) = decouple_transmissions(transmissions.into_iter())?;
@@ -52,7 +53,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         // Construct the block template.
         let (header, ratifications, solutions, aborted_solution_ids, transactions, aborted_transaction_ids) = self
             .construct_block_template(
-                &previous_block,
+                &snapshot,
                 BlockTemplateKind::Quorum(&subdag),
                 ratifications,
                 solutions,
@@ -162,7 +163,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         // Hold this lock while preparing the template, so that the ledger does not advance mid-speculation.
         let _advance_guard = self.advance_lock.read();
         // Retrieve the latest block as the previous block (for the next block).
-        let previous_block = self.latest_block_snapshot();
+        let snapshot = self.snapshot();
+        let previous_block = snapshot.block();
 
         // Check the given timestamp against the previous block.
         if let BlockTemplateKind::BeaconAt(timestamp) = kind {
@@ -172,7 +174,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         // Construct the block template.
         let (header, ratifications, solutions, aborted_solution_ids, transactions, aborted_transaction_ids) = self
             .construct_block_template(
-                &previous_block,
+                &snapshot,
                 kind,
                 candidate_ratifications,
                 candidate_solutions,
@@ -205,7 +207,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// and no check or preparation of a block (e.g., by [`Self::prepare_advance_to_next_beacon_block`] or
     /// [`Self::check_next_block`]) runs while the ledger advances.
     /// The plain getters, such as [`Self::latest_height`], do not wait for this function.
-    /// While it runs, they can return the previous block while the stores and the caches already hold the new block.
+    /// This function swaps in the snapshot of the new block once, after the VM has added the block.
     /// See the locking section of [`Ledger`].
     ///
     /// It is still possible that a *previously* valid block is rejected by a call to this function,
@@ -214,70 +216,60 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// # Panics
     /// This function panics if called from an async context.
     pub fn advance_to_next_block(&self, block: &Block<N>) -> Result<()> {
-        // Hold this lock until the caches are updated, so that no other advance, check, or preparation runs.
+        // Hold this lock until the next snapshot is swapped in, so that no other advance, check, or preparation runs.
         let _advance_guard = self.advance_lock.write();
-        // Only an advance changes the latest block, so it stays the same until the swap below.
-        let (current_height, current_is_genesis) = {
-            let current_block = self.current_block.read();
-            (current_block.height(), current_block.is_genesis()?)
-        };
-
-        // Check again for any possible race conditions.
-        if current_is_genesis {
-            // current block is initialized as the genesis block, but the ledger will
-            // also advance to it on startup.
-            ensure!(
-                current_height == block.height() || current_height + 1 == block.height(),
-                "The given block is not the direct successor of the latest block"
-            );
-        } else {
-            ensure!(block.height() != 0, "Non-genesis blocks cannot have height 0");
-            ensure!(
-                current_height + 1 == block.height(),
-                "The given block is not the direct successor of the latest block"
-            );
-        }
+        // Only an advance swaps the snapshot, so it stays the same until the swap below.
+        let previous = self.snapshot();
+        ensure!(
+            previous.block().height() + 1 == block.height(),
+            "The given block is not the direct successor of the latest block"
+        );
         // Update the VM.
         self.vm.add_next_block(block).with_context(|| "Failed to add block to VM")?;
 
-        // Update the cached committee from storage.
-        if let Ok(current_committee) = self.vm.finalize_store().committee_store().current_committee() {
-            *self.current_committee.write() = Some(current_committee);
-        }
+        // Read the committee from storage. If the read fails, keep the previous committee.
+        let committee = match self.vm.finalize_store().committee_store().current_committee() {
+            Ok(current_committee) => Arc::new(current_committee),
+            Err(error) => {
+                error!("Failed to update the current committee at block {}: {error:#}", block.height());
+                previous.committee().clone()
+            }
+        };
 
-        // If the block is the start of a new epoch, or the epoch hash has not been set,
-        // update the current epoch hash and clear the epoch prover cache.
-        if block.height().is_multiple_of(N::NUM_BLOCKS_PER_EPOCH) || self.current_epoch_hash.read().is_none() {
-            // Update and log the current epoch hash.
-            match self.get_epoch_hash(block.height()).ok() {
-                Some(epoch_hash) => {
+        // Solutions that land on exactly the epoch boundary are still considered part of the previous epoch,
+        // because they were created prior to the advancement to the new epoch (using the previous epoch's puzzle).
+        let new_epoch = block.height().is_multiple_of(N::NUM_BLOCKS_PER_EPOCH);
+
+        // At the start of a new epoch, update and log the current epoch hash. If the read fails, keep the previous one.
+        let epoch_hash = match new_epoch {
+            true => match self.get_epoch_hash(block.height()) {
+                Ok(epoch_hash) => {
                     trace!("Updating the current epoch hash at block {} to '{epoch_hash}'", block.height());
-                    *self.current_epoch_hash.write() = Some(epoch_hash);
+                    epoch_hash
                 }
-                None => {
-                    error!("Failed to update the current epoch hash at block {}", block.height());
+                Err(error) => {
+                    error!("Failed to update the current epoch hash at block {}: {error:#}", block.height());
+                    previous.epoch_hash()
                 }
-            }
-            // Clear the epoch provers cache. This is done because once the ledger enters a new epoch,
-            // all solutions from the previous epoch are no longer relevant.
-            // Note: solutions that land on exactly the epoch boundary are still considered part of the previous epoch,
-            // because they were created prior to the advancement to the new epoch (using the previous epoch's puzzle).
-            self.epoch_provers_cache.write().clear();
-        } else {
-            // If the block is not part of a new epoch, add the new provers to the epoch prover cache.
-            if let Some(solutions) = block.solutions().as_deref() {
-                let mut epoch_provers_cache = self.epoch_provers_cache.write();
-                for (_, s) in solutions.iter() {
-                    let _ = *epoch_provers_cache.entry(s.address()).and_modify(|e| *e += 1).or_insert(1);
-                }
-            }
-        }
+            },
+            false => previous.epoch_hash(),
+        };
 
-        // Update the current block last, so that a getter never sees the new block with the caches of the previous one.
-        // The write lock is held only for the swap, not for the drop of the previous block.
-        let next_block = Arc::new(block.clone());
-        let previous_block = std::mem::replace(&mut *self.current_block.write(), next_block);
-        drop(previous_block);
+        // A new epoch starts with no provers. Otherwise, add the provers of the block to a copy of the epoch provers.
+        let epoch_provers = match (new_epoch, block.solutions().as_deref()) {
+            (true, _) => Arc::default(),
+            (false, Some(solutions)) => {
+                let mut epoch_provers = IndexMap::clone(previous.epoch_provers());
+                count_provers(&mut epoch_provers, solutions.values().map(|solution| solution.address()));
+                Arc::new(epoch_provers)
+            }
+            (false, None) => previous.epoch_provers().clone(),
+        };
+
+        // Swap in every value of the new block at once.
+        // `previous` keeps the previous snapshot alive until this function returns, so it is not freed under the write lock.
+        let next = LedgerSnapshot { block: Arc::new(block.clone()), committee, epoch_hash, epoch_provers };
+        *self.snapshot.write() = Arc::new(next);
 
         Ok(())
     }
@@ -384,9 +376,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// Constructs a block template for the next block in the ledger.
     ///
     /// # Concurrency
-    /// This function assumes that `previous_block` is the latest block of the ledger. To ensure this,
-    /// hold `advance_lock` for reading while you take `previous_block` and call this function.
-    /// Otherwise, the state root and the caches can be inconsistent with the previous block,
+    /// This function assumes that `snapshot` is the latest snapshot of the ledger. To ensure this,
+    /// hold `advance_lock` for reading while you take `snapshot` and call this function.
+    /// Otherwise, the state root can be inconsistent with the previous block,
     /// and the returned block template can be invalid.
     ///
     /// # Panics
@@ -394,7 +386,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     #[allow(clippy::type_complexity)]
     fn construct_block_template<R: Rng + CryptoRng>(
         &self,
-        previous_block: &Block<N>,
+        snapshot: &LedgerSnapshot<N>,
         kind: BlockTemplateKind<'_, N>,
         candidate_ratifications: Vec<Ratify<N>>,
         candidate_solutions: Vec<Solution<N>>,
@@ -405,6 +397,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         CheckBlockError<N>,
     > {
         let subdag = kind.subdag();
+        let previous_block = snapshot.block();
 
         // Construct the solutions.
         let (solutions, aborted_solutions, solutions_root, combined_proof_target) = match candidate_solutions.is_empty()
@@ -412,11 +405,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             true => (None, vec![], Field::<N>::zero(), 0u128),
             false => {
                 // Retrieve the latest epoch hash.
-                let cached_epoch_hash = *self.current_epoch_hash.read();
-                let latest_epoch_hash = match cached_epoch_hash {
-                    Some(epoch_hash) => epoch_hash,
-                    None => self.get_epoch_hash(previous_block.height())?,
-                };
+                let latest_epoch_hash = snapshot.epoch_hash();
                 // Retrieve the latest proof target.
                 let latest_proof_target = previous_block.proof_target();
                 // Separate the candidate solutions into valid and aborted solutions.
@@ -426,11 +415,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
                         let prover_address = solution.address();
                         let num_accepted_solutions = accepted_solutions.get(&prover_address).copied().unwrap_or(0);
                         // Check if the prover has reached their solution limit.
-                        if self.is_solution_limit_reached_at_timestamp(
-                            &prover_address,
-                            num_accepted_solutions,
-                            previous_block.timestamp(),
-                        ) {
+                        if self.num_remaining_solutions_in_snapshot(snapshot, &prover_address, num_accepted_solutions)
+                            == 0
+                        {
                             return false;
                         }
                         // Check if the solution is valid and update the number of accepted solutions.

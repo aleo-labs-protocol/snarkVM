@@ -200,45 +200,46 @@ pub enum RecordsFilter<N: Network> {
 ///
 /// `advance_lock` orders the advance of the ledger against the checks and the preparation of blocks:
 /// - [`Ledger::advance_to_next_block`] holds it for writing while the VM adds the block,
-///   and while the ledger updates the caches and then swaps in the new `current_block`.
+///   and while the ledger builds the next snapshot and swaps it in.
 /// - [`Ledger::check_block_subdag`], [`Ledger::check_block_content`], [`Ledger::check_next_block`],
 ///   and the `prepare_advance_to_next_*_block` functions hold it for reading.
-///   They work from a snapshot of `current_block` that they take after they get `advance_lock`.
+///   They work from a snapshot that they take after they get `advance_lock`.
 ///
 /// So no check or preparation of a block runs while the ledger advances,
-/// and each one sees `current_block`, the caches, and the stores of one block.
+/// and each one sees the snapshot and the stores of one block.
 ///
 /// The other locks hold values that the ledger caches:
-/// - `current_block`: the latest block. [`Ledger::advance_to_next_block`] writes it only to swap in the new block.
-/// - `current_committee`, `current_epoch_hash`, and `epoch_provers_cache`: values that come from the latest block
-///   and the stores. [`Ledger::advance_to_next_block`] writes them before it swaps `current_block`.
-///   [`Ledger::epoch_provers`] gives out `epoch_provers_cache` to other crates, which must follow the same rules.
+/// - `snapshot`: a [`LedgerSnapshot`] that holds the latest block, and the committee, epoch hash, and epoch provers
+///   that come from it. [`Ledger::advance_to_next_block`] writes it once per block, only to swap in the next snapshot.
 /// - `committee_cache`: recent committees by round. Any committee lookup fills it, also from `rayon` tasks.
 ///
-/// [`Ledger::load`] advances to the genesis block through [`Ledger::advance_to_next_block`] if the stores are empty.
-/// After that, it writes the final values of `current_block` and the caches without `advance_lock`,
-/// while no other thread can see the ledger.
+/// [`Ledger::load`] adds the genesis block to the VM if the stores are empty.
+/// It then builds the first snapshot from the stores, before the ledger exists.
 ///
-/// The plain getters, such as [`Ledger::latest_height`], do not take `advance_lock`.
-/// They take a cache lock only to copy a value, so they do not wait for an advance.
-/// snarkOS calls them from async tasks.
-/// While the ledger advances, the getters do not see one consistent state.
-/// The stores and the caches can be ahead of `current_block`, but never behind it:
-/// - The stores can hold block N+1 while `current_block` is still block N.
-///   For example, [`Ledger::get_block`], [`Ledger::contains_block_hash`], and [`Ledger::latest_state_root`]
-///   can show block N+1 before [`Ledger::latest_height`] does.
-///   With in-memory storage, the block store holds block N+1 for the whole finalize,
-///   and drops it again if the finalize fails.
-/// - The caches can be those of block N+1 while `current_block` is still block N,
-///   from the update of the caches to the swap of `current_block`.
-///   For example, [`Ledger::is_solution_limit_reached`] can pair the timestamp of block N
-///   with the prover counts of block N+1, and [`Ledger::latest_epoch_hash`] can be that of block N+1
-///   while [`Ledger::latest_proof_target`] is that of block N.
+/// ## Snapshot
+///
+/// [`Ledger::snapshot`] returns the current snapshot without waiting for an advance.
+/// Every value in one snapshot belongs to the height of its block, with one exception:
+/// if [`Ledger::advance_to_next_block`] fails to read the committee or the epoch hash of the new block,
+/// the new snapshot keeps the previous value, and the advance logs the error.
+/// The plain getters, such as [`Ledger::latest_height`] and [`Ledger::latest_epoch_hash`], each read
+/// the snapshot once. So two getters can read two snapshots if the ledger advances between them.
+/// A caller that needs several values of one height takes them from one snapshot.
+///
+/// The stores can be ahead of the snapshot, but never behind it.
+/// While the ledger advances, the stores can hold block N+1 while the snapshot is still that of block N.
+/// For example, [`Ledger::get_block`], [`Ledger::contains_block_hash`], and [`Ledger::latest_state_root`]
+/// can show block N+1 before [`Ledger::latest_height`] does,
+/// and [`Ledger::num_remaining_solutions_in_snapshot`] can pair the prover counts of a snapshot
+/// with a stake from block N+1.
+/// With in-memory storage, the block store holds block N+1 for the whole finalize,
+/// and drops it again if the finalize fails.
 ///
 /// ## Lock order
 ///
-/// `advance_lock` comes first. The cache locks are leaf locks: code holds one only to copy or swap a value,
-/// and takes no other lock while it holds it. So no code takes `advance_lock` while it holds `current_block`.
+/// `advance_lock` comes first. `snapshot` and `committee_cache` are leaf locks: code holds one only to copy
+/// or swap a value, and takes no other lock while it holds it. So no code takes `advance_lock` while it holds
+/// `snapshot`.
 ///
 /// ## Hazards
 ///
@@ -247,6 +248,7 @@ pub enum RecordsFilter<N: Network> {
 ///   or across a wait for the sequential operation thread of the VM.
 ///   While a writer waits for that lock, each getter that reads it also waits for the work,
 ///   and a `rayon` task that reads it deadlocks the holder.
+/// - Do not drop the last reference to a snapshot while holding `snapshot`. The drop of a block can be long.
 /// - `advance_lock` is held across work on the global `rayon` pool, and across the wait for the
 ///   sequential operation thread, which finalizes the block on that pool.
 ///   No task on a `rayon` pool that a holder of `advance_lock` waits for, and no code that the VM runs
@@ -279,34 +281,10 @@ pub struct InnerLedger<N: Network, C: ConsensusStorage<N>> {
     /// Take it before any other lock of the ledger. See the locking section of [`Ledger`].
     advance_lock: RwLock<()>,
 
-    /// The current epoch hash.
+    /// The latest block that was added to the ledger, and the values that come from it.
     ///
     /// A leaf lock. See the locking section of [`Ledger`].
-    current_epoch_hash: RwLock<Option<N::BlockHash>>,
-
-    /// The committee resulting from all the on-chain staking activity.
-    ///
-    /// This includes any bonding and unbonding transactions in the latest block.
-    /// The starting point, in the genesis block, is the genesis committee.
-    /// If the latest block has round `R`, `current_committee` is
-    /// the committee bonded for rounds `R+1`, `R+2`, and perhaps others
-    /// (unless a block at round `R+2` changes the committee).
-    /// Note that this committee is not active (i.e. in charge of running consensus)
-    /// until round `R + 1 + L`, where `L` is the lookback round distance.
-    ///
-    /// This committee is always well-defined
-    /// (in particular, it is the genesis committee when the `Ledger` is empty, or only has the genesis block).
-    /// So the `Option` should always be `Some`,
-    /// but there are cases in which it is `None`,
-    /// probably only temporarily when loading/initializing the ledger,
-    ///
-    /// A leaf lock. See the locking section of [`Ledger`].
-    current_committee: RwLock<Option<Committee<N>>>,
-
-    /// The latest block that was added to the ledger.
-    ///
-    /// A leaf lock. See the locking section of [`Ledger`].
-    current_block: RwLock<Arc<Block<N>>>,
+    snapshot: RwLock<Arc<LedgerSnapshot<N>>>,
 
     /// The recent committees of interest paired with their applicable rounds.
     ///
@@ -318,18 +296,112 @@ pub struct InnerLedger<N: Network, C: ConsensusStorage<N>> {
     ///
     /// A leaf lock. See the locking section of [`Ledger`].
     committee_cache: Mutex<LruCache<u64, Committee<N>>>,
-    /// The cache that holds the provers and the number of solutions they have submitted for the current epoch.
-    ///
-    /// A leaf lock. See the locking section of [`Ledger`].
-    epoch_provers_cache: Arc<RwLock<IndexMap<Address<N>, u32>>>,
 
     /// Optional dev committee, returned for any round `>= committee.starting_round()`.
     ///
     /// See [`DevCommitteeOptions`] for details. This is only consulted by the
     /// round-based committee lookups; the height-based lookups and the
-    /// on-chain `current_committee` continue to read from the finalize store.
+    /// on-chain committee of the snapshot continue to read from the finalize store.
     #[cfg(feature = "dev-committee-override")]
     dev_committee: Option<Committee<N>>,
+}
+
+/// The latest block of a [`Ledger`], and the values that the ledger derives from it.
+///
+/// See the locking section of [`Ledger`] for what a snapshot guarantees.
+pub struct LedgerSnapshot<N: Network> {
+    /// The latest block.
+    block: Arc<Block<N>>,
+    /// The committee resulting from all the on-chain staking activity.
+    ///
+    /// This includes any bonding and unbonding transactions in the latest block.
+    /// The starting point, in the genesis block, is the genesis committee.
+    /// If the latest block has round `R`, this is
+    /// the committee bonded for rounds `R+1`, `R+2`, and perhaps others
+    /// (unless a block at round `R+2` changes the committee).
+    /// Note that this committee is not active (i.e. in charge of running consensus)
+    /// until round `R + 1 + L`, where `L` is the lookback round distance.
+    committee: Arc<Committee<N>>,
+    /// The epoch hash of the latest block.
+    epoch_hash: N::BlockHash,
+    /// The provers and the number of solutions they have submitted in the epoch of the latest block.
+    epoch_provers: Arc<IndexMap<Address<N>, u32>>,
+}
+
+impl<N: Network> LedgerSnapshot<N> {
+    /// Builds the snapshot of the block at `height` from the stores of `vm`.
+    fn load<C: ConsensusStorage<N>>(vm: &VM<N, C>, genesis_block: &Block<N>, height: u32) -> Result<Self> {
+        let block = get::block_at(vm, genesis_block, height)?
+            .with_context(|| format!("Failed to load block {height} from the ledger"))?;
+        Ok(Self {
+            block: Arc::new(block),
+            committee: Arc::new(vm.finalize_store().committee_store().current_committee()?),
+            epoch_hash: get::epoch_hash_at(vm, height)?,
+            epoch_provers: Arc::new(load_epoch_provers(vm, genesis_block, height)?),
+        })
+    }
+
+    /// Returns the latest block.
+    pub fn block(&self) -> &Block<N> {
+        &self.block
+    }
+
+    /// Returns the committee resulting from all the on-chain staking activity up to the latest block.
+    pub fn committee(&self) -> &Arc<Committee<N>> {
+        &self.committee
+    }
+
+    /// Returns the epoch hash of the latest block.
+    pub fn epoch_hash(&self) -> N::BlockHash {
+        self.epoch_hash
+    }
+
+    /// Returns the provers and the number of solutions they have submitted in the epoch of the latest block.
+    pub fn epoch_provers(&self) -> &Arc<IndexMap<Address<N>, u32>> {
+        &self.epoch_provers
+    }
+}
+
+/// Adds one solution to `epoch_provers` for each address in `addresses`.
+fn count_provers<N: Network>(
+    epoch_provers: &mut IndexMap<Address<N>, u32>,
+    addresses: impl IntoIterator<Item = Address<N>>,
+) {
+    for address in addresses {
+        *epoch_provers.entry(address).or_insert(0) += 1;
+    }
+}
+
+/// Loads the provers and the number of solutions they have submitted in the epoch of the block at
+/// `current_block_height`, up to that block, from the stores of `vm`.
+fn load_epoch_provers<N: Network, C: ConsensusStorage<N>>(
+    vm: &VM<N, C>,
+    genesis_block: &Block<N>,
+    current_block_height: u32,
+) -> Result<IndexMap<Address<N>, u32>> {
+    // Determine the first block to start checking.
+    // Note that the epoch boundary (where current_block_height % N::NUM_BLOCKS_PER_EPOCH == 0) can contain solutions
+    // for the previous epoch X. The subsequent block is the first block to contain solutions for the current epoch X+1.
+    let next_block_height = current_block_height.saturating_add(1);
+    let start = next_block_height.saturating_sub(current_block_height % N::NUM_BLOCKS_PER_EPOCH);
+
+    // If the epoch contains no blocks that have solutions for the epoch.
+    if start > current_block_height {
+        return Ok(IndexMap::new());
+    }
+
+    // Collect the addresses of the solutions submitted in the current epoch.
+    let solution_addresses = cfg_into_iter!(start..=current_block_height)
+        .map(|height| {
+            let solutions = get::solutions_at(vm, genesis_block, height)?;
+            Ok(solutions.as_deref().map(|solutions| solutions.values().map(|s| s.address()).collect::<Vec<_>>()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    // Count the number of occurrences of each address in the epoch blocks.
+    let mut epoch_provers = IndexMap::new();
+    count_provers(&mut epoch_provers, solution_addresses.into_iter().flatten().flatten());
+    Ok(epoch_provers)
 }
 
 /// Wraps a failure to open the consensus store. The `snarkos clean` advice is left out for an
@@ -374,7 +446,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// the remaining block data is checked.
     fn check_random_blocks(&self) -> Result<()> {
         const NUM_BLOCKS: usize = 10;
-        let latest_height = self.current_block.read().height();
+        let latest_height = self.latest_height();
         // The callers have checked that the ledger contains the genesis block, so `max_height` is `Some`.
         debug_assert_eq!(latest_height, self.vm.block_store().max_height().unwrap(), "Mismatch in latest height");
         let num_blocks = usize::try_from(latest_height)?.min(NUM_BLOCKS);
@@ -444,8 +516,6 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         let vm = VM::from(store)?;
         timing_event!("Initialize a new VM");
 
-        // Retrieve the current committee.
-        let current_committee = vm.finalize_store().committee_store().current_committee().ok();
         // Create a committee cache.
         let committee_cache = Mutex::new(LruCache::new(COMMITTEE_CACHE_SIZE.try_into().unwrap()));
 
@@ -480,34 +550,23 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             None => None,
         };
 
-        // Initialize the ledger.
-        let ledger = Self(Arc::new(InnerLedger {
-            vm,
-            genesis_block: genesis_block.clone(),
-            advance_lock: RwLock::new(()),
-            current_epoch_hash: Default::default(),
-            current_committee: RwLock::new(current_committee),
-            current_block: RwLock::new(Arc::new(genesis_block.clone())),
-            committee_cache,
-            epoch_provers_cache: Default::default(),
-            #[cfg(feature = "dev-committee-override")]
-            dev_committee,
-        }));
-
-        // Attempt to obtain the maximum height from the storage.
-        let max_stored_height = ledger.vm.block_store().max_height();
-
         // If the block store is empty, add the genesis block.
-        let latest_height = if let Some(max_height) = max_stored_height {
-            max_height
-        } else {
-            ledger.advance_to_next_block(&genesis_block)?;
-            0
+        let latest_height = match vm.block_store().max_height() {
+            Some(max_height) => max_height,
+            None => {
+                // An advance from an empty ledger runs these checks on its block.
+                if !genesis_block.is_genesis()? {
+                    ensure!(genesis_block.height() != 0, "Non-genesis blocks cannot have height 0");
+                    bail!("The given block is not the direct successor of the latest block");
+                }
+                vm.add_next_block(&genesis_block).with_context(|| "Failed to add block to VM")?;
+                0
+            }
         };
         timing_event!("Initialize genesis");
 
         // Ensure that the greatest stored height matches that of the block tree.
-        let tree_derived_block_height = ledger.vm().block_store().current_block_height();
+        let tree_derived_block_height = vm.block_store().current_block_height();
         ensure!(
             latest_height == tree_derived_block_height,
             "The stored height ({latest_height}) is different than the one in \
@@ -518,9 +577,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 
         // Verify that the root of the cached block tree matches the one in the storage.
         // Not `get_block_tree_root`: under `dev_genesis_state_root` height 0 stores `Field::one()`.
-        let tree_root = ledger.vm().block_store().current_state_root();
-        let state_root = ledger
-            .vm()
+        let tree_root = vm.block_store().current_state_root();
+        let state_root = vm
             .block_store()
             .get_state_root(latest_height)?
             .ok_or_else(|| anyhow!("Missing state root in the storage"))?;
@@ -531,19 +589,19 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             'block_tree' file from the ledger folder"
         );
 
-        // Fetch the latest block.
-        let block = ledger
-            .get_block(latest_height)
-            .with_context(|| format!("Failed to load block {latest_height} from the ledger"))?;
+        // Build the snapshot of the latest block. This ensures the latest committee exists.
+        let snapshot = LedgerSnapshot::load(&vm, &genesis_block, latest_height)?;
 
-        // Set the current block.
-        *ledger.current_block.write() = Arc::new(block);
-        // Set the current committee (and ensures the latest committee exists).
-        *ledger.current_committee.write() = Some(ledger.latest_committee()?);
-        // Set the current epoch hash.
-        *ledger.current_epoch_hash.write() = Some(ledger.get_epoch_hash(latest_height)?);
-        // Set the epoch prover cache.
-        *ledger.epoch_provers_cache.write() = ledger.load_epoch_provers();
+        // Initialize the ledger.
+        let ledger = Self(Arc::new(InnerLedger {
+            vm,
+            genesis_block,
+            advance_lock: RwLock::new(()),
+            snapshot: RwLock::new(Arc::new(snapshot)),
+            committee_cache,
+            #[cfg(feature = "dev-committee-override")]
+            dev_committee,
+        }));
 
         timing_event!("Initialize ledger");
         drop(timer);
@@ -576,36 +634,10 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         self.vm.block_store().cache_block_tree()
     }
 
-    /// Loads the provers and the number of solutions they have submitted for the current epoch.
-    pub fn load_epoch_provers(&self) -> IndexMap<Address<N>, u32> {
-        // Fetch the current block height.
-        let current_block_height = self.vm().block_store().current_block_height();
-
-        // Determine the first block to start checking.
-        // Note that the epoch boundary (where current_block_height % N::NUM_BLOCKS_PER_EPOCH == 0) can contain solutions
-        // for the previous epoch X. The subsequent block is the first block to contain solutions for the current epoch X+1.
-        let next_block_height = current_block_height.saturating_add(1);
-        let start = next_block_height.saturating_sub(current_block_height % N::NUM_BLOCKS_PER_EPOCH);
-
-        // If the epoch contains no blocks that have solutions for the epoch.
-        if start > current_block_height {
-            return IndexMap::new();
-        }
-
-        // Collect the addresses of the solutions submitted in the current epoch.
-        let solution_addresses = cfg_into_iter!(start..=current_block_height)
-            .flat_map(|height| match self.get_solutions(height).as_deref() {
-                Ok(Some(solutions)) => solutions.iter().map(|(_, s)| s.address()).collect::<Vec<_>>(),
-                _ => vec![],
-            })
-            .collect::<Vec<_>>();
-
-        // Count the number of occurrences of each address in the epoch blocks.
-        let mut epoch_provers = IndexMap::new();
-        for address in solution_addresses {
-            epoch_provers.entry(address).and_modify(|e| *e += 1).or_insert(1);
-        }
-        epoch_provers
+    /// Loads the provers and the number of solutions they have submitted for the current epoch,
+    /// up to the latest block in the stores.
+    pub fn load_epoch_provers(&self) -> Result<IndexMap<Address<N>, u32>> {
+        load_epoch_provers(&self.vm, &self.genesis_block, self.vm.block_store().current_block_height())
     }
 
     /// Returns the VM.
@@ -623,19 +655,18 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         self.vm.block_store().cache_size()
     }
 
-    /// Returns the provers and the number of solutions they have submitted for the current epoch.
-    pub fn epoch_provers(&self) -> Arc<RwLock<IndexMap<Address<N>, u32>>> {
-        self.epoch_provers_cache.clone()
+    /// Returns the latest block and the values that come from it.
+    ///
+    /// See the locking section of [`Ledger`] for what a snapshot guarantees.
+    pub fn snapshot(&self) -> Arc<LedgerSnapshot<N>> {
+        self.snapshot.read().clone()
     }
 
     /// Returns the latest committee,
     /// i.e. the committee resulting from all the on-chain staking activity.
     pub fn latest_committee(&self) -> Result<Committee<N>> {
-        let cached_committee = self.current_committee.read().clone();
-        match cached_committee {
-            Some(committee) => Ok(committee),
-            None => self.vm.finalize_store().committee_store().current_committee(),
-        }
+        let committee = self.snapshot.read().committee().clone();
+        Ok(Committee::clone(&committee))
     }
 
     /// Returns the latest state root.
@@ -645,97 +676,88 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 
     /// Returns the latest epoch number.
     pub fn latest_epoch_number(&self) -> u32 {
-        self.current_block.read().height() / N::NUM_BLOCKS_PER_EPOCH
+        self.latest_height() / N::NUM_BLOCKS_PER_EPOCH
     }
 
     /// Returns the latest epoch hash.
     pub fn latest_epoch_hash(&self) -> Result<N::BlockHash> {
-        let cached_epoch_hash = *self.current_epoch_hash.read();
-        match cached_epoch_hash {
-            Some(epoch_hash) => Ok(epoch_hash),
-            None => self.get_epoch_hash(self.latest_height()),
-        }
-    }
-
-    /// Returns the latest block, without a copy of its contents.
-    fn latest_block_snapshot(&self) -> Arc<Block<N>> {
-        self.current_block.read().clone()
+        Ok(self.snapshot.read().epoch_hash())
     }
 
     /// Returns the latest block.
     pub fn latest_block(&self) -> Block<N> {
-        Block::clone(&self.latest_block_snapshot())
+        self.snapshot().block().clone()
     }
 
     /// Returns the latest round number.
     pub fn latest_round(&self) -> u64 {
-        self.current_block.read().round()
+        self.snapshot.read().block().round()
     }
 
     /// Returns the latest block height.
     pub fn latest_height(&self) -> u32 {
-        self.current_block.read().height()
+        self.snapshot.read().block().height()
     }
 
     /// Returns the latest block hash.
     pub fn latest_hash(&self) -> N::BlockHash {
-        self.current_block.read().hash()
+        self.snapshot.read().block().hash()
     }
 
     /// Returns the latest block hash and height, read together from the same block.
     pub fn latest_hash_and_height(&self) -> (N::BlockHash, u32) {
-        let block = self.current_block.read();
-        (block.hash(), block.height())
+        let snapshot = self.snapshot.read();
+        (snapshot.block().hash(), snapshot.block().height())
     }
 
     /// Returns the latest block header.
     pub fn latest_header(&self) -> Header<N> {
-        *self.current_block.read().header()
+        *self.snapshot.read().block().header()
     }
 
     /// Returns the latest block cumulative weight.
     pub fn latest_cumulative_weight(&self) -> u128 {
-        self.current_block.read().cumulative_weight()
+        self.snapshot.read().block().cumulative_weight()
     }
 
     /// Returns the latest block cumulative proof target.
     pub fn latest_cumulative_proof_target(&self) -> u128 {
-        self.current_block.read().cumulative_proof_target()
+        self.snapshot.read().block().cumulative_proof_target()
     }
 
     /// Returns the latest block solutions root.
     pub fn latest_solutions_root(&self) -> Field<N> {
-        self.current_block.read().header().solutions_root()
+        self.snapshot.read().block().header().solutions_root()
     }
 
     /// Returns the latest block coinbase target.
     pub fn latest_coinbase_target(&self) -> u64 {
-        self.current_block.read().coinbase_target()
+        self.snapshot.read().block().coinbase_target()
     }
 
     /// Returns the latest block proof target.
     pub fn latest_proof_target(&self) -> u64 {
-        self.current_block.read().proof_target()
+        self.snapshot.read().block().proof_target()
     }
 
     /// Returns the last coinbase target.
     pub fn last_coinbase_target(&self) -> u64 {
-        self.current_block.read().last_coinbase_target()
+        self.snapshot.read().block().last_coinbase_target()
     }
 
     /// Returns the last coinbase timestamp.
     pub fn last_coinbase_timestamp(&self) -> i64 {
-        self.current_block.read().last_coinbase_timestamp()
+        self.snapshot.read().block().last_coinbase_timestamp()
     }
 
     /// Returns the latest block timestamp.
     pub fn latest_timestamp(&self) -> i64 {
-        self.current_block.read().timestamp()
+        self.snapshot.read().block().timestamp()
     }
 
     /// Returns the latest block transactions.
     pub fn latest_transactions(&self) -> Transactions<N> {
-        self.latest_block_snapshot().transactions().clone()
+        self.snapshot().block().transactions().clone()
     }
 }
 

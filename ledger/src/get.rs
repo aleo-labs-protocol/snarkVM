@@ -15,6 +15,66 @@
 
 use super::*;
 
+/// Returns the block at `height` from the stores of `vm`, or `None` if the stores never had it.
+pub(crate) fn block_at<N: Network, C: ConsensusStorage<N>>(
+    vm: &VM<N, C>,
+    genesis_block: &Block<N>,
+    height: u32,
+) -> Result<Option<Block<N>>> {
+    if height == 0 {
+        return Ok(Some(genesis_block.clone()));
+    }
+
+    match vm.block_store().get_block_hash(height)? {
+        Some(hash) => vm.block_store().get_block(&hash),
+        None => Ok(None),
+    }
+}
+
+/// Returns the previous block hash of the block at `height` from the stores of `vm`.
+fn previous_hash_at<N: Network, C: ConsensusStorage<N>>(vm: &VM<N, C>, height: u32) -> Result<N::BlockHash> {
+    // If the height is 0, return the default block hash.
+    if height == 0 {
+        return Ok(N::BlockHash::default());
+    }
+    match vm.block_store().get_previous_block_hash(height)? {
+        Some(previous_hash) => Ok(previous_hash),
+        None => bail!("Missing previous block hash for block {height}"),
+    }
+}
+
+/// Returns the epoch hash of the block at `block_height` from the stores of `vm`.
+pub(crate) fn epoch_hash_at<N: Network, C: ConsensusStorage<N>>(
+    vm: &VM<N, C>,
+    block_height: u32,
+) -> Result<N::BlockHash> {
+    // Compute the epoch number from the current block height.
+    let epoch_number = block_height.saturating_div(N::NUM_BLOCKS_PER_EPOCH);
+    // Compute the epoch starting height (a multiple of `NUM_BLOCKS_PER_EPOCH`).
+    let epoch_starting_height = epoch_number.saturating_mul(N::NUM_BLOCKS_PER_EPOCH);
+    // Retrieve the epoch hash, defined as the 'previous block hash' from the epoch starting height.
+    previous_hash_at(vm, epoch_starting_height)
+}
+
+/// Returns the solutions of the block at `height` from the stores of `vm`.
+pub(crate) fn solutions_at<N: Network, C: ConsensusStorage<N>>(
+    vm: &VM<N, C>,
+    genesis_block: &Block<N>,
+    height: u32,
+) -> Result<Solutions<N>> {
+    // If the height is 0, return the genesis block solutions.
+    if height == 0 {
+        return Ok(genesis_block.solutions().clone());
+    }
+    // Retrieve the block hash.
+    let block_hash = match vm.block_store().get_block_hash(height)? {
+        Some(block_hash) => block_hash,
+        None => bail!("Block {height} does not exist in storage"),
+    };
+    // Retrieve the block solutions.
+    vm.block_store().get_block_solutions(&block_hash)
+}
+
 // Getters for `Ledger`.
 impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// Returns the committee for the given `block height`.
@@ -102,14 +162,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 
     /// Returns the epoch hash for the given block height.
     pub fn get_epoch_hash(&self, block_height: u32) -> Result<N::BlockHash> {
-        // Compute the epoch number from the current block height.
-        let epoch_number = block_height.saturating_div(N::NUM_BLOCKS_PER_EPOCH);
-        // Compute the epoch starting height (a multiple of `NUM_BLOCKS_PER_EPOCH`).
-        let epoch_starting_height = epoch_number.saturating_mul(N::NUM_BLOCKS_PER_EPOCH);
-        // Retrieve the epoch hash, defined as the 'previous block hash' from the epoch starting height.
-        let epoch_hash = self.get_previous_hash(epoch_starting_height)?;
-        // Construct the epoch hash.
-        Ok(epoch_hash)
+        epoch_hash_at(&self.vm, block_height)
     }
 
     /// Returns the block for the given block height.
@@ -125,14 +178,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// This behaves the same as [`Self::get_block`], except that a block the store never had returns `Ok(None)`
     /// instead of an error. A block whose authority has been pruned is still an error.
     pub fn try_get_block(&self, height: u32) -> Result<Option<Block<N>>> {
-        if height == 0 {
-            return Ok(Some(self.genesis_block.clone()));
-        }
-
-        match self.vm.block_store().get_block_hash(height)? {
-            Some(hash) => self.vm.block_store().get_block(&hash),
-            None => Ok(None),
-        }
+        block_at(&self.vm, &self.genesis_block, height)
     }
 
     /// Returns the blocks in the given block range.
@@ -179,14 +225,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 
     /// Returns the previous block hash for the given block height.
     pub fn get_previous_hash(&self, height: u32) -> Result<N::BlockHash> {
-        // If the height is 0, return the default block hash.
-        if height == 0 {
-            return Ok(N::BlockHash::default());
-        }
-        match self.vm.block_store().get_previous_block_hash(height)? {
-            Some(previous_hash) => Ok(previous_hash),
-            None => bail!("Missing previous block hash for block {height}"),
-        }
+        previous_hash_at(&self.vm, height)
     }
 
     /// Returns the block header for the given block height.
@@ -315,17 +354,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 
     /// Returns the block solutions for the given block height.
     pub fn get_solutions(&self, height: u32) -> Result<Solutions<N>> {
-        // If the height is 0, return the genesis block solutions.
-        if height == 0 {
-            return Ok(self.genesis_block.solutions().clone());
-        }
-        // Retrieve the block hash.
-        let block_hash = match self.vm.block_store().get_block_hash(height)? {
-            Some(block_hash) => block_hash,
-            None => bail!("Block {height} does not exist in storage"),
-        };
-        // Retrieve the block solutions.
-        self.vm.block_store().get_block_solutions(&block_hash)
+        solutions_at(&self.vm, &self.genesis_block, height)
     }
 
     /// Returns the solution for the given solution ID.
