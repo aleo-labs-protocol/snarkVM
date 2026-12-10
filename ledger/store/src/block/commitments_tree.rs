@@ -17,7 +17,7 @@
 //! startup pass that rebuilds the tree from them and builds them for blocks stored without them.
 //!
 //! The leaves are the record commitments of every block, in the order of `Block::commitments`, block
-//! by block from genesis. The maps hold every block up to the watermark:
+//! by block from genesis. The maps hold every block up to the watermark, and are trusted only with one:
 //! - the leaf map, `leaf index -> commitment`, from which the tree is rebuilt at startup;
 //! - the count map, `height -> number of leaves after the block`, for every height;
 //! - the root map, `height -> root after the block`, and the reverse root map, `root -> first height
@@ -263,11 +263,12 @@ pub(super) struct OpenedCommitmentsTree<N: Network> {
 
 /// Returns the record commitments tree of a store whose latest block is at `latest_height`.
 ///
-/// The tree is rebuilt from the leaf map up to the watermark. If the watermark does not match the
-/// blocks, or the rebuilt tree does not match its stored root, the maps are cleared and rebuilt. If
-/// the maps lack blocks, they are built for them, in resumable chunks, and the leaves are then checked
-/// against the number of record commitments in the store. A store that is not `writable` does none
-/// of this, and gets the tree its maps hold.
+/// The tree is rebuilt from the leaf map up to the watermark. If the maps hold entries without a
+/// watermark, as an interrupted clear leaves them, the clear is finished. If the watermark does not
+/// match the blocks, or the rebuilt tree does not match its stored root, the maps are cleared and
+/// rebuilt. If the maps lack blocks, they are built for them, in resumable chunks, and the leaves are
+/// then checked against the number of record commitments in the store. A store that is not `writable`
+/// does none of this, and gets the tree its maps hold, if they hold one.
 pub(super) fn open_commitments_tree<N: Network, B: BlockStorage<N>>(
     storage: &B,
     latest_height: Option<u32>,
@@ -276,6 +277,13 @@ pub(super) fn open_commitments_tree<N: Network, B: BlockStorage<N>>(
 ) -> Result<OpenedCommitmentsTree<N>> {
     let empty = || -> Result<CommitmentsTree<N>> { N::merkle_tree_bhp(&[]) };
     let mut watermark = get_commitments_watermark(storage)?;
+    if watermark.is_none() && commitments_maps_hold_entries(storage) {
+        if !writable {
+            return Ok(OpenedCommitmentsTree { tree: empty()?, complete: false });
+        }
+        warn!("The record commitments tree's maps hold entries without a watermark; finishing their clear");
+        clear_commitments_maps(storage)?;
+    }
     // A watermark that does not match the blocks cannot be trusted: its maps may hold other blocks.
     if let Some(found) = watermark
         && !(watermark_matches_blocks(storage, &found, latest_height)?
@@ -401,9 +409,12 @@ fn load_commitments_tree<N: Network, B: BlockStorage<N>>(
     Ok(tree)
 }
 
-/// Removes every entry of the maps, then the watermark. An interrupted run leaves the watermark, which
-/// still does not match, so the next start clears again.
+/// Removes the watermark, then every entry of the maps. An interrupted run leaves entries without a
+/// watermark, which the next open does not trust: it finishes the clear.
 fn clear_commitments_maps<N: Network, B: BlockStorage<N>>(storage: &B) -> Result<()> {
+    // The watermark goes first, in a batch of its own. Entries an interrupted run leaves under a watermark
+    // could pass the open's checks, which read only some of them.
+    atomic_batch_scope!(storage, { set_commitments_watermark::<N, B>(storage, None) })?;
     macro_rules! clear {
         ($map:expr) => {{
             let keys = $map.keys_confirmed().map(|key| key.into_owned()).collect::<Vec<_>>();
@@ -422,7 +433,16 @@ fn clear_commitments_maps<N: Network, B: BlockStorage<N>>(storage: &B) -> Result
     clear!(storage.commitments_root_map());
     clear!(storage.commitment_count_map());
     clear!(storage.commitment_leaf_map());
-    atomic_batch_scope!(storage, { set_commitments_watermark::<N, B>(storage, None) })
+    Ok(())
+}
+
+/// Returns `true` if any of the maps holds an entry. Without a watermark, only an interrupted clear
+/// leaves one: every batch that writes an entry also writes the watermark.
+fn commitments_maps_hold_entries<N: Network, B: BlockStorage<N>>(storage: &B) -> bool {
+    storage.commitment_leaf_map().keys_confirmed().next().is_some()
+        || storage.commitment_count_map().keys_confirmed().next().is_some()
+        || storage.commitments_root_map().keys_confirmed().next().is_some()
+        || storage.reverse_commitments_root_map().keys_confirmed().next().is_some()
 }
 
 /// Builds the maps for the blocks at `heights`, which follow the blocks `tree` holds, and appends their
@@ -1139,6 +1159,70 @@ mod tests {
         {
             let store = BlockStore::from_storage(store.storage.clone(), None, anchor_height).unwrap();
             assert_tree_holds(&store, &blocks, anchor_height);
+        }
+    }
+
+    /// Puts the maps in the state a clear leaves when it stops after its first batch, which removes the
+    /// watermark. The later batches remove the reverse root map, the root map, the counts and the leaves, in that
+    /// order. `stop` 0 removes nothing more, 1 the reverse root map and the root map's rows below 16, and 2
+    /// every map but every other leaf.
+    fn interrupt_clear<B: BlockStorage<CurrentNetwork>>(storage: &B, stop: usize) {
+        macro_rules! remove {
+            ($map:expr, $filter:expr) => {{
+                let keys = $map.keys_confirmed().map(|key| key.into_owned()).filter($filter).collect::<Vec<_>>();
+                for key in keys {
+                    $map.remove(&key).unwrap();
+                }
+            }};
+        }
+        set_watermark(storage, None);
+        if stop >= 1 {
+            remove!(storage.reverse_commitments_root_map(), |_| true);
+            remove!(storage.commitments_root_map(), |height| stop >= 2 || *height < 16);
+        }
+        if stop >= 2 {
+            remove!(storage.commitment_count_map(), |_| true);
+            remove!(storage.commitment_leaf_map(), |index| index % 2 == 0);
+        }
+    }
+
+    /// Ensures the next open finishes a clear of the maps that stopped after any of its batches, and then
+    /// builds the maps a store opened with its anchor height from the start has. The clears follow a raised
+    /// anchor height, an anchor height gone, and a failed size check, which keeps the anchor height.
+    #[test]
+    fn test_interrupted_clear_is_finished() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let tip = u32::try_from(blocks.len() - 1).unwrap();
+        let next = sample_block(blocks.last().unwrap(), &[1], rng);
+        for (written_with, reopened_with) in
+            [(Some(8), Some(ANCHOR_HEIGHT)), (Some(ANCHOR_HEIGHT), None), (Some(ANCHOR_HEIGHT), Some(ANCHOR_HEIGHT))]
+        {
+            let clean = open_memory(reopened_with);
+            for block in &blocks {
+                clean.insert(block).unwrap();
+            }
+            let expected = snapshot(&clean);
+            clean.insert(&next).unwrap();
+            let expected_after_next = snapshot(&clean);
+
+            for stop in 0..3 {
+                let context = format!("written with {written_with:?}, reopened with {reopened_with:?}, stop {stop}");
+                let store = open_memory(written_with);
+                for block in &blocks {
+                    store.insert(block).unwrap();
+                }
+                interrupt_clear(&store.storage, stop);
+                let store = BlockStore::from_storage(store.storage.clone(), None, reopened_with).unwrap();
+                assert_eq!(snapshot(&store), expected, "{context}");
+                // The next block registers the same anchors as in the clean store.
+                store.insert(&next).unwrap();
+                assert_eq!(snapshot(&store), expected_after_next, "{context}");
+                // No root below a later anchor height is left.
+                let store = BlockStore::from_storage(store.storage.clone(), None, Some(tip + 5)).unwrap();
+                assert!(snapshot(&store).root_map.is_empty(), "{context}");
+                assert_eq!(store.get_commitments_root(12).unwrap(), None, "{context}");
+            }
         }
     }
 
