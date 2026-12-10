@@ -168,22 +168,33 @@ impl<N: Network> Trace<N> {
 }
 
 impl<N: Network> Trace<N> {
-    /// Returns the inclusion assignments, translation assignments, and global state root for the current transition(s).
+    /// Prepares the inclusion assignments, translation assignments, and anchor for the current transition(s), for the
+    /// block after the latest block of `query`. See [`InclusionVersion::is_v2_for_next_block`] for the inclusion
+    /// version: V2 proves against the record commitments root of `query`, and V0 and V1 against its global state root.
     pub fn prepare(&mut self, query: &dyn QueryTrait<N>) -> Result<()> {
         // Compute the inclusion and translation assignments.
-        let (inclusion_assignments, global_state_root) = self.inclusion_tasks.prepare(&self.transitions, query)?;
+        let current_block_height = query.current_block_height()?;
+        let (inclusion_assignments, anchor) = match InclusionVersion::is_v2_for_next_block::<N>(current_block_height)? {
+            true => self.inclusion_tasks.prepare_v2(&self.transitions, query)?,
+            false => self.inclusion_tasks.prepare(&self.transitions, query, current_block_height)?,
+        };
         let translation_assignments = self.translation_tasks.prepare(&self.transitions, &self.call_graph)?;
-        self.set_prepared(inclusion_assignments, translation_assignments, global_state_root)
+        self.set_prepared(inclusion_assignments, translation_assignments, anchor)
     }
 
-    /// Returns the inclusion assignments, translation assignments, and global state root for the current transition(s).
+    /// Prepares the inclusion assignments, translation assignments, and anchor for the current transition(s), for the
+    /// block after the latest block of `query`. See [`InclusionVersion::is_v2_for_next_block`] for the inclusion
+    /// version: V2 proves against the record commitments root of `query`, and V0 and V1 against its global state root.
     #[cfg(feature = "async")]
     pub async fn prepare_async(&mut self, query: &dyn QueryTrait<N>) -> Result<()> {
         // Compute the inclusion and translation assignments.
-        let (inclusion_assignments, global_state_root) =
-            self.inclusion_tasks.prepare_async(&self.transitions, query).await?;
+        let current_block_height = query.current_block_height_async().await?;
+        let (inclusion_assignments, anchor) = match InclusionVersion::is_v2_for_next_block::<N>(current_block_height)? {
+            true => self.inclusion_tasks.prepare_v2_async(&self.transitions, query).await?,
+            false => self.inclusion_tasks.prepare_async(&self.transitions, query, current_block_height).await?,
+        };
         let translation_assignments = self.translation_tasks.prepare_async(&self.transitions, &self.call_graph).await?;
-        self.set_prepared(inclusion_assignments, translation_assignments, global_state_root)
+        self.set_prepared(inclusion_assignments, translation_assignments, anchor)
     }
 
     /// Prepares the inclusion V2 assignments, translation assignments, and record commitments root for the current

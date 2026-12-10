@@ -16,7 +16,7 @@
 use super::*;
 
 macro_rules! prepare_impl {
-    ($self:ident, $transitions:ident, $query:ident, $current_state_root:ident, $current_block_height:ident, $get_state_paths_for_commitments:ident $(, $await:ident)?) => {{
+    ($self:ident, $transitions:ident, $query:ident, $current_block_height:ident, $current_state_root:ident, $get_state_paths_for_commitments:ident $(, $await:ident)?) => {{
         // Ensure the number of leaves is within the Merkle tree size.
         Transaction::<N>::check_execution_size($transitions.len())?;
 
@@ -25,14 +25,8 @@ macro_rules! prepare_impl {
         // Initialize a vector for the assignments.
         let mut assignments = vec![];
 
-        // Retrieve the current block height.
-        let current_block_height = {
-            $query.$current_block_height()
-            $(.$await)?
-        }?;
-
         // Determine which consensus version is being used.
-        let consensus_version = N::CONSENSUS_VERSION(current_block_height)?;
+        let consensus_version = N::CONSENSUS_VERSION($current_block_height)?;
 
         // Fetch all the record commitments for the transitions.
         let commitments: Vec<_> = $transitions
@@ -282,35 +276,41 @@ macro_rules! prepare_v2_impl {
 }
 
 impl<N: Network> Inclusion<N> {
-    /// Returns the inclusion assignments for the given transitions.
+    /// Returns the inclusion V0 or V1 assignments for the given transitions, and the global state root they prove
+    /// against. The inclusion version is that of the consensus version of `current_block_height`, the latest block of
+    /// `query`.
     pub fn prepare(
         &self,
         transitions: &[Transition<N>],
         query: &dyn QueryTrait<N>,
+        current_block_height: u32,
     ) -> Result<(Vec<InclusionAssignmentWrapper<N>>, N::StateRoot)> {
         prepare_impl!(
             self,
             transitions,
             query,
-            current_state_root,
             current_block_height,
+            current_state_root,
             get_state_paths_for_commitments
         )
     }
 
-    /// Returns the inclusion assignments for the given transitions.
+    /// Returns the inclusion V0 or V1 assignments for the given transitions, and the global state root they prove
+    /// against. The inclusion version is that of the consensus version of `current_block_height`, the latest block of
+    /// `query`.
     #[cfg(feature = "async")]
     pub async fn prepare_async(
         &self,
         transitions: &[Transition<N>],
         query: &dyn QueryTrait<N>,
+        current_block_height: u32,
     ) -> Result<(Vec<InclusionAssignmentWrapper<N>>, N::StateRoot)> {
         prepare_impl!(
             self,
             transitions,
             query,
+            current_block_height,
             current_state_root_async,
-            current_block_height_async,
             get_state_paths_for_commitments_async,
             await
         )

@@ -72,6 +72,17 @@ pub enum InclusionVersion {
     },
 }
 
+impl InclusionVersion {
+    /// Returns `true` if a transaction for the block after the block at `latest_block_height` proves inclusion with
+    /// V2, against a record commitments root: if that next block is at `ConsensusVersion::V25` or later.
+    ///
+    /// The first V2 transactions, in the first `V25` block, prove against the root after the block before it. V0 and
+    /// V1 are chosen by the consensus version of the latest block itself.
+    pub fn is_v2_for_next_block<N: Network>(latest_block_height: u32) -> Result<bool> {
+        Ok(N::CONSENSUS_VERSION(latest_block_height.saturating_add(1))? >= ConsensusVersion::V25)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum InclusionAssignmentWrapper<N: Network> {
     V0(InclusionV0Assignment<N>),

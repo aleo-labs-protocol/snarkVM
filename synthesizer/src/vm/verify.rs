@@ -920,13 +920,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // Determine which Varuna version to use.
         let varuna_version = varuna_version_from_consensus(consensus_version);
         // Determine the inclusion version to use.
-        let is_network_behind_upgrade_height = block_height < N::INCLUSION_UPGRADE_HEIGHT()?;
-        let inclusion_version = match (ConsensusVersion::V1..=ConsensusVersion::V7).contains(&consensus_version)
-            || is_network_behind_upgrade_height
-        {
-            true => InclusionVersion::V0,
-            false => InclusionVersion::V1,
-        };
+        let inclusion_version = self.inclusion_version(block_height, consensus_version)?;
 
         // Perform checks if the execution contains `credits.aleo/upgrade`.
         if execution.transitions().any(|t| t.is_upgrade()) {
@@ -954,17 +948,19 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         };
         timing_event!("Verify the execution");
 
-        // Ensure the global state root exists in the block store.
+        // Ensure the anchor exists in the block store.
         let result = match verification {
-            // Ensure the global state root exists in the block store.
-            Ok(()) => match self.block_store().contains_state_root(&execution.anchor()) {
+            // Ensure the anchor exists in the block store.
+            Ok(()) => match self.contains_anchor(inclusion_version, &execution.anchor()) {
                 Ok(true) => Ok(()),
-                Ok(false) => bail!("Execution verification failed - global state root does not exist (yet)"),
+                Ok(false) => {
+                    bail!("Execution verification failed - {} does not exist (yet)", anchor_name(inclusion_version))
+                }
                 Err(error) => bail!("Execution verification failed - {error}"),
             },
             Err(error) => bail!("Execution verification failed - {error}"),
         };
-        timing_event!("Check the global state root");
+        timing_event!("Check the anchor");
         drop(timer);
         result
     }
@@ -993,13 +989,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let consensus_version = N::CONSENSUS_VERSION(block_height)?;
         let varuna_version = varuna_version_from_consensus(consensus_version);
         // Determine the inclusion version to use.
-        let is_network_behind_upgrade_height = block_height < N::INCLUSION_UPGRADE_HEIGHT()?;
-        let inclusion_version = match (ConsensusVersion::V1..=ConsensusVersion::V7).contains(&consensus_version)
-            || is_network_behind_upgrade_height
-        {
-            true => InclusionVersion::V0,
-            false => InclusionVersion::V1,
-        };
+        let inclusion_version = self.inclusion_version(block_height, consensus_version)?;
 
         // Verify the fee, if it has not been partially-verified before.
         let verification = match is_partially_verified {
@@ -1041,18 +1031,55 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             ensure!(balance >= fee_amount, "Fee verification failed: insufficient balance");
         }
 
-        // Ensure the global state root exists in the block store.
+        // Ensure the anchor exists in the block store.
         let result = match verification {
-            Ok(()) => match self.block_store().contains_state_root(&fee.anchor()) {
+            Ok(()) => match self.contains_anchor(inclusion_version, &fee.anchor()) {
                 Ok(true) => Ok(()),
-                Ok(false) => bail!("Fee verification failed - State root {} not found", fee.anchor()),
+                Ok(false) => {
+                    bail!("Fee verification failed - {} {} not found", anchor_name(inclusion_version), fee.anchor())
+                }
                 Err(error) => bail!("Fee verification failed - Storage error - {error}"),
             },
             Err(error) => bail!("Fee verification failed - {error}"),
         };
-        timing_event!("Check the global state root");
+        timing_event!("Check the anchor");
         drop(timer);
         result
+    }
+
+    /// Returns the inclusion version of a transaction for the block after the latest block, at `block_height`, whose
+    /// consensus version is `consensus_version`.
+    fn inclusion_version(&self, block_height: u32, consensus_version: ConsensusVersion) -> Result<InclusionVersion> {
+        // From `ConsensusVersion::V25`, inclusion is proven in the record commitments tree.
+        if InclusionVersion::is_v2_for_next_block::<N>(block_height)? {
+            let upgrade_leaf_index =
+                Query::<N, C::BlockStorage>::upgrade_leaf_index_from_block_store(self.block_store())?;
+            return Ok(InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) });
+        }
+        let is_network_behind_upgrade_height = block_height < N::INCLUSION_UPGRADE_HEIGHT()?;
+        match (ConsensusVersion::V1..=ConsensusVersion::V7).contains(&consensus_version)
+            || is_network_behind_upgrade_height
+        {
+            true => Ok(InclusionVersion::V0),
+            false => Ok(InclusionVersion::V1),
+        }
+    }
+
+    /// Returns `true` if `anchor` is an anchor of the block store for `inclusion_version`: a record commitments root
+    /// for V2, and a global state root for V0 and V1.
+    fn contains_anchor(&self, inclusion_version: InclusionVersion, anchor: &N::StateRoot) -> Result<bool> {
+        match inclusion_version {
+            InclusionVersion::V0 | InclusionVersion::V1 => self.block_store().contains_state_root(anchor),
+            InclusionVersion::V2 { .. } => self.block_store().contains_commitments_root(anchor),
+        }
+    }
+}
+
+/// Returns the name of the kind of root that an anchor of `inclusion_version` is.
+fn anchor_name(inclusion_version: InclusionVersion) -> &'static str {
+    match inclusion_version {
+        InclusionVersion::V0 | InclusionVersion::V1 => "global state root",
+        InclusionVersion::V2 { .. } => "record commitments root",
     }
 }
 
