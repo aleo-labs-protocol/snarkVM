@@ -479,6 +479,56 @@ impl<N: Network> Stack<N> {
         Ok(())
     }
 
+    /// Checks that record arguments in static calls match the function or closure signature.
+    #[doc(hidden)]
+    pub fn check_static_call_record_types(&self, function: &Function<N>) -> Result<()> {
+        let register_types = self.register_types.read();
+        let register_types = register_types
+            .get(function.name())
+            .ok_or_else(|| anyhow!("Register types for '{}' do not exist", function.name()))?;
+
+        for instruction in function.instructions() {
+            let Instruction::Call(call) = instruction else { continue };
+            let (callee, name) = match call.operator() {
+                CallOperator::Resource(name) => (StackRef::Internal(self), name),
+                CallOperator::Locator(target) => {
+                    (StackRef::External(self.get_external_stack(target.program_id())?), target.resource())
+                }
+            };
+            let callee_id = *callee.program_id();
+            let check_record = |operand: &Operand<N>, expected: Locator<N>| -> Result<()> {
+                let actual = register_types.get_type_from_operand(self, operand)?.qualify(*self.program_id());
+                ensure!(
+                    actual == RegisterType::ExternalRecord(expected),
+                    "In '{}/{}', call to '{callee_id}/{name}' expects record '{expected}', found '{actual}'",
+                    self.program_id(),
+                    function.name(),
+                );
+                Ok(())
+            };
+
+            if let Some(closure) = callee.program().closures().get(name) {
+                for (operand, input) in call.operands().iter().zip_eq(closure.inputs()) {
+                    match input.register_type() {
+                        RegisterType::Record(name) => check_record(operand, Locator::new(callee_id, *name))?,
+                        RegisterType::ExternalRecord(locator) => check_record(operand, *locator)?,
+                        _ => (),
+                    }
+                }
+            } else {
+                let function = callee.get_function_ref(name)?;
+                for (operand, input) in call.operands().iter().zip_eq(function.inputs()) {
+                    match input.value_type() {
+                        ValueType::Record(name) => check_record(operand, Locator::new(callee_id, *name))?,
+                        ValueType::ExternalRecord(locator) => check_record(operand, *locator)?,
+                        _ => (),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the constructor types for the program.
     #[inline]
     pub(crate) fn get_constructor_types(&self) -> Result<FinalizeTypes<N>> {
