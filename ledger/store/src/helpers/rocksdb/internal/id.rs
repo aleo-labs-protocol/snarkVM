@@ -98,6 +98,10 @@ pub enum BlockMap {
     ConfirmedTransactions = DataID::BlockConfirmedTransactionsMap as u16,
     RejectedDeploymentOrExecution = DataID::BlockRejectedDeploymentOrExecutionMap as u16,
     Metadata = DataID::BlockMetadataMap as u16,
+    CommitmentLeaf = DataID::BlockCommitmentLeafMap as u16,
+    CommitmentCount = DataID::BlockCommitmentCountMap as u16,
+    CommitmentsRoot = DataID::BlockCommitmentsRootMap as u16,
+    ReverseCommitmentsRoot = DataID::BlockReverseCommitmentsRootMap as u16,
 }
 
 /// The RocksDB map prefix for committee-related entries.
@@ -410,6 +414,12 @@ enum DataID {
     ProgramKeyHistoryMap,
     ProgramHistoryRangeMap,
 
+    // The record commitments tree.
+    BlockCommitmentLeafMap,
+    BlockCommitmentCountMap,
+    BlockCommitmentsRootMap,
+    BlockReverseCommitmentsRootMap,
+
     // Testing
     #[cfg(test)]
     Test,
@@ -421,4 +431,19 @@ enum DataID {
     Test4,
     #[cfg(test)]
     Test5,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ensures the commitments tree's maps take the IDs after every map that existing stores may hold.
+    #[test]
+    fn test_commitments_tree_map_ids_are_appended() {
+        let first = DataID::ProgramHistoryRangeMap as u16 + 1;
+        assert_eq!(BlockMap::CommitmentLeaf as u16, first);
+        assert_eq!(BlockMap::CommitmentCount as u16, first + 1);
+        assert_eq!(BlockMap::CommitmentsRoot as u16, first + 2);
+        assert_eq!(BlockMap::ReverseCommitmentsRoot as u16, first + 3);
+    }
 }

@@ -145,6 +145,11 @@ pub trait FeeStorage<N: Network>: crate::sealed::Sealed + Clone + Send + Sync {
         Ok(self.reverse_fee_map().get_confirmed(transition_id)?.map(|x| *x))
     }
 
+    /// Returns the ID of the fee transition of the transaction `transaction_id`.
+    fn get_fee_transition_id(&self, transaction_id: &N::TransactionID) -> Result<Option<N::TransitionID>> {
+        Ok(self.fee_map().get_confirmed(transaction_id)?.map(|fee| fee.0))
+    }
+
     /// Returns the fee for the given `transaction ID`.
     fn get_fee(&self, transaction_id: &N::TransactionID) -> Result<Option<Fee<N>>> {
         // Retrieve the fee transition ID.
@@ -244,6 +249,11 @@ impl<N: Network, F: FeeStorage<N>> FeeStore<N, F> {
     /// Returns the fee for the given `transaction ID`.
     pub(crate) fn get_fee(&self, transaction_id: &N::TransactionID) -> Result<Option<Fee<N>>> {
         self.storage.get_fee(transaction_id)
+    }
+
+    /// Returns the ID of the fee transition of the transaction `transaction_id`.
+    pub(crate) fn get_fee_transition_id(&self, transaction_id: &N::TransactionID) -> Result<Option<N::TransitionID>> {
+        self.storage.get_fee_transition_id(transaction_id)
     }
 }
 

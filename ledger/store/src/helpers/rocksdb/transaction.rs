@@ -364,4 +364,10 @@ impl<N: Network> FeeStorage<N> for FeeDB<N> {
     fn transition_store(&self) -> &TransitionStore<N, Self::TransitionStorage> {
         &self.transition_store
     }
+
+    /// Returns the ID of the fee transition of the transaction `transaction_id`, without decoding the
+    /// rest of its row, which holds a proof.
+    fn get_fee_transition_id(&self, transaction_id: &N::TransactionID) -> Result<Option<N::TransitionID>> {
+        self.fee_map.get_confirmed_prefix(transaction_id)
+    }
 }
