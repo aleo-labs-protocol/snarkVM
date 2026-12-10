@@ -102,6 +102,7 @@ pub enum BlockMap {
     CommitmentCount = DataID::BlockCommitmentCountMap as u16,
     CommitmentsRoot = DataID::BlockCommitmentsRootMap as u16,
     ReverseCommitmentsRoot = DataID::BlockReverseCommitmentsRootMap as u16,
+    ReverseCommitmentLeaf = DataID::BlockReverseCommitmentLeafMap as u16,
 }
 
 /// The RocksDB map prefix for committee-related entries.
@@ -419,6 +420,7 @@ enum DataID {
     BlockCommitmentCountMap,
     BlockCommitmentsRootMap,
     BlockReverseCommitmentsRootMap,
+    BlockReverseCommitmentLeafMap,
 
     // Testing
     #[cfg(test)]
@@ -445,5 +447,6 @@ mod tests {
         assert_eq!(BlockMap::CommitmentCount as u16, first + 1);
         assert_eq!(BlockMap::CommitmentsRoot as u16, first + 2);
         assert_eq!(BlockMap::ReverseCommitmentsRoot as u16, first + 3);
+        assert_eq!(BlockMap::ReverseCommitmentLeaf as u16, first + 4);
     }
 }

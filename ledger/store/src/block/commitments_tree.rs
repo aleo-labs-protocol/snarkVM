@@ -18,15 +18,21 @@
 //!
 //! The leaves are the record commitments of every block, in the order of `Block::commitments`, block
 //! by block from genesis. The maps hold every block up to the watermark, and are trusted only with one:
-//! - the leaf map, `leaf index -> commitment`, from which the tree is rebuilt at startup;
+//! - the leaf map, `leaf index -> commitment`, from which the tree is rebuilt at startup, and the reverse
+//!   leaf map, `commitment -> leaf index`, from which a commitment's path is found;
 //! - the count map, `height -> number of leaves after the block`, for every height;
 //! - the root map, `height -> root after the block`, and the reverse root map, `root -> first height
 //!   after which it is the root`, for the heights from the anchor height on. A root in the reverse map
 //!   is an anchor.
+//!
+//! A commitment that occurs more than once maps to its first leaf in the reverse leaf map. The entry is
+//! then the same whether inserts or the startup pass wrote it, and stays when a block that holds a later
+//! leaf of the commitment is removed. The VM and block verification reject a repeated commitment, but the
+//! store does not check for one.
 
 use super::*;
 
-use std::{ops::RangeInclusive, time::Instant};
+use std::{collections::HashSet, ops::RangeInclusive, time::Instant};
 use tracing::warn;
 
 /// The number of heights the startup pass reads and writes in one batch. Unit tests use a small chunk,
@@ -132,15 +138,21 @@ fn write_height<N: Network, B: BlockStorage<N>>(
 }
 
 /// Writes the entries of `block`, described by `update`, and advances the watermark to it. Call it in
-/// the batch that stores the block.
+/// the batch that stores the block, which must hold no other block.
 pub(super) fn insert_block_commitments<N: Network, B: BlockStorage<N>>(
     storage: &B,
     block: &Block<N>,
     update: &CommitmentsTreeUpdate<N>,
 ) -> Result<()> {
     let mut leaves = update.leaves_before;
+    // The block's commitments given a leaf index in the batch. Those of the blocks below are confirmed.
+    let mut indexed = HashSet::with_capacity(block.commitments().count());
     for commitment in block.commitments() {
-        storage.commitment_leaf_map().insert(leaf_key(leaves)?, *commitment)?;
+        let key = leaf_key(leaves)?;
+        storage.commitment_leaf_map().insert(key, *commitment)?;
+        if indexed.insert(commitment) && !storage.reverse_commitment_leaf_map().contains_key_confirmed(commitment)? {
+            storage.reverse_commitment_leaf_map().insert(*commitment, key)?;
+        }
         leaves += 1;
     }
     let anchor = update.anchor.map(|root| (root, update.first_height_of_anchor));
@@ -176,7 +188,15 @@ pub(super) fn remove_block_commitments<N: Network, B: BlockStorage<N>>(storage: 
         None => (None, 0),
     };
     for index in leaves_before..leaves_after {
-        storage.commitment_leaf_map().remove(&leaf_key(index)?)?;
+        let key = leaf_key(index)?;
+        let Some(commitment) = storage.commitment_leaf_map().get_confirmed(&key)?.map(|commitment| *commitment) else {
+            bail!("Failed to remove block {height}: the record commitments tree has no leaf {index}");
+        };
+        // The leaf index goes only if it points at this leaf: a repeated commitment keeps its first leaf's.
+        if storage.reverse_commitment_leaf_map().get_confirmed(&commitment)?.is_some_and(|first| *first == key) {
+            storage.reverse_commitment_leaf_map().remove(&commitment)?;
+        }
+        storage.commitment_leaf_map().remove(&key)?;
     }
     storage.commitment_count_map().remove(&height)?;
     if let Some(root) = storage.commitments_root_map().get_confirmed(&height)?.map(|root| *root) {
@@ -216,41 +236,13 @@ pub(super) fn read_block_commitments<N: Network, B: BlockStorage<N>>(
     Ok((block_hash, commitments))
 }
 
-/// Returns the leaf index of `commitment`, or `None` if no block holds it.
+/// Returns the leaf index of `commitment`, or `None` if no block holds it. A repeated commitment has the
+/// index of its first leaf.
 pub(super) fn find_commitment_leaf_index<N: Network, B: BlockStorage<N>>(
     storage: &B,
     commitment: &Field<N>,
 ) -> Result<Option<u64>> {
-    if !storage.transition_store().contains_commitment(commitment)? {
-        return Ok(None);
-    }
-    // Find the block that holds the commitment.
-    let transition_id = storage.transition_store().find_transition_id(commitment)?;
-    let Some(transaction_id) = storage.transaction_store().find_transaction_id_from_transition_id(&transition_id)?
-    else {
-        bail!("The transaction ID for commitment '{commitment}' is missing in storage");
-    };
-    let Some(block_hash) = storage.find_block_hash(&transaction_id)? else {
-        bail!("The block hash for commitment '{commitment}' is missing in storage");
-    };
-    let Some(height) = storage.get_block_height(&block_hash)? else {
-        bail!("The block height for commitment '{commitment}' is missing in storage");
-    };
-    // Find the commitment among the block's leaves.
-    let leaves_before = match height.checked_sub(1) {
-        Some(below) => storage.commitment_count_map().get_confirmed(&below)?.map(|count| *count),
-        None => Some(0),
-    };
-    let leaves_after = storage.commitment_count_map().get_confirmed(&height)?.map(|count| *count);
-    let (Some(leaves_before), Some(leaves_after)) = (leaves_before, leaves_after) else {
-        bail!("The record commitments tree has no leaf count for block {height}");
-    };
-    for index in leaves_before..leaves_after {
-        if storage.commitment_leaf_map().get_confirmed(&leaf_key(index)?)?.is_some_and(|leaf| *leaf == *commitment) {
-            return Ok(Some(index));
-        }
-    }
-    bail!("Commitment '{commitment}' is not among the leaves of block {height}")
+    Ok(storage.reverse_commitment_leaf_map().get_confirmed(commitment)?.map(|index| u64::from(*index)))
 }
 
 /// The record commitments tree a block store opens with.
@@ -432,6 +424,7 @@ fn clear_commitments_maps<N: Network, B: BlockStorage<N>>(storage: &B) -> Result
     clear!(storage.reverse_commitments_root_map());
     clear!(storage.commitments_root_map());
     clear!(storage.commitment_count_map());
+    clear!(storage.reverse_commitment_leaf_map());
     clear!(storage.commitment_leaf_map());
     Ok(())
 }
@@ -443,6 +436,7 @@ fn commitments_maps_hold_entries<N: Network, B: BlockStorage<N>>(storage: &B) ->
         || storage.commitment_count_map().keys_confirmed().next().is_some()
         || storage.commitments_root_map().keys_confirmed().next().is_some()
         || storage.reverse_commitments_root_map().keys_confirmed().next().is_some()
+        || storage.reverse_commitment_leaf_map().keys_confirmed().next().is_some()
 }
 
 /// Builds the maps for the blocks at `heights`, which follow the blocks `tree` holds, and appends their
@@ -501,10 +495,19 @@ pub(super) fn backfill_commitments_tree<N: Network, B: BlockStorage<N>>(
             bail!("The startup pass read no block from {chunk_start} to {chunk_end}");
         };
         let watermark = CommitmentsWatermark { height: chunk_end, block_hash: *block_hash, leaves };
+        let commitments = blocks.iter().flat_map(|(_, commitments)| commitments).collect::<Vec<_>>();
+        // Whether an earlier chunk gave each commitment a leaf index.
+        let indexed_before = cfg_iter!(commitments)
+            .map(|commitment| storage.reverse_commitment_leaf_map().contains_key_confirmed(*commitment))
+            .collect::<Result<Vec<_>>>()?;
         atomic_batch_scope!(storage, {
-            let commitments = blocks.iter().flat_map(|(_, commitments)| commitments);
-            for (index, commitment) in (leaves_before..).zip(commitments) {
-                storage.commitment_leaf_map().insert(leaf_key(index)?, *commitment)?;
+            let mut indexed = HashSet::with_capacity(commitments.len());
+            for ((index, commitment), indexed_before) in (leaves_before..).zip(&commitments).zip_eq(&indexed_before) {
+                let key = leaf_key(index)?;
+                storage.commitment_leaf_map().insert(key, **commitment)?;
+                if !indexed_before && indexed.insert(*commitment) {
+                    storage.reverse_commitment_leaf_map().insert(**commitment, key)?;
+                }
             }
             for (height, leaves, anchor) in &entries {
                 write_height(storage, *height, *leaves, *anchor)?;
@@ -604,6 +607,7 @@ mod tests {
         root: Field<CurrentNetwork>,
         leaves: usize,
         leaf_map: Vec<(u32, Field<CurrentNetwork>)>,
+        reverse_leaf_map: Vec<(Field<CurrentNetwork>, u32)>,
         count_map: Vec<(u32, u64)>,
         root_map: Vec<(u32, Field<CurrentNetwork>)>,
         reverse_root_map: Vec<(Field<CurrentNetwork>, u32)>,
@@ -618,6 +622,12 @@ mod tests {
             root: *trees.commitments.root(),
             leaves: trees.commitments.number_of_leaves(),
             leaf_map: storage.commitment_leaf_map().iter_confirmed().map(|(k, v)| (*k, *v)).sorted().collect(),
+            reverse_leaf_map: storage
+                .reverse_commitment_leaf_map()
+                .iter_confirmed()
+                .map(|(k, v)| (*k, *v))
+                .sorted()
+                .collect(),
             count_map: storage.commitment_count_map().iter_confirmed().map(|(k, v)| (*k, *v)).sorted().collect(),
             root_map: storage.commitments_root_map().iter_confirmed().map(|(k, v)| (*k, *v)).sorted().collect(),
             reverse_root_map: storage
@@ -671,6 +681,38 @@ mod tests {
             ConfirmedTransaction::accepted_execute(u32::try_from(index).unwrap(), transaction, vec![]).unwrap()
         });
         sample_successor_block_with_transactions(previous, Transactions::from_iter(transactions), vec![], rng)
+    }
+
+    /// Returns the block after `previous`, with one accepted execution of a transition whose record outputs
+    /// have the given commitments.
+    fn sample_block_with_commitments(
+        previous: &Block<CurrentNetwork>,
+        commitments: &[Field<CurrentNetwork>],
+        rng: &mut TestRng,
+    ) -> Block<CurrentNetwork> {
+        let mut outputs = Vec::with_capacity(commitments.len());
+        for commitment in commitments {
+            outputs.push(Output::Record(*commitment, rng.random(), None, None));
+        }
+        let transaction = sample_execution(vec![sample_transition(outputs, rng)], None, rng);
+        let transactions =
+            Transactions::from_iter([ConfirmedTransaction::accepted_execute(0, transaction, vec![]).unwrap()]);
+        sample_successor_block_with_transactions(previous, transactions, vec![], rng)
+    }
+
+    /// Returns genesis and three blocks in which the returned commitment occurs three times: as the second
+    /// leaf of the first block, and as both leaves of the third. Block verification rejects such a chain,
+    /// but the store accepts it.
+    fn sample_chain_with_a_repeated_commitment(
+        rng: &mut TestRng,
+    ) -> (Vec<Block<CurrentNetwork>>, Field<CurrentNetwork>) {
+        let repeated = Field::rand(rng);
+        let mut blocks = vec![snarkvm_ledger_test_helpers::sample_genesis_block(rng)];
+        for commitments in [vec![Field::rand(rng), repeated], vec![Field::rand(rng)], vec![repeated, repeated]] {
+            let block = sample_block_with_commitments(blocks.last().unwrap(), &commitments, rng);
+            blocks.push(block);
+        }
+        (blocks, repeated)
     }
 
     /// Returns genesis and a block per entry of `RECORDS`.
@@ -733,6 +775,14 @@ mod tests {
             assert_eq!((trees.commitments.tree(), trees.commitments.root()), (expected.tree(), expected.root()));
         }
         assert_eq!(state.leaf_map, (0..).zip(leaves.iter().copied()).collect::<Vec<_>>());
+        // Each commitment points at its first leaf.
+        let mut reverse_leaf_map = Vec::new();
+        for (index, leaf) in (0..).zip(&leaves) {
+            if !reverse_leaf_map.iter().any(|(first, _)| first == leaf) {
+                reverse_leaf_map.push((*leaf, index));
+            }
+        }
+        assert_eq!(state.reverse_leaf_map, reverse_leaf_map.into_iter().sorted().collect::<Vec<_>>());
 
         // The count and, for an anchor, the root after each block, by building the tree block by block.
         let mut tree: Tree = CurrentNetwork::merkle_tree_bhp(&[]).unwrap();
@@ -1163,9 +1213,9 @@ mod tests {
     }
 
     /// Puts the maps in the state a clear leaves when it stops after its first batch, which removes the
-    /// watermark. The later batches remove the reverse root map, the root map, the counts and the leaves, in that
-    /// order. `stop` 0 removes nothing more, 1 the reverse root map and the root map's rows below 16, and 2
-    /// every map but every other leaf.
+    /// watermark. The later batches remove the reverse root map, the root map, the counts, the leaf indexes
+    /// and the leaves, in that order. `stop` 0 removes nothing more, 1 the reverse root map and the root
+    /// map's rows below 16, and 2 every map but every other leaf.
     fn interrupt_clear<B: BlockStorage<CurrentNetwork>>(storage: &B, stop: usize) {
         macro_rules! remove {
             ($map:expr, $filter:expr) => {{
@@ -1182,6 +1232,7 @@ mod tests {
         }
         if stop >= 2 {
             remove!(storage.commitment_count_map(), |_| true);
+            remove!(storage.reverse_commitment_leaf_map(), |_| true);
             remove!(storage.commitment_leaf_map(), |index| index % 2 == 0);
         }
     }
@@ -1349,6 +1400,40 @@ mod tests {
             assert!(store.find_block_height_from_commitments_root(&root).unwrap().is_some_and(|first| first <= height));
         }
         assert_eq!(store.get_commitment_count(u32::try_from(blocks.len()).unwrap()).unwrap(), None);
+    }
+
+    /// Ensures a record commitment that occurs more than once keeps the leaf index of its first leaf, whether
+    /// the maps were written by inserts or by the startup pass, and after the blocks with its later leaves
+    /// are removed.
+    #[test]
+    fn test_repeated_commitment_keeps_its_first_leaf_index() {
+        let rng = &mut TestRng::default();
+        let (blocks, repeated) = sample_chain_with_a_repeated_commitment(rng);
+        let first = u64::try_from(blocks[0].commitments().count()).unwrap() + 1;
+        let store = open_memory(Some(0));
+        for block in &blocks {
+            store.insert(block).unwrap();
+        }
+        assert_eq!(store.find_commitment_leaf_index(&repeated).unwrap(), Some(first));
+        let (root, paths) = store.get_commitment_paths(&[repeated]).unwrap();
+        assert_eq!(*paths[0].leaf_index(), first);
+        assert!(CurrentNetwork::verify_merkle_path_bhp(&paths[0], &root, &repeated.to_bits_le()));
+
+        // The startup pass writes the same maps, with the repeats in one chunk and across chunks.
+        let live = snapshot(&store);
+        for chunk_heights in [1, 2, 4] {
+            clear_commitments_maps(&store.storage).unwrap();
+            let mut tree: Tree = CurrentNetwork::merkle_tree_bhp(&[]).unwrap();
+            backfill_commitments_tree(&store.storage, &mut tree, 0..=3, Some(0), chunk_heights).unwrap();
+            assert_eq!(snapshot(&store), live, "chunks of {chunk_heights}");
+        }
+
+        // The transition store cannot remove the first block afterwards: the removal of the third removed
+        // the record that both hold.
+        for _ in 0..2 {
+            store.remove_last_n(1).unwrap();
+            assert_eq!(store.find_commitment_leaf_index(&repeated).unwrap(), Some(first));
+        }
     }
 
     /// Returns the record commitments of `block` from its outputs, naming the output kinds that are leaves.
@@ -1545,6 +1630,12 @@ mod tests {
             (4, field(4))
         ]);
         check_map_joins_the_batches!(storage, reverse_commitments_root_map, [
+            (field(1), 1u32),
+            (field(2), 2),
+            (field(3), 3),
+            (field(4), 4)
+        ]);
+        check_map_joins_the_batches!(storage, reverse_commitment_leaf_map, [
             (field(1), 1u32),
             (field(2), 2),
             (field(3), 3),

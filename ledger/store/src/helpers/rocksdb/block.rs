@@ -90,6 +90,8 @@ pub struct BlockDB<N: Network> {
     commitments_root_map: DataMap<u32, Field<N>>,
     /// The reverse commitments root map.
     reverse_commitments_root_map: DataMap<Field<N>, u32>,
+    /// The reverse commitment leaf map.
+    reverse_commitment_leaf_map: DataMap<Field<N>, u32>,
     /// The transaction store.
     transaction_store: TransactionStore<N, TransactionDB<N>>,
 }
@@ -120,6 +122,7 @@ impl<N: Network> BlockStorage<N> for BlockDB<N> {
     type CommitmentCountMap = DataMap<u32, u64>;
     type CommitmentsRootMap = DataMap<u32, Field<N>>;
     type ReverseCommitmentsRootMap = DataMap<Field<N>, u32>;
+    type ReverseCommitmentLeafMap = DataMap<Field<N>, u32>;
     type TransactionStorage = TransactionDB<N>;
     type TransitionStorage = TransitionDB<N>;
 
@@ -153,7 +156,8 @@ impl<N: Network> BlockStorage<N> for BlockDB<N> {
             commitment_leaf_map: internal::RocksDB::open_map(N::ID, storage.clone(), MapID::Block(BlockMap::CommitmentLeaf))?,
             commitment_count_map: internal::RocksDB::open_map(N::ID, storage.clone(), MapID::Block(BlockMap::CommitmentCount))?,
             commitments_root_map: internal::RocksDB::open_map(N::ID, storage.clone(), MapID::Block(BlockMap::CommitmentsRoot))?,
-            reverse_commitments_root_map: internal::RocksDB::open_map(N::ID, storage, MapID::Block(BlockMap::ReverseCommitmentsRoot))?,
+            reverse_commitments_root_map: internal::RocksDB::open_map(N::ID, storage.clone(), MapID::Block(BlockMap::ReverseCommitmentsRoot))?,
+            reverse_commitment_leaf_map: internal::RocksDB::open_map(N::ID, storage, MapID::Block(BlockMap::ReverseCommitmentLeaf))?,
             transaction_store,
         })
     }
@@ -302,6 +306,11 @@ impl<N: Network> BlockStorage<N> for BlockDB<N> {
     /// Returns the reverse commitments root map.
     fn reverse_commitments_root_map(&self) -> &Self::ReverseCommitmentsRootMap {
         &self.reverse_commitments_root_map
+    }
+
+    /// Returns the reverse commitment leaf map.
+    fn reverse_commitment_leaf_map(&self) -> &Self::ReverseCommitmentLeafMap {
+        &self.reverse_commitment_leaf_map
     }
 
     /// Returns the transaction store.
