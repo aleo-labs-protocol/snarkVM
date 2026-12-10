@@ -207,7 +207,6 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// and no check or preparation of a block (e.g., by [`Self::prepare_advance_to_next_beacon_block`] or
     /// [`Self::check_next_block`]) runs while the ledger advances.
     /// The plain getters, such as [`Self::latest_height`], do not wait for this function.
-    /// While it runs, they return the snapshot of the previous block, while the stores can already hold the new block.
     /// This function swaps in the snapshot of the new block once, after the VM has added the block.
     /// See the locking section of [`Ledger`].
     ///
@@ -221,73 +220,53 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         let _advance_guard = self.advance_lock.write();
         // Only an advance swaps the snapshot, so it stays the same until the swap below.
         let previous = self.snapshot();
-        let current_height = previous.block.height();
-        let current_is_genesis = previous.block.is_genesis()?;
-
-        // Check again for any possible race conditions.
-        if current_is_genesis {
-            // current block is initialized as the genesis block, but the ledger will
-            // also advance to it on startup.
-            ensure!(
-                current_height == block.height() || current_height + 1 == block.height(),
-                "The given block is not the direct successor of the latest block"
-            );
-        } else {
-            ensure!(block.height() != 0, "Non-genesis blocks cannot have height 0");
-            ensure!(
-                current_height + 1 == block.height(),
-                "The given block is not the direct successor of the latest block"
-            );
-        }
+        ensure!(
+            previous.block().height() + 1 == block.height(),
+            "The given block is not the direct successor of the latest block"
+        );
         // Update the VM.
         self.vm.add_next_block(block).with_context(|| "Failed to add block to VM")?;
 
         // Read the committee from storage, or keep the previous one if storage has none.
         let committee = match self.vm.finalize_store().committee_store().current_committee() {
-            Ok(current_committee) => Some(current_committee),
-            Err(_) => previous.committee.clone(),
+            Ok(current_committee) => Arc::new(current_committee),
+            Err(_) => previous.committee().clone(),
         };
 
-        // If the block is the start of a new epoch, or the epoch hash has not been set,
-        // update the current epoch hash and clear the epoch provers.
-        let (epoch_hash, epoch_provers) =
-            if block.height().is_multiple_of(N::NUM_BLOCKS_PER_EPOCH) || previous.epoch_hash.is_none() {
-                // Update and log the current epoch hash.
-                let epoch_hash = match self.get_epoch_hash(block.height()).ok() {
-                    Some(epoch_hash) => {
-                        trace!("Updating the current epoch hash at block {} to '{epoch_hash}'", block.height());
-                        Some(epoch_hash)
-                    }
-                    None => {
-                        error!("Failed to update the current epoch hash at block {}", block.height());
-                        previous.epoch_hash
-                    }
-                };
-                // Clear the epoch provers. This is done because once the ledger enters a new epoch,
-                // all solutions from the previous epoch are no longer relevant.
-                // Note: solutions that land on exactly the epoch boundary are still considered part of the previous epoch,
-                // because they were created prior to the advancement to the new epoch (using the previous epoch's puzzle).
-                (epoch_hash, Arc::default())
-            } else {
-                // If the block is not part of a new epoch, add the new provers to a copy of the epoch provers.
-                let epoch_provers = match block.solutions().as_deref() {
-                    Some(solutions) => {
-                        let mut epoch_provers = IndexMap::clone(&previous.epoch_provers);
-                        for (_, s) in solutions.iter() {
-                            let _ = *epoch_provers.entry(s.address()).and_modify(|e| *e += 1).or_insert(1);
-                        }
-                        Arc::new(epoch_provers)
-                    }
-                    None => previous.epoch_provers.clone(),
-                };
-                (previous.epoch_hash, epoch_provers)
-            };
+        // Solutions that land on exactly the epoch boundary are still considered part of the previous epoch,
+        // because they were created prior to the advancement to the new epoch (using the previous epoch's puzzle).
+        let new_epoch = block.height().is_multiple_of(N::NUM_BLOCKS_PER_EPOCH);
+
+        // At the start of a new epoch, update and log the current epoch hash.
+        let epoch_hash = match new_epoch {
+            true => match self.get_epoch_hash(block.height()) {
+                Ok(epoch_hash) => {
+                    trace!("Updating the current epoch hash at block {} to '{epoch_hash}'", block.height());
+                    epoch_hash
+                }
+                Err(_) => {
+                    error!("Failed to update the current epoch hash at block {}", block.height());
+                    previous.epoch_hash()
+                }
+            },
+            false => previous.epoch_hash(),
+        };
+
+        // A new epoch starts with no provers. Otherwise, add the provers of the block to a copy of the epoch provers.
+        let epoch_provers = match (new_epoch, block.solutions().as_deref()) {
+            (true, _) => Arc::default(),
+            (false, Some(solutions)) => {
+                let mut epoch_provers = IndexMap::clone(previous.epoch_provers());
+                count_provers(&mut epoch_provers, solutions.values().map(|solution| solution.address()));
+                Arc::new(epoch_provers)
+            }
+            (false, None) => previous.epoch_provers().clone(),
+        };
 
         // Swap in every value of the new block at once.
-        // `previous` keeps the previous snapshot alive, so its drop happens after the write lock is released.
+        // `previous` keeps the previous snapshot alive until this function returns, so it is not freed under the write lock.
         let next = LedgerSnapshot { block: Arc::new(block.clone()), committee, epoch_hash, epoch_provers };
         *self.snapshot.write() = Arc::new(next);
-        drop(previous);
 
         Ok(())
     }
@@ -423,10 +402,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             true => (None, vec![], Field::<N>::zero(), 0u128),
             false => {
                 // Retrieve the latest epoch hash.
-                let latest_epoch_hash = match snapshot.epoch_hash {
-                    Some(epoch_hash) => epoch_hash,
-                    None => self.get_epoch_hash(previous_block.height())?,
-                };
+                let latest_epoch_hash = snapshot.epoch_hash();
                 // Retrieve the latest proof target.
                 let latest_proof_target = previous_block.proof_target();
                 // Separate the candidate solutions into valid and aborted solutions.
@@ -436,7 +412,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
                         let prover_address = solution.address();
                         let num_accepted_solutions = accepted_solutions.get(&prover_address).copied().unwrap_or(0);
                         // Check if the prover has reached their solution limit.
-                        if self.is_solution_limit_reached_in_snapshot(snapshot, &prover_address, num_accepted_solutions)
+                        if self.num_remaining_solutions_in_snapshot(snapshot, &prover_address, num_accepted_solutions)
+                            == 0
                         {
                             return false;
                         }

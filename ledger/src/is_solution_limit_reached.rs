@@ -83,10 +83,45 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// Returns the number of remaining solutions a prover can submit in the epoch of `snapshot`,
     /// at the timestamp of its block.
     ///
-    /// The stake of the prover comes from the stores, which can be ahead of `snapshot`.
+    /// The stake of the prover comes from the stores. See the locking section of [`Ledger`].
     pub fn num_remaining_solutions_in_snapshot(
         &self,
         snapshot: &LedgerSnapshot<N>,
+        prover_address: &Address<N>,
+        additional_solutions_in_block: u64,
+    ) -> u64 {
+        self.num_remaining_solutions_in_epoch(
+            snapshot.epoch_provers(),
+            snapshot.block().timestamp(),
+            prover_address,
+            additional_solutions_in_block,
+        )
+    }
+
+    /// Returns the number of remaining solutions a prover can submit in the current epoch.
+    ///
+    /// The stake of the prover comes from the stores. See the locking section of [`Ledger`].
+    pub fn num_remaining_solutions(&self, prover_address: &Address<N>, additional_solutions_in_block: u64) -> u64 {
+        let (epoch_provers, timestamp) = {
+            let snapshot = self.snapshot.read();
+            (snapshot.epoch_provers().clone(), snapshot.block().timestamp())
+        };
+        self.num_remaining_solutions_in_epoch(&epoch_provers, timestamp, prover_address, additional_solutions_in_block)
+    }
+
+    /// Returns `true` if the given prover address has reached their solution limit for the current epoch.
+    ///
+    /// The stake of the prover comes from the stores. See the locking section of [`Ledger`].
+    pub fn is_solution_limit_reached(&self, prover_address: &Address<N>, additional_solutions_in_block: u64) -> bool {
+        self.num_remaining_solutions(prover_address, additional_solutions_in_block) == 0
+    }
+
+    /// Returns the number of remaining solutions a prover can submit,
+    /// given the provers of the epoch and the timestamp of the latest block.
+    fn num_remaining_solutions_in_epoch(
+        &self,
+        epoch_provers: &IndexMap<Address<N>, u32>,
+        current_time: i64,
         prover_address: &Address<N>,
         additional_solutions_in_block: u64,
     ) -> u64 {
@@ -94,40 +129,16 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         let prover_stake = self.get_bonded_amount(prover_address).unwrap_or(0);
 
         // Determine the maximum number of solutions allowed based on this prover's stake.
-        let maximum_allowed_solutions =
-            maximum_allowed_solutions_per_epoch::<N>(prover_stake, snapshot.block.timestamp());
+        let maximum_allowed_solutions = maximum_allowed_solutions_per_epoch::<N>(prover_stake, current_time);
 
         // Fetch the number of solutions the prover has earned rewards for in the current epoch.
-        let prover_num_solutions_in_epoch = *snapshot.epoch_provers.get(prover_address).unwrap_or(&0);
+        let prover_num_solutions_in_epoch = *epoch_provers.get(prover_address).unwrap_or(&0);
 
         // Calculate the total number of solutions the prover has submitted in the current epoch including the current block.
         let num_solutions = (prover_num_solutions_in_epoch as u64).saturating_add(additional_solutions_in_block);
 
         // Return the number of remaining solutions.
         maximum_allowed_solutions.saturating_sub(num_solutions)
-    }
-
-    /// Returns the number of remaining solutions a prover can submit in the current epoch.
-    pub fn num_remaining_solutions(&self, prover_address: &Address<N>, additional_solutions_in_block: u64) -> u64 {
-        self.num_remaining_solutions_in_snapshot(&self.snapshot(), prover_address, additional_solutions_in_block)
-    }
-
-    /// Returns `true` if the given prover address has reached their solution limit in the epoch of `snapshot`,
-    /// at the timestamp of its block.
-    ///
-    /// The stake of the prover comes from the stores, which can be ahead of `snapshot`.
-    pub fn is_solution_limit_reached_in_snapshot(
-        &self,
-        snapshot: &LedgerSnapshot<N>,
-        prover_address: &Address<N>,
-        additional_solutions_in_block: u64,
-    ) -> bool {
-        self.num_remaining_solutions_in_snapshot(snapshot, prover_address, additional_solutions_in_block) == 0
-    }
-
-    /// Returns `true` if the given prover address has reached their solution limit for the current epoch.
-    pub fn is_solution_limit_reached(&self, prover_address: &Address<N>, additional_solutions_in_block: u64) -> bool {
-        self.is_solution_limit_reached_in_snapshot(&self.snapshot(), prover_address, additional_solutions_in_block)
     }
 }
 
@@ -252,7 +263,7 @@ mod tests {
 
         let actual = ledger.num_remaining_solutions_in_snapshot(&snapshot, &validator_address, 0);
         assert_eq!(actual, expected);
-        assert_eq!(ledger.is_solution_limit_reached_in_snapshot(&snapshot, &validator_address, 0), actual == 0);
+        assert_eq!(ledger.is_solution_limit_reached(&validator_address, 0), actual == 0);
 
         drop(advance_guard);
         writer.join().unwrap().unwrap();

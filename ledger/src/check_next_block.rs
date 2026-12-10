@@ -117,7 +117,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         // Note: The latest block in the ledger is not necessarily the direct predecessor of `block`.
         // If `prefix` is non-empty the direct predecessor is the last entry in the prefix.
         let snapshot = self.snapshot();
-        let latest_block: &Block<N> = snapshot.block();
+        let latest_block = snapshot.block();
 
         // First check that the heights and hashes of the pending block sequence and of the new block are correct.
         // The hash checks should be redundant, but we perform them out of extra caution.
@@ -251,10 +251,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         };
 
         // Get the latest epoch hash.
-        let latest_epoch_hash = match snapshot.epoch_hash {
-            Some(epoch_hash) => epoch_hash,
-            None => self.get_epoch_hash(latest_block.height())?,
-        };
+        let latest_epoch_hash = snapshot.epoch_hash();
 
         let (expected_existing_solution_ids, expected_existing_transaction_ids) =
             match self.vm.check_block_content_inner(
@@ -285,7 +282,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
                 let prover_address = solution.address();
                 let num_accepted_solutions = *accepted_solutions.get(&prover_address).unwrap_or(&0);
                 // Check if the prover has reached their solution limit.
-                if self.is_solution_limit_reached_in_snapshot(&snapshot, &prover_address, num_accepted_solutions) {
+                if self.num_remaining_solutions_in_snapshot(&snapshot, &prover_address, num_accepted_solutions) == 0 {
                     return Err(CheckBlockError::SolutionLimitReached { prover_address });
                 }
                 // Track the already accepted solutions.
