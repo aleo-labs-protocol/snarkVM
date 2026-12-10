@@ -495,3 +495,834 @@ fn check_commitments_tree_size<N: Network, B: BlockStorage<N>>(storage: &B, tree
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{
+        super::tests::{CurrentNetwork, sample_successor_block, sample_successor_block_with_transactions},
+        *,
+    };
+    use crate::helpers::memory::BlockMemory;
+    #[cfg(feature = "rocks")]
+    use crate::helpers::rocksdb::BlockDB;
+    use console::{
+        program::{Identifier, ProgramID},
+        types::Group,
+    };
+    use snarkvm_ledger_block::{Execution, Output, Transition};
+
+    type Tree = CommitmentsTree<CurrentNetwork>;
+
+    /// The anchor height of the tests' stores, unless a test says otherwise.
+    const ANCHOR_HEIGHT: u32 = 10;
+
+    /// The record outputs of the executions of each block above genesis, one entry per execution. The block
+    /// at `ANCHOR_HEIGHT` has none, so its root repeats the root of the block below, which is no anchor.
+    /// Together with genesis, the chain crosses several powers of two of leaves.
+    const RECORDS: [&[usize]; 24] = [
+        &[3],
+        &[],
+        &[],
+        &[2, 1],
+        &[1],
+        &[0],
+        &[5],
+        &[2],
+        &[4],
+        &[],
+        &[1, 1],
+        &[],
+        &[],
+        &[7],
+        &[0, 0],
+        &[3],
+        &[],
+        &[15, 1],
+        &[1],
+        &[],
+        &[],
+        &[2, 9],
+        &[1],
+        &[],
+    ];
+
+    /// The state of a store's record commitments tree and its maps, in key order.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Snapshot {
+        root: Field<CurrentNetwork>,
+        leaves: usize,
+        leaf_map: Vec<(u32, Field<CurrentNetwork>)>,
+        count_map: Vec<(u32, u64)>,
+        root_map: Vec<(u32, Field<CurrentNetwork>)>,
+        reverse_root_map: Vec<(Field<CurrentNetwork>, u32)>,
+        watermark: Option<CommitmentsWatermark<CurrentNetwork>>,
+    }
+
+    fn snapshot<B: BlockStorage<CurrentNetwork>>(store: &BlockStore<CurrentNetwork, B>) -> Snapshot {
+        let storage = &store.storage;
+        let trees = store.trees.read();
+        assert!(trees.commitments_complete);
+        Snapshot {
+            root: *trees.commitments.root(),
+            leaves: trees.commitments.number_of_leaves(),
+            leaf_map: storage.commitment_leaf_map().iter_confirmed().map(|(k, v)| (*k, *v)).sorted().collect(),
+            count_map: storage.commitment_count_map().iter_confirmed().map(|(k, v)| (*k, *v)).sorted().collect(),
+            root_map: storage.commitments_root_map().iter_confirmed().map(|(k, v)| (*k, *v)).sorted().collect(),
+            reverse_root_map: storage
+                .reverse_commitments_root_map()
+                .iter_confirmed()
+                .map(|(k, v)| (*k, *v))
+                .sorted()
+                .collect(),
+            watermark: get_commitments_watermark(storage).unwrap(),
+        }
+    }
+
+    /// Returns a transition of a mock program with the given outputs.
+    fn sample_transition(outputs: Vec<Output<CurrentNetwork>>, rng: &mut TestRng) -> Transition<CurrentNetwork> {
+        let program_id = ProgramID::from_str("commitments.aleo").unwrap();
+        let function_name = Identifier::from_str("mint").unwrap();
+        Transition::new(program_id, function_name, vec![], outputs, Group::rand(rng), rng.random(), rng.random())
+            .unwrap()
+    }
+
+    /// Returns a public output, then `num_records` record outputs, alternately without and with a dynamic ID.
+    fn sample_outputs(num_records: usize, rng: &mut TestRng) -> Vec<Output<CurrentNetwork>> {
+        std::iter::once(Output::Public(rng.random(), None))
+            .chain((0..num_records).map(|i| match i % 2 {
+                0 => Output::Record(rng.random(), rng.random(), None, None),
+                _ => Output::RecordWithDynamicID(rng.random(), rng.random(), None, None, rng.random()),
+            }))
+            .collect()
+    }
+
+    /// Returns an execution of the given transitions, with `fee`.
+    fn sample_execution(
+        transitions: Vec<Transition<CurrentNetwork>>,
+        fee: Option<snarkvm_ledger_block::Fee<CurrentNetwork>>,
+        rng: &mut TestRng,
+    ) -> Transaction<CurrentNetwork> {
+        let execution =
+            Execution::from(transitions.into_iter(), Field::<CurrentNetwork>::rand(rng).into(), None).unwrap();
+        Transaction::from_execution(execution, fee).unwrap()
+    }
+
+    /// Returns the block after `previous`, with one accepted execution per entry of `records`, each with a
+    /// transition with that many record outputs.
+    fn sample_block(previous: &Block<CurrentNetwork>, records: &[usize], rng: &mut TestRng) -> Block<CurrentNetwork> {
+        if records.is_empty() {
+            return sample_successor_block(previous, rng);
+        }
+        let transactions = records.iter().enumerate().map(|(index, num_records)| {
+            let transition = sample_transition(sample_outputs(*num_records, rng), rng);
+            let transaction = sample_execution(vec![transition], None, rng);
+            ConfirmedTransaction::accepted_execute(u32::try_from(index).unwrap(), transaction, vec![]).unwrap()
+        });
+        sample_successor_block_with_transactions(previous, Transactions::from_iter(transactions), vec![], rng)
+    }
+
+    /// Returns genesis and a block per entry of `RECORDS`.
+    fn sample_chain(rng: &mut TestRng) -> Vec<Block<CurrentNetwork>> {
+        let mut blocks = vec![snarkvm_ledger_test_helpers::sample_genesis_block(rng)];
+        for records in RECORDS {
+            let block = sample_block(blocks.last().unwrap(), records, rng);
+            blocks.push(block);
+        }
+        blocks
+    }
+
+    /// Returns the leaves of the record commitments tree over `blocks`.
+    fn leaves_of(blocks: &[Block<CurrentNetwork>]) -> Vec<Field<CurrentNetwork>> {
+        blocks.iter().flat_map(|block| block.commitments().copied()).collect()
+    }
+
+    /// Opens a memory store whose anchors start at `anchor_height`.
+    fn open_memory(anchor_height: Option<u32>) -> BlockStore<CurrentNetwork, BlockMemory<CurrentNetwork>> {
+        let storage = BlockMemory::open(StorageMode::new_test(None)).unwrap();
+        BlockStore::from_storage(storage, None, anchor_height).unwrap()
+    }
+
+    /// Opens the RocksDB store at `storage_mode`, whose anchors start at `anchor_height`.
+    #[cfg(feature = "rocks")]
+    fn open_rocks(
+        storage_mode: &StorageMode,
+        anchor_height: Option<u32>,
+    ) -> Result<BlockStore<CurrentNetwork, BlockDB<CurrentNetwork>>> {
+        BlockStore::from_storage(BlockDB::open(storage_mode.clone())?, None, anchor_height)
+    }
+
+    /// Inserts `block`, directly or as the VM does with RocksDB: deferred, in a paused batch.
+    fn insert<B: BlockStorage<CurrentNetwork>>(
+        store: &BlockStore<CurrentNetwork, B>,
+        block: &Block<CurrentNetwork>,
+        paused: bool,
+    ) {
+        if paused {
+            store.pause_atomic_writes().unwrap();
+            store.insert_deferring_block_tree(block).unwrap();
+            store.commit_paused_writes_and_publish_block_tree(block).unwrap();
+        } else {
+            store.insert(block).unwrap();
+        }
+    }
+
+    /// Checks that the tree and its maps hold exactly `blocks`, whose roots from `anchor_height` on are anchors.
+    fn assert_tree_holds<B: BlockStorage<CurrentNetwork>>(
+        store: &BlockStore<CurrentNetwork, B>,
+        blocks: &[Block<CurrentNetwork>],
+        anchor_height: Option<u32>,
+    ) {
+        let leaves = leaves_of(blocks);
+        let bits = leaves.iter().map(|leaf| leaf.to_bits_le()).collect::<Vec<_>>();
+        let expected: Tree = CurrentNetwork::merkle_tree_bhp(&bits).unwrap();
+        let state = snapshot(store);
+        {
+            let trees = store.trees.read();
+            assert_eq!((trees.commitments.tree(), trees.commitments.root()), (expected.tree(), expected.root()));
+        }
+        assert_eq!(state.leaf_map, (0..).zip(leaves.iter().copied()).collect::<Vec<_>>());
+
+        // The count and, for an anchor, the root after each block, by building the tree block by block.
+        let mut tree: Tree = CurrentNetwork::merkle_tree_bhp(&[]).unwrap();
+        let mut count_map = Vec::new();
+        let mut root_map = Vec::new();
+        let mut reverse_root_map = Vec::<(Field<CurrentNetwork>, u32)>::new();
+        for (height, block) in (0..).zip(blocks) {
+            tree.append(&commitment_leaves(block)).unwrap();
+            let leaves = u64::try_from(tree.number_of_leaves()).unwrap();
+            count_map.push((height, leaves));
+            if anchor_height.is_some_and(|anchor_height| height >= anchor_height) {
+                root_map.push((height, *tree.root()));
+                if !reverse_root_map.iter().any(|(root, _)| root == tree.root()) {
+                    reverse_root_map.push((*tree.root(), height));
+                }
+            }
+        }
+        assert_eq!(state.count_map, count_map.into_iter().sorted().collect::<Vec<_>>());
+        assert_eq!(state.root_map, root_map.into_iter().sorted().collect::<Vec<_>>());
+        assert_eq!(state.reverse_root_map, reverse_root_map.into_iter().sorted().collect::<Vec<_>>());
+        let watermark = blocks.last().map(|block| CommitmentsWatermark {
+            height: block.height(),
+            block_hash: block.hash(),
+            leaves: u64::try_from(leaves.len()).unwrap(),
+        });
+        assert_eq!(state.watermark, watermark);
+    }
+
+    /// Inserts the chain block by block, then removes blocks in steps down to nothing. After every step,
+    /// the tree and its maps hold exactly the stored blocks, and the snapshot equals the one taken at
+    /// that height on the way up.
+    fn check_insert_and_remove<B: BlockStorage<CurrentNetwork>>(store: BlockStore<CurrentNetwork, B>, paused: bool) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let mut snapshots = Vec::new();
+        for (height, block) in (0..).zip(&blocks) {
+            // The root before the insert matches the root after it.
+            let root_after = store.commitments_root_after(height, block.transactions()).unwrap();
+            assert!(store.commitments_root_after(height + 1, block.transactions()).is_err());
+            insert(&store, block, paused);
+            assert_eq!(store.current_commitments_root().unwrap(), root_after);
+            assert_tree_holds(&store, &blocks[..=height as usize], Some(ANCHOR_HEIGHT));
+            snapshots.push(snapshot(&store));
+        }
+        // The anchor block repeats the root of the block below, which is no anchor.
+        assert_eq!(snapshots[ANCHOR_HEIGHT as usize].root, snapshots[ANCHOR_HEIGHT as usize - 1].root);
+        assert_eq!(
+            store.find_block_height_from_commitments_root(&snapshots[ANCHOR_HEIGHT as usize].root).unwrap(),
+            Some(ANCHOR_HEIGHT)
+        );
+        assert!(!store.contains_commitments_root(&snapshots[ANCHOR_HEIGHT as usize - 2].root).unwrap());
+
+        // Remove through runs of blocks without record commitments, and through the anchor height.
+        let mut height = blocks.len() - 1;
+        for n in [1, 2, 3, 1, 4, 2, 1, 5, 1, 2] {
+            store.remove_last_n(u32::try_from(n).unwrap()).unwrap();
+            height -= n;
+            assert_eq!(snapshot(&store), snapshots[height], "after removing down to block {height}");
+            assert_tree_holds(&store, &blocks[..=height], Some(ANCHOR_HEIGHT));
+        }
+        assert_eq!(height, 2);
+        assert!(store.remove_last_n(0).is_err());
+        store.remove_last_n(3).unwrap();
+        assert_tree_holds(&store, &[], Some(ANCHOR_HEIGHT));
+
+        // Inserting the chain again gives the same states.
+        for (block, expected) in blocks.iter().zip_eq(&snapshots) {
+            insert(&store, block, paused);
+            assert_eq!(&snapshot(&store), expected);
+        }
+    }
+
+    /// Ensures the tree and its maps match a tree built over every leaf, through inserts and removals.
+    #[test]
+    fn test_commitments_tree_insert_and_remove() {
+        for paused in [false, true] {
+            check_insert_and_remove(open_memory(Some(ANCHOR_HEIGHT)), paused);
+        }
+    }
+
+    /// Ensures the tree and its maps match a tree built over every leaf, through inserts in paused batches
+    /// and removals, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_commitments_tree_insert_and_remove_rocksdb() {
+        for paused in [false, true] {
+            let temp_dir = Arc::new(tempfile::tempdir().unwrap());
+            check_insert_and_remove(
+                open_rocks(&StorageMode::new_test(Some(temp_dir)), Some(ANCHOR_HEIGHT)).unwrap(),
+                paused,
+            );
+        }
+    }
+
+    /// Ensures no root is an anchor without an anchor height, while the tree and the counts are kept.
+    #[test]
+    fn test_no_anchors_without_an_anchor_height() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let store = open_memory(None);
+        for block in &blocks {
+            store.insert(block).unwrap();
+        }
+        assert_tree_holds(&store, &blocks, None);
+        let state = snapshot(&store);
+        assert!(state.root_map.is_empty() && state.reverse_root_map.is_empty());
+        assert!(!store.contains_commitments_root(&state.root).unwrap());
+        let error = store.get_commitment_paths(&leaves_of(&blocks)[..1]).unwrap_err().to_string();
+        assert!(error.contains("not an anchor"), "{error}");
+
+        // The anchor height follows `V25`.
+        let expected = match CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap() {
+            u32::MAX => None,
+            height => Some(height.saturating_sub(1)),
+        };
+        assert_eq!(commitments_anchor_height::<CurrentNetwork>().unwrap(), expected);
+    }
+
+    /// Ensures a failed insert, direct or deferred, leaves the trees and the maps unchanged.
+    #[test]
+    fn test_failed_insert_leaves_the_commitments_tree() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let store = open_memory(Some(ANCHOR_HEIGHT));
+        for block in &blocks[..20] {
+            store.insert(block).unwrap();
+        }
+        let before = snapshot(&store);
+        let block_tree = store.trees.read().block.clone();
+        let assert_unchanged = || {
+            assert_eq!(snapshot(&store), before);
+            assert_eq!(store.trees.read().block.tree(), block_tree.tree());
+        };
+
+        // A malformed authority-pruning watermark fails the storage write of a store that prunes.
+        let metadata = store.storage.block_metadata_map();
+        metadata.insert(BlockMetadataKey::AuthorityPruned, vec![1, 2, 3]).unwrap();
+        let failing = BlockStore { authority_retention: Some(TEST_RETENTION_FOR_FAILURE), ..store.clone() };
+        let next = sample_block(&blocks[19], &[3], rng);
+        assert!(failing.insert(&next).is_err());
+        assert_unchanged();
+        assert!(failing.insert_deferring_block_tree(&next).is_err());
+        assert_unchanged();
+        metadata.remove(&BlockMetadataKey::AuthorityPruned).unwrap();
+
+        // A retained root that no longer extends the live tree fails to commit and leaves both trees.
+        store.insert_deferring_block_tree(&blocks[20]).unwrap();
+        let foreign = Field::<CurrentNetwork>::rand(rng).to_bits_le();
+        store.trees.write().commitments.append(&[foreign]).unwrap();
+        let tampered = store.trees.read().clone();
+        assert!(store.commit_paused_writes_and_publish_block_tree(&blocks[20]).is_err());
+        assert_eq!(store.trees.read().block.tree(), tampered.block.tree());
+        assert_eq!(store.trees.read().commitments.tree(), tampered.commitments.tree());
+    }
+
+    /// A retention window small enough to prune in a short chain.
+    const TEST_RETENTION_FOR_FAILURE: u32 = 5;
+
+    /// Ensures a block discarded from a paused batch, as the VM discards a block that fails to finalize,
+    /// leaves the trees and the maps unchanged.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_discarded_paused_block_leaves_the_commitments_tree() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let temp_dir = Arc::new(tempfile::tempdir().unwrap());
+        let store = open_rocks(&StorageMode::new_test(Some(temp_dir)), Some(ANCHOR_HEIGHT)).unwrap();
+        for block in &blocks[..20] {
+            store.insert(block).unwrap();
+        }
+        let before = snapshot(&store);
+
+        store.pause_atomic_writes().unwrap();
+        store.insert_deferring_block_tree(&blocks[20]).unwrap();
+        // Until the batch is written, nothing of the block is readable.
+        assert_eq!(snapshot(&store), before);
+        store.abort_atomic();
+        store.discard_prepared_block_tree();
+        store.unpause_atomic_writes::<true>().unwrap();
+        assert_eq!(snapshot(&store), before);
+
+        // The same block inserts afterwards.
+        insert(&store, &blocks[20], true);
+        assert_tree_holds(&store, &blocks[..=20], Some(ANCHOR_HEIGHT));
+    }
+
+    /// Ensures reopening a RocksDB store reloads the same tree from its leaf map.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_reopen_reloads_the_commitments_tree() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir().unwrap())));
+        let store = open_rocks(&storage_mode, Some(ANCHOR_HEIGHT)).unwrap();
+        for block in &blocks {
+            insert(&store, block, true);
+        }
+        let before = snapshot(&store);
+        let tree = store.trees.read().commitments.clone();
+        drop(store);
+
+        let store = open_rocks(&storage_mode, Some(ANCHOR_HEIGHT)).unwrap();
+        assert_eq!(snapshot(&store), before);
+        assert_eq!(store.trees.read().commitments.tree(), tree.tree());
+        // A missing leaf makes the open rebuild the maps from the blocks.
+        store.storage.commitment_leaf_map().remove(&3).unwrap();
+        drop(store);
+        let store = open_rocks(&storage_mode, Some(ANCHOR_HEIGHT)).unwrap();
+        assert_eq!(snapshot(&store), before);
+    }
+
+    /// Writes a watermark directly.
+    fn set_watermark<B: BlockStorage<CurrentNetwork>>(
+        storage: &B,
+        watermark: Option<CommitmentsWatermark<CurrentNetwork>>,
+    ) {
+        atomic_batch_scope!(storage, { set_commitments_watermark(storage, watermark) }).unwrap();
+    }
+
+    /// Builds the chain live, then checks that the startup pass rebuilds the same maps and tree: from
+    /// nothing, after an interrupted run, after a failed chunk, with other chunk sizes, and after a
+    /// watermark that does not match the blocks. `reopen` opens a new store over the same storage.
+    fn check_backfill<B: BlockStorage<CurrentNetwork>>(
+        store: BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let tip = u32::try_from(blocks.len() - 1).unwrap();
+        for block in &blocks {
+            insert(&store, block, false);
+        }
+        let expected = snapshot(&store);
+        let num_leaves = u64::try_from(expected.leaves).unwrap();
+
+        // A store written without the maps, as by an earlier version, builds them at open.
+        clear_commitments_maps(&store.storage).unwrap();
+        assert!(get_commitments_watermark::<CurrentNetwork, _>(&store.storage).unwrap().is_none());
+        assert_eq!(store.storage.commitment_leaf_map().len_confirmed(), 0);
+        let store = reopen(store).unwrap();
+        assert_eq!(snapshot(&store), expected);
+
+        // An interrupted run resumes from its watermark.
+        for (chunk_heights, interrupted_at) in [(1, 0), (7, 13), (16, 15), (5, tip - 1)] {
+            clear_commitments_maps(&store.storage).unwrap();
+            let mut tree: Tree = CurrentNetwork::merkle_tree_bhp(&[]).unwrap();
+            backfill_commitments_tree(
+                &store.storage,
+                &mut tree,
+                0..=interrupted_at,
+                Some(ANCHOR_HEIGHT),
+                chunk_heights,
+            )
+            .unwrap();
+            let watermark = get_commitments_watermark::<CurrentNetwork, _>(&store.storage).unwrap().unwrap();
+            assert_eq!(watermark.height, interrupted_at);
+            let store_reopened = reopen(store.clone()).unwrap();
+            assert_eq!(
+                snapshot(&store_reopened),
+                expected,
+                "chunks of {chunk_heights}, interrupted at {interrupted_at}"
+            );
+        }
+
+        // Other chunk sizes give the same maps.
+        for chunk_heights in [1, 2, 7, 10_000] {
+            clear_commitments_maps(&store.storage).unwrap();
+            let mut tree: Tree = CurrentNetwork::merkle_tree_bhp(&[]).unwrap();
+            backfill_commitments_tree(&store.storage, &mut tree, 0..=tip, Some(ANCHOR_HEIGHT), chunk_heights).unwrap();
+            assert_eq!(*tree.root(), expected.root);
+            assert_eq!(snapshot(&reopen(store.clone()).unwrap()), expected, "chunks of {chunk_heights}");
+        }
+
+        // A chunk that fails to read leaves the watermark after the last chunk written, and the next open
+        // resumes from it. (The open itself reads the latest blocks into its cache, so the failure is
+        // injected into a direct run.)
+        clear_commitments_maps(&store.storage).unwrap();
+        let failing_height = 9;
+        let block_hash = blocks[failing_height].hash();
+        let transaction_ids =
+            store.storage.transactions_map().get_confirmed(&block_hash).unwrap().unwrap().into_owned();
+        store.storage.transactions_map().remove(&block_hash).unwrap();
+        let mut tree: Tree = CurrentNetwork::merkle_tree_bhp(&[]).unwrap();
+        let error = backfill_commitments_tree(&store.storage, &mut tree, 0..=tip, Some(ANCHOR_HEIGHT), 4).unwrap_err();
+        assert!(error.to_string().contains("Missing transactions for block 9"), "{error}");
+        let watermark = get_commitments_watermark::<CurrentNetwork, _>(&store.storage).unwrap().unwrap();
+        assert_eq!(watermark.height, 7);
+        store.storage.transactions_map().insert(block_hash, transaction_ids).unwrap();
+        let store = reopen(store).unwrap();
+        assert_eq!(snapshot(&store), expected);
+
+        // A watermark that does not match the blocks makes the open rebuild the maps.
+        let mismatches = [
+            CommitmentsWatermark { height: tip + 3, block_hash: blocks[3].hash(), leaves: num_leaves },
+            CommitmentsWatermark { height: tip, block_hash: blocks[3].hash(), leaves: num_leaves },
+            CommitmentsWatermark { height: tip, block_hash: blocks[tip as usize].hash(), leaves: num_leaves + 1 },
+        ];
+        for watermark in mismatches {
+            set_watermark(&store.storage, Some(watermark));
+            // A stale anchor the rebuild must remove.
+            store.storage.reverse_commitments_root_map().insert(Field::from_u32(7), 1).unwrap();
+            assert_eq!(snapshot(&reopen(store.clone()).unwrap()), expected);
+        }
+        // A store without blocks drops the maps of a stale watermark.
+        let store = reopen(store).unwrap();
+        store.remove_last_n(tip + 1).unwrap();
+        set_watermark(
+            &store.storage,
+            Some(CommitmentsWatermark { height: 0, block_hash: blocks[0].hash(), leaves: 3 }),
+        );
+        let store = reopen(store).unwrap();
+        assert_eq!(snapshot(&store).watermark, None);
+        assert_tree_holds(&store, &[], Some(ANCHOR_HEIGHT));
+    }
+
+    /// Ensures the startup pass builds the same maps as live inserts, with in-memory storage.
+    #[test]
+    fn test_commitments_tree_backfill() {
+        check_backfill(open_memory(Some(ANCHOR_HEIGHT)), |store| {
+            BlockStore::from_storage(store.storage.clone(), None, Some(ANCHOR_HEIGHT))
+        });
+    }
+
+    /// Ensures the startup pass builds the same maps as live inserts, with RocksDB storage, reopened.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_commitments_tree_backfill_rocksdb() {
+        let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir().unwrap())));
+        let reopen = |store: BlockStore<CurrentNetwork, BlockDB<CurrentNetwork>>| {
+            drop(store);
+            open_rocks(&storage_mode, Some(ANCHOR_HEIGHT))
+        };
+        check_backfill(open_rocks(&storage_mode, Some(ANCHOR_HEIGHT)).unwrap(), reopen);
+    }
+
+    /// Times the startup pass over a RocksDB chain of `CTREE_BENCH_BLOCKS` blocks with 3 record
+    /// commitments each, and the reload of the tree it builds. Does nothing without the variable. Run it
+    /// with `--ignored --nocapture`.
+    #[cfg(feature = "rocks")]
+    #[test]
+    #[ignore = "a timing, not a check"]
+    fn time_commitments_tree_backfill() {
+        let Ok(num_blocks) = std::env::var("CTREE_BENCH_BLOCKS") else {
+            return;
+        };
+        let num_blocks: u32 = num_blocks.parse().unwrap();
+        let rng = &mut TestRng::default();
+        let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir().unwrap())));
+        let store = open_rocks(&storage_mode, Some(num_blocks / 2)).unwrap();
+        let mut previous = snarkvm_ledger_test_helpers::sample_genesis_block(rng);
+        store.insert(&previous).unwrap();
+        let timer = Instant::now();
+        for _ in 1..num_blocks {
+            let block = sample_block(&previous, &[2, 1], rng);
+            store.insert(&block).unwrap();
+            previous = block;
+        }
+        println!("Inserted {num_blocks} blocks in {:.1} s", timer.elapsed().as_secs_f64());
+        let expected = *store.trees.read().commitments.root();
+
+        clear_commitments_maps(&store.storage).unwrap();
+        let timer = Instant::now();
+        let mut tree: Tree = CurrentNetwork::merkle_tree_bhp(&[]).unwrap();
+        backfill_commitments_tree(&store.storage, &mut tree, 0..=num_blocks - 1, Some(num_blocks / 2), 10_000).unwrap();
+        check_commitments_tree_size(&store.storage, &tree).unwrap();
+        println!(
+            "Startup pass over {num_blocks} blocks, {} leaves: {:.2} s",
+            tree.number_of_leaves(),
+            timer.elapsed().as_secs_f64()
+        );
+        assert_eq!(*tree.root(), expected);
+        drop(store);
+        let timer = Instant::now();
+        let store = open_rocks(&storage_mode, Some(num_blocks / 2)).unwrap();
+        println!("Reopen, reloading the tree: {:.2} s", timer.elapsed().as_secs_f64());
+        assert_eq!(*store.trees.read().commitments.root(), expected);
+    }
+
+    /// Ensures the paths for leaves at the edges of the tree, of blocks and of powers of two verify
+    /// against the returned root, which is an anchor, and that requests for unknown commitments fail.
+    #[test]
+    fn test_commitment_paths() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let store = open_memory(Some(0));
+        for block in &blocks {
+            store.insert(block).unwrap();
+        }
+        let leaves = leaves_of(&blocks);
+        let last = leaves.len() - 1;
+        // The last leaf of each block with leaves, and the first leaf after it.
+        let mut indexes = vec![0, 1, 7, 8, 15, 16, 31, 32, last];
+        let mut end = 0;
+        for block in &blocks {
+            let count = block.commitments().count();
+            if count > 0 && end > 0 && end + count <= leaves.len() {
+                indexes.extend([end - 1, end]);
+            }
+            end += count;
+        }
+        assert!(last >= 32, "The chain must cross 32 leaves");
+
+        for chunk in indexes.chunks(CurrentNetwork::MAX_INPUTS) {
+            let commitments = chunk.iter().map(|index| leaves[*index]).collect::<Vec<_>>();
+            let (root, paths) = store.get_commitment_paths(&commitments).unwrap();
+            assert_eq!(root, store.current_commitments_root().unwrap());
+            assert!(store.contains_commitments_root(&root).unwrap());
+            for ((index, commitment), path) in chunk.iter().zip_eq(&commitments).zip_eq(&paths) {
+                assert_eq!(*path.leaf_index(), u64::try_from(*index).unwrap());
+                assert!(CurrentNetwork::verify_merkle_path_bhp(path, &root, &commitment.to_bits_le()));
+                assert_eq!(store.find_commitment_leaf_index(commitment).unwrap(), Some(u64::try_from(*index).unwrap()));
+            }
+        }
+
+        // An unknown commitment has no leaf, and a request for it fails.
+        let unknown = Field::rand(rng);
+        assert_eq!(store.find_commitment_leaf_index(&unknown).unwrap(), None);
+        assert!(store.get_commitment_paths(&[leaves[0], unknown]).is_err());
+        // Too many commitments fail.
+        assert!(store.get_commitment_paths(&vec![leaves[0]; CurrentNetwork::MAX_INPUTS + 1]).is_err());
+        // The leaf count after each block delimits its leaves.
+        let mut count = 0;
+        for (height, block) in (0..).zip(&blocks) {
+            count += u64::try_from(block.commitments().count()).unwrap();
+            assert_eq!(store.get_commitment_count(height).unwrap(), Some(count));
+            let root = store.get_commitments_root(height).unwrap().unwrap();
+            assert!(store.find_block_height_from_commitments_root(&root).unwrap().is_some_and(|first| first <= height));
+        }
+        assert_eq!(store.get_commitment_count(u32::try_from(blocks.len()).unwrap()).unwrap(), None);
+    }
+
+    /// Returns the record commitments of `block` from its outputs, naming the output kinds that are leaves.
+    fn record_outputs(block: &Block<CurrentNetwork>) -> Vec<Field<CurrentNetwork>> {
+        block
+            .transactions()
+            .iter()
+            .flat_map(|confirmed| confirmed.transaction().transitions())
+            .flat_map(Transition::outputs)
+            .filter_map(|output| match output {
+                Output::Record(commitment, ..) | Output::RecordWithDynamicID(commitment, ..) => Some(*commitment),
+                Output::Constant(..)
+                | Output::Public(..)
+                | Output::Private(..)
+                | Output::Future(..)
+                | Output::ExternalRecord(..)
+                | Output::DynamicRecord(..)
+                | Output::ExternalRecordWithDynamicID(..) => None,
+            })
+            .collect()
+    }
+
+    /// Inserts `blocks` and checks, for each, that `Block::commitments` yields exactly the record outputs
+    /// of its confirmed transactions' transitions in order, that the startup pass reads the same from the
+    /// maps of IDs, and that it adds `expected[i]` leaves. Then checks that the leaves are the keys of the
+    /// record map.
+    fn check_leaves_of_blocks(blocks: &[Block<CurrentNetwork>], expected: &[usize]) {
+        let store = open_memory(Some(0));
+        for (block, expected) in blocks.iter().zip_eq(expected) {
+            store.insert(block).unwrap();
+            let commitments = block.commitments().copied().collect::<Vec<_>>();
+            assert_eq!(commitments, record_outputs(block), "block {}", block.height());
+            assert_eq!(commitments.len(), *expected, "block {}", block.height());
+            let (block_hash, read) = read_block_commitments(&store.storage, block.height()).unwrap();
+            assert_eq!((block_hash, read), (block.hash(), commitments));
+        }
+        assert_tree_holds(&store, blocks, Some(0));
+        let leaves = leaves_of(blocks).into_iter().sorted().collect::<Vec<_>>();
+        let records = store.transition_store().commitments().map(|commitment| *commitment).sorted().collect::<Vec<_>>();
+        assert_eq!(leaves, records);
+        assert_eq!(store.transition_store().num_commitments(), leaves.len());
+        // An output that is not a record has no path.
+        let external =
+            blocks.iter().flat_map(|block| block.transitions()).flat_map(Transition::outputs).find_map(|output| {
+                match output {
+                    Output::ExternalRecord(id) => Some(*id),
+                    _ => None,
+                }
+            });
+        if let Some(external) = external {
+            assert!(store.get_commitment_paths(&[external]).is_err());
+        }
+    }
+
+    /// Ensures the leaves of executions, rejected executions and aborted transactions: every output kind,
+    /// the fee after the execution transitions, the fee alone of a rejected execution, and nothing of an
+    /// aborted transaction.
+    #[test]
+    fn test_leaves_of_transactions() {
+        let rng = &mut TestRng::default();
+        let genesis = snarkvm_ledger_test_helpers::sample_genesis_block(rng);
+        let genesis_leaves = genesis.commitments().count();
+        assert!(genesis_leaves > 0);
+
+        // A rejected execution with a private fee, and an aborted transaction.
+        let fee = snarkvm_ledger_test_helpers::sample_fee_private_transaction(rng);
+        let rejected = snarkvm_ledger_test_helpers::sample_rejected_execution(rng);
+        let transactions =
+            Transactions::from_iter([ConfirmedTransaction::rejected_execute(0, fee, rejected, vec![]).unwrap()]);
+        let block_1 = sample_successor_block_with_transactions(
+            &genesis,
+            transactions,
+            vec![rng.random::<Field<CurrentNetwork>>().into()],
+            rng,
+        );
+        // A block without transactions.
+        let block_2 = sample_successor_block(&block_1, rng);
+        // An execution of a transition with every kind of output and a transition with fresh records,
+        // with a public fee.
+        let every_output =
+            snarkvm_ledger_test_helpers::sample_outputs().into_iter().skip(1).map(|(_, output)| output).collect();
+        let transitions = vec![sample_transition(every_output, rng), sample_transition(sample_outputs(3, rng), rng)];
+        let fee = snarkvm_ledger_test_helpers::sample_fee_public_hardcoded(rng);
+        let execution = sample_execution(transitions, Some(fee), rng);
+        let transactions =
+            Transactions::from_iter([ConfirmedTransaction::accepted_execute(0, execution, vec![]).unwrap()]);
+        let block_3 = sample_successor_block_with_transactions(&block_2, transactions, vec![], rng);
+
+        check_leaves_of_blocks(&[genesis, block_1, block_2, block_3], &[genesis_leaves, 1, 0, 4 + 3]);
+    }
+
+    /// Ensures the leaves of an execution with a private fee end with the fee's, and that a rejected
+    /// deployment with a public fee adds none.
+    #[test]
+    fn test_leaves_of_fees_and_rejected_deployments() {
+        let rng = &mut TestRng::default();
+        let genesis = snarkvm_ledger_test_helpers::sample_genesis_block(rng);
+        let genesis_leaves = genesis.commitments().count();
+
+        let fee = snarkvm_ledger_test_helpers::sample_fee_private_hardcoded(rng);
+        let fee_commitment = *fee.transition().commitments().next().unwrap();
+        let execution = sample_execution(vec![sample_transition(sample_outputs(2, rng), rng)], Some(fee), rng);
+        let transactions =
+            Transactions::from_iter([ConfirmedTransaction::accepted_execute(0, execution, vec![]).unwrap()]);
+        let block_1 = sample_successor_block_with_transactions(&genesis, transactions, vec![], rng);
+        assert_eq!(block_1.commitments().last(), Some(&fee_commitment));
+
+        let fee = snarkvm_ledger_test_helpers::sample_fee_public_transaction(rng);
+        let rejected = snarkvm_ledger_test_helpers::sample_rejected_deployment(1, 0, false, rng);
+        let transactions =
+            Transactions::from_iter([ConfirmedTransaction::rejected_deploy(0, fee, rejected, vec![]).unwrap()]);
+        let block_2 = sample_successor_block_with_transactions(&block_1, transactions, vec![], rng);
+
+        check_leaves_of_blocks(&[genesis, block_1, block_2], &[genesis_leaves, 3, 0]);
+    }
+
+    /// Checks that the map `$map` of `$storage` joins the storage's atomic batches: each lifecycle method
+    /// of the storage reaches it. `$entries` are four distinct entries.
+    macro_rules! check_map_joins_the_batches {
+        ($storage:expr, $map:ident, $entries:expr) => {{
+            let storage = &$storage;
+            let [(k1, v1), (k2, v2), (k3, v3), (k4, v4)] = $entries;
+            let map = || storage.$map();
+
+            // `is_atomic_in_progress` sees the map's batch.
+            map().start_atomic();
+            assert!(storage.is_atomic_in_progress(), "is_atomic_in_progress misses {}", stringify!($map));
+            map().abort_atomic();
+            assert!(!storage.is_atomic_in_progress());
+
+            // `start_atomic` and `finish_atomic` reach the map.
+            atomic_batch_scope!(storage, { map().insert(k1, v1) }).unwrap();
+            assert!(map().contains_key_confirmed(&k1).unwrap(), "finish_atomic misses {}", stringify!($map));
+
+            // `start_atomic` and `abort_atomic` reach the map.
+            let result: Result<()> = atomic_batch_scope!(storage, {
+                map().insert(k2, v2.clone())?;
+                bail!("Injected failure")
+            });
+            assert!(result.is_err());
+            assert!(
+                !map().contains_key_confirmed(&k2).unwrap(),
+                "start_atomic or abort_atomic misses {}",
+                stringify!($map)
+            );
+            assert!(!storage.is_atomic_in_progress(), "abort_atomic misses {}", stringify!($map));
+
+            // `atomic_checkpoint` and `atomic_rewind` reach the map: a failed nested scope drops only its
+            // own writes.
+            atomic_batch_scope!(storage, {
+                map().insert(k3, v3.clone())?;
+                let nested: Result<()> = atomic_batch_scope!(storage, {
+                    map().insert(k2, v2.clone())?;
+                    bail!("Injected failure")
+                });
+                assert!(nested.is_err());
+                Ok(())
+            })
+            .unwrap();
+            assert!(map().contains_key_confirmed(&k3).unwrap(), "atomic_checkpoint misses {}", stringify!($map));
+            assert!(!map().contains_key_confirmed(&k2).unwrap(), "atomic_rewind misses {}", stringify!($map));
+
+            // `clear_latest_checkpoint` reaches the map: after a nested scope succeeds, its enclosing scope
+            // rewinds to its own checkpoint.
+            atomic_batch_scope!(storage, {
+                let middle: Result<()> = atomic_batch_scope!(storage, {
+                    map().insert(k4, v4)?;
+                    atomic_batch_scope!(storage, { map().insert(k2, v2) })?;
+                    bail!("Injected failure")
+                });
+                assert!(middle.is_err());
+                Ok(())
+            })
+            .unwrap();
+            assert!(!map().contains_key_confirmed(&k4).unwrap(), "clear_latest_checkpoint misses {}", stringify!($map));
+            assert!(!map().contains_key_confirmed(&k2).unwrap());
+        }};
+    }
+
+    /// Checks that every map of the commitments tree joins the storage's atomic batches.
+    fn check_maps_join_the_batches<B: BlockStorage<CurrentNetwork>>(storage: B) {
+        let field = |i: u32| Field::<CurrentNetwork>::from_u32(i);
+        check_map_joins_the_batches!(storage, commitment_leaf_map, [
+            (1, field(1)),
+            (2, field(2)),
+            (3, field(3)),
+            (4, field(4))
+        ]);
+        check_map_joins_the_batches!(storage, commitment_count_map, [(1, 1u64), (2, 2), (3, 3), (4, 4)]);
+        check_map_joins_the_batches!(storage, commitments_root_map, [
+            (1, field(1)),
+            (2, field(2)),
+            (3, field(3)),
+            (4, field(4))
+        ]);
+        check_map_joins_the_batches!(storage, reverse_commitments_root_map, [
+            (field(1), 1u32),
+            (field(2), 2),
+            (field(3), 3),
+            (field(4), 4)
+        ]);
+    }
+
+    /// Ensures every map of the commitments tree is in every atomic lifecycle method, with in-memory storage.
+    #[test]
+    fn test_commitments_maps_join_the_batches() {
+        check_maps_join_the_batches(BlockMemory::<CurrentNetwork>::open(StorageMode::new_test(None)).unwrap());
+    }
+
+    /// Ensures every map of the commitments tree is in every atomic lifecycle method, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_commitments_maps_join_the_batches_rocksdb() {
+        let temp_dir = Arc::new(tempfile::tempdir().unwrap());
+        check_maps_join_the_batches(BlockDB::<CurrentNetwork>::open(StorageMode::new_test(Some(temp_dir))).unwrap());
+    }
+}
