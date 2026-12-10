@@ -48,6 +48,8 @@ pub struct Header<N: Network> {
     solutions_root: Field<N>,
     /// The subdag Merkle root of the authority.
     subdag_root: Field<N>,
+    /// The root of the record commitments tree after this block, if the header commits to it.
+    commitments_root: Option<Field<N>>,
     /// The metadata of the block.
     metadata: Metadata<N>,
 }
@@ -61,6 +63,7 @@ impl<N: Network> Header<N> {
         ratifications_root: Field<N>,
         solutions_root: Field<N>,
         subdag_root: Field<N>,
+        commitments_root: Option<Field<N>>,
         metadata: Metadata<N>,
     ) -> Result<Self> {
         // Construct a new block header.
@@ -71,6 +74,7 @@ impl<N: Network> Header<N> {
             ratifications_root,
             solutions_root,
             subdag_root,
+            commitments_root,
             metadata,
         };
         // Ensure the header is valid.
@@ -87,6 +91,9 @@ impl<N: Network> Header<N> {
 
     /// Returns `Ok(())` if the block header is well-formed, and error describing (one of) the problem(s) in the block header.
     pub fn check_validity(&self) -> Result<()> {
+        // A zero commitments root would give the header the same header root as a header without one.
+        ensure!(self.commitments_root != Some(Field::zero()), "Commitments root cannot be zero");
+
         if self.height() == 0u32 {
             if !self.is_genesis()? {
                 bail!("Block at height 0 is not a gensis block");
@@ -132,6 +139,19 @@ impl<N: Network> Header<N> {
     /// Returns the subdag root in the block header.
     pub const fn subdag_root(&self) -> Field<N> {
         self.subdag_root
+    }
+
+    /// Returns the record commitments root in the block header, if it has one.
+    pub const fn commitments_root(&self) -> Option<Field<N>> {
+        self.commitments_root
+    }
+
+    /// Returns the version of the block header: 1 without a commitments root, and 2 with one.
+    pub const fn version(&self) -> u8 {
+        match self.commitments_root {
+            None => 1,
+            Some(_) => 2,
+        }
     }
 
     /// Returns the metadata in the block header.
@@ -218,5 +238,28 @@ pub mod test_helpers {
     pub(crate) fn pinned_v1_header() -> Header<CurrentNetwork> {
         // The pinned bytes encode a valid header, so `unwrap` does not panic.
         Header::read_le(&decode_hex(PINNED_V1_HEADER_HEX)[..]).unwrap()
+    }
+
+    /// Returns `header` with its commitments root set to `commitments_root`.
+    pub(crate) fn with_commitments_root<N: Network>(
+        header: &Header<N>,
+        commitments_root: Option<Field<N>>,
+    ) -> Result<Header<N>> {
+        Header::from(
+            header.previous_state_root(),
+            header.transactions_root(),
+            header.finalize_root(),
+            header.ratifications_root(),
+            header.solutions_root(),
+            header.subdag_root(),
+            commitments_root,
+            *header.metadata(),
+        )
+    }
+
+    /// Samples a version 2 header: the pinned version 1 header with a random commitments root.
+    pub(crate) fn sample_block_header_v2(rng: &mut TestRng) -> Header<CurrentNetwork> {
+        // A random root is zero with negligible probability, so `unwrap` does not panic.
+        with_commitments_root(&pinned_v1_header(), Some(Field::rand(rng))).unwrap()
     }
 }

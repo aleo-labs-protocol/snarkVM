@@ -20,13 +20,20 @@ impl<N: Network> Serialize for Header<N> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match serializer.is_human_readable() {
             true => {
-                let mut header = serializer.serialize_struct("Header", 7)?;
+                let len = match self.commitments_root {
+                    None => 7,
+                    Some(_) => 8,
+                };
+                let mut header = serializer.serialize_struct("Header", len)?;
                 header.serialize_field("previous_state_root", &self.previous_state_root)?;
                 header.serialize_field("transactions_root", &self.transactions_root)?;
                 header.serialize_field("finalize_root", &self.finalize_root)?;
                 header.serialize_field("ratifications_root", &self.ratifications_root)?;
                 header.serialize_field("solutions_root", &self.solutions_root)?;
                 header.serialize_field("subdag_root", &self.subdag_root)?;
+                if let Some(commitments_root) = &self.commitments_root {
+                    header.serialize_field("commitments_root", commitments_root)?;
+                }
                 header.serialize_field("metadata", &self.metadata)?;
                 header.end()
             }
@@ -48,6 +55,11 @@ impl<'de, N: Network> Deserialize<'de> for Header<N> {
                     DeserializeExt::take_from_value::<D>(&mut header, "ratifications_root")?,
                     DeserializeExt::take_from_value::<D>(&mut header, "solutions_root")?,
                     DeserializeExt::take_from_value::<D>(&mut header, "subdag_root")?,
+                    // Retrieve the commitments root, if it exists.
+                    serde_json::from_value(
+                        header.get_mut("commitments_root").unwrap_or(&mut serde_json::Value::Null).take(),
+                    )
+                    .map_err(de::Error::custom)?,
                     DeserializeExt::take_from_value::<D>(&mut header, "metadata")?,
                 )
                 .map_err(de::Error::custom)?)
@@ -65,7 +77,13 @@ mod tests {
     fn test_serde_json() -> Result<()> {
         let rng = &mut TestRng::default();
 
-        for expected in [crate::header::test_helpers::sample_block_header(rng)].into_iter() {
+        for expected in [
+            crate::header::test_helpers::sample_block_header(rng),
+            crate::header::test_helpers::pinned_v1_header(),
+            crate::header::test_helpers::sample_block_header_v2(rng),
+        ]
+        .into_iter()
+        {
             // Serialize
             let expected_string = &expected.to_string();
             let candidate_string = serde_json::to_string(&expected)?;
@@ -81,7 +99,13 @@ mod tests {
     fn test_bincode() -> Result<()> {
         let rng = &mut TestRng::default();
 
-        for expected in [crate::header::test_helpers::sample_block_header(rng)].into_iter() {
+        for expected in [
+            crate::header::test_helpers::sample_block_header(rng),
+            crate::header::test_helpers::pinned_v1_header(),
+            crate::header::test_helpers::sample_block_header_v2(rng),
+        ]
+        .into_iter()
+        {
             // Serialize
             let expected_bytes = expected.to_bytes_le()?;
             let expected_bytes_with_size_encoding = bincode::serialize(&expected)?;
@@ -91,6 +115,47 @@ mod tests {
             assert_eq!(expected, Header::read_le(&expected_bytes[..])?);
             assert_eq!(expected, bincode::deserialize(&expected_bytes_with_size_encoding[..])?);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_serde_json_commitments_root_key() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let header_v1 = crate::header::test_helpers::pinned_v1_header();
+        let header_v2 = crate::header::test_helpers::with_commitments_root(&header_v1, Some(Field::rand(rng)))?;
+
+        // A version 1 header has exactly the seven keys of a header without a commitments root.
+        let json_v1 = serde_json::to_value(header_v1)?;
+        let keys_v1 = json_v1.as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(keys_v1, [
+            "previous_state_root",
+            "transactions_root",
+            "finalize_root",
+            "ratifications_root",
+            "solutions_root",
+            "subdag_root",
+            "metadata"
+        ]);
+
+        // A version 2 header also has the commitments root.
+        let json_v2 = serde_json::to_value(header_v2)?;
+        assert_eq!(json_v2["commitments_root"], serde_json::to_value(header_v2.commitments_root().unwrap())?);
+        assert_eq!(json_v2.as_object().unwrap().len(), 8);
+
+        // A missing or null commitments root parses as none.
+        let mut json = json_v2.clone();
+        json.as_object_mut().unwrap().remove("commitments_root");
+        assert_eq!(header_v1, serde_json::from_value(json.clone())?);
+        json["commitments_root"] = serde_json::Value::Null;
+        assert_eq!(header_v1, serde_json::from_value(json.clone())?);
+
+        // A zero commitments root is rejected, and the same header with a non-zero root is accepted.
+        json["commitments_root"] = serde_json::to_value(Field::<console::network::MainnetV0>::zero())?;
+        let error = serde_json::from_value::<Header<console::network::MainnetV0>>(json.clone()).unwrap_err();
+        assert!(error.to_string().contains("Invalid block header"), "{error}");
+        json["commitments_root"] = json_v2["commitments_root"].clone();
+        assert_eq!(header_v2, serde_json::from_value(json)?);
         Ok(())
     }
 }

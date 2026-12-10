@@ -593,6 +593,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             None => Field::zero(),
         };
 
+        // Determine the commitments root for the header. No header contains one.
+        let commitments_root = None;
+
         // Construct the metadata.
         let metadata = Metadata::new(
             N::ID,
@@ -615,6 +618,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             ratifications_root,
             solutions_root,
             subdag_root,
+            commitments_root,
             metadata,
         )?;
 
