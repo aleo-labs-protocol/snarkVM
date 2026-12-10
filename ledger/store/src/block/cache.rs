@@ -48,10 +48,10 @@ impl<N: Network> BlockCache<N> {
         Ok(Self { blocks: VecDeque::from(blocks) })
     }
 
-    /// Insert a new block into the cache.
+    /// Insert a new block into the cache, and return the evicted block, if any.
     /// Must be the successor of the last block inserted into the cache.
     #[inline]
-    pub fn insert(&mut self, block: Block<N>) -> Result<()> {
+    pub fn insert(&mut self, block: Block<N>) -> Result<Option<Block<N>>> {
         ensure!(block.height() != 0, "Cannot cache the genesis block");
 
         if let Some(prev) = self.blocks.back() {
@@ -62,12 +62,18 @@ impl<N: Network> BlockCache<N> {
             );
         }
 
-        self.blocks.push_back(block.clone());
+        self.blocks.push_back(block);
         if self.blocks.len() > (Self::BLOCK_CACHE_SIZE as usize) {
-            self.blocks.pop_front();
+            return Ok(self.blocks.pop_front());
         }
 
-        Ok(())
+        Ok(None)
+    }
+
+    /// Remove all blocks from the cache.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.blocks.clear();
     }
 
     /// Return the block at the given height if it is in the cache.i
