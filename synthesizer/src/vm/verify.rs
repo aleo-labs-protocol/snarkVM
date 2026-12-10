@@ -2712,3 +2712,488 @@ function local_transfer:
         }
     }
 }
+
+/// Tests of inclusion V2, which proves against a record commitments root from `ConsensusVersion::V25` on.
+#[cfg(test)]
+mod inclusion_v2_tests {
+    use super::*;
+
+    use console::{
+        account::{Address, ViewKey},
+        program::{COMMITMENTS_DEPTH, CommitmentsTree, DynamicRecord},
+        types::Field,
+    };
+    use snarkvm_ledger_block::Transition;
+    use snarkvm_ledger_query::StaticQuery;
+
+    type CurrentAleo = test_helpers::CurrentAleo;
+    type CurrentNetwork = test_helpers::CurrentNetwork;
+    type CurrentVM = VM<CurrentNetwork, test_helpers::LedgerType>;
+    type PlaintextRecord = Record<CurrentNetwork, Plaintext<CurrentNetwork>>;
+
+    /// Returns the height of the first block whose transactions prove inclusion V2.
+    fn activation_height() -> u32 {
+        CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap()
+    }
+
+    /// Adds `transactions` to `vm` in a new block, and ensures it accepts them all.
+    fn add_block(
+        vm: &CurrentVM,
+        private_key: &PrivateKey<CurrentNetwork>,
+        transactions: &[Transaction<CurrentNetwork>],
+        rng: &mut TestRng,
+    ) -> Block<CurrentNetwork> {
+        for transaction in transactions {
+            vm.check_transaction(transaction, None, rng).unwrap();
+        }
+        let block = test_helpers::sample_next_block(vm, private_key, transactions, rng).unwrap();
+        assert_eq!(block.transactions().num_accepted(), transactions.len(), "{:?}", block.aborted_transaction_ids());
+        vm.add_next_block(&block).unwrap();
+        block
+    }
+
+    /// Returns the records of `private_key` that `transitions` output, with their commitments.
+    fn records_in<'a>(
+        transitions: impl Iterator<Item = &'a Transition<CurrentNetwork>>,
+        private_key: &PrivateKey<CurrentNetwork>,
+    ) -> Vec<(Field<CurrentNetwork>, PlaintextRecord)> {
+        let view_key = ViewKey::try_from(private_key).unwrap();
+        transitions
+            .cloned()
+            .flat_map(Transition::into_records)
+            .filter(|(_, record)| record.is_owner(&view_key))
+            .map(|(commitment, record)| (commitment, record.decrypt(&view_key).unwrap()))
+            .collect()
+    }
+
+    /// Returns the tree over the first `num_leaves` record commitments of the blocks of `vm`.
+    fn commitments_tree(vm: &CurrentVM, num_leaves: usize) -> CommitmentsTree<CurrentNetwork> {
+        let block_store = vm.block_store();
+        let leaves = (0..=block_store.current_block_height())
+            .flat_map(|height| {
+                let hash = block_store.get_block_hash(height).unwrap().unwrap();
+                block_store.get_block(&hash).unwrap().unwrap().commitments().copied().collect::<Vec<_>>()
+            })
+            .take(num_leaves)
+            .map(|commitment| commitment.to_bits_le())
+            .collect::<Vec<_>>();
+        assert_eq!(leaves.len(), num_leaves);
+        CurrentNetwork::merkle_tree_bhp::<COMMITMENTS_DEPTH>(&leaves).unwrap()
+    }
+
+    /// Returns the tree over all record commitments of the blocks of `vm`.
+    fn current_commitments_tree(vm: &CurrentVM) -> CommitmentsTree<CurrentNetwork> {
+        let block_store = vm.block_store();
+        let num_leaves = block_store.get_commitment_count(block_store.current_block_height()).unwrap().unwrap();
+        let tree = commitments_tree(vm, usize::try_from(num_leaves).unwrap());
+        assert_eq!(*tree.root(), block_store.current_commitments_root().unwrap());
+        tree
+    }
+
+    /// Returns a query at the latest block of `vm` that serves `tree`, the paths of `commitments` in it, and
+    /// `upgrade_leaf_index`.
+    fn static_query(
+        vm: &CurrentVM,
+        tree: &CommitmentsTree<CurrentNetwork>,
+        commitments: &[Field<CurrentNetwork>],
+        upgrade_leaf_index: u32,
+    ) -> StaticQuery<CurrentNetwork> {
+        let block_store = vm.block_store();
+        let paths = commitments
+            .iter()
+            .map(|commitment| {
+                let leaf_index = block_store.find_commitment_leaf_index(commitment).unwrap().unwrap();
+                (*commitment, tree.prove(usize::try_from(leaf_index).unwrap(), &commitment.to_bits_le()).unwrap())
+            })
+            .collect();
+        StaticQuery::new(block_store.current_block_height(), block_store.current_state_root(), Default::default())
+            .with_commitments(*tree.root(), paths, upgrade_leaf_index)
+    }
+
+    /// Returns a transaction that spends `record` with `credits.aleo/{function}`, which is `transfer_private` of one
+    /// microcredit to the owner, or `upgrade`.
+    fn spend_credits(
+        vm: &CurrentVM,
+        private_key: &PrivateKey<CurrentNetwork>,
+        function: &str,
+        record: &PlaintextRecord,
+        fee_record: Option<&PlaintextRecord>,
+        query: Option<&dyn QueryTrait<CurrentNetwork>>,
+        rng: &mut TestRng,
+    ) -> Result<Transaction<CurrentNetwork>> {
+        let address = Address::try_from(private_key)?;
+        let mut inputs = vec![Value::Record(record.clone())];
+        if function == "transfer_private" {
+            inputs.push(Value::from_str(&address.to_string())?);
+            inputs.push(Value::from_str("1u64")?);
+        }
+        Ok(vm.execute(
+            private_key,
+            ("credits.aleo", function),
+            inputs.into_iter(),
+            fee_record.cloned(),
+            0,
+            query,
+            rng,
+        )?)
+    }
+
+    /// Returns a transaction whose execution is proven with `prepare`, and whose public fee is proven by `vm`.
+    fn execute_with(
+        vm: &CurrentVM,
+        private_key: &PrivateKey<CurrentNetwork>,
+        (program_id, function_name): (&str, &str),
+        inputs: Vec<Value<CurrentNetwork>>,
+        prepare: impl FnOnce(&mut Trace<CurrentNetwork>) -> Result<()>,
+        rng: &mut TestRng,
+    ) -> Result<Transaction<CurrentNetwork>> {
+        let authorization = vm.authorize(private_key, program_id, function_name, inputs, rng)?;
+        let (_, mut trace) = vm.process().execute::<CurrentAleo, _>(authorization, rng)?;
+        prepare(&mut trace)?;
+        let consensus_version = CurrentNetwork::CONSENSUS_VERSION(vm.block_store().current_block_height())?;
+        let execution = trace.prove_execution::<CurrentAleo, _>(
+            &format!("{program_id}/{function_name}"),
+            varuna_version_from_consensus(consensus_version),
+            rng,
+        )?;
+        let (base_fee, _) = execution_cost(vm.process(), &execution, consensus_version)?;
+        let fee_authorization = vm.authorize_fee_public(private_key, base_fee, 0, execution.to_execution_id()?, rng)?;
+        let fee = vm.execute_fee_authorization(fee_authorization, None, rng)?;
+        Transaction::from_execution(execution, Some(fee))
+    }
+
+    /// Returns `transaction`, an execution with a public fee, with `anchor` in its execution and its fee.
+    fn with_anchor(
+        transaction: &Transaction<CurrentNetwork>,
+        anchor: <CurrentNetwork as Network>::StateRoot,
+    ) -> Transaction<CurrentNetwork> {
+        let Transaction::Execute(_, _, execution, Some(fee)) = transaction else { panic!("Expected an execution") };
+        let execution = Execution::from(execution.transitions().cloned(), anchor, execution.proof().cloned()).unwrap();
+        let fee = Fee::from(fee.transition().clone(), anchor, fee.proof().cloned()).unwrap();
+        Transaction::from_execution(execution, Some(fee)).unwrap()
+    }
+
+    /// Ensures the anchor of the execution and fee of `transaction` is the latest record commitments root of `vm`.
+    fn assert_anchored_at_current_root(vm: &CurrentVM, transaction: &Transaction<CurrentNetwork>) {
+        let root = vm.block_store().current_commitments_root().unwrap();
+        let Transaction::Execute(_, _, execution, fee) = transaction else { panic!("Expected an execution") };
+        assert_eq!(*execution.anchor(), root);
+        assert_eq!(*fee.as_ref().unwrap().anchor(), root);
+    }
+
+    /// Ensures a transaction proven with inclusion V1 for the block before `V25` is rejected from the first `V25` block
+    /// on, and a transaction proven with inclusion V2 is rejected below it. From `V25` on, records created before and
+    /// after `V25` are spent, two transactions in one block spend records, a private fee spends a record, and a proof
+    /// against an older record commitments root is accepted. An anchor that is a global state root, or a record
+    /// commitments root that no block ends with, is rejected.
+    #[test]
+    #[ignore = "slow"]
+    fn test_inclusion_v2_boundary_and_anchors() {
+        let rng = &mut TestRng::default();
+
+        // Initialize a VM past V8 with four records created before `V25`, which must be in the record commitments tree.
+        let (mut vm, records_block) = test_helpers::sample_vm_past_v8();
+        let private_key = test_helpers::sample_genesis_private_key();
+        let records = records_in(records_block.transitions(), &private_key);
+        assert_eq!(records.len(), 4);
+        test_helpers::advance_vm_to_height(&mut vm, private_key, activation_height() - 2, rng);
+        assert!(!InclusionVersion::is_v2_for_next_block::<CurrentNetwork>(activation_height() - 2).unwrap());
+
+        // For the block before `V25`, the VM proves inclusion V1, against a global state root.
+        let v1_transfer = spend_credits(&vm, &private_key, "transfer_private", &records[0].1, None, None, rng).unwrap();
+        assert!(vm.block_store().contains_state_root(&v1_transfer.execution().unwrap().anchor()).unwrap());
+        vm.check_transaction(&v1_transfer, None, rng).unwrap();
+
+        // A transaction proven with inclusion V2 is rejected below `V25`, even against the current record commitments root.
+        let tree = current_commitments_tree(&vm);
+        let upgrade_leaf_index = Query::upgrade_leaf_index_from_block_store(vm.block_store()).unwrap();
+        let query = static_query(&vm, &tree, &[records[0].0], upgrade_leaf_index);
+        let address = Value::from_str(&Address::try_from(&private_key).unwrap().to_string()).unwrap();
+        let transfer_inputs = |record: &PlaintextRecord| {
+            vec![Value::Record(record.clone()), address.clone(), Value::from_str("1u64").unwrap()]
+        };
+        let v2_transfer = execute_with(
+            &vm,
+            &private_key,
+            ("credits.aleo", "transfer_private"),
+            transfer_inputs(&records[0].1),
+            |trace| trace.prepare_v2(&query),
+            rng,
+        )
+        .unwrap();
+        assert_eq!(*v2_transfer.execution().unwrap().anchor(), *tree.root());
+        let error = vm.check_transaction(&v2_transfer, None, rng).unwrap_err().to_string();
+        assert!(error.contains("Execution verification failed"), "{error}");
+        assert!(!vm.block_store().contains_commitments_root(tree.root()).unwrap());
+
+        // In the first `V25` block, the transaction proven with inclusion V1 is rejected.
+        test_helpers::advance_vm_to_height(&mut vm, private_key, activation_height() - 1, rng);
+        assert!(InclusionVersion::is_v2_for_next_block::<CurrentNetwork>(activation_height() - 1).unwrap());
+        assert!(vm.check_transaction(&v1_transfer, None, rng).is_err());
+        let block =
+            test_helpers::sample_next_block(&vm, &private_key, std::slice::from_ref(&v1_transfer), rng).unwrap();
+        assert_eq!(block.height(), activation_height());
+        assert_eq!(block.transactions().len(), 0);
+        assert_eq!(block.aborted_transaction_ids(), &vec![v1_transfer.id()]);
+
+        // From the block before `V25` on, the VM proves inclusion V2, against the current record commitments root.
+        let transfer = spend_credits(&vm, &private_key, "transfer_private", &records[0].1, None, None, rng).unwrap();
+        assert_anchored_at_current_root(&vm, &transfer);
+        vm.check_transaction(&transfer, None, rng).unwrap();
+        // A private fee spends a record.
+        let transfer_with_private_fee =
+            spend_credits(&vm, &private_key, "transfer_private", &records[1].1, Some(&records[2].1), None, rng)
+                .unwrap();
+        assert!(transfer_with_private_fee.fee_transition().unwrap().is_fee_private());
+        assert_anchored_at_current_root(&vm, &transfer_with_private_fee);
+        vm.check_transaction(&transfer_with_private_fee, None, rng).unwrap();
+        // This one is added later, against an older root.
+        let later_transfer =
+            spend_credits(&vm, &private_key, "transfer_private", &records[3].1, None, None, rng).unwrap();
+        let older_root = vm.block_store().current_commitments_root().unwrap();
+
+        // An anchor that is a global state root, or a root that no block ends with, is rejected. An execution and fee
+        // that spend no record have proofs that hold for any anchor, so only the anchor check rejects them.
+        let inputs = [address.clone(), Value::from_str("1u64").unwrap()];
+        let public_transfer =
+            vm.execute(&private_key, ("credits.aleo", "transfer_public"), inputs.iter(), None, 0, None, rng).unwrap();
+        assert_anchored_at_current_root(&vm, &public_transfer);
+        vm.check_transaction(&public_transfer, None, rng).unwrap();
+        let state_root = vm.block_store().current_state_root();
+        let error = vm.check_transaction(&with_anchor(&public_transfer, state_root), None, rng).unwrap_err();
+        assert!(error.to_string().contains("not found"), "{error}");
+        let random_root = <CurrentNetwork as Network>::StateRoot::from(Field::rand(rng));
+        assert!(vm.check_transaction(&with_anchor(&public_transfer, random_root), None, rng).is_err());
+        // The block of the four records holds more than one record commitment, so a tree that ends before the last of
+        // them ends at no block.
+        let num_leaves = vm.block_store().get_commitment_count(records_block.height()).unwrap().unwrap();
+        let mid_block_tree = commitments_tree(&vm, usize::try_from(num_leaves).unwrap() - 1);
+        let query = static_query(&vm, &mid_block_tree, &[records[0].0], upgrade_leaf_index);
+        let mid_block_transfer = execute_with(
+            &vm,
+            &private_key,
+            ("credits.aleo", "transfer_private"),
+            transfer_inputs(&records[0].1),
+            |trace| trace.prepare(&query),
+            rng,
+        )
+        .unwrap();
+        assert_eq!(*mid_block_transfer.execution().unwrap().anchor(), *mid_block_tree.root());
+        let error = vm.check_transaction(&mid_block_transfer, None, rng).unwrap_err();
+        assert!(error.to_string().contains("record commitments root does not exist"), "{error}");
+
+        // Two transactions that spend records are accepted in the first `V25` block.
+        let block = add_block(&vm, &private_key, &[transfer.clone(), transfer_with_private_fee], rng);
+        assert_eq!(block.height(), activation_height());
+        assert_ne!(vm.block_store().current_commitments_root().unwrap(), older_root);
+
+        // A record created in a `V25` block is spent, and so is a record against the older root.
+        let new_records = records_in(transfer.transitions(), &private_key);
+        assert_eq!(new_records.len(), 2);
+        let new_transfer =
+            spend_credits(&vm, &private_key, "transfer_private", &new_records[0].1, None, None, rng).unwrap();
+        assert_anchored_at_current_root(&vm, &new_transfer);
+        assert_eq!(*later_transfer.execution().unwrap().anchor(), older_root);
+        add_block(&vm, &private_key, &[new_transfer, later_transfer], rng);
+    }
+
+    /// Ensures that from `V25` on, a `credits.aleo` record from a block up to `INCLUSION_UPGRADE_HEIGHT` can be spent by
+    /// `credits.aleo/upgrade` and by no other function, and a later one by any function but `credits.aleo/upgrade`,
+    /// even with a proof against another upgrade leaf index.
+    #[test]
+    #[ignore = "slow"]
+    fn test_inclusion_v2_upgrade_rules() {
+        let rng = &mut TestRng::default();
+
+        // Initialize the VM on a genesis block whose records `upgrade` accepts, which predate the upgrade height.
+        let (mut vm, private_key, genesis) = test_helpers::sample_vm_with_upgradable_records();
+        let old_records = records_in(genesis.transitions(), &private_key);
+        assert!(old_records.len() >= 2);
+
+        // Create records after the upgrade height.
+        let upgrade_height = CurrentNetwork::INCLUSION_UPGRADE_HEIGHT().unwrap();
+        test_helpers::advance_vm_to_height(&mut vm, private_key, upgrade_height, rng);
+        let address = Address::try_from(&private_key).unwrap();
+        let inputs =
+            [Value::<CurrentNetwork>::from_str(&address.to_string()).unwrap(), Value::from_str("1_000u64").unwrap()];
+        let mints = (0..2)
+            .map(|_| {
+                vm.execute(
+                    &private_key,
+                    ("credits.aleo", "transfer_public_to_private"),
+                    inputs.iter(),
+                    None,
+                    0,
+                    None,
+                    rng,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let block = add_block(&vm, &private_key, &mints, rng);
+        assert_eq!(block.height(), upgrade_height + 1);
+        let new_records = records_in(block.transitions(), &private_key);
+        assert_eq!(new_records.len(), 2);
+
+        // The upgrade leaf index separates the records.
+        test_helpers::advance_vm_to_height(&mut vm, private_key, activation_height() - 1, rng);
+        let block_store = vm.block_store();
+        let upgrade_leaf_index = Query::upgrade_leaf_index_from_block_store(block_store).unwrap();
+        assert_eq!(u64::from(upgrade_leaf_index), block_store.get_commitment_count(upgrade_height).unwrap().unwrap());
+        assert_eq!(Query::from(block_store).upgrade_leaf_index().unwrap(), upgrade_leaf_index);
+        let leaf_index = |commitment| block_store.find_commitment_leaf_index(commitment).unwrap().unwrap();
+        assert!(old_records.iter().all(|(commitment, _)| leaf_index(commitment) < u64::from(upgrade_leaf_index)));
+        assert!(new_records.iter().all(|(commitment, _)| leaf_index(commitment) >= u64::from(upgrade_leaf_index)));
+        let tree = current_commitments_tree(&vm);
+
+        // An old record cannot be spent by `transfer_private`. With a lower upgrade leaf index, the proof holds, but the
+        // VM verifies it against its own.
+        let (commitment, record) = &old_records[0];
+        let error = spend_credits(&vm, &private_key, "transfer_private", record, None, None, rng).unwrap_err();
+        assert!(error.to_string().contains("does not satisfy the circuit's constraints"), "{error}");
+        let query = static_query(&vm, &tree, &[*commitment], 0);
+        let transfer = spend_credits(&vm, &private_key, "transfer_private", record, None, Some(&query), rng).unwrap();
+        assert_anchored_at_current_root(&vm, &transfer);
+        assert!(vm.check_transaction(&transfer, None, rng).is_err());
+        // It can be upgraded.
+        let upgrade = spend_credits(&vm, &private_key, "upgrade", record, None, None, rng).unwrap();
+        vm.check_transaction(&upgrade, None, rng).unwrap();
+
+        // A new record cannot be upgraded, even with a proof against a higher upgrade leaf index.
+        let (commitment, record) = &new_records[0];
+        assert!(spend_credits(&vm, &private_key, "upgrade", record, None, None, rng).is_err());
+        let query = static_query(&vm, &tree, &[*commitment], u32::MAX);
+        let forged_upgrade = spend_credits(&vm, &private_key, "upgrade", record, None, Some(&query), rng).unwrap();
+        assert!(vm.check_transaction(&forged_upgrade, None, rng).is_err());
+        // It can be spent by `transfer_private`.
+        let transfer = spend_credits(&vm, &private_key, "transfer_private", record, None, None, rng).unwrap();
+        vm.check_transaction(&transfer, None, rng).unwrap();
+
+        let block = add_block(&vm, &private_key, &[upgrade.clone(), transfer], rng);
+        assert_eq!(block.height(), activation_height());
+
+        // The upgraded record is new, so it can be spent by `transfer_private`, and not upgraded again.
+        let upgraded = records_in(upgrade.transitions(), &private_key);
+        assert_eq!(upgraded.len(), 1);
+        assert!(leaf_index_in(&vm, &upgraded[0].0) >= u64::from(upgrade_leaf_index));
+        assert!(spend_credits(&vm, &private_key, "upgrade", &upgraded[0].1, None, None, rng).is_err());
+        let transfer = spend_credits(&vm, &private_key, "transfer_private", &upgraded[0].1, None, None, rng).unwrap();
+        add_block(&vm, &private_key, &[transfer], rng);
+    }
+
+    /// Returns the leaf index of `commitment` in the record commitments tree of `vm`.
+    fn leaf_index_in(vm: &CurrentVM, commitment: &Field<CurrentNetwork>) -> u64 {
+        vm.block_store().find_commitment_leaf_index(commitment).unwrap().unwrap()
+    }
+
+    /// Ensures that from `V25` on, an execution spends a record that an earlier transition of it outputs, and records
+    /// with a dynamic ID, from the record commitments tree and from the local tree.
+    #[test]
+    #[ignore = "slow"]
+    fn test_inclusion_v2_local_and_dynamic_records() {
+        let rng = &mut TestRng::default();
+        let field = |name: &str| Identifier::<CurrentNetwork>::from_str(name).unwrap().to_field().unwrap();
+        let (token, aleo, mint, spend) = (field("inclusion_token"), field("aleo"), field("mint"), field("spend"));
+        let token_program = Program::<CurrentNetwork>::from_str(
+            r"
+program inclusion_token.aleo;
+
+record note:
+    owner as address.private;
+    amount as u64.private;
+
+constructor:
+    assert.eq edition 0u16;
+
+function mint:
+    input r0 as u64.private;
+    cast self.signer r0 into r1 as note.record;
+    output r1 as note.record;
+
+function spend:
+    input r0 as note.record;
+    add r0.amount 0u64 into r1;
+    output r1 as u64.private;",
+        )
+        .unwrap();
+        let caller_program = Program::<CurrentNetwork>::from_str(&format!(
+            r"
+import inclusion_token.aleo;
+
+program inclusion_caller.aleo;
+
+constructor:
+    assert.eq edition 0u16;
+
+function relay:
+    input r0 as inclusion_token.aleo/note.record;
+    call inclusion_token.aleo/spend r0 into r1;
+    call inclusion_token.aleo/mint r1 into r2;
+    call inclusion_token.aleo/spend r2 into r3;
+    output r3 as u64.private;
+
+function relay_dynamic:
+    input r0 as dynamic.record;
+    call.dynamic {token} {aleo} {mint} with 5u64 (as u64.private) into r1 (as dynamic.record);
+    call.dynamic {token} {aleo} {spend} with r1 (as dynamic.record) into r2 (as u64.private);
+    call.dynamic {token} {aleo} {spend} with r0 (as dynamic.record) into r3 (as u64.private);
+    add r2 r3 into r4;
+    output r4 as u64.private;
+
+function mint_dynamic:
+    input r0 as u64.private;
+    call.dynamic {token} {aleo} {mint} with r0 (as u64.private) into r1 (as dynamic.record);
+    output r1 as dynamic.record;"
+        ))
+        .unwrap();
+
+        // Deploy the programs and mint notes in the three blocks before `V25`.
+        let (mut vm, _) = test_helpers::sample_vm_past_v8();
+        let private_key = test_helpers::sample_genesis_private_key();
+        test_helpers::advance_vm_to_height(&mut vm, private_key, activation_height() - 4, rng);
+        for program in [&token_program, &caller_program] {
+            let deployment = vm.deploy(&private_key, program, None, 0, None, rng).unwrap();
+            add_block(&vm, &private_key, &[deployment], rng);
+        }
+        let execute = |vm: &CurrentVM, locator: (&str, &str), inputs: Vec<Value<CurrentNetwork>>, rng: &mut TestRng| {
+            vm.execute(&private_key, locator, inputs.into_iter(), None, 0, None, rng).unwrap()
+        };
+        let mints = (0..2)
+            .map(|_| execute(&vm, ("inclusion_token.aleo", "mint"), vec![Value::from_str("1u64").unwrap()], rng))
+            .collect::<Vec<_>>();
+        let block = add_block(&vm, &private_key, &mints, rng);
+        let notes = records_in(block.transitions(), &private_key);
+        assert_eq!(notes.len(), 2);
+        assert_eq!(block.height(), activation_height() - 1);
+
+        // A static record is spent from the record commitments tree, and its output from the local tree. A record
+        // with a dynamic ID is spent from the local tree, and a static record by a dynamic call from the commitments
+        // tree. A record with a dynamic ID is created for the next block.
+        let relay = execute(&vm, ("inclusion_caller.aleo", "relay"), vec![Value::Record(notes[0].1.clone())], rng);
+        let dynamic_input = Value::DynamicRecord(DynamicRecord::from_record(&notes[1].1).unwrap());
+        let relay_dynamic = execute(&vm, ("inclusion_caller.aleo", "relay_dynamic"), vec![dynamic_input], rng);
+        let mint_dynamic =
+            execute(&vm, ("inclusion_caller.aleo", "mint_dynamic"), vec![Value::from_str("7u64").unwrap()], rng);
+        for transaction in [&relay, &relay_dynamic] {
+            assert_anchored_at_current_root(&vm, transaction);
+            let num_spends = transaction
+                .transitions()
+                .flat_map(Transition::inputs)
+                .filter(|input| input.serial_number().is_some())
+                .count();
+            assert_eq!(num_spends, 2);
+        }
+        let is_dynamic = |output: &Output<CurrentNetwork>| matches!(output, Output::RecordWithDynamicID(..));
+        assert!(relay_dynamic.transitions().flat_map(Transition::outputs).any(is_dynamic));
+        assert!(mint_dynamic.transitions().flat_map(Transition::outputs).any(is_dynamic));
+        let block = add_block(&vm, &private_key, &[relay, relay_dynamic, mint_dynamic.clone()], rng);
+        assert_eq!(block.height(), activation_height());
+
+        // The record with a dynamic ID is spent from the record commitments tree.
+        let minted = records_in(mint_dynamic.transitions(), &private_key);
+        assert_eq!(minted.len(), 1);
+        assert!(vm.block_store().find_commitment_leaf_index(&minted[0].0).unwrap().is_some());
+        let spend = execute(&vm, ("inclusion_token.aleo", "spend"), vec![Value::Record(minted[0].1.clone())], rng);
+        add_block(&vm, &private_key, &[spend], rng);
+    }
+}
