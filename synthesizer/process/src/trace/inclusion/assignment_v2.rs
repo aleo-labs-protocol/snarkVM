@@ -84,6 +84,13 @@ impl<N: Network> InclusionV2Assignment<N> {
         })
     }
 
+    /// Returns the assignment with `commitments_path` in place of its path.
+    #[cfg(test)]
+    pub(super) fn with_commitments_path(mut self, commitments_path: CommitmentsPath<N>) -> Self {
+        self.commitments_path = commitments_path;
+        self
+    }
+
     /// Returns the record commitments root.
     pub const fn commitments_root(&self) -> Field<N> {
         self.commitments_root
