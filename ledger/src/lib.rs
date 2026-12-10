@@ -200,7 +200,7 @@ pub enum RecordsFilter<N: Network> {
 ///
 /// `advance_lock` orders the advance of the ledger against the checks and the preparation of blocks:
 /// - [`Ledger::advance_to_next_block`] holds it for writing while the VM adds the block,
-///   and while the ledger swaps in the new `current_block` and updates the caches.
+///   and while the ledger updates the caches and then swaps in the new `current_block`.
 /// - [`Ledger::check_block_subdag`], [`Ledger::check_block_content`], [`Ledger::check_next_block`],
 ///   and the `prepare_advance_to_next_*_block` functions hold it for reading.
 ///   They work from a snapshot of `current_block` that they take after they get `advance_lock`.
@@ -211,20 +211,29 @@ pub enum RecordsFilter<N: Network> {
 /// The other locks hold values that the ledger caches:
 /// - `current_block`: the latest block. [`Ledger::advance_to_next_block`] writes it only to swap in the new block.
 /// - `current_committee`, `current_epoch_hash`, and `epoch_provers_cache`: values that come from the latest block
-///   and the stores. [`Ledger::advance_to_next_block`] writes them after it swaps `current_block`.
+///   and the stores. [`Ledger::advance_to_next_block`] writes them before it swaps `current_block`.
 ///   [`Ledger::epoch_provers`] gives out `epoch_provers_cache` to other crates, which must follow the same rules.
 /// - `committee_cache`: recent committees by round. Any committee lookup fills it, also from `rayon` tasks.
 ///
-/// [`Ledger::load`] writes these values without `advance_lock`, before another thread can see the ledger.
+/// [`Ledger::load`] advances to the genesis block through [`Ledger::advance_to_next_block`] if the stores are empty.
+/// After that, it writes the final values of `current_block` and the caches without `advance_lock`,
+/// while no other thread can see the ledger.
 ///
 /// The plain getters, such as [`Ledger::latest_height`], do not take `advance_lock`.
 /// They take a cache lock only to copy a value, so they do not wait for an advance.
 /// snarkOS calls them from async tasks.
-/// While the ledger advances, the getters do not see one consistent state:
+/// While the ledger advances, the getters do not see one consistent state.
+/// The stores and the caches can be ahead of `current_block`, but never behind it:
 /// - The stores can hold block N+1 while `current_block` is still block N.
 ///   For example, [`Ledger::get_block`], [`Ledger::contains_block_hash`], and [`Ledger::latest_state_root`]
 ///   can show block N+1 before [`Ledger::latest_height`] does.
-/// - The caches can still be those of block N while `current_block` is block N+1.
+///   With in-memory storage, the block store holds block N+1 for the whole finalize,
+///   and drops it again if the finalize fails.
+/// - The caches can be those of block N+1 while `current_block` is still block N,
+///   from the update of the caches to the swap of `current_block`.
+///   For example, [`Ledger::is_solution_limit_reached`] can pair the timestamp of block N
+///   with the prover counts of block N+1, and [`Ledger::latest_epoch_hash`] can be that of block N+1
+///   while [`Ledger::latest_proof_target`] is that of block N.
 ///
 /// ## Lock order
 ///
@@ -240,13 +249,13 @@ pub enum RecordsFilter<N: Network> {
 ///   and a `rayon` task that reads it deadlocks the holder.
 /// - `advance_lock` is held across work on the global `rayon` pool, and across the wait for the
 ///   sequential operation thread, which finalizes the block on that pool.
-///   No task on the global `rayon` pool, and no code that the VM runs while it adds a block, may take `advance_lock`.
+///   No task on a `rayon` pool that a holder of `advance_lock` waits for, and no code that the VM runs
+///   while it adds a block, may take `advance_lock`. Today that pool is the global `rayon` pool.
 ///   Such a task can wait for the holder, or for a writer that waits behind the holder,
 ///   while the holder waits for the task.
 ///   A task on a separate `rayon` pool that no holder waits for, such as the one of the snarkOS CDN sync, can take it.
 /// - Do not take `advance_lock` for reading on a thread that already holds it.
 ///   If a writer waits between the two reads, the second read waits forever.
-/// - A debug check that panics when a thread enters `rayon` while it holds a lock must exempt `advance_lock`.
 #[derive(Clone)]
 pub struct Ledger<N: Network, C: ConsensusStorage<N>>(Arc<InnerLedger<N, C>>);
 

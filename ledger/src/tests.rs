@@ -139,12 +139,17 @@ fn test_load_unchecked() {
 fn test_latest_getters_do_not_wait_for_advance() {
     let rng = &mut TestRng::default();
 
-    let private_key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
-    let store = ConsensusStore::<_, LedgerType>::open(StorageMode::new_test(None)).unwrap();
-    let genesis = VM::from(store).unwrap().genesis_beacon(&private_key, rng).unwrap();
-    let ledger = CurrentLedger::load(genesis.clone(), StorageMode::new_test(None)).unwrap();
+    let private_key = PrivateKey::<CurrentNetwork>::new(rng).expect("failed to sample a private key");
+    let store = ConsensusStore::<_, LedgerType>::open(StorageMode::new_test(None)).expect("failed to open the store");
+    let genesis = VM::from(store)
+        .expect("failed to create the VM")
+        .genesis_beacon(&private_key, rng)
+        .expect("failed to create the genesis block");
+    let ledger = CurrentLedger::load(genesis.clone(), StorageMode::new_test(None)).expect("failed to load the ledger");
     // Speculation takes the process lock, so prepare the block before the test holds that lock.
-    let next_block = ledger.prepare_advance_to_next_beacon_block(&private_key, vec![], vec![], vec![], rng).unwrap();
+    let next_block = ledger
+        .prepare_advance_to_next_beacon_block(&private_key, vec![], vec![], vec![], rng)
+        .expect("failed to prepare the next block");
 
     // The finalize of the block waits for the process lock, so the advance cannot finish while the test holds it.
     let process = ledger.vm().process().clone();
@@ -155,18 +160,19 @@ fn test_latest_getters_do_not_wait_for_advance() {
         let next_block = next_block.clone();
         std::thread::spawn(move || ledger.advance_to_next_block(&next_block))
     };
-    while !ledger.advance_lock.is_locked_exclusive() {
+    // Wait until the advance holds `advance_lock`. From then on, no check or preparation of a block can start.
+    while ledger.advance_lock.try_read().is_some() {
         assert!(!advancer.is_finished(), "advance_to_next_block returned before it took advance_lock");
         std::thread::yield_now();
     }
-    // No check or preparation of a block can start while the ledger advances.
-    assert!(ledger.advance_lock.try_read().is_none());
 
     // The timeout only bounds a failure. On success, the getters return at once.
     let (sender, receiver) = std::sync::mpsc::channel();
     {
         let ledger = ledger.clone();
-        std::thread::spawn(move || sender.send((ledger.latest_height(), ledger.latest_hash())).unwrap());
+        std::thread::spawn(move || {
+            sender.send((ledger.latest_height(), ledger.latest_hash())).expect("the test stopped receiving")
+        });
     }
     let (height, hash) = receiver
         .recv_timeout(std::time::Duration::from_secs(60))
@@ -174,7 +180,7 @@ fn test_latest_getters_do_not_wait_for_advance() {
     assert_eq!((height, hash), (genesis.height(), genesis.hash()));
 
     drop(process_guard);
-    advancer.join().unwrap().unwrap();
+    advancer.join().expect("the advancing thread panicked").expect("failed to advance to the next block");
     assert_eq!((ledger.latest_height(), ledger.latest_hash()), (next_block.height(), next_block.hash()));
 }
 

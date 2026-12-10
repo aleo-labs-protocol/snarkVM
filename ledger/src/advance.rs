@@ -205,7 +205,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// and no check or preparation of a block (e.g., by [`Self::prepare_advance_to_next_beacon_block`] or
     /// [`Self::check_next_block`]) runs while the ledger advances.
     /// The plain getters, such as [`Self::latest_height`], do not wait for this function.
-    /// While it runs, they can return the previous block while the stores already hold the new block.
+    /// While it runs, they can return the previous block while the stores and the caches already hold the new block.
     /// See the locking section of [`Ledger`].
     ///
     /// It is still possible that a *previously* valid block is rejected by a call to this function,
@@ -239,10 +239,6 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         }
         // Update the VM.
         self.vm.add_next_block(block).with_context(|| "Failed to add block to VM")?;
-        // Update the current block. The write lock is held only for the swap, not for the drop of the previous block.
-        let next_block = Arc::new(block.clone());
-        let previous_block = std::mem::replace(&mut *self.current_block.write(), next_block);
-        drop(previous_block);
 
         // Update the cached committee from storage.
         if let Ok(current_committee) = self.vm.finalize_store().committee_store().current_committee() {
@@ -276,6 +272,12 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
                 }
             }
         }
+
+        // Update the current block last, so that a getter never sees the new block with the caches of the previous one.
+        // The write lock is held only for the swap, not for the drop of the previous block.
+        let next_block = Arc::new(block.clone());
+        let previous_block = std::mem::replace(&mut *self.current_block.write(), next_block);
+        drop(previous_block);
 
         Ok(())
     }
