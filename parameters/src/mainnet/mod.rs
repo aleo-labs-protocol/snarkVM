@@ -247,6 +247,8 @@ impl_remote!(InclusionV0Prover, REMOTE_URLS, "resources/", "inclusion", "prover"
 impl_local!(InclusionV0Verifier, "resources/", "inclusion", "verifier", "credits_v0");
 impl_remote!(InclusionProver, REMOTE_URLS, "resources/", "inclusion", "prover", "credits");
 impl_local!(InclusionVerifier, "resources/", "inclusion", "verifier", "credits");
+impl_remote!(InclusionV2Prover, REMOTE_URLS, "resources/", "inclusion_v2", "prover", "credits");
+impl_local!(InclusionV2Verifier, "resources/", "inclusion_v2", "verifier", "credits");
 
 /// The function name for the inclusion circuit.
 pub const NETWORK_INCLUSION_FUNCTION_NAME: &str = "inclusion";
@@ -259,6 +261,10 @@ lazy_static! {
     pub static ref INCLUSION_PROVING_KEY: Vec<u8> = InclusionProver::load_bytes().expect("Failed to load inclusion proving key");
     pub static ref INCLUSION_VERIFYING_KEY: Vec<u8> =
         InclusionVerifier::load_bytes().expect("Failed to load inclusion verifying key");
+    pub static ref INCLUSION_V2_PROVING_KEY: Vec<u8> =
+        InclusionV2Prover::load_bytes().expect("Failed to load inclusion_v2 proving key");
+    pub static ref INCLUSION_V2_VERIFYING_KEY: Vec<u8> =
+        InclusionV2Verifier::load_bytes().expect("Failed to load inclusion_v2 verifying key");
 }
 
 // Translation
