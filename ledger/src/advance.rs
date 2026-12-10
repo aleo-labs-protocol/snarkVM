@@ -27,7 +27,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// Returns a candidate for the next block in the ledger, using a committed subdag and its transmissions.
     /// This candidate can then be passed to [`Ledger::advance_to_next_block`] to be added to the ledger.
     ///
-    /// The function will prevent concurrent update to the ledger, and may block if an update is currently in progress.
+    /// This function holds `advance_lock` for reading, so it waits for an advance in progress,
+    /// and the ledger does not advance while it runs. See the locking section of [`Ledger`].
     ///
     /// # Panics
     /// This function panics if called from an async context.
@@ -37,9 +38,10 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         transmissions: IndexMap<TransmissionID<N>, Transmission<N>>,
         rng: &mut R,
     ) -> Result<Block<N>, CheckBlockError<N>> {
+        // Hold this lock while preparing the template, so that the ledger does not advance mid-speculation.
+        let _advance_guard = self.advance_lock.read();
         // Retrieve the latest block as the previous block (for the next block).
-        // Hold this lock while preparing the template, so that the latest block does not change mid-speculation.
-        let previous_block = self.current_block.read();
+        let previous_block = self.latest_block_snapshot();
 
         // Decouple the transmissions into ratifications, solutions, and transactions.
         let (ratifications, solutions, transactions) = decouple_transmissions(transmissions.into_iter())?;
@@ -75,7 +77,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// Returns a candidate for the next block in the ledger, with the current time as its timestamp.
     /// This candidate can then be passed to [`Ledger::advance_to_next_block`] to be added to the ledger.
     ///
-    /// This function reads the current time while it holds the latest block.
+    /// This function reads the current time after it waits for any advance of the ledger in progress.
     /// It does not apply the timestamp checks of [`Ledger::prepare_advance_to_next_beacon_block_with_timestamp`].
     ///
     /// Note, that beacon blocks are only used for testing purposes.
@@ -157,11 +159,12 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             return Err(anyhow!("Ratifications are currently unsupported from the memory pool").into());
         }
 
+        // Hold this lock while preparing the template, so that the ledger does not advance mid-speculation.
+        let _advance_guard = self.advance_lock.read();
         // Retrieve the latest block as the previous block (for the next block).
-        // Hold this lock while preparing the template, so that the latest block does not change mid-speculation.
-        let previous_block = self.current_block.read();
+        let previous_block = self.latest_block_snapshot();
 
-        // Check the given timestamp against the locked previous block.
+        // Check the given timestamp against the previous block.
         if let BlockTemplateKind::BeaconAt(timestamp) = kind {
             check_beacon_block_timestamp::<N>(timestamp, previous_block.timestamp())?;
         }
@@ -198,38 +201,44 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// the blocks checks (e.g. [`Ledger::check_next_block`]).
     ///
     /// # Concurrency
-    /// It is guaranteed that at most one call of this function is executing at any time and that no reads to the Ledger
-    /// (e.g., by [`Self::prepare_advance_to_next_beacon_block`] or [`Self::check_next_block`]) execute while the ledger is advancing.
-    /// However, it is still possible that a *previously* valid block is rejected by a call to this function,
+    /// This function holds `advance_lock` for writing. So at most one call of this function runs at any time,
+    /// and no check or preparation of a block (e.g., by [`Self::prepare_advance_to_next_beacon_block`] or
+    /// [`Self::check_next_block`]) runs while the ledger advances.
+    /// The plain getters, such as [`Self::latest_height`], do not wait for this function.
+    /// While it runs, they can return the previous block while the stores and the caches already hold the new block.
+    /// See the locking section of [`Ledger`].
+    ///
+    /// It is still possible that a *previously* valid block is rejected by a call to this function,
     /// if the ledger advanced between calling `prepare_advance_to_next_*_block` and passing it to this function.
     ///
     /// # Panics
     /// This function panics if called from an async context.
     pub fn advance_to_next_block(&self, block: &Block<N>) -> Result<()> {
-        // Acquire a write lock to current_block to prevent current updates or reads to the block or state root.
-        let mut current_block = self.current_block.write();
+        // Hold this lock until the caches are updated, so that no other advance, check, or preparation runs.
+        let _advance_guard = self.advance_lock.write();
+        // Only an advance changes the latest block, so it stays the same until the swap below.
+        let (current_height, current_is_genesis) = {
+            let current_block = self.current_block.read();
+            (current_block.height(), current_block.is_genesis()?)
+        };
 
         // Check again for any possible race conditions.
-        if current_block.is_genesis()? {
+        if current_is_genesis {
             // current block is initialized as the genesis block, but the ledger will
             // also advance to it on startup.
             ensure!(
-                current_block.height() == block.height() || current_block.height() + 1 == block.height(),
+                current_height == block.height() || current_height + 1 == block.height(),
                 "The given block is not the direct successor of the latest block"
             );
         } else {
             ensure!(block.height() != 0, "Non-genesis blocks cannot have height 0");
             ensure!(
-                current_block.height() + 1 == block.height(),
+                current_height + 1 == block.height(),
                 "The given block is not the direct successor of the latest block"
             );
         }
         // Update the VM.
         self.vm.add_next_block(block).with_context(|| "Failed to add block to VM")?;
-        // Update the current block.
-        *current_block = block.clone();
-        // Drop the write lock on the current block.
-        drop(current_block);
 
         // Update the cached committee from storage.
         if let Ok(current_committee) = self.vm.finalize_store().committee_store().current_committee() {
@@ -263,6 +272,12 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
                 }
             }
         }
+
+        // Update the current block last, so that a getter never sees the new block with the caches of the previous one.
+        // The write lock is held only for the swap, not for the drop of the previous block.
+        let next_block = Arc::new(block.clone());
+        let previous_block = std::mem::replace(&mut *self.current_block.write(), next_block);
+        drop(previous_block);
 
         Ok(())
     }
@@ -369,10 +384,10 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// Constructs a block template for the next block in the ledger.
     ///
     /// # Concurrency
-    /// This function assumes that `previous_block` is identical to [`Self::current_block`]. To ensure this,
-    /// you should hold a read (or write) lock to the latter while calling this function.
-    /// Otherwise, it would be possible that the state root is inconsistent with the previous block, and for the
-    /// returned block template to be invalid.
+    /// This function assumes that `previous_block` is the latest block of the ledger. To ensure this,
+    /// hold `advance_lock` for reading while you take `previous_block` and call this function.
+    /// Otherwise, the state root and the caches can be inconsistent with the previous block,
+    /// and the returned block template can be invalid.
     ///
     /// # Panics
     /// This function panics if called from an async context.
@@ -396,10 +411,10 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         {
             true => (None, vec![], Field::<N>::zero(), 0u128),
             false => {
-                // Retrieve the latest epoch hash directly from the previous block.
-                // (so we avoid read-locking current_block again)
-                let latest_epoch_hash = match self.current_epoch_hash.read().as_ref() {
-                    Some(epoch_hash) => *epoch_hash,
+                // Retrieve the latest epoch hash.
+                let cached_epoch_hash = *self.current_epoch_hash.read();
+                let latest_epoch_hash = match cached_epoch_hash {
+                    Some(epoch_hash) => epoch_hash,
                     None => self.get_epoch_hash(previous_block.height())?,
                 };
                 // Retrieve the latest proof target.
@@ -495,7 +510,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
                 // Return the timestamp for the given committee lookback.
                 subdag.timestamp(&previous_committee_lookback)
             }
-            // The caller holds the lock on the previous block, so the clock is read after it.
+            // The caller holds `advance_lock`, so the clock is read after any advance of the ledger.
             BlockTemplateKind::BeaconNow => OffsetDateTime::now_utc().unix_timestamp(),
             BlockTemplateKind::BeaconAt(timestamp) => timestamp,
         };

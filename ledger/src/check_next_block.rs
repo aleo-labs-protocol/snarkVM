@@ -100,7 +100,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// * In most cases, you want to use [`Self::check_next_block`] instead to perform a full verification.
     /// * This will reject any blocks with a height <= the current height and any blocks with a height >= the current height + GC.
     ///   For the former, a valid block already exists and,for the latter, the comittee is still unknown.
-    /// * This function executes atomically, in that there is guaranteed to be no concurrent updates to the ledger during its execution.
+    /// * This function holds `advance_lock` for reading, so the ledger does not advance during its execution.
     ///   However there are no ordering guarantees *between* multiple invocations of this function, [`Self::check_block_content`] and [`Self::advance_to_next_block`].
     pub fn check_block_subdag(
         &self,
@@ -112,12 +112,11 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     }
 
     fn check_block_subdag_inner(&self, block: &Block<N>, prefix: &[PendingBlock<N>]) -> Result<(), CheckBlockError<N>> {
-        // Grab a lock to the latest_block in the ledger, to prevent concurrent writes to the ledger,
-        // and to ensure that this check is atomic.
-        //
+        // Hold this lock for the whole check, so that the ledger does not advance during it.
+        let _advance_guard = self.advance_lock.read();
         // Note: The latest block in the ledger is not necessarily the direct predecessor of `block`.
         // If `prefix` is non-empty the direct predecessor is the last entry in the prefix.
-        let latest_block = self.current_block.read();
+        let latest_block = self.latest_block_snapshot();
 
         // First check that the heights and hashes of the pending block sequence and of the new block are correct.
         // The hash checks should be redundant, but we perform them out of extra caution.
@@ -167,6 +166,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 
     /// Checks the given block is a valid next block with regard to the current state/height of the Ledger.
     ///
+    /// The subDAG check and the content check each hold `advance_lock` for reading.
+    /// If the ledger advances between them, the content check rejects the block.
+    ///
     /// # Panics
     /// This function panics if called from an async context.
     pub fn check_next_block<R: CryptoRng + Rng>(&self, block: &Block<N>, rng: &mut R) -> Result<()> {
@@ -187,7 +189,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     ///
     /// # Notes
     /// - This check can only succeed for pending blocks that are a direct successor of the latest block in the ledger.
-    /// - Execution of this function is atomic, and there is guaranteed to be no concurrent update to the ledger during its execution.
+    /// - This function holds `advance_lock` for reading, so the ledger does not advance during its execution.
     /// - Even though this function may return `Ok(block)`, advancing the ledger to this block may still fail, if there was an update to the ledger
     ///   *between* calling `check_block_content` and `advance_to_next_block`.
     ///   If your implementation requires atomicity across these two steps, you need to implement your own locking mechanism.
@@ -210,7 +212,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         block: &Block<N>,
         rng: &mut R,
     ) -> Result<(), CheckBlockError<N>> {
-        let latest_block = self.current_block.read();
+        // Hold this lock for the whole check, so that the ledger does not advance during it.
+        let _advance_guard = self.advance_lock.read();
+        let latest_block = self.latest_block_snapshot();
         let latest_block_timestamp = latest_block.timestamp();
 
         // Ensure, again, that the ledger has not advanced yet. This prevents cryptic errors form appearing during the block check.
@@ -245,8 +249,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         };
 
         // Get the latest epoch hash.
-        let latest_epoch_hash = match self.current_epoch_hash.read().as_ref() {
-            Some(epoch_hash) => *epoch_hash,
+        let cached_epoch_hash = *self.current_epoch_hash.read();
+        let latest_epoch_hash = match cached_epoch_hash {
+            Some(epoch_hash) => epoch_hash,
             None => self.get_epoch_hash(latest_block.height())?,
         };
 
