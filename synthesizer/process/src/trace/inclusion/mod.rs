@@ -64,7 +64,11 @@ pub enum InclusionVersion {
     V2 {
         /// The number of record commitments in blocks up to and including `N::INCLUSION_UPGRADE_HEIGHT()`.
         /// A `credits.aleo` record at a lower leaf index can only be spent by `credits.aleo/upgrade`.
-        upgrade_leaf_index: u32,
+        ///
+        /// It is a public input of each record spent by a `credits.aleo` transition, and of no other input. It may be
+        /// `None` if no `credits.aleo` transition spends a record: verifier inputs for such a record are refused
+        /// without it.
+        upgrade_leaf_index: Option<u32>,
     },
 }
 
@@ -309,7 +313,7 @@ impl<N: Network> Inclusion<N> {
     /// transitions.
     fn prepare_verifier_inputs_v2<'a>(
         commitments_root: N::StateRoot,
-        upgrade_leaf_index: u32,
+        upgrade_leaf_index: Option<u32>,
         transitions: impl ExactSizeIterator<Item = &'a Transition<N>>,
     ) -> Result<Vec<Vec<N::Field>>> {
         // Initialize the local commitments tree.
@@ -319,13 +323,9 @@ impl<N: Network> Inclusion<N> {
 
         // Construct the batch verifier inputs.
         for transition in transitions {
-            // Determine the `is_record_leaf_index_reached` flag and the threshold.
-            // This should be consistent with `Inclusion::prepare_v2`.
-            let (is_record_leaf_index_reached, upgrade_leaf_index) =
-                Self::upgrade_check_v2(transition, || Ok(upgrade_leaf_index))?;
-
             // Iterate through the inputs.
             let mut local_commitments_root = None;
+            let mut upgrade_check = None;
             for input in transition.inputs() {
                 // Filter the inputs for records.
                 if let Some(serial_number) = input.serial_number() {
@@ -333,6 +333,18 @@ impl<N: Network> Inclusion<N> {
                     let local_commitments_root = match local_commitments_root {
                         Some(root) => root,
                         None => *local_commitments_root.insert(local_commitments_tree.root()?),
+                    };
+                    // Determine the `is_record_leaf_index_reached` flag and the threshold once for the transition.
+                    // This should be consistent with `Inclusion::prepare_v2`.
+                    let (is_record_leaf_index_reached, upgrade_leaf_index) = match upgrade_check {
+                        Some(check) => check,
+                        None => *upgrade_check.insert(Self::upgrade_check_v2(transition, || {
+                            upgrade_leaf_index.ok_or_else(|| {
+                                anyhow!(
+                                    "Inclusion V2 needs the upgrade leaf index to verify a record spent by credits.aleo"
+                                )
+                            })
+                        })?),
                     };
                     // Add the public inputs to the batch verifier inputs.
                     batch_verifier_inputs.push(vec![
@@ -724,7 +736,7 @@ mod tests {
         );
         let verifier_inputs = Inclusion::prepare_verifier_inputs(
             root.into(),
-            InclusionVersion::V2 { upgrade_leaf_index },
+            InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) },
             [transition].iter(),
         )?
         .remove(0);
@@ -1155,7 +1167,7 @@ mod tests {
                 let transitions = earlier.iter().chain([&spend]).collect::<Vec<_>>();
                 let verifier_inputs = Inclusion::prepare_verifier_inputs(
                     commitments_root.into(),
-                    InclusionVersion::V2 { upgrade_leaf_index },
+                    InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) },
                     transitions.into_iter(),
                 )?;
                 let [verifier_inputs] = &verifier_inputs[..] else { bail!("Expected one record input") };
@@ -1199,6 +1211,50 @@ mod tests {
             Field::rand(rng),
             Field::rand(rng),
         )
+    }
+
+    /// The verifier refuses inputs for a record spent by `credits.aleo` without the upgrade leaf index, and needs it
+    /// for no other input.
+    #[test]
+    fn test_upgrade_leaf_index_is_needed_only_for_credits_records() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let root = Field::<CurrentNetwork>::rand(rng);
+        let transition = |program: &str, input: Input<CurrentNetwork>, rng: &mut TestRng| {
+            Transition::new_unchecked(
+                Field::<CurrentNetwork>::rand(rng).into(),
+                ProgramID::from_str(program).unwrap(),
+                Identifier::from_str("transfer_private").unwrap(),
+                vec![input],
+                vec![],
+                Group::rand(rng),
+                Field::rand(rng),
+                Field::rand(rng),
+            )
+        };
+        let inputs = |transition: &Transition<CurrentNetwork>, upgrade_leaf_index| {
+            Inclusion::prepare_verifier_inputs(
+                root.into(),
+                InclusionVersion::V2 { upgrade_leaf_index },
+                [transition].into_iter(),
+            )
+        };
+
+        // A record spent by `credits.aleo` takes the upgrade leaf index as a public input.
+        let credits_record = transition("credits.aleo", Input::Record(Field::rand(rng), Field::rand(rng)), rng);
+        let error = inputs(&credits_record, None).unwrap_err();
+        assert!(error.to_string().contains("needs the upgrade leaf index"), "{error}");
+        let verifier_inputs = inputs(&credits_record, Some(3))?;
+        assert_eq!(verifier_inputs.len(), 1);
+        assert_eq!(verifier_inputs[0][5], *Field::<CurrentNetwork>::from_u32(3));
+
+        // A `credits.aleo` transition without a record input, and a record of another program, do not need it.
+        let credits_public = transition("credits.aleo", Input::Public(Field::rand(rng), None), rng);
+        assert!(inputs(&credits_public, None)?.is_empty());
+        let token_record = transition("token.aleo", Input::Record(Field::rand(rng), Field::rand(rng)), rng);
+        let verifier_inputs = inputs(&token_record, None)?;
+        assert_eq!(verifier_inputs.len(), 1);
+        assert_eq!(verifier_inputs[0][5], *Field::<CurrentNetwork>::from_u32(0));
+        Ok(())
     }
 
     /// The local commitments root of a transition is the root of a tree over the record outputs of the transitions
@@ -1255,7 +1311,7 @@ mod tests {
         let commitments_root = Field::<CurrentNetwork>::rand(rng);
         let verifier_inputs = Inclusion::prepare_verifier_inputs(
             commitments_root.into(),
-            InclusionVersion::V2 { upgrade_leaf_index: 7 },
+            InclusionVersion::V2 { upgrade_leaf_index: Some(7) },
             transitions.iter(),
         )?;
         assert_eq!(verifier_inputs.len(), 2 * transitions.len());
