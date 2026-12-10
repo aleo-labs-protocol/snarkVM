@@ -2091,6 +2091,11 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 }
 
 impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
+    /// The most commitments one call to [`Self::get_commitment_paths`] accepts: the most records one
+    /// execution can spend, which all prove against one root. An execution has at most
+    /// `Transaction::MAX_TRANSITIONS` transitions, each with at most `N::MAX_INPUTS` inputs.
+    pub const MAX_COMMITMENT_PATHS: usize = Transaction::<N>::MAX_TRANSITIONS * N::MAX_INPUTS;
+
     /// Returns the first height whose record commitments root is an anchor, or `None` if no root is.
     pub fn commitments_anchor_height(&self) -> Option<u32> {
         self.commitments_anchor_height
@@ -2136,10 +2141,15 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     /// Returns the current record commitments root and, for each of `commitments`, its Merkle path to
     /// that root. One read lock covers every path, so a block inserted meanwhile cannot give them
     /// different roots. Fails if the root is not an anchor, or if a commitment is in no block.
+    ///
+    /// Accepts at most [`Self::MAX_COMMITMENT_PATHS`] commitments.
     pub fn get_commitment_paths(&self, commitments: &[Field<N>]) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
-        // Restrict the number of commitments requested to the maximum number of inputs in a transition.
-        if commitments.len() > N::MAX_INPUTS {
-            bail!("Too many commitments provided: expected at most {}, got {}", N::MAX_INPUTS, commitments.len());
+        if commitments.len() > Self::MAX_COMMITMENT_PATHS {
+            bail!(
+                "Too many commitments provided: expected at most {}, got {}",
+                Self::MAX_COMMITMENT_PATHS,
+                commitments.len()
+            );
         }
         let trees = self.trees.read();
         ensure!(trees.commitments_complete, "The record commitments tree is incomplete");

@@ -1246,7 +1246,16 @@ mod tests {
         assert_eq!(store.find_commitment_leaf_index(&unknown).unwrap(), None);
         assert!(store.get_commitment_paths(&[leaves[0], unknown]).is_err());
         // Too many commitments fail.
-        assert!(store.get_commitment_paths(&vec![leaves[0]; CurrentNetwork::MAX_INPUTS + 1]).is_err());
+        let max = BlockStore::<CurrentNetwork, BlockMemory<CurrentNetwork>>::MAX_COMMITMENT_PATHS;
+        assert_eq!(max, Transaction::<CurrentNetwork>::MAX_TRANSITIONS * CurrentNetwork::MAX_INPUTS);
+        assert!(store.get_commitment_paths(&vec![leaves[0]; max + 1]).is_err());
+        // As many commitments as one execution can spend succeed, more than one transition's inputs.
+        let commitments = leaves.iter().copied().cycle().take(max).collect::<Vec<_>>();
+        assert!(commitments.len() > CurrentNetwork::MAX_INPUTS);
+        let (root, paths) = store.get_commitment_paths(&commitments).unwrap();
+        for (commitment, path) in commitments.iter().zip_eq(&paths) {
+            assert!(CurrentNetwork::verify_merkle_path_bhp(path, &root, &commitment.to_bits_le()));
+        }
         // The leaf count after each block delimits its leaves.
         let mut count = 0;
         for (height, block) in (0..).zip(&blocks) {
