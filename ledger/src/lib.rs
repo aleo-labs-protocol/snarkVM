@@ -219,7 +219,9 @@ pub enum RecordsFilter<N: Network> {
 /// ## Snapshot
 ///
 /// [`Ledger::snapshot`] returns the current snapshot without waiting for an advance.
-/// Every value in one snapshot belongs to the height of its block.
+/// Every value in one snapshot belongs to the height of its block, with one exception:
+/// if [`Ledger::advance_to_next_block`] fails to read the committee or the epoch hash of the new block,
+/// the new snapshot keeps the previous value, and the advance logs the error.
 /// The plain getters, such as [`Ledger::latest_height`] and [`Ledger::latest_epoch_hash`], each read
 /// the snapshot once. So two getters can read two snapshots if the ledger advances between them.
 /// A caller that needs several values of one height takes them from one snapshot.
@@ -335,7 +337,7 @@ impl<N: Network> LedgerSnapshot<N> {
             block: Arc::new(block),
             committee: Arc::new(vm.finalize_store().committee_store().current_committee()?),
             epoch_hash: get::epoch_hash_at(vm, height)?,
-            epoch_provers: Arc::new(load_epoch_provers(vm, genesis_block)),
+            epoch_provers: Arc::new(load_epoch_provers(vm, genesis_block, height)?),
         })
     }
 
@@ -370,14 +372,13 @@ fn count_provers<N: Network>(
     }
 }
 
-/// Loads the provers and the number of solutions they have submitted for the current epoch from the stores of `vm`.
+/// Loads the provers and the number of solutions they have submitted in the epoch of the block at
+/// `current_block_height`, up to that block, from the stores of `vm`.
 fn load_epoch_provers<N: Network, C: ConsensusStorage<N>>(
     vm: &VM<N, C>,
     genesis_block: &Block<N>,
-) -> IndexMap<Address<N>, u32> {
-    // Fetch the current block height.
-    let current_block_height = vm.block_store().current_block_height();
-
+    current_block_height: u32,
+) -> Result<IndexMap<Address<N>, u32>> {
     // Determine the first block to start checking.
     // Note that the epoch boundary (where current_block_height % N::NUM_BLOCKS_PER_EPOCH == 0) can contain solutions
     // for the previous epoch X. The subsequent block is the first block to contain solutions for the current epoch X+1.
@@ -386,21 +387,21 @@ fn load_epoch_provers<N: Network, C: ConsensusStorage<N>>(
 
     // If the epoch contains no blocks that have solutions for the epoch.
     if start > current_block_height {
-        return IndexMap::new();
+        return Ok(IndexMap::new());
     }
 
     // Collect the addresses of the solutions submitted in the current epoch.
     let solution_addresses = cfg_into_iter!(start..=current_block_height)
-        .flat_map(|height| match get::solutions_at(vm, genesis_block, height).as_deref() {
-            Ok(Some(solutions)) => solutions.iter().map(|(_, s)| s.address()).collect::<Vec<_>>(),
-            _ => vec![],
+        .map(|height| {
+            let solutions = get::solutions_at(vm, genesis_block, height)?;
+            Ok(solutions.as_deref().map(|solutions| solutions.values().map(|s| s.address()).collect::<Vec<_>>()))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
 
     // Count the number of occurrences of each address in the epoch blocks.
     let mut epoch_provers = IndexMap::new();
-    count_provers(&mut epoch_provers, solution_addresses);
-    epoch_provers
+    count_provers(&mut epoch_provers, solution_addresses.into_iter().flatten().flatten());
+    Ok(epoch_provers)
 }
 
 /// Wraps a failure to open the consensus store. The `snarkos clean` advice is left out for an
@@ -553,6 +554,11 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         let latest_height = match vm.block_store().max_height() {
             Some(max_height) => max_height,
             None => {
+                // An advance from an empty ledger runs these checks on its block.
+                if !genesis_block.is_genesis()? {
+                    ensure!(genesis_block.height() != 0, "Non-genesis blocks cannot have height 0");
+                    bail!("The given block is not the direct successor of the latest block");
+                }
                 vm.add_next_block(&genesis_block).with_context(|| "Failed to add block to VM")?;
                 0
             }
@@ -628,9 +634,10 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         self.vm.block_store().cache_block_tree()
     }
 
-    /// Loads the provers and the number of solutions they have submitted for the current epoch.
-    pub fn load_epoch_provers(&self) -> IndexMap<Address<N>, u32> {
-        load_epoch_provers(&self.vm, &self.genesis_block)
+    /// Loads the provers and the number of solutions they have submitted for the current epoch,
+    /// up to the latest block in the stores.
+    pub fn load_epoch_provers(&self) -> Result<IndexMap<Address<N>, u32>> {
+        load_epoch_provers(&self.vm, &self.genesis_block, self.vm.block_store().current_block_height())
     }
 
     /// Returns the VM.

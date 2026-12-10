@@ -227,25 +227,28 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         // Update the VM.
         self.vm.add_next_block(block).with_context(|| "Failed to add block to VM")?;
 
-        // Read the committee from storage, or keep the previous one if storage has none.
+        // Read the committee from storage. If the read fails, keep the previous committee.
         let committee = match self.vm.finalize_store().committee_store().current_committee() {
             Ok(current_committee) => Arc::new(current_committee),
-            Err(_) => previous.committee().clone(),
+            Err(error) => {
+                error!("Failed to update the current committee at block {}: {error:#}", block.height());
+                previous.committee().clone()
+            }
         };
 
         // Solutions that land on exactly the epoch boundary are still considered part of the previous epoch,
         // because they were created prior to the advancement to the new epoch (using the previous epoch's puzzle).
         let new_epoch = block.height().is_multiple_of(N::NUM_BLOCKS_PER_EPOCH);
 
-        // At the start of a new epoch, update and log the current epoch hash.
+        // At the start of a new epoch, update and log the current epoch hash. If the read fails, keep the previous one.
         let epoch_hash = match new_epoch {
             true => match self.get_epoch_hash(block.height()) {
                 Ok(epoch_hash) => {
                     trace!("Updating the current epoch hash at block {} to '{epoch_hash}'", block.height());
                     epoch_hash
                 }
-                Err(_) => {
-                    error!("Failed to update the current epoch hash at block {}", block.height());
+                Err(error) => {
+                    error!("Failed to update the current epoch hash at block {}: {error:#}", block.height());
                     previous.epoch_hash()
                 }
             },
