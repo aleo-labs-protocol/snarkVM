@@ -1,0 +1,302 @@
+// Copyright (c) 2019-2026 Provable Inc.
+// This file is part of the snarkVM library.
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at:
+
+// http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::*;
+
+use snarkvm_circuit_types::U32;
+
+/// The depth of the Merkle tree for the record commitments.
+const COMMITMENTS_DEPTH: u8 = console::COMMITMENTS_DEPTH;
+/// The depth of the Merkle tree for the record commitments output by the transitions of one execution.
+const LOCAL_COMMITMENTS_DEPTH: u8 = console::LOCAL_COMMITMENTS_DEPTH;
+
+/// The Merkle path for a record commitment in the record commitments tree.
+pub type CommitmentsPath<A> = MerklePath<A, COMMITMENTS_DEPTH>;
+
+/// Returns `true` if `path` takes the record commitment `commitment` to `commitments_root` after all
+/// `COMMITMENTS_DEPTH` levels when `is_global`, and to `local_commitments_root` after the first
+/// `LOCAL_COMMITMENTS_DEPTH` levels otherwise.
+///
+/// The leaf is `commitment.to_bits_le()`, and the leaf and node hashes are those of the console `CommitmentsTree`
+/// and `LocalCommitmentsTree`. A `Field` caches its bits, so a caller that also needs the bits of `commitment` pays
+/// for its decomposition once, if it computes them on the same `Field` (or on a clone made after the bits were
+/// computed).
+///
+/// # Soundness
+/// Write `e` for the empty hash `BHP512(true || 0 || 0)`. A console tree pads its leaf level with `e`, and pads each
+/// level above its smallest power-of-two subtree with `e` as the right sibling. The node hash is collision resistant
+/// and fixes its two children, and the leaf index bit fixes which child the walk came from, so a walk that reaches
+/// a tree's node at level `d` passes through that tree's node at every level below `d`, at the position the low `d`
+/// index bits name. At level 0 that node is either a leaf hash `BHP1024(false || c)`, which fixes `c` to the leaf's
+/// commitment, or the padding `e`. Reaching a padding node is infeasible: `e` at level 0 would make a leaf hash equal
+/// to a node hash, and `e` as a padding sibling above level 0 would make the walk's node below it zero, which no
+/// BHP hash outputs without a discrete-logarithm relation between its bases. The empty tree is the padding alone
+/// (`e` at level 0, then `e` siblings), so its root admits no commitment.
+///
+/// A local spend therefore holds a leaf of the tree whose root is `local_commitments_root`, which the verifier
+/// computes from the transitions before this one. Its node at level `LOCAL_COMMITMENTS_DEPTH` depends only on the
+/// commitment, the first `LOCAL_COMMITMENTS_DEPTH` siblings and the first `LOCAL_COMMITMENTS_DEPTH` index bits. The
+/// siblings and index bits above them only reach the node at level `COMMITMENTS_DEPTH`, which `is_global` discards,
+/// and the leaf index, which the caller compares only for a global spend. A global spend is checked as
+/// `MerklePath::verify` checks it, over all `COMMITMENTS_DEPTH` levels.
+pub fn verify_commitments_path<A: Aleo>(
+    path: &CommitmentsPath<A>,
+    commitments_root: &Field<A>,
+    local_commitments_root: &Field<A>,
+    commitment: &Field<A>,
+    is_global: &Boolean<A>,
+) -> Boolean<A> {
+    let nodes = commitments_path_nodes(path, commitment);
+    // `commitments_path_nodes` returns `COMMITMENTS_DEPTH + 1` nodes, and `LOCAL_COMMITMENTS_DEPTH < COMMITMENTS_DEPTH`.
+    let (local_node, node) = (&nodes[LOCAL_COMMITMENTS_DEPTH as usize], &nodes[COMMITMENTS_DEPTH as usize]);
+    // Select the node and the root it must equal.
+    let candidate = Field::ternary(is_global, node, local_node);
+    let root = Field::ternary(is_global, commitments_root, local_commitments_root);
+    root.is_equal(&candidate)
+}
+
+/// Returns the nodes of the walk of `path` from the record commitment `commitment`: the leaf hash, then the node
+/// after each of the `DEPTH` levels.
+///
+/// The hashes are those of `MerklePath::verify` with the BHP leaf and path hashers of `Aleo::verify_merkle_path_bhp`.
+fn commitments_path_nodes<A: Aleo, const DEPTH: u8>(
+    path: &MerklePath<A, DEPTH>,
+    commitment: &Field<A>,
+) -> Vec<Field<A>> {
+    let mut nodes = Vec::with_capacity(DEPTH as usize + 1);
+    // Hash the leaf, prepended with a `false` bit.
+    let mut node = A::hash_bhp1024(&[&[Boolean::constant(false)], &commitment.to_bits_le()[..]].concat());
+    // The leaf index bits select the side of the current node at each level.
+    let indicators = path.leaf_index().to_bits_le().into_iter().take(DEPTH as usize).map(|bit| !bit);
+    for (indicator, sibling) in indicators.zip_eq(path.siblings()) {
+        let left = Field::ternary(&indicator, &node, sibling);
+        let right = Field::ternary(&indicator, sibling, &node);
+        nodes.push(node);
+        // Hash the children, prepended with a `true` bit.
+        let mut input = vec![Boolean::constant(true)];
+        left.write_bits_le(&mut input);
+        right.write_bits_le(&mut input);
+        node = A::hash_bhp512(&input);
+    }
+    nodes.push(node);
+    nodes
+}
+
+/// Returns the leaf index of `path`, and enforces that bits `COMMITMENTS_DEPTH..64` of its `U64` leaf index are zero.
+///
+/// The path walk reads only the lower `COMMITMENTS_DEPTH` bits of the leaf index. Without this check a prover could
+/// set the upper bits freely, and any comparison on the full `U64` would be the prover's choice.
+pub fn commitments_leaf_index<A: Aleo>(path: &CommitmentsPath<A>) -> U32<A> {
+    U32::from_bits_le(&path.leaf_index().to_bits_le())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Circuit;
+    use console::{
+        CommitmentsPath as ConsoleCommitmentsPath,
+        LocalCommitmentsPath as ConsoleLocalCommitmentsPath,
+        Network,
+    };
+    use snarkvm_utilities::rand::{TestRng, Uniform};
+
+    type CurrentNetwork = <Circuit as Environment>::Network;
+
+    const ITERATIONS: usize = 10;
+
+    /// Returns `num_leaves` random record commitments, and their leaves.
+    fn sample_commitments(
+        num_leaves: usize,
+        rng: &mut TestRng,
+    ) -> (Vec<console::Field<CurrentNetwork>>, Vec<Vec<bool>>) {
+        let commitments =
+            (0..num_leaves).map(|_| console::Field::rand(rng)).collect::<Vec<console::Field<CurrentNetwork>>>();
+        let leaves = commitments.iter().map(|commitment| commitment.to_bits_le()).collect::<Vec<Vec<bool>>>();
+        (commitments, leaves)
+    }
+
+    /// Returns the path of `COMMITMENTS_DEPTH` levels that has `local_path` as its first levels, then random
+    /// siblings, and random leaf index bits above the local ones.
+    fn sample_padded_path(
+        local_path: &ConsoleLocalCommitmentsPath<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Result<ConsoleCommitmentsPath<CurrentNetwork>> {
+        let upper_bits = u64::from(u32::rand(rng)) >> LOCAL_COMMITMENTS_DEPTH << LOCAL_COMMITMENTS_DEPTH;
+        let leaf_index = *local_path.leaf_index() | upper_bits;
+        let mut siblings = local_path.siblings().to_vec();
+        siblings.extend((LOCAL_COMMITMENTS_DEPTH..COMMITMENTS_DEPTH).map(|_| console::Field::rand(rng)));
+        ConsoleCommitmentsPath::try_from((console::U64::new(leaf_index), siblings))
+    }
+
+    /// Checks `verify_commitments_path` for a record at a sampled position of a tree that is the global tree if
+    /// `is_global` and the local tree otherwise. The root of the other tree is random.
+    #[allow(clippy::too_many_arguments)]
+    fn check_verify(
+        mode: Mode,
+        is_global: bool,
+        is_valid_leaf: bool,
+        is_valid_root: bool,
+        num_constants: u64,
+        num_public: u64,
+        num_private: u64,
+        num_constraints: u64,
+    ) -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        for i in 0..ITERATIONS {
+            let (commitments, leaves) = sample_commitments(1 + i * 3, rng);
+            let index = i % commitments.len();
+            let commitment = if is_valid_leaf { commitments[index] } else { console::Field::rand(rng) };
+            let (path, tree_root, is_valid) = if is_global {
+                let tree = CurrentNetwork::merkle_tree_bhp::<COMMITMENTS_DEPTH>(&leaves)?;
+                let path = tree.prove(index, &leaves[index])?;
+                let root = if is_valid_root { *tree.root() } else { console::Field::rand(rng) };
+                let is_valid = CurrentNetwork::verify_merkle_path_bhp(&path, &root, &commitment.to_bits_le());
+                (path, root, is_valid)
+            } else {
+                let tree = CurrentNetwork::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&leaves)?;
+                let local_path = tree.prove(index, &leaves[index])?;
+                let root = if is_valid_root { *tree.root() } else { console::Field::rand(rng) };
+                let is_valid = CurrentNetwork::verify_merkle_path_bhp(&local_path, &root, &commitment.to_bits_le());
+                (sample_padded_path(&local_path, rng)?, root, is_valid)
+            };
+            assert_eq!(is_valid, is_valid_leaf && is_valid_root);
+            let other_root = console::Field::rand(rng);
+            let (commitments_root, local_commitments_root) =
+                if is_global { (tree_root, other_root) } else { (other_root, tree_root) };
+
+            Circuit::scope(format!("{mode} {is_global} {is_valid_leaf} {is_valid_root} {i}"), || {
+                let path = CommitmentsPath::<Circuit>::new(mode, path);
+                let commitments_root = Field::new(mode, commitments_root);
+                let local_commitments_root = Field::new(mode, local_commitments_root);
+                let commitment = Field::new(mode, commitment);
+                let is_global = Boolean::new(mode, is_global);
+                let candidate =
+                    verify_commitments_path(&path, &commitments_root, &local_commitments_root, &commitment, &is_global);
+                assert_eq!(candidate.eject_value(), is_valid);
+                // The first iteration also allocates constants that later iterations reuse.
+                if i > 0 {
+                    assert_scope!(num_constants, num_public, num_private, num_constraints);
+                }
+            });
+            Circuit::reset();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_commitments_path_constant() -> Result<()> {
+        for is_global in [true, false] {
+            check_verify(Mode::Constant, is_global, true, true, 52273, 0, 0, 0)?;
+            check_verify(Mode::Constant, is_global, false, true, 52273, 0, 0, 0)?;
+            check_verify(Mode::Constant, is_global, true, false, 52273, 0, 0, 0)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_commitments_path_public() -> Result<()> {
+        for is_global in [true, false] {
+            check_verify(Mode::Public, is_global, true, true, 13493, 100, 61140, 61335)?;
+            check_verify(Mode::Public, is_global, false, true, 13493, 100, 61140, 61335)?;
+            check_verify(Mode::Public, is_global, true, false, 13493, 100, 61140, 61335)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_commitments_path_private() -> Result<()> {
+        for is_global in [true, false] {
+            check_verify(Mode::Private, is_global, true, true, 13493, 0, 61240, 61335)?;
+            check_verify(Mode::Private, is_global, false, true, 13493, 0, 61240, 61335)?;
+            check_verify(Mode::Private, is_global, true, false, 13493, 0, 61240, 61335)?;
+        }
+        Ok(())
+    }
+
+    /// The circuit's walk reaches the root of the console local commitments tree from every leaf, after
+    /// `LOCAL_COMMITMENTS_DEPTH` levels of the local path, and after the same levels of the padded path.
+    #[test]
+    fn test_local_node_is_console_root() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let capacity = 1 << LOCAL_COMMITMENTS_DEPTH;
+        for num_leaves in [1, 2, 3, 5, 8, 13, capacity] {
+            let (commitments, leaves) = sample_commitments(num_leaves, rng);
+            let tree = CurrentNetwork::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&leaves)?;
+            for (index, commitment) in commitments.iter().enumerate() {
+                let local_path = tree.prove(index, &leaves[index])?;
+                let commitment = Field::<Circuit>::constant(*commitment);
+                let path = MerklePath::<Circuit, LOCAL_COMMITMENTS_DEPTH>::constant(local_path.clone());
+                let nodes = commitments_path_nodes(&path, &commitment);
+                assert_eq!(nodes[LOCAL_COMMITMENTS_DEPTH as usize].eject_value(), *tree.root(), "{index}/{num_leaves}");
+                // The padded path of a few leaves reaches the same node.
+                if index == 0 || index + 1 == num_leaves {
+                    let path = CommitmentsPath::<Circuit>::constant(sample_padded_path(&local_path, rng)?);
+                    let nodes = commitments_path_nodes(&path, &commitment);
+                    assert_eq!(nodes[LOCAL_COMMITMENTS_DEPTH as usize].eject_value(), *tree.root());
+                }
+                Circuit::reset();
+            }
+        }
+        Ok(())
+    }
+
+    /// The root of an empty tree is the padding alone: the empty hash at the leaf level, then the empty hash as the
+    /// sibling at every level. A walk from a commitment along that padding does not reach it.
+    #[test]
+    fn test_empty_local_root() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let tree = CurrentNetwork::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&[])?;
+        let hash_children = |left: console::Field<CurrentNetwork>, right: console::Field<CurrentNetwork>| {
+            CurrentNetwork::hash_bhp512(&[vec![true], left.to_bits_le(), right.to_bits_le()].concat())
+        };
+        let empty_hash = hash_children(console::Field::zero(), console::Field::zero())?;
+        let mut root = empty_hash;
+        for _ in 0..LOCAL_COMMITMENTS_DEPTH {
+            root = hash_children(root, empty_hash)?;
+        }
+        assert_eq!(*tree.root(), root);
+
+        // The empty tree has no leaf to prove.
+        let (commitments, leaves) = sample_commitments(1, rng);
+        assert!(tree.prove(0, &leaves[0]).is_err());
+        // The padding siblings take a commitment elsewhere.
+        let siblings = vec![empty_hash; LOCAL_COMMITMENTS_DEPTH as usize];
+        let path = ConsoleLocalCommitmentsPath::<CurrentNetwork>::try_from((console::U64::new(0), siblings))?;
+        assert!(!CurrentNetwork::verify_merkle_path_bhp(&path, tree.root(), &leaves[0]));
+        let path = MerklePath::<Circuit, LOCAL_COMMITMENTS_DEPTH>::constant(path);
+        let nodes = commitments_path_nodes(&path, &Field::constant(commitments[0]));
+        assert_ne!(nodes[LOCAL_COMMITMENTS_DEPTH as usize].eject_value(), *tree.root());
+        Ok(())
+    }
+
+    #[test]
+    fn test_commitments_leaf_index() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let (_, leaves) = sample_commitments(7, rng);
+        let tree = CurrentNetwork::merkle_tree_bhp::<COMMITMENTS_DEPTH>(&leaves)?;
+        for (index, leaf) in leaves.iter().enumerate() {
+            let path = CommitmentsPath::<Circuit>::new(Mode::Private, tree.prove(index, leaf)?);
+            Circuit::scope(format!("leaf index {index}"), || {
+                let leaf_index = commitments_leaf_index(&path);
+                assert_eq!(*leaf_index.eject_value() as usize, index);
+                assert_scope!(0, 0, 0, 1);
+            });
+            Circuit::reset();
+        }
+        Ok(())
+    }
+}

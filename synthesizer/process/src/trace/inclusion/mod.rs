@@ -21,6 +21,9 @@ pub use assignment_v0::*;
 mod assignment;
 pub use assignment::*;
 
+mod assignment_v2;
+pub use assignment_v2::*;
+
 use crate::Stack;
 
 use circuit::{
@@ -29,24 +32,51 @@ use circuit::{
 };
 use console::{
     network::prelude::*,
-    program::{InputID, StatePath, TRANSACTION_DEPTH, TransactionLeaf, TransitionLeaf, TransitionPath},
+    program::{
+        COMMITMENTS_DEPTH,
+        CommitmentsPath,
+        InputID,
+        LOCAL_COMMITMENTS_DEPTH,
+        LocalCommitmentsPath,
+        LocalCommitmentsTree,
+        StatePath,
+        TRANSACTION_DEPTH,
+        TransactionLeaf,
+        TransitionLeaf,
+        TransitionPath,
+    },
     types::{Field, Group},
 };
 use snarkvm_ledger_block::{Transaction, Transition};
 use snarkvm_ledger_query::QueryTrait;
 
-use std::collections::{HashMap, VecDeque};
+use std::{
+    any::{Any, TypeId},
+    collections::{HashMap, VecDeque},
+    sync::{LazyLock, RwLock},
+};
 
 #[derive(Clone, Copy, Debug)]
 pub enum InclusionVersion {
     V0,
     V1,
+    /// Inclusion in the record commitments tree.
+    V2 {
+        /// The number of record commitments in blocks up to and including `N::INCLUSION_UPGRADE_HEIGHT()`.
+        /// A `credits.aleo` record at a lower leaf index can only be spent by `credits.aleo/upgrade`.
+        ///
+        /// It is a public input of each record spent by a `credits.aleo` transition, and of no other input. It may be
+        /// `None` if no `credits.aleo` transition spends a record: verifier inputs for such a record are refused
+        /// without it.
+        upgrade_leaf_index: Option<u32>,
+    },
 }
 
 #[derive(Clone, Debug)]
 pub enum InclusionAssignmentWrapper<N: Network> {
     V0(InclusionV0Assignment<N>),
     V1(InclusionAssignment<N>),
+    V2(InclusionV2Assignment<N>),
 }
 
 #[derive(Clone, Debug)]
@@ -135,6 +165,77 @@ impl<N: Network> Inclusion<N> {
     }
 }
 
+/// The local commitments tree of an execution: the record outputs of its transitions, in transition order and then
+/// output order. The local commitments root of a transition is the root of this tree over the transitions before it.
+struct LocalCommitments<N: Network> {
+    /// The record commitments, in order.
+    commitments: Vec<Field<N>>,
+    /// The tree over a prefix of `commitments`, built when a root or path is first needed, and appended to after.
+    tree: Option<LocalCommitmentsTree<N>>,
+}
+
+impl<N: Network> LocalCommitments<N> {
+    /// Initializes an empty local commitments tree.
+    fn new() -> Self {
+        Self { commitments: Vec::new(), tree: None }
+    }
+
+    /// Appends the record commitments of the outputs of `transition`.
+    fn append_transition(&mut self, transition: &Transition<N>) {
+        self.commitments.extend(transition.outputs().iter().filter_map(|output| output.commitment()).copied());
+    }
+
+    /// Returns the tree over all record commitments so far, if there are any.
+    fn tree(&mut self) -> Result<Option<&LocalCommitmentsTree<N>>> {
+        if self.commitments.is_empty() {
+            return Ok(None);
+        }
+        let num_leaves = self.tree.as_ref().map_or(0, |tree| tree.number_of_leaves());
+        if num_leaves < self.commitments.len() {
+            let leaves =
+                self.commitments[num_leaves..].iter().map(|commitment| commitment.to_bits_le()).collect::<Vec<_>>();
+            match &mut self.tree {
+                Some(tree) => tree.append(&leaves)?,
+                None => self.tree = Some(N::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&leaves)?),
+            }
+        }
+        Ok(self.tree.as_ref())
+    }
+
+    /// Returns the root of the tree over all record commitments so far.
+    fn root(&mut self) -> Result<Field<N>> {
+        match self.tree()? {
+            Some(tree) => Ok(*tree.root()),
+            None => empty_local_commitments_root::<N>(),
+        }
+    }
+
+    /// Returns the path of `commitment` in the tree over all record commitments so far.
+    fn prove(&mut self, commitment: &Field<N>) -> Result<LocalCommitmentsPath<N>> {
+        let Some(index) = self.commitments.iter().position(|candidate| candidate == commitment) else {
+            bail!("Commitment {commitment} is not a record output of an earlier transition")
+        };
+        match self.tree()? {
+            Some(tree) => tree.prove(index, &commitment.to_bits_le()),
+            None => bail!("The local commitments tree is empty"),
+        }
+    }
+}
+
+/// Returns the root of an empty local commitments tree, computed once per network.
+fn empty_local_commitments_root<N: Network>() -> Result<Field<N>> {
+    /// The roots, by the type of their network.
+    static ROOTS: LazyLock<RwLock<HashMap<TypeId, Box<dyn Any + Send + Sync>>>> = LazyLock::new(Default::default);
+
+    let key = TypeId::of::<N>();
+    if let Some(root) = ROOTS.read().map_err(|_| anyhow!("Poisoned lock"))?.get(&key) {
+        return root.downcast_ref::<Field<N>>().copied().ok_or_else(|| anyhow!("Mistyped empty commitments root"));
+    }
+    let root = *N::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&[])?.root();
+    ROOTS.write().map_err(|_| anyhow!("Poisoned lock"))?.insert(key, Box::new(root));
+    Ok(root)
+}
+
 impl<N: Network> Inclusion<N> {
     /// Returns the verifier public inputs for the given global state root, inclusion version, and transitions.
     pub fn prepare_verifier_inputs<'a>(
@@ -142,6 +243,11 @@ impl<N: Network> Inclusion<N> {
         inclusion_version: InclusionVersion,
         transitions: impl ExactSizeIterator<Item = &'a Transition<N>>,
     ) -> Result<Vec<Vec<N::Field>>> {
+        // Inclusion V2 proves inclusion in the record commitments tree.
+        if let InclusionVersion::V2 { upgrade_leaf_index } = inclusion_version {
+            return Self::prepare_verifier_inputs_v2(global_state_root, upgrade_leaf_index, transitions);
+        }
+
         // Determine the number of transitions.
         let num_transitions = transitions.len();
 
@@ -180,6 +286,7 @@ impl<N: Network> Inclusion<N> {
                             verifier_inputs.push(*Field::<N>::from_bits_le(&[is_record_block_height_reached])?);
                             verifier_inputs.push(*Field::<N>::from_u32(upgrade_block_height));
                         }
+                        InclusionVersion::V2 { .. } => bail!("Inclusion V2 has its own verifier inputs"),
                     }
                     batch_verifier_inputs.push(verifier_inputs);
                 }
@@ -201,17 +308,93 @@ impl<N: Network> Inclusion<N> {
 
         Ok(batch_verifier_inputs)
     }
+
+    /// Returns the inclusion V2 verifier public inputs for the given commitments root, upgrade leaf index, and
+    /// transitions.
+    fn prepare_verifier_inputs_v2<'a>(
+        commitments_root: N::StateRoot,
+        upgrade_leaf_index: Option<u32>,
+        transitions: impl ExactSizeIterator<Item = &'a Transition<N>>,
+    ) -> Result<Vec<Vec<N::Field>>> {
+        // Initialize the local commitments tree.
+        let mut local_commitments_tree = LocalCommitments::<N>::new();
+        // Initialize a vector for the batch verifier inputs.
+        let mut batch_verifier_inputs = vec![];
+
+        // Construct the batch verifier inputs.
+        for transition in transitions {
+            // Iterate through the inputs.
+            let mut local_commitments_root = None;
+            let mut upgrade_check = None;
+            for input in transition.inputs() {
+                // Filter the inputs for records.
+                if let Some(serial_number) = input.serial_number() {
+                    // Compute the local commitments root once for the transition.
+                    let local_commitments_root = match local_commitments_root {
+                        Some(root) => root,
+                        None => *local_commitments_root.insert(local_commitments_tree.root()?),
+                    };
+                    // Determine the `is_record_leaf_index_reached` flag and the threshold once for the transition.
+                    // This should be consistent with `Inclusion::prepare_v2`.
+                    let (is_record_leaf_index_reached, upgrade_leaf_index) = match upgrade_check {
+                        Some(check) => check,
+                        None => *upgrade_check.insert(Self::upgrade_check_v2(transition, || {
+                            upgrade_leaf_index.ok_or_else(|| {
+                                anyhow!(
+                                    "Inclusion V2 needs the upgrade leaf index to verify a record spent by credits.aleo"
+                                )
+                            })
+                        })?),
+                    };
+                    // Add the public inputs to the batch verifier inputs.
+                    batch_verifier_inputs.push(vec![
+                        N::Field::one(),
+                        **commitments_root,
+                        *local_commitments_root,
+                        **serial_number,
+                        *Field::<N>::from_bits_le(&[is_record_leaf_index_reached])?,
+                        *Field::<N>::from_u32(upgrade_leaf_index),
+                    ]);
+                }
+            }
+
+            // Append the record outputs of the transition to the local commitments tree.
+            local_commitments_tree.append_transition(transition);
+        }
+
+        // Ensure the commitments root is not zero.
+        if batch_verifier_inputs.is_empty() && *commitments_root == Field::zero() {
+            bail!("Inclusion expected the global state root in the execution to *not* be zero")
+        }
+
+        Ok(batch_verifier_inputs)
+    }
+
+    /// Returns the `is_record_leaf_index_reached` flag and the threshold for the record inputs of `transition`.
+    /// A `credits.aleo` record from a block up to and including `N::INCLUSION_UPGRADE_HEIGHT()` can only be spent by
+    /// `credits.aleo/upgrade`, and `credits.aleo/upgrade` can only spend such a record. Other programs' records carry
+    /// no check.
+    fn upgrade_check_v2(
+        transition: &Transition<N>,
+        upgrade_leaf_index: impl FnOnce() -> Result<u32>,
+    ) -> Result<(bool, u32)> {
+        match transition.is_credits() {
+            true => Ok((!transition.is_upgrade(), upgrade_leaf_index()?)),
+            false => Ok((true, 0)),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use circuit::AleoV0;
+    use circuit::{AleoTestnetV0, AleoV0, environment::compare_constraints};
     use console::{
-        network::MainnetV0,
+        network::{MainnetV0, TestnetV0},
         program::{
             BLOCKS_DEPTH,
             BlockPath,
+            COMMITMENTS_DEPTH,
             Identifier,
             Plaintext,
             ProgramID,
@@ -220,9 +403,18 @@ mod tests {
         },
         types::{U32, U64},
     };
+    use snarkvm_algorithms::r1cs::{ConstraintSynthesizer, TestConstraintSystem};
     use snarkvm_ledger_block::{Input, Output};
 
     type CurrentNetwork = MainnetV0;
+
+    /// Returns `true` if the assignment satisfies all of its constraints.
+    fn is_satisfied(assignment: &circuit::Assignment<<CurrentNetwork as Environment>::Field>) -> bool {
+        assignment.constraints().iter().all(|constraint| {
+            let (a, b, c) = constraint.to_terms();
+            a.value() * b.value() == c.value()
+        })
+    }
 
     /// Returns `true` if the inclusion circuit accepts a record from block `height`, spent by `program`/`function`.
     fn accepts(program: &str, function: &str, height: u32, rng: &mut TestRng) -> Result<bool> {
@@ -316,6 +508,818 @@ mod tests {
             assert_eq!(accepts("credits.aleo", "upgrade", height, rng)?, needs_upgrade, "height {height}");
             // Other programs' records carry no height check.
             assert!(accepts("token.aleo", "transfer", height, rng)?, "height {height}");
+        }
+        Ok(())
+    }
+
+    /// Returns a gamma for `commitment`, and the serial number of the record.
+    fn sample_serial_number(
+        commitment: Field<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Result<(Group<CurrentNetwork>, Field<CurrentNetwork>)> {
+        let gamma = Group::rand(rng);
+        Ok((gamma, Record::<CurrentNetwork, Plaintext<CurrentNetwork>>::serial_number_from_gamma(&gamma, commitment)?))
+    }
+
+    /// Returns an inclusion V2 assignment for a record at `leaf_index` in a tree of `num_leaves` leaves: the record
+    /// commitments tree if `is_global`, and the local commitments tree otherwise. The other root is random.
+    fn sample_v2_assignment(
+        num_leaves: usize,
+        leaf_index: usize,
+        is_global: bool,
+        rng: &mut TestRng,
+    ) -> Result<InclusionV2Assignment<CurrentNetwork>> {
+        let leaves = (0..num_leaves).map(|_| Field::<CurrentNetwork>::rand(rng).to_bits_le()).collect::<Vec<_>>();
+        let commitment = Field::from_bits_le(&leaves[leaf_index])?;
+        let (gamma, serial_number) = sample_serial_number(commitment, rng)?;
+        let other_root = Field::rand(rng);
+        match is_global {
+            true => {
+                let tree = CurrentNetwork::merkle_tree_bhp::<COMMITMENTS_DEPTH>(&leaves)?;
+                let path = tree.prove(leaf_index, &leaves[leaf_index])?;
+                Ok(InclusionV2Assignment::new_global(
+                    path,
+                    commitment,
+                    gamma,
+                    serial_number,
+                    *tree.root(),
+                    other_root,
+                    true,
+                    0,
+                ))
+            }
+            false => {
+                let tree = CurrentNetwork::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&leaves)?;
+                let path = tree.prove(leaf_index, &leaves[leaf_index])?;
+                InclusionV2Assignment::new_local(
+                    &path,
+                    commitment,
+                    gamma,
+                    serial_number,
+                    other_root,
+                    *tree.root(),
+                    true,
+                    0,
+                )
+            }
+        }
+    }
+
+    /// The SHA-256 digest of the structure of the inclusion V2 constraint system, as
+    /// `R1CS::structural_digest` computes it: each constraint's linear combinations, with their constants,
+    /// variable indexes and coefficients, but no values.
+    const INCLUSION_V2_R1CS_DIGEST: &str = "b1e8ae4b62c2721e67efa46ddcaf10c48d14112e89b39d24032f3a166d87fc32";
+
+    /// Locks the size and the structure of the inclusion V2 circuit. The circuit must fit Varuna's 2^16 constraint
+    /// and variable domains.
+    ///
+    /// Any change to the constraints, their order, or their variables or coefficients changes the digest. A change of
+    /// the digest means the shipped keys must be generated again. The test does not index the circuit, so it does not
+    /// show that the shipped verifying keys were generated from this constraint system: it checks only that their
+    /// sizes match it. `parameters/examples/inclusion.rs` generates the keys from the sample that
+    /// `sample_v2_assignment(1, 0, true, ..)` has the shape of.
+    #[test]
+    fn test_inclusion_v2_circuit_size() -> Result<()> {
+        let rng = &mut TestRng::default();
+        for (num_leaves, leaf_index, is_global) in [(1, 0, true), (5, 3, true), (6, 5, false)] {
+            let sample = sample_v2_assignment(num_leaves, leaf_index, is_global, rng)?;
+            let digest = sample.to_circuit_r1cs::<AleoV0>()?.structural_digest(0, 0, 0);
+            let digest = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            assert_eq!(digest, INCLUSION_V2_R1CS_DIGEST, "R1CS digest");
+            let assignment = sample.to_circuit_assignment::<AleoV0>()?;
+            assert!(is_satisfied(&assignment));
+            let num_public = assignment.num_public();
+            let num_private = assignment.num_private();
+            let num_constraints = assignment.num_constraints();
+            assert_eq!(num_public, 6, "public, with the constant one");
+            assert_eq!(num_private, 64038, "private");
+            assert_eq!(num_constraints, 64143, "constraints");
+            assert_eq!(assignment.num_nonzeros(), (137639, 83735, 114635), "non-zeros");
+            // Varuna adds one constraint and three private variables for zero knowledge,
+            // and pads the public variables to a power of two.
+            let (varuna_constraints, varuna_variables) =
+                (num_constraints + 1, num_public.next_power_of_two() + num_private + 3);
+            assert_eq!((varuna_constraints, varuna_variables), (64144, 64049));
+            assert!(varuna_constraints <= 1 << 16 && varuna_variables <= 1 << 16);
+
+            // The shipped verifying keys have the sizes of this circuit. The zero-knowledge constraint adds a non-zero
+            // to each matrix.
+            let (a, b, c) = assignment.num_nonzeros();
+            for circuit_info in [
+                MainnetV0::inclusion_v2_verifying_key().circuit_info,
+                TestnetV0::inclusion_v2_verifying_key().circuit_info,
+            ] {
+                assert_eq!(circuit_info.num_public_inputs as u64, num_public.next_power_of_two());
+                assert_eq!(circuit_info.num_public_and_private_variables as u64, varuna_variables);
+                assert_eq!(circuit_info.num_constraints as u64, varuna_constraints);
+                assert_eq!(
+                    (
+                        circuit_info.num_non_zero_a as u64,
+                        circuit_info.num_non_zero_b as u64,
+                        circuit_info.num_non_zero_c as u64
+                    ),
+                    (a + 1, b + 1, c + 1)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The keys are indexed from one sample: a global record in a tree of one leaf, with the upgrade check passed at
+    /// an upgrade leaf index of zero. A proof of any other witness verifies against them only if its constraint
+    /// system is the same. It is for a local spend with the check failed at the largest upgrade leaf index, a global
+    /// spend at a leaf index above 2^31, and the testnet circuit.
+    #[test]
+    fn test_inclusion_v2_r1cs_is_witness_independent() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let key_sample = sample_v2_assignment(1, 0, true, rng)?.to_circuit_assignment::<AleoV0>()?;
+        assert!(is_satisfied(&key_sample));
+
+        // A local spend at index 20 of 37.
+        let commitments = (0..37).map(|_| Field::<CurrentNetwork>::rand(rng)).collect::<Vec<_>>();
+        let leaves = commitments.iter().map(|commitment| commitment.to_bits_le()).collect::<Vec<_>>();
+        let local_tree = CurrentNetwork::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&leaves)?;
+        let (gamma, serial_number) = sample_serial_number(commitments[20], rng)?;
+        let local = InclusionV2Assignment::new_local(
+            &local_tree.prove(20, &leaves[20])?,
+            commitments[20],
+            gamma,
+            serial_number,
+            Field::rand(rng),
+            *local_tree.root(),
+            false,
+            u32::MAX,
+        )?
+        .to_circuit_assignment::<AleoV0>()?;
+        assert!(is_satisfied(&local));
+        compare_constraints(&key_sample, &local)?;
+
+        // A global spend at a leaf index above 2^31, with the upgrade leaf index below it.
+        let commitment = Field::rand(rng);
+        let (path, root) = sample_commitments_path(commitment, 0x8000_0005, rng)?;
+        let (gamma, serial_number) = sample_serial_number(commitment, rng)?;
+        let high =
+            InclusionV2Assignment::new_global(path, commitment, gamma, serial_number, root, Field::rand(rng), true, 7)
+                .to_circuit_assignment::<AleoV0>()?;
+        assert!(is_satisfied(&high));
+        compare_constraints(&key_sample, &high)?;
+
+        // The testnet circuit has the constraint system of the mainnet circuit, so one key serves both.
+        let commitment = Field::<TestnetV0>::rand(rng);
+        let leaf = commitment.to_bits_le();
+        let tree = TestnetV0::merkle_tree_bhp::<COMMITMENTS_DEPTH>(std::slice::from_ref(&leaf))?;
+        let gamma = Group::<TestnetV0>::rand(rng);
+        let serial_number = Record::<TestnetV0, Plaintext<TestnetV0>>::serial_number_from_gamma(&gamma, commitment)?;
+        let testnet = InclusionV2Assignment::<TestnetV0>::new_global(
+            tree.prove(0, &leaf)?,
+            commitment,
+            gamma,
+            serial_number,
+            *tree.root(),
+            *TestnetV0::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&[])?.root(),
+            true,
+            0,
+        )
+        .to_circuit_assignment::<AleoTestnetV0>()?;
+        compare_constraints(&key_sample, &testnet)?;
+        Ok(())
+    }
+
+    /// Returns a commitments path for `commitment` at `leaf_index`, and its root. A tree that large is too large to
+    /// build, so the root is hashed up from random siblings, as `MerklePath::verify` does.
+    fn sample_commitments_path(
+        commitment: Field<CurrentNetwork>,
+        leaf_index: u32,
+        rng: &mut TestRng,
+    ) -> Result<(CommitmentsPath<CurrentNetwork>, Field<CurrentNetwork>)> {
+        let leaf = commitment.to_bits_le();
+        let siblings = (0..COMMITMENTS_DEPTH).map(|_| Field::rand(rng)).collect::<Vec<_>>();
+        let mut root = CurrentNetwork::hash_bhp1024(&[&[false], &leaf[..]].concat())?;
+        for (level, sibling) in siblings.iter().enumerate() {
+            let (left, right) = if (leaf_index >> level) & 1 == 0 { (root, *sibling) } else { (*sibling, root) };
+            root = CurrentNetwork::hash_bhp512(&[vec![true], left.to_bits_le(), right.to_bits_le()].concat())?;
+        }
+        let path = CommitmentsPath::<CurrentNetwork>::try_from((U64::new(leaf_index as u64), siblings))?;
+        ensure!(CurrentNetwork::verify_merkle_path_bhp(&path, &root, &leaf), "Invalid commitments path");
+        Ok((path, root))
+    }
+
+    /// Returns the inclusion V2 assignment of a global record at `leaf_index`, spent by `program`/`function`, with
+    /// the upgrade leaf index `upgrade_leaf_index`, and the verifier inputs of its transition. The circuit takes the
+    /// verifier's public inputs.
+    fn sample_global_v2(
+        program: &str,
+        function: &str,
+        leaf_index: u32,
+        upgrade_leaf_index: u32,
+        rng: &mut TestRng,
+    ) -> Result<(
+        circuit::Assignment<<CurrentNetwork as Environment>::Field>,
+        Vec<<CurrentNetwork as Environment>::Field>,
+    )> {
+        let commitment = Field::rand(rng);
+        let gamma = Group::rand(rng);
+        let serial_number =
+            Record::<CurrentNetwork, Plaintext<CurrentNetwork>>::serial_number_from_gamma(&gamma, commitment)?;
+        let (path, root) = sample_commitments_path(commitment, leaf_index, rng)?;
+
+        // `Transition::is_upgrade` requires two outputs.
+        let transition = Transition::new_unchecked(
+            Field::<CurrentNetwork>::rand(rng).into(),
+            ProgramID::from_str(program)?,
+            Identifier::from_str(function)?,
+            vec![Input::Record(serial_number, Field::rand(rng))],
+            vec![Output::Constant(Field::rand(rng), None), Output::Constant(Field::rand(rng), None)],
+            Group::rand(rng),
+            Field::rand(rng),
+            Field::rand(rng),
+        );
+        let verifier_inputs = Inclusion::prepare_verifier_inputs(
+            root.into(),
+            InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) },
+            [transition].iter(),
+        )?
+        .remove(0);
+        let [_, _, local_commitments_root, _, is_record_leaf_index_reached, upgrade_leaf_index] = verifier_inputs[..]
+        else {
+            bail!("Expected six verifier inputs");
+        };
+        // A single transition has an empty local commitments tree.
+        ensure!(
+            Field::<CurrentNetwork>::new(local_commitments_root) == empty_local_commitments_root::<CurrentNetwork>()?
+        );
+        let upgrade_leaf_index =
+            *<U32<CurrentNetwork> as console::prelude::FromField>::from_field(&Field::new(upgrade_leaf_index))?;
+        let assignment = InclusionV2Assignment::new_global(
+            path,
+            commitment,
+            gamma,
+            serial_number,
+            root,
+            Field::new(local_commitments_root),
+            is_record_leaf_index_reached.is_one(),
+            upgrade_leaf_index,
+        )
+        .to_circuit_assignment::<AleoV0>()?;
+
+        // The circuit takes the verifier's public inputs.
+        let public_inputs = assignment.public_inputs().iter().map(|variable| variable.value()).collect::<Vec<_>>();
+        ensure!(public_inputs == verifier_inputs, "The circuit and the verifier take different public inputs");
+        Ok((assignment, verifier_inputs))
+    }
+
+    #[test]
+    fn test_upgrade_leaf_index_boundary() -> Result<()> {
+        let rng = &mut TestRng::default();
+        // A `credits.aleo` record below the upgrade leaf index can only be spent by `upgrade`.
+        for upgrade_leaf_index in [1, 5, 0x8000_0005, u32::MAX] {
+            for (leaf_index, needs_upgrade) in [
+                (upgrade_leaf_index - 1, true),
+                (upgrade_leaf_index, false),
+                (upgrade_leaf_index.saturating_add(1), false),
+            ] {
+                let accepts = |program, function, rng: &mut TestRng| -> Result<bool> {
+                    Ok(is_satisfied(&sample_global_v2(program, function, leaf_index, upgrade_leaf_index, rng)?.0))
+                };
+                let case = format!("leaf index {leaf_index}, upgrade leaf index {upgrade_leaf_index}");
+                assert_eq!(accepts("credits.aleo", "transfer_private", rng)?, !needs_upgrade, "{case}");
+                assert_eq!(accepts("credits.aleo", "upgrade", rng)?, needs_upgrade, "{case}");
+                // Other programs' records carry no check.
+                assert!(accepts("token.aleo", "transfer", rng)?, "{case}");
+            }
+        }
+        // With an upgrade leaf index of zero, no record needs `upgrade`.
+        assert!(is_satisfied(&sample_global_v2("credits.aleo", "transfer_private", 0, 0, rng)?.0));
+        assert!(!is_satisfied(&sample_global_v2("credits.aleo", "upgrade", 0, 0, rng)?.0));
+        Ok(())
+    }
+
+    /// The upgrade check reads only the 32 path bits of the leaf index. A prover that sets any of bits 32..64, for
+    /// example to make an old `credits.aleo` record look new, leaves the circuit unsatisfied.
+    #[test]
+    fn test_leaf_index_high_bits_are_zero() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let upgrade_leaf_index = 1000;
+        let leaf_index = upgrade_leaf_index - 1;
+        // An old record, spent by `upgrade`, is accepted.
+        let (assignment, _) = sample_global_v2("credits.aleo", "upgrade", leaf_index, upgrade_leaf_index, rng)?;
+        let mut cs = TestConstraintSystem::<<CurrentNetwork as Environment>::Field>::new();
+        assignment.generate_constraints(&mut cs)?;
+        assert!(cs.is_satisfied());
+
+        // The first 64 private variables are the bits of the leaf index.
+        for bit in 0..64 {
+            let expected = if bit < 32 && (leaf_index >> bit) & 1 == 1 { 1u64 } else { 0 };
+            assert_eq!(cs.get(&format!("Private {bit}")), <CurrentNetwork as Environment>::Field::from(expected));
+        }
+        // Setting a high bit leaves the circuit unsatisfied.
+        for bit in 32..64 {
+            let variable = format!("Private {bit}");
+            cs.set(&variable, <CurrentNetwork as Environment>::Field::one());
+            assert!(!cs.is_satisfied(), "bit {bit}");
+            cs.set(&variable, <CurrentNetwork as Environment>::Field::zero());
+        }
+        assert!(cs.is_satisfied());
+
+        // The same old record, spent by `transfer_private`, is rejected.
+        let (assignment, _) =
+            sample_global_v2("credits.aleo", "transfer_private", leaf_index, upgrade_leaf_index, rng)?;
+        assert!(!is_satisfied(&assignment));
+        Ok(())
+    }
+
+    /// Returns the public inputs of `assignment`, and whether it satisfies all of its constraints.
+    fn synthesize(
+        assignment: &InclusionV2Assignment<CurrentNetwork>,
+    ) -> Result<(Vec<<CurrentNetwork as Environment>::Field>, bool)> {
+        let assignment = assignment.to_circuit_assignment::<AleoV0>()?;
+        let public_inputs = assignment.public_inputs().iter().map(|variable| variable.value()).collect();
+        Ok((public_inputs, is_satisfied(&assignment)))
+    }
+
+    /// The circuit accepts a record only against the root of the tree that holds it, and only with `is_global` set
+    /// for that tree.
+    #[test]
+    fn test_inclusion_v2_roots() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let commitments = (0..6).map(|_| Field::<CurrentNetwork>::rand(rng)).collect::<Vec<_>>();
+        let leaves = commitments.iter().map(|commitment| commitment.to_bits_le()).collect::<Vec<_>>();
+        // The record commitments tree holds commitments 0..5, and the local commitments tree commitments 1..6.
+        let global = CurrentNetwork::merkle_tree_bhp::<COMMITMENTS_DEPTH>(&leaves[..5])?;
+        let local = CurrentNetwork::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&leaves[1..])?;
+        let (root, local_root) = (*global.root(), *local.root());
+        let other_root = *CurrentNetwork::merkle_tree_bhp::<COMMITMENTS_DEPTH>(&leaves[..4])?.root();
+        let other_local_root = *CurrentNetwork::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&leaves[1..5])?.root();
+
+        let (gamma, serial_number) = sample_serial_number(commitments[3], rng)?;
+        let accepts = |path: CommitmentsPath<CurrentNetwork>, roots: (Field<_>, Field<_>), is_global: bool| {
+            let assignment = match is_global {
+                true => InclusionV2Assignment::new_global(
+                    path,
+                    commitments[3],
+                    gamma,
+                    serial_number,
+                    roots.0,
+                    roots.1,
+                    true,
+                    0,
+                ),
+                false => {
+                    let local_path = LocalCommitmentsPath::<CurrentNetwork>::try_from((
+                        path.leaf_index(),
+                        path.siblings()[..LOCAL_COMMITMENTS_DEPTH as usize].to_vec(),
+                    ))?;
+                    InclusionV2Assignment::new_local(
+                        &local_path,
+                        commitments[3],
+                        gamma,
+                        serial_number,
+                        roots.0,
+                        roots.1,
+                        true,
+                        0,
+                    )?
+                }
+            };
+            Ok::<_, Error>(synthesize(&assignment)?.1)
+        };
+
+        // Commitment 3 is at leaf 3 of the record commitments tree and at leaf 2 of the local commitments tree.
+        let global_path = global.prove(3, &leaves[3])?;
+        let local_path = assignment_v2::pad_local_commitments_path(&local.prove(2, &leaves[3])?)?;
+        assert!(accepts(global_path.clone(), (root, local_root), true)?);
+        assert!(accepts(local_path.clone(), (root, local_root), false)?);
+        // Against the wrong root.
+        assert!(!accepts(global_path.clone(), (other_root, local_root), true)?);
+        assert!(!accepts(local_path.clone(), (root, other_local_root), false)?);
+        // With the roots swapped.
+        assert!(!accepts(global_path.clone(), (local_root, root), true)?);
+        assert!(!accepts(local_path.clone(), (local_root, root), false)?);
+        // With the other tree's `is_global`.
+        assert!(!accepts(global_path, (root, local_root), false)?);
+        assert!(!accepts(local_path, (root, local_root), true)?);
+
+        // Another commitment with the path of commitment 3 is in neither tree.
+        let outsider = |path: CommitmentsPath<CurrentNetwork>, is_global: bool| {
+            let commitment = Field::rand(&mut TestRng::default());
+            let (gamma, serial_number) = sample_serial_number(commitment, &mut TestRng::default())?;
+            let assignment =
+                InclusionV2Assignment::new_global(path, commitment, gamma, serial_number, root, local_root, true, 0);
+            let assignment = match is_global {
+                true => assignment,
+                false => InclusionV2Assignment::new_local(
+                    &local.prove(2, &leaves[3])?,
+                    commitment,
+                    gamma,
+                    serial_number,
+                    root,
+                    local_root,
+                    true,
+                    0,
+                )?,
+            };
+            Ok::<_, Error>(synthesize(&assignment)?.1)
+        };
+        assert!(!outsider(global.prove(3, &leaves[3])?, true)?);
+        assert!(!outsider(global.prove(3, &leaves[3])?, false)?);
+        Ok(())
+    }
+
+    /// A commitment in the record commitments tree but not in the local commitments tree cannot be spent with
+    /// `is_global` unset, and a commitment in the local commitments tree but not in the record commitments tree cannot
+    /// be spent with `is_global` set.
+    #[test]
+    fn test_inclusion_v2_one_tree_only() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let commitments = (0..8).map(|_| Field::<CurrentNetwork>::rand(rng)).collect::<Vec<_>>();
+        let leaves = commitments.iter().map(|commitment| commitment.to_bits_le()).collect::<Vec<_>>();
+        // The record commitments tree holds commitments 0..4, and the local commitments tree commitments 4..8.
+        let global = CurrentNetwork::merkle_tree_bhp::<COMMITMENTS_DEPTH>(&leaves[..4])?;
+        let local = CurrentNetwork::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&leaves[4..])?;
+        let (root, local_root) = (*global.root(), *local.root());
+
+        for index in 0..4 {
+            // A global commitment, with its own path, or its path cut to the local depth, and `is_global` unset.
+            let (gamma, serial_number) = sample_serial_number(commitments[index], rng)?;
+            let path = global.prove(index, &leaves[index])?;
+            let assignment = InclusionV2Assignment::new_global(
+                path.clone(),
+                commitments[index],
+                gamma,
+                serial_number,
+                root,
+                local_root,
+                true,
+                0,
+            );
+            assert!(synthesize(&assignment)?.1);
+            let cut = LocalCommitmentsPath::<CurrentNetwork>::try_from((
+                path.leaf_index(),
+                path.siblings()[..LOCAL_COMMITMENTS_DEPTH as usize].to_vec(),
+            ))?;
+            let local_assignment = InclusionV2Assignment::new_local(
+                &cut,
+                commitments[index],
+                gamma,
+                serial_number,
+                root,
+                local_root,
+                true,
+                0,
+            )?;
+            assert!(!synthesize(&local_assignment)?.1);
+            assert!(!synthesize(&local_assignment.with_commitments_path(path))?.1);
+
+            // A local commitment, with its padded path, and `is_global` set.
+            let (gamma, serial_number) = sample_serial_number(commitments[4 + index], rng)?;
+            let local_path = local.prove(index, &leaves[4 + index])?;
+            let assignment = InclusionV2Assignment::new_local(
+                &local_path,
+                commitments[4 + index],
+                gamma,
+                serial_number,
+                root,
+                local_root,
+                true,
+                0,
+            )?;
+            assert!(synthesize(&assignment)?.1);
+            let global_assignment = InclusionV2Assignment::new_global(
+                assignment_v2::pad_local_commitments_path(&local_path)?,
+                commitments[4 + index],
+                gamma,
+                serial_number,
+                root,
+                local_root,
+                true,
+                0,
+            );
+            assert!(!synthesize(&global_assignment)?.1);
+        }
+        Ok(())
+    }
+
+    /// The circuit reads only the first `LOCAL_COMMITMENTS_DEPTH` levels of the path of a local record. Any siblings
+    /// and leaf index bits above them prove the same statement, whatever the upgrade check would say of the leaf
+    /// index. Bits `32..64` of the leaf index stay zero.
+    #[test]
+    fn test_local_spend_upper_levels_are_free() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let commitments = (0..5).map(|_| Field::<CurrentNetwork>::rand(rng)).collect::<Vec<_>>();
+        let leaves = commitments.iter().map(|commitment| commitment.to_bits_le()).collect::<Vec<_>>();
+        let local = CurrentNetwork::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&leaves)?;
+        let commitments_root = Field::rand(rng);
+
+        // Flags that the upgrade check of a global record at any leaf index would reject.
+        for (is_record_leaf_index_reached, upgrade_leaf_index) in [(true, u32::MAX), (false, 0), (true, 0)] {
+            for index in 0..commitments.len() {
+                let (gamma, serial_number) = sample_serial_number(commitments[index], rng)?;
+                let local_path = local.prove(index, &leaves[index])?;
+                let assignment = InclusionV2Assignment::new_local(
+                    &local_path,
+                    commitments[index],
+                    gamma,
+                    serial_number,
+                    commitments_root,
+                    *local.root(),
+                    is_record_leaf_index_reached,
+                    upgrade_leaf_index,
+                )?;
+                let (public_inputs, is_satisfied) = synthesize(&assignment)?;
+                assert!(is_satisfied);
+
+                for _ in 0..3 {
+                    // Random siblings and leaf index bits above the local levels.
+                    let upper_bits = u64::from(u32::rand(rng)) >> LOCAL_COMMITMENTS_DEPTH << LOCAL_COMMITMENTS_DEPTH;
+                    let mut siblings = local_path.siblings().to_vec();
+                    siblings.extend((LOCAL_COMMITMENTS_DEPTH..COMMITMENTS_DEPTH).map(|_| Field::rand(rng)));
+                    let path = CommitmentsPath::<CurrentNetwork>::try_from((
+                        U64::new(*local_path.leaf_index() | upper_bits),
+                        siblings,
+                    ))?;
+                    let garbled = assignment.clone().with_commitments_path(path);
+                    assert_eq!(synthesize(&garbled)?, (public_inputs.clone(), true));
+                }
+            }
+        }
+
+        // The bits of the leaf index above the record commitments tree are still zero.
+        let (gamma, serial_number) = sample_serial_number(commitments[0], rng)?;
+        let assignment = InclusionV2Assignment::new_local(
+            &local.prove(0, &leaves[0])?,
+            commitments[0],
+            gamma,
+            serial_number,
+            commitments_root,
+            *local.root(),
+            true,
+            0,
+        )?
+        .to_circuit_assignment::<AleoV0>()?;
+        let mut cs = TestConstraintSystem::<<CurrentNetwork as Environment>::Field>::new();
+        assignment.generate_constraints(&mut cs)?;
+        assert!(cs.is_satisfied());
+        for bit in 32..64 {
+            let variable = format!("Private {bit}");
+            cs.set(&variable, <CurrentNetwork as Environment>::Field::one());
+            assert!(!cs.is_satisfied(), "bit {bit}");
+            cs.set(&variable, <CurrentNetwork as Environment>::Field::zero());
+        }
+        Ok(())
+    }
+
+    /// The empty local commitments tree, which every first transition and every fee uses, holds no record.
+    #[test]
+    fn test_empty_local_root_admits_no_proof() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let empty_root = empty_local_commitments_root::<CurrentNetwork>()?;
+        let mut local_commitments = LocalCommitments::<CurrentNetwork>::new();
+        assert_eq!(local_commitments.root()?, empty_root);
+
+        let commitment = Field::rand(rng);
+        assert!(local_commitments.prove(&commitment).is_err());
+        // The padding of the empty tree: the empty hash as the sibling at every level.
+        let empty_hash = CurrentNetwork::hash_bhp512(
+            &[vec![true], vec![false; 2 * Field::<CurrentNetwork>::size_in_bits()]].concat(),
+        )?;
+        let padding = LocalCommitmentsPath::<CurrentNetwork>::try_from((U64::new(0), vec![
+            empty_hash;
+            LOCAL_COMMITMENTS_DEPTH
+                as usize
+        ]))?;
+        let (gamma, serial_number) = sample_serial_number(commitment, rng)?;
+        let assignment = InclusionV2Assignment::new_local(
+            &padding,
+            commitment,
+            gamma,
+            serial_number,
+            Field::rand(rng),
+            empty_root,
+            true,
+            0,
+        )?;
+        assert!(!synthesize(&assignment)?.1);
+        Ok(())
+    }
+
+    /// Every record output of the earlier transitions of an execution can be spent, from every position of the local
+    /// commitments tree, against the local commitments root the verifier computes for the spending transition.
+    /// A local spend cannot prove a record at a padding position of a partly filled local tree. The path of the last
+    /// record is moved to the position after it, with that record's leaf hash as its sibling at level 0.
+    #[test]
+    fn test_local_padding_positions_admit_no_proof() -> Result<()> {
+        let rng = &mut TestRng::default();
+        for num_leaves in [1usize, 3, 5, 17] {
+            let leaves = (0..num_leaves).map(|_| Field::<CurrentNetwork>::rand(rng).to_bits_le()).collect::<Vec<_>>();
+            let tree = CurrentNetwork::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&leaves)?;
+            let last = num_leaves - 1;
+            let path = tree.prove(last, &leaves[last])?;
+            let mut siblings = path.siblings().to_vec();
+            siblings[0] = CurrentNetwork::hash_bhp1024(&[&[false], &leaves[last][..]].concat())?;
+            let padding_path =
+                LocalCommitmentsPath::<CurrentNetwork>::try_from((U64::new(*path.leaf_index() ^ 1), siblings))?;
+            let commitment = Field::rand(rng);
+            let (gamma, serial_number) = sample_serial_number(commitment, rng)?;
+            let assignment = InclusionV2Assignment::new_local(
+                &padding_path,
+                commitment,
+                gamma,
+                serial_number,
+                Field::rand(rng),
+                *tree.root(),
+                true,
+                0,
+            )?
+            .to_circuit_assignment::<AleoV0>()?;
+            assert!(!is_satisfied(&assignment), "{num_leaves} leaves");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_local_spends() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let commitments_root = Field::<CurrentNetwork>::rand(rng);
+        let upgrade_leaf_index = 7;
+        // The number of record outputs of each earlier transition: trees of 1, 2 and 37 leaves.
+        for num_outputs in [vec![1], vec![0, 2], vec![3, 0, 16, 2, 16]] {
+            let earlier = num_outputs
+                .iter()
+                .map(|num_outputs| {
+                    let outputs = (0..*num_outputs)
+                        .map(|_| Output::Record(Field::rand(rng), Field::rand(rng), None, Some(Field::rand(rng))))
+                        .collect();
+                    sample_transition(vec![], outputs, rng)
+                })
+                .collect::<Vec<_>>();
+            let commitments = earlier
+                .iter()
+                .flat_map(|transition| transition.outputs().iter().filter_map(|output| output.commitment().copied()))
+                .collect::<Vec<_>>();
+            let leaves = commitments.iter().map(|commitment| commitment.to_bits_le()).collect::<Vec<_>>();
+            let local = CurrentNetwork::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&leaves)?;
+            let previous_root =
+                *CurrentNetwork::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&leaves[..leaves.len() - 1])?.root();
+
+            for (index, commitment) in commitments.iter().enumerate() {
+                let (gamma, serial_number) = sample_serial_number(*commitment, rng)?;
+                let spend = sample_transition(vec![Input::Record(serial_number, Field::rand(rng))], vec![], rng);
+                let transitions = earlier.iter().chain([&spend]).collect::<Vec<_>>();
+                let verifier_inputs = Inclusion::prepare_verifier_inputs(
+                    commitments_root.into(),
+                    InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) },
+                    transitions.into_iter(),
+                )?;
+                let [verifier_inputs] = &verifier_inputs[..] else { bail!("Expected one record input") };
+                assert_eq!(verifier_inputs[2], **local.root());
+
+                let new_local = |local_commitments_root| {
+                    InclusionV2Assignment::new_local(
+                        &local.prove(index, &leaves[index])?,
+                        *commitment,
+                        gamma,
+                        serial_number,
+                        commitments_root,
+                        local_commitments_root,
+                        // A `token.aleo` transition has no upgrade check: the verifier takes the flag set and a zero
+                        // threshold.
+                        true,
+                        0,
+                    )
+                };
+                assert_eq!(synthesize(&new_local(*local.root())?)?, (verifier_inputs.clone(), true));
+                // The local commitments root of another transition.
+                assert!(!synthesize(&new_local(previous_root)?)?.1);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns a `token.aleo/transfer` transition with the given inputs and outputs.
+    fn sample_transition(
+        inputs: Vec<Input<CurrentNetwork>>,
+        outputs: Vec<Output<CurrentNetwork>>,
+        rng: &mut TestRng,
+    ) -> Transition<CurrentNetwork> {
+        Transition::new_unchecked(
+            Field::<CurrentNetwork>::rand(rng).into(),
+            ProgramID::from_str("token.aleo").unwrap(),
+            Identifier::from_str("transfer").unwrap(),
+            inputs,
+            outputs,
+            Group::rand(rng),
+            Field::rand(rng),
+            Field::rand(rng),
+        )
+    }
+
+    /// The verifier refuses inputs for a record spent by `credits.aleo` without the upgrade leaf index, and needs it
+    /// for no other input.
+    #[test]
+    fn test_upgrade_leaf_index_is_needed_only_for_credits_records() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let root = Field::<CurrentNetwork>::rand(rng);
+        let transition = |program: &str, input: Input<CurrentNetwork>, rng: &mut TestRng| {
+            Transition::new_unchecked(
+                Field::<CurrentNetwork>::rand(rng).into(),
+                ProgramID::from_str(program).unwrap(),
+                Identifier::from_str("transfer_private").unwrap(),
+                vec![input],
+                vec![],
+                Group::rand(rng),
+                Field::rand(rng),
+                Field::rand(rng),
+            )
+        };
+        let inputs = |transition: &Transition<CurrentNetwork>, upgrade_leaf_index| {
+            Inclusion::prepare_verifier_inputs(
+                root.into(),
+                InclusionVersion::V2 { upgrade_leaf_index },
+                [transition].into_iter(),
+            )
+        };
+
+        // A record spent by `credits.aleo` takes the upgrade leaf index as a public input.
+        let credits_record = transition("credits.aleo", Input::Record(Field::rand(rng), Field::rand(rng)), rng);
+        let error = inputs(&credits_record, None).unwrap_err();
+        assert!(error.to_string().contains("needs the upgrade leaf index"), "{error}");
+        let verifier_inputs = inputs(&credits_record, Some(3))?;
+        assert_eq!(verifier_inputs.len(), 1);
+        assert_eq!(verifier_inputs[0][5], *Field::<CurrentNetwork>::from_u32(3));
+
+        // A `credits.aleo` transition without a record input, and a record of another program, do not need it.
+        let credits_public = transition("credits.aleo", Input::Public(Field::rand(rng), None), rng);
+        assert!(inputs(&credits_public, None)?.is_empty());
+        let token_record = transition("token.aleo", Input::Record(Field::rand(rng), Field::rand(rng)), rng);
+        let verifier_inputs = inputs(&token_record, None)?;
+        assert_eq!(verifier_inputs.len(), 1);
+        assert_eq!(verifier_inputs[0][5], *Field::<CurrentNetwork>::from_u32(0));
+        Ok(())
+    }
+
+    /// The local commitments root of a transition is the root of a tree over the record outputs of the transitions
+    /// before it, and the verifier uses it for each record input of that transition. The tree is appended to across
+    /// transitions, and its roots are those of trees built from scratch.
+    #[test]
+    fn test_local_commitments_roots() -> Result<()> {
+        let rng = &mut TestRng::default();
+        // Record outputs, with and without a dynamic ID, and non-record outputs.
+        let mut outputs = vec![];
+        for (num_records, is_dynamic) in
+            [(2, true), (0, false), (1, true), (0, false), (3, false), (16, true), (5, false)]
+        {
+            let mut transition_outputs = vec![Output::Constant(Field::from_u64(1), None)];
+            for i in 0..num_records {
+                transition_outputs.push(match is_dynamic && i % 2 == 0 {
+                    false => Output::<CurrentNetwork>::Record(
+                        Field::rand(rng),
+                        Field::rand(rng),
+                        None,
+                        Some(Field::rand(rng)),
+                    ),
+                    true => Output::RecordWithDynamicID(
+                        Field::rand(rng),
+                        Field::rand(rng),
+                        None,
+                        Some(Field::rand(rng)),
+                        Field::rand(rng),
+                    ),
+                });
+            }
+            outputs.push(transition_outputs);
+        }
+        let transitions = outputs
+            .iter()
+            .map(|outputs| {
+                let inputs = vec![
+                    Input::Record(Field::rand(rng), Field::rand(rng)),
+                    Input::Record(Field::rand(rng), Field::rand(rng)),
+                ];
+                sample_transition(inputs, outputs.clone(), rng)
+            })
+            .collect::<Vec<_>>();
+        let commitments =
+            outputs.iter().flatten().filter_map(|output| output.commitment().copied()).collect::<Vec<_>>();
+        assert_eq!(commitments.len(), 27);
+        let root = |num_leaves: usize| -> Result<Field<CurrentNetwork>> {
+            let leaves = commitments[..num_leaves].iter().map(|commitment| commitment.to_bits_le()).collect::<Vec<_>>();
+            Ok(*CurrentNetwork::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&leaves)?.root())
+        };
+        let expected = [root(0)?, root(2)?, root(2)?, root(3)?, root(3)?, root(6)?, root(22)?];
+        assert_eq!(expected[0], empty_local_commitments_root::<CurrentNetwork>()?);
+
+        let commitments_root = Field::<CurrentNetwork>::rand(rng);
+        let verifier_inputs = Inclusion::prepare_verifier_inputs(
+            commitments_root.into(),
+            InclusionVersion::V2 { upgrade_leaf_index: Some(7) },
+            transitions.iter(),
+        )?;
+        assert_eq!(verifier_inputs.len(), 2 * transitions.len());
+        for (inputs, expected) in verifier_inputs.chunks(2).zip_eq(expected) {
+            for inputs in inputs {
+                assert_eq!(inputs[1], *commitments_root);
+                assert_eq!(inputs[2], *expected);
+            }
         }
         Ok(())
     }

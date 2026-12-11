@@ -18,9 +18,9 @@ use snarkvm_circuit::{Aleo, Assignment};
 use snarkvm_console::{
     account::PrivateKey,
     network::{FromBits, MainnetV0, Network, TestnetV0},
-    prelude::{One, ToBytes, Zero},
-    program::{Plaintext, Record, StatePath},
-    types::Field,
+    prelude::{One, ToBits, ToBytes, Uniform, Zero},
+    program::{COMMITMENTS_DEPTH, LOCAL_COMMITMENTS_DEPTH, Plaintext, Record, StatePath},
+    types::{Field, Group},
 };
 use snarkvm_ledger_store::{ConsensusStore, StorageMode};
 
@@ -31,7 +31,7 @@ type LedgerType<N> = snarkvm_ledger_store::helpers::rocksdb::ConsensusDB<N>;
 
 use snarkvm_synthesizer::{
     VM,
-    process::{InclusionAssignment, InclusionV0Assignment},
+    process::{InclusionAssignment, InclusionV0Assignment, InclusionV2Assignment},
     snark::UniversalSRS,
 };
 
@@ -164,6 +164,55 @@ pub fn sample_assignment<N: Network, A: Aleo<Network = N>>() -> Result<(Assignme
     Ok((assignment, state_path, serial_number, is_record_block_height_reached, upgrade_block_height))
 }
 
+/// Returns the assignment for the inclusion V2 circuit, with its public inputs.
+///
+/// The circuit keys depend only on the shape of the circuit, so the assignment uses a one-leaf commitments tree
+/// and needs no ledger.
+#[allow(clippy::type_complexity)]
+pub fn sample_assignment_v2<N: Network, A: Aleo<Network = N>>() -> Result<(Assignment<N::Field>, Vec<N::Field>)> {
+    // Initialize an RNG.
+    let rng = &mut rand::rng();
+    // Sample a record commitment and its serial number.
+    let commitment = Field::<N>::rand(rng);
+    let gamma = Group::<N>::rand(rng);
+    let serial_number = Record::<N, Plaintext<N>>::serial_number_from_gamma(&gamma, commitment)?;
+
+    // Construct a commitments tree that holds the commitment, and its path.
+    let leaf = commitment.to_bits_le();
+    let tree = N::merkle_tree_bhp::<COMMITMENTS_DEPTH>(std::slice::from_ref(&leaf))?;
+    let path = tree.prove(0, &leaf)?;
+    // The local commitments root of an empty local tree.
+    let local_commitments_root = *N::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&[])?.root();
+
+    // A global record, with a null upgrade check.
+    let is_record_leaf_index_reached = true;
+    let upgrade_leaf_index = 0;
+
+    // Construct the assignment for the inclusion V2 circuit.
+    let assignment = InclusionV2Assignment::new_global(
+        path,
+        commitment,
+        gamma,
+        serial_number,
+        *tree.root(),
+        local_commitments_root,
+        is_record_leaf_index_reached,
+        upgrade_leaf_index,
+    )
+    .to_circuit_assignment::<A>()?;
+
+    let public_inputs = vec![
+        N::Field::one(),
+        **tree.root(),
+        *local_commitments_root,
+        *serial_number,
+        *Field::<N>::from_bits_le(&[is_record_leaf_index_reached])?,
+        *Field::<N>::from_u32(upgrade_leaf_index),
+    ];
+
+    Ok((assignment, public_inputs))
+}
+
 /// Synthesizes the circuit keys for the inclusion circuit. (cargo run --release --features filesystem --example inclusion [network])
 pub fn inclusion<N: Network, A: Aleo<Network = N>>() -> Result<()> {
     // Load the universal SRS.
@@ -244,8 +293,63 @@ pub fn inclusion<N: Network, A: Aleo<Network = N>>() -> Result<()> {
     Ok(())
 }
 
+/// Synthesizes the circuit keys for the inclusion V2 circuit. (cargo run --release --features filesystem --example inclusion [network] v2)
+pub fn inclusion_v2<N: Network, A: Aleo<Network = N>>() -> Result<()> {
+    // Load the universal SRS.
+    let universal_srs = UniversalSRS::<N>::load()?;
+
+    // Sample the assignment for the inclusion V2 circuit.
+    let (assignment, public_inputs) = sample_assignment_v2::<N, A>()?;
+
+    // Synthesize the proving and verifying key.
+    let function_name = "inclusion_v2";
+    let (proving_key, verifying_key) = universal_srs.to_circuit_key(function_name, &assignment)?;
+    println!("{:?}", verifying_key.circuit_info);
+
+    // Ensure the proving key and verifying keys are valid, with the Varuna version of the consensus version that
+    // introduces the circuit.
+    let varuna_version = VarunaVersion::V3;
+    let proof = proving_key.prove(function_name, varuna_version, &assignment, &mut rand::rng())?;
+    assert!(verifying_key.verify(function_name, varuna_version, &public_inputs, &proof));
+    // Ensure using the wrong varuna version is not valid.
+    for wrong_varuna_version in [VarunaVersion::V1, VarunaVersion::V2] {
+        assert!(!verifying_key.verify(function_name, wrong_varuna_version, &public_inputs, &proof));
+    }
+    // Ensure using the wrong public inputs is not valid.
+    let mut wrong_public_inputs = public_inputs.clone();
+    wrong_public_inputs[1] = *Field::<N>::rand(&mut rand::rng());
+    assert!(!verifying_key.verify(function_name, varuna_version, &wrong_public_inputs, &proof));
+
+    let proving_key_bytes = proving_key.to_bytes_le()?;
+    let proving_key_checksum = checksum(&proving_key_bytes);
+
+    let verifying_key_bytes = verifying_key.to_bytes_le()?;
+    let verifying_key_checksum = checksum(&verifying_key_bytes);
+
+    let metadata = json!({
+        "prover_checksum": proving_key_checksum,
+        "prover_size": proving_key_bytes.len(),
+        "verifier_checksum": verifying_key_checksum,
+        "verifier_size": verifying_key_bytes.len(),
+    });
+
+    println!("{}", serde_json::to_string_pretty(&metadata)?);
+    write_metadata(&format!("{function_name}.metadata"), &metadata)?;
+    write_remote(&format!("{function_name}.prover"), &proving_key_checksum, &proving_key_bytes)?;
+    write_local(&format!("{function_name}.verifier"), &verifying_key_bytes)?;
+
+    // Print the commands.
+    println!("\nNow, perform the following operations:\n");
+    println!("upload \"{}\"", versioned_filename(&format!("{function_name}.prover"), &proving_key_checksum));
+    println!();
+
+    Ok(())
+}
+
 /// Run the following command to generate the inclusion circuit keys.
 /// `cargo run --features filesystem --example inclusion [network]`
+/// Add `v2` to generate the inclusion V2 circuit keys instead.
+/// `cargo run --features filesystem --example inclusion [network] v2`
 pub fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
@@ -254,12 +358,24 @@ pub fn main() -> Result<()> {
         return Ok(());
     }
 
-    match args[1].as_str() {
-        "mainnet" => {
+    let is_v2 = match args.get(2).map(String::as_str) {
+        None | Some("--nocapture") => false,
+        Some("v2") => true,
+        Some(version) => panic!("Invalid inclusion version '{version}'"),
+    };
+
+    match (args[1].as_str(), is_v2) {
+        ("mainnet", false) => {
             inclusion::<MainnetV0, snarkvm_circuit::AleoV0>()?;
         }
-        "testnet" => {
+        ("testnet", false) => {
             inclusion::<TestnetV0, snarkvm_circuit::AleoTestnetV0>()?;
+        }
+        ("mainnet", true) => {
+            inclusion_v2::<MainnetV0, snarkvm_circuit::AleoV0>()?;
+        }
+        ("testnet", true) => {
+            inclusion_v2::<TestnetV0, snarkvm_circuit::AleoTestnetV0>()?;
         }
         _ => panic!("Invalid network"),
     };

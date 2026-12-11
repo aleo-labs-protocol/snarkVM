@@ -105,6 +105,10 @@ workspace = true
 [dev-dependencies.criterion]
 workspace = true
 
+[dev-dependencies.snarkvm-algorithms]
+workspace = true
+features = [ "test-helpers" ]
+
 [dev-dependencies.snarkvm-ledger-committee]
 workspace = true
 
