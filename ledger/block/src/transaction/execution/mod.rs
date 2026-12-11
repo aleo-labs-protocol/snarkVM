@@ -27,8 +27,9 @@ use indexmap::IndexMap;
 pub struct Execution<N: Network> {
     /// The transitions.
     transitions: IndexMap<N::TransitionID, Transition<N>>,
-    /// The global state root.
-    global_state_root: N::StateRoot,
+    /// The anchor, the root that the inclusion proofs are against: a global state root before
+    /// `ConsensusVersion::V25`, and a record commitments root from it on.
+    anchor: N::StateRoot,
     /// The proof.
     proof: Option<Proof<N>>,
 }
@@ -36,17 +37,17 @@ pub struct Execution<N: Network> {
 impl<N: Network> Execution<N> {
     /// Initialize a new `Execution` instance.
     pub fn new() -> Self {
-        Self { transitions: Default::default(), global_state_root: Default::default(), proof: None }
+        Self { transitions: Default::default(), anchor: Default::default(), proof: None }
     }
 
     /// Initializes a new `Execution` instance with the given transitions.
     pub fn from(
         transitions: impl Iterator<Item = Transition<N>>,
-        global_state_root: N::StateRoot,
+        anchor: N::StateRoot,
         proof: Option<Proof<N>>,
     ) -> Result<Self> {
         // Construct the execution.
-        let execution = Self { transitions: transitions.map(|t| (*t.id(), t)).collect(), global_state_root, proof };
+        let execution = Self { transitions: transitions.map(|t| (*t.id(), t)).collect(), anchor, proof };
         // Ensure the transitions are not empty.
         ensure!(!execution.transitions.is_empty(), "Execution cannot initialize from empty list of transitions");
         // Return the new `Execution` instance.
@@ -58,9 +59,15 @@ impl<N: Network> Execution<N> {
         Ok(u64::try_from(self.to_bytes_le()?.len())?)
     }
 
-    /// Returns the global state root.
+    /// Returns the anchor, the root that the inclusion proofs are against.
+    pub const fn anchor(&self) -> N::StateRoot {
+        self.anchor
+    }
+
+    /// Returns the anchor.
+    #[deprecated(note = "Use `Execution::anchor` instead")]
     pub const fn global_state_root(&self) -> N::StateRoot {
-        self.global_state_root
+        self.anchor()
     }
 
     /// Returns the proof.
