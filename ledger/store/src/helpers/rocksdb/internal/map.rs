@@ -855,6 +855,13 @@ impl<K: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> DataMap<K
         Ok(compaction_slices(self.database.live_files()?.iter().filter(|file| overlaps(file)).count()))
     }
 
+    /// Returns the leading part of the confirmed value for `key`, decoded as `T`, without decoding
+    /// the rest. `T` must encode as a prefix of `V`, such as the first field of a tuple.
+    pub(crate) fn get_confirmed_prefix<T: DeserializeOwned>(&self, key: &K) -> Result<Option<T>> {
+        // `bincode::deserialize`, which `unchecked_deserialize` calls, accepts trailing bytes.
+        self.get_raw(key)?.map(|bytes| Ok(unchecked_deserialize::<T>(&bytes)?)).transpose()
+    }
+
     /// Writes the row now, outside the atomic batch, whether or not one is in progress.
     pub(crate) fn put_outside_batch(&self, key: &K, value: &V) -> Result<()> {
         let raw_key = self.create_prefixed_key(key)?;

@@ -72,6 +72,16 @@ pub struct BlockMemory<N: Network> {
     rejected_deployment_or_execution_map: MemoryMap<Field<N>, Rejected<N>>,
     /// The block metadata map.
     block_metadata_map: MemoryMap<BlockMetadataKey, Vec<u8>>,
+    /// The commitment leaf map.
+    commitment_leaf_map: MemoryMap<u32, Field<N>>,
+    /// The commitment count map.
+    commitment_count_map: MemoryMap<u32, u64>,
+    /// The commitments root map.
+    commitments_root_map: MemoryMap<u32, Field<N>>,
+    /// The reverse commitments root map.
+    reverse_commitments_root_map: MemoryMap<Field<N>, u32>,
+    /// The reverse commitment leaf map.
+    reverse_commitment_leaf_map: MemoryMap<Field<N>, u32>,
     /// The transaction store.
     transaction_store: TransactionStore<N, TransactionMemory<N>>,
 }
@@ -98,6 +108,11 @@ impl<N: Network> BlockStorage<N> for BlockMemory<N> {
     type ConfirmedTransactionsMap = MemoryMap<N::TransactionID, (N::BlockHash, ConfirmedTxType<N>, Vec<FinalizeOperation<N>>)>;
     type RejectedDeploymentOrExecutionMap = MemoryMap<Field<N>, Rejected<N>>;
     type BlockMetadataMap = MemoryMap<BlockMetadataKey, Vec<u8>>;
+    type CommitmentLeafMap = MemoryMap<u32, Field<N>>;
+    type CommitmentCountMap = MemoryMap<u32, u64>;
+    type CommitmentsRootMap = MemoryMap<u32, Field<N>>;
+    type ReverseCommitmentsRootMap = MemoryMap<Field<N>, u32>;
+    type ReverseCommitmentLeafMap = MemoryMap<Field<N>, u32>;
     type TransactionStorage = TransactionMemory<N>;
     type TransitionStorage = TransitionMemory<N>;
 
@@ -127,6 +142,11 @@ impl<N: Network> BlockStorage<N> for BlockMemory<N> {
             confirmed_transactions_map: MemoryMap::default(),
             rejected_deployment_or_execution_map: MemoryMap::default(),
             block_metadata_map: MemoryMap::default(),
+            commitment_leaf_map: MemoryMap::default(),
+            commitment_count_map: MemoryMap::default(),
+            commitments_root_map: MemoryMap::default(),
+            reverse_commitments_root_map: MemoryMap::default(),
+            reverse_commitment_leaf_map: MemoryMap::default(),
             transaction_store,
         })
     }
@@ -219,6 +239,31 @@ impl<N: Network> BlockStorage<N> for BlockMemory<N> {
     /// Returns the block metadata map.
     fn block_metadata_map(&self) -> &Self::BlockMetadataMap {
         &self.block_metadata_map
+    }
+
+    /// Returns the commitment leaf map.
+    fn commitment_leaf_map(&self) -> &Self::CommitmentLeafMap {
+        &self.commitment_leaf_map
+    }
+
+    /// Returns the commitment count map.
+    fn commitment_count_map(&self) -> &Self::CommitmentCountMap {
+        &self.commitment_count_map
+    }
+
+    /// Returns the commitments root map.
+    fn commitments_root_map(&self) -> &Self::CommitmentsRootMap {
+        &self.commitments_root_map
+    }
+
+    /// Returns the reverse commitments root map.
+    fn reverse_commitments_root_map(&self) -> &Self::ReverseCommitmentsRootMap {
+        &self.reverse_commitments_root_map
+    }
+
+    /// Returns the reverse commitment leaf map.
+    fn reverse_commitment_leaf_map(&self) -> &Self::ReverseCommitmentLeafMap {
+        &self.reverse_commitment_leaf_map
     }
 
     /// Keeps only the certificate rows whose value `retain` accepts.

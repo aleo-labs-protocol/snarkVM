@@ -2117,7 +2117,7 @@ finalize transfer_public:
             ratifications.to_ratifications_root().unwrap(),
             Field::zero(),
             Field::zero(),
-            None,
+            vm.block_store().commitments_root_for_header(next_block_height, &transactions)?,
             metadata,
         )?;
 

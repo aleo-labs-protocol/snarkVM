@@ -384,6 +384,15 @@ impl<N: Network, E: ExecutionStorage<N>> ExecutionStore<N, E> {
     pub(crate) fn execution_transaction_ids(&self) -> impl '_ + Iterator<Item = Cow<'_, N::TransactionID>> {
         self.storage.id_map().keys_confirmed()
     }
+
+    /// Returns the IDs of the execution transitions of the transaction `transaction_id`, in order, and
+    /// whether it has a fee.
+    pub(crate) fn get_transition_ids(
+        &self,
+        transaction_id: &N::TransactionID,
+    ) -> Result<Option<(Vec<N::TransitionID>, bool)>> {
+        Ok(self.storage.id_map().get_confirmed(transaction_id)?.map(|ids| ids.into_owned()))
+    }
 }
 
 #[cfg(test)]

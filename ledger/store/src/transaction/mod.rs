@@ -550,6 +550,35 @@ impl<N: Network, T: TransactionStorage<N>> TransactionStore<N, T> {
 }
 
 impl<N: Network, T: TransactionStorage<N>> TransactionStore<N, T> {
+    /// Returns the IDs of the transitions of the transaction `transaction_id`, in the order of
+    /// `Transaction::transitions`: the execution transitions, then the fee transition. Reads only the
+    /// maps that hold the IDs.
+    pub(crate) fn get_transition_ids(&self, transaction_id: &N::TransactionID) -> Result<Vec<N::TransitionID>> {
+        let Some(transaction_type) = self.transaction_ids.get_confirmed(transaction_id)?.map(|x| *x) else {
+            bail!("Failed to get the type for transaction '{transaction_id}'");
+        };
+        let fee_transition_id = || match self.storage.fee_store().get_fee_transition_id(transaction_id)? {
+            Some(transition_id) => Ok(transition_id),
+            None => bail!("Failed to get the fee transition ID for transaction '{transaction_id}'"),
+        };
+        match transaction_type {
+            TransactionType::Deploy | TransactionType::Fee => Ok(vec![fee_transition_id()?]),
+            TransactionType::Execute => {
+                let Some((mut transition_ids, has_fee)) =
+                    self.storage.execution_store().get_transition_ids(transaction_id)?
+                else {
+                    bail!("Failed to get the transition IDs for transaction '{transaction_id}'");
+                };
+                if has_fee {
+                    transition_ids.push(fee_transition_id()?);
+                }
+                Ok(transition_ids)
+            }
+        }
+    }
+}
+
+impl<N: Network, T: TransactionStorage<N>> TransactionStore<N, T> {
     /// Returns `true` if the given transaction ID exists.
     pub fn contains_transaction_id(&self, transaction_id: &N::TransactionID) -> Result<bool> {
         self.transaction_ids.contains_key_confirmed(transaction_id)
