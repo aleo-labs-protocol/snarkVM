@@ -684,6 +684,7 @@ fn construct_next_block<C: ConsensusStorage<CurrentNetwork>, R: Rng + CryptoRng>
         ratifications.to_ratifications_root().unwrap(),
         Field::zero(),
         Field::zero(),
+        None,
         metadata,
     )?;
 

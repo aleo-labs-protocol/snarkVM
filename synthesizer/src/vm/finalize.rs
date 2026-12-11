@@ -317,6 +317,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         latest_block: &Block<N>,
         latest_block_timestamp: i64,
         latest_state_root: N::StateRoot,
+        expected_commitments_root: Option<Field<N>>,
         previous_committee_lookback: &Committee<N>,
         committee_lookback: &Committee<N>,
         puzzle: &Puzzle<N>,
@@ -360,6 +361,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             .verify(
                 latest_block,
                 latest_state_root,
+                expected_commitments_root,
                 previous_committee_lookback,
                 committee_lookback,
                 puzzle,
@@ -2115,6 +2117,7 @@ finalize transfer_public:
             ratifications.to_ratifications_root().unwrap(),
             Field::zero(),
             Field::zero(),
+            None,
             metadata,
         )?;
 

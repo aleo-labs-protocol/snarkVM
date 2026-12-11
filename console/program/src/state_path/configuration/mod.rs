@@ -18,6 +18,9 @@ use snarkvm_console_network::BHPMerkleTree;
 
 /// The depth of the Merkle tree for the blocks.
 pub const BLOCKS_DEPTH: u8 = 32;
+/// The depth of the Merkle tree for the record commitments.
+/// The ledger can hold at most `2^COMMITMENTS_DEPTH` record commitments.
+pub const COMMITMENTS_DEPTH: u8 = 32;
 /// The depth of the Merkle tree for the block header.
 pub const HEADER_DEPTH: u8 = 3;
 /// The depth of the Merkle tree for finalize operations in a transaction.
@@ -43,6 +46,12 @@ pub const TRANSITION_DEPTH: u8 = 5;
 pub type BlockTree<N> = BHPMerkleTree<N, BLOCKS_DEPTH>;
 /// The Merkle path for the state tree blocks.
 pub type BlockPath<N> = MerklePath<N, BLOCKS_DEPTH>;
+
+/// The Merkle tree for the record commitments.
+/// Its leaves are the record commitments, as `commitment.to_bits_le()`, in the order they appear on chain.
+pub type CommitmentsTree<N> = BHPMerkleTree<N, COMMITMENTS_DEPTH>;
+/// The Merkle path for a record commitment in the record commitments tree.
+pub type CommitmentsPath<N> = MerklePath<N, COMMITMENTS_DEPTH>;
 
 /// The Merkle tree for the block header.
 pub type HeaderTree<N> = BHPMerkleTree<N, HEADER_DEPTH>;
