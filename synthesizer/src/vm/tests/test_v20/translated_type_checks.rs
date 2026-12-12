@@ -15,6 +15,7 @@
 
 use super::*;
 
+use console::{account::ViewKey, program::DynamicRecord};
 use snarkvm_algorithms::snark::varuna::VarunaVersion;
 use snarkvm_ledger_block::{Input, Output, Transition};
 
@@ -397,4 +398,53 @@ fn test_dynamic_id_variant_checks() {
     );
 
     assert!(failures.is_empty(), "the following forgeries were not rejected as expected:\n  {}", failures.join("\n  "));
+}
+
+// Not tiered as slow, so that each pull request proves with `synthesize_on_pool`.
+#[test]
+fn test_dynamic_join_verifies_when_proved_on_a_rayon_pool() {
+    let rng = &mut TestRng::default();
+    let caller_private_key = sample_genesis_private_key();
+    let view_key = ViewKey::try_from(&caller_private_key).unwrap();
+    let field = |name: &str| Identifier::<CurrentNetwork>::from_str(name).unwrap().to_field().unwrap();
+    let wrapper = Program::<CurrentNetwork>::from_str(&format!(
+        r"
+        program dw_join.aleo;
+
+        function join:
+            input r0 as dynamic.record;
+            input r1 as dynamic.record;
+            call.dynamic {} {} {} with r0 r1 (as dynamic.record dynamic.record) into r2 (as dynamic.record);
+            output r2 as dynamic.record;
+
+        constructor:
+            assert.eq true true;
+        ",
+        field("credits"),
+        field("aleo"),
+        field("join"),
+    ))
+    .unwrap();
+
+    let vm = sample_vm_at_height(CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V20).unwrap(), rng);
+    let deployment = vm.deploy(&caller_private_key, &wrapper, None, 0, None, rng).unwrap();
+    add_and_test_with_costs(&vm, &caller_private_key, None, &[deployment], rng);
+
+    let address = Address::try_from(&caller_private_key).unwrap();
+    let mut mint = || {
+        let inputs = [Value::from_str(&address.to_string()).unwrap(), Value::from_str("1_000_000u64").unwrap()];
+        let function = ("credits.aleo", "transfer_public_to_private");
+        let tx = vm.execute(&caller_private_key, function, inputs.iter(), None, 0, None, rng).unwrap();
+        add_and_test_with_costs(&vm, &caller_private_key, Some(&[&inputs]), std::slice::from_ref(&tx), rng);
+        let (_, record) = tx.transitions().cloned().flat_map(Transition::into_records).next().unwrap();
+        Value::DynamicRecord(DynamicRecord::from_record(&record.decrypt(&view_key).unwrap()).unwrap())
+    };
+    let inputs: [Value<CurrentNetwork>; 2] = [mint(), mint()];
+
+    // Two inclusions and two translations, so their order on the pool is checked.
+    let pooled = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap().install(|| {
+        assert!(rayon::current_thread_index().is_some());
+        vm.execute(&caller_private_key, ("dw_join.aleo", "join"), inputs.into_iter(), None, 0, None, rng).unwrap()
+    });
+    vm.check_transaction(&pooled, None, rng).unwrap();
 }
