@@ -292,6 +292,8 @@ impl<N: Network> Command<N> {
     pub fn exceeds_max_array_size(&self, max_array_size: u32) -> bool {
         match self {
             Command::Instruction(instruction) => instruction.exceeds_max_array_size(max_array_size),
+            Command::GetDynamic(command) => command.destination_type().exceeds_max_array_size(max_array_size),
+            Command::GetOrUseDynamic(command) => command.destination_type().exceeds_max_array_size(max_array_size),
             _ => false,
         }
     }
