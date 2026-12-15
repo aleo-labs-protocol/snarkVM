@@ -18,6 +18,9 @@ mod array_size;
 // Tests on the `ecdsa.verify.p521.sha512` opcode.
 mod ecdsa_p521_sha512;
 
+// Tests on the `mldsa65.verify` opcode.
+mod mldsa65_verify;
+
 use super::*;
 
 /// The error of a deployment before V25 that uses an opcode that V25 introduces.
