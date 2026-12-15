@@ -101,6 +101,7 @@ pub enum ConsensusVersion {
     ///      every deployment is rejected with its fee charged, without being verified.
     V24 = 24,
     /// V25: Introduces the `ecdsa.verify.p521.sha512` opcode.
+    ///      Increases the maximum number of array elements to 8192.
     V25 = 25,
 }
 

@@ -13,17 +13,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Tests on the maximum number of array elements.
+mod array_size;
 // Tests on the `ecdsa.verify.p521.sha512` opcode.
 mod ecdsa_p521_sha512;
 
 use super::*;
 
+/// The error of a deployment before V25 that uses an opcode that V25 introduces.
+const V25_SYNTAX_ERROR: &str = "not allowed before `ConsensusVersion::V25`";
+
 /// Returns a VM at the V25 height in which `program` is deployed.
 ///
-/// Checks that the deployment is aborted in the block before V25, and accepted in the first block of V25.
-/// Also checks that before V25, a frozen deployment fails the fee-only checks too, so it is aborted
-/// rather than rejected with its program in the block.
-fn deploy_across_v25(program: &Program<CurrentNetwork>, rng: &mut TestRng) -> VM<CurrentNetwork, LedgerType> {
+/// Checks that the deployment is aborted with an error that contains `expected_error` in the block before V25,
+/// and accepted in the first block of V25. Also checks that before V25, a frozen deployment fails the
+/// fee-only checks with the same error, so it is aborted rather than rejected with its program in the block.
+fn deploy_across_v25(
+    program: &Program<CurrentNetwork>,
+    expected_error: &str,
+    rng: &mut TestRng,
+) -> VM<CurrentNetwork, LedgerType> {
     let caller_private_key = sample_genesis_private_key();
 
     // Initialize the VM at one less than the V25 height.
@@ -33,9 +42,9 @@ fn deploy_across_v25(program: &Program<CurrentNetwork>, rng: &mut TestRng) -> VM
     // The deployment is aborted before V25.
     let deployment = vm.deploy(&caller_private_key, program, None, 0, None, rng).unwrap();
     let error = vm.check_transaction(&deployment, None, rng).unwrap_err();
-    assert!(error.to_string().contains("not allowed before `ConsensusVersion::V25`"), "Unexpected error: {error}");
+    assert!(error.to_string().contains(expected_error), "Unexpected error: {error}");
     let error = vm.check_frozen_deployment_cheap(&deployment, ConsensusVersion::V24).unwrap_err();
-    assert!(error.to_string().contains("not allowed before `ConsensusVersion::V25`"), "Unexpected error: {error}");
+    assert!(error.to_string().contains(expected_error), "Unexpected frozen error: {error}");
     vm.check_frozen_deployment_cheap(&deployment, ConsensusVersion::V25).unwrap();
     let block = sample_next_block(&vm, &caller_private_key, &[deployment], rng).unwrap();
     assert_eq!(block.transactions().num_accepted(), 0);

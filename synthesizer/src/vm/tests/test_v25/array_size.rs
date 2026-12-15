@@ -1,0 +1,121 @@
+// Copyright (c) 2019-2026 Provable Inc.
+// This file is part of the snarkVM library.
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at:
+
+// http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::*;
+
+const ERROR: &str = "program contains an array that exceeds the maximum allowed size of 2048 elements";
+
+// This test verifies that:
+// - a program with an array of 8192 elements cannot be deployed before `V25`, and can be deployed at `V25`.
+// - a transaction can pass the array as a public input, and finalize can store it in a mapping.
+#[test]
+#[ignore = "slow"]
+fn test_array_of_8192_elements() {
+    let rng = &mut TestRng::default();
+    let caller_private_key = sample_genesis_private_key();
+    let program = Program::from_str(
+        r"
+program array_size.aleo;
+
+mapping data:
+    key as u8.public;
+    value as [u8; 8192u32].public;
+
+function store:
+    input r0 as [u8; 8192u32].public;
+    async store r0 into r1;
+    output r1 as array_size.aleo/store.future;
+
+finalize store:
+    input r0 as [u8; 8192u32].public;
+    set r0 into data[0u8];
+
+constructor:
+    assert.eq true true;
+",
+    )
+    .unwrap();
+    let vm = deploy_across_v25(&program, ERROR, rng);
+
+    // Store an array in the mapping.
+    let elements = (0..8192).map(|_| Plaintext::from(Literal::U8(U8::rand(rng)))).collect();
+    let input = Value::Plaintext(Plaintext::Array(elements, Default::default()));
+    let execution = vm
+        .execute(&caller_private_key, ("array_size.aleo", "store"), [input.clone()].into_iter(), None, 0, None, rng)
+        .unwrap();
+    let block = sample_next_block(&vm, &caller_private_key, &[execution], rng).unwrap();
+    assert_eq!(block.transactions().num_accepted(), 1);
+    vm.add_next_block(&block).unwrap();
+    let stored = vm
+        .finalize_store()
+        .get_value_confirmed(
+            ProgramID::from_str("array_size.aleo").unwrap(),
+            Identifier::from_str("data").unwrap(),
+            &Plaintext::from_str("0u8").unwrap(),
+        )
+        .unwrap();
+    assert_eq!(stored, Some(input));
+}
+
+// This test verifies that a program cannot be deployed before `V25`, with or without a deployment freeze, if only a
+// command or an instruction in finalize declares an array of more than 2048 elements.
+#[test]
+#[ignore = "slow"]
+fn test_array_declared_in_finalize_is_rejected_before_v25() {
+    let rng = &mut TestRng::default();
+    let caller_private_key = sample_genesis_private_key();
+    let vm = sample_vm_at_height(CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap() - 1, rng);
+
+    for (index, command) in [
+        "get.dynamic r0 r0 r0[r0] into r1 as [u8; 2049u32];",
+        "hash.keccak256.native.raw 0u8 into r1 as [boolean; 2049u32];",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let program = Program::from_str(&format!(
+            r"
+program array_size_{index}.aleo;
+
+function foo:
+    input r0 as field.public;
+    async foo r0 into r1;
+    output r1 as array_size_{index}.aleo/foo.future;
+
+finalize foo:
+    input r0 as field.public;
+    {command}
+
+constructor:
+    assert.eq true true;
+"
+        ))
+        .unwrap();
+        let deployment = vm.deploy(&caller_private_key, &program, None, 0, None, rng).unwrap();
+        let error = vm.check_transaction(&deployment, None, rng).unwrap_err();
+        assert!(error.to_string().contains(ERROR), "Unexpected error for '{command}': {error}");
+        let error = vm.check_frozen_deployment_cheap(&deployment, ConsensusVersion::V24).unwrap_err();
+        assert!(error.to_string().contains(ERROR), "Unexpected frozen error for '{command}': {error}");
+    }
+}
+
+// This test verifies that a program cannot declare an array of more than 8192 elements.
+#[test]
+fn test_array_of_8193_elements_is_rejected() {
+    let program =
+        |length: u32| format!("program array_size.aleo;\nfunction foo:\n    input r0 as [u8; {length}u32].public;");
+    assert!(Program::<CurrentNetwork>::from_str(&program(8192)).is_ok());
+    assert!(Program::<CurrentNetwork>::from_str(&program(8193)).is_err());
+}
