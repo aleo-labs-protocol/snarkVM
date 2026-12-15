@@ -720,6 +720,7 @@ const HASH_PSD_PER_BYTE_COST: u64 = 75;
 
 const ECDSA_VERIFY_BASE_COST: u64 = 60_000;
 const ECDSA_VERIFY_ETH_BASE_COST: u64 = 75_000;
+const ECDSA_VERIFY_P521_SHA512_BASE_COST: u64 = 360_000;
 
 const SNARK_VERIFY_BASE_COST: u64 = 100_000;
 const SNARK_VERIFY_PER_BYTE_COST: u64 = 50;
@@ -1025,6 +1026,11 @@ pub fn cost_per_command<N: Network>(
         }
         Command::Instruction(Instruction::ECDSAVerifySha3_512Eth(ecdsa)) => {
             cost_in_size(stack, finalize_types, ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_ETH_BASE_COST)
+        }
+        Command::Instruction(Instruction::ECDSAVerifyP521Sha512(ecdsa)) => {
+            // The signature and the public key have fixed sizes, so only the message is charged per byte.
+            let message = ecdsa.operands().get(2).ok_or_else(|| anyhow!("'{}' is missing its message", ecdsa))?;
+            cost_in_size(stack, finalize_types, [message], HASH_PER_BYTE_COST, ECDSA_VERIFY_P521_SHA512_BASE_COST)
         }
         Command::Instruction(Instruction::GetRecordDynamic(_)) => {
             bail!("'{}' is not supported in finalize", GetRecordDynamic::<N>::opcode())
