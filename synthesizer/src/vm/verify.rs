@@ -304,6 +304,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 //   - the argument bit size of futures does not exceed the maximum allowed size of u16::MAX.
                 //   - V3 deployments (amendments) are not allowed.
                 //   - the deployment has exactly one verifying key per function (no record verifying keys)
+                // If the `CONSENSUS_VERSION` is less than `V25`, ensure that
+                //   - the program does not include V25 syntax (`ecdsa.verify.p521.sha512`)
                 if consensus_version < ConsensusVersion::V8 {
                     ensure!(
                         deployment.edition().is_zero(),
@@ -414,6 +416,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     ensure!(
                         !deployment.program().contains_v16_syntax(),
                         "Invalid deployment transaction '{id}' - program uses syntax that is not allowed before `ConsensusVersion::V16`"
+                    );
+                }
+                if consensus_version < ConsensusVersion::V25 {
+                    ensure!(
+                        !deployment.program().contains_v25_syntax(),
+                        "Invalid deployment transaction '{id}' - program uses syntax that is not allowed before `ConsensusVersion::V25`"
                     );
                 }
 
