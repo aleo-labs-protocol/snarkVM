@@ -52,6 +52,9 @@ version = "0.4"
 [dependencies.k256]
 workspace = true
 
+[dependencies.ml-dsa]
+workspace = true
+
 [dependencies.p521]
 workspace = true
 

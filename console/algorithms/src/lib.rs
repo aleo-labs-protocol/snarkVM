@@ -39,6 +39,9 @@ pub use ecdsa_p521::*;
 mod keccak;
 pub use keccak::*;
 
+mod mldsa65;
+pub use mldsa65::MLDSA65;
+
 mod pedersen;
 pub use pedersen::{Pedersen, Pedersen64, Pedersen128};
 
