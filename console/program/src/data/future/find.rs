@@ -15,21 +15,39 @@
 
 use super::*;
 
+/// A helper enum to track the argument that a path leads to.
+enum ArgumentRefType<'a, N: Network> {
+    /// A plaintext type.
+    Plaintext(&'a Plaintext<N>),
+    /// A future.
+    Future(&'a Future<N>),
+    /// A dynamic future.
+    DynamicFuture(&'a DynamicFuture<N>),
+}
+
 impl<N: Network> Future<N> {
     /// Returns a value from the given path.
     pub fn find<A: Into<Access<N>> + Copy + Debug>(&self, path: &[A]) -> Result<Value<N>> {
+        match self.find_ref(path)? {
+            ArgumentRefType::Plaintext(plaintext) => Ok(Value::Plaintext(plaintext.clone())),
+            ArgumentRefType::Future(future) => Ok(Value::Future(future.clone())),
+            ArgumentRefType::DynamicFuture(dynamic_future) => Ok(Value::DynamicFuture(dynamic_future.clone())),
+        }
+    }
+
+    /// Returns a reference to the plaintext at the given path.
+    /// Returns `None` if the path leads to a future or a dynamic future, which `find` returns.
+    pub fn find_plaintext_ref<A: Into<Access<N>> + Copy + Debug>(&self, path: &[A]) -> Result<Option<&Plaintext<N>>> {
+        match self.find_ref(path)? {
+            ArgumentRefType::Plaintext(plaintext) => Ok(Some(plaintext)),
+            ArgumentRefType::Future(..) | ArgumentRefType::DynamicFuture(..) => Ok(None),
+        }
+    }
+
+    /// Returns a reference to the argument, or to the plaintext inside one, at the given path.
+    fn find_ref<A: Into<Access<N>> + Copy + Debug>(&self, path: &[A]) -> Result<ArgumentRefType<'_, N>> {
         // Ensure the path is not empty.
         ensure!(!path.is_empty(), "Attempted to find an argument with an empty path.");
-
-        // A helper enum to track the argument.
-        enum ArgumentRefType<'a, N: Network> {
-            /// A plaintext type.
-            Plaintext(&'a Plaintext<N>),
-            /// A future.
-            Future(&'a Future<N>),
-            /// A dynamic future.
-            DynamicFuture(&'a DynamicFuture<N>),
-        }
 
         // Initialize a value starting from the top-level.
         let mut value = ArgumentRefType::Future(self);
@@ -72,11 +90,7 @@ impl<N: Network> Future<N> {
             }
         }
 
-        match value {
-            ArgumentRefType::Plaintext(plaintext) => Ok(Value::Plaintext(plaintext.clone())),
-            ArgumentRefType::Future(future) => Ok(Value::Future(future.clone())),
-            ArgumentRefType::DynamicFuture(dynamic_future) => Ok(Value::DynamicFuture(dynamic_future.clone())),
-        }
+        Ok(value)
     }
 }
 
@@ -236,5 +250,57 @@ mod tests {
         // Dynamic futures are opaque and do not expose their internal structure.
         let result = outer.find(&[Access::Index(U32::new(0)), Access::Index(U32::new(0))]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_find_plaintext_ref_matches_find() {
+        // Create a future with a plaintext, a future and a dynamic future as its arguments.
+        let inner = Future::<CurrentNetwork>::new(
+            ProgramID::from_str("inner.aleo").unwrap(),
+            Identifier::from_str("bar").unwrap(),
+            vec![Argument::Plaintext(Plaintext::from_str("42u64").unwrap())],
+        );
+        let future = Future::<CurrentNetwork>::new(
+            ProgramID::from_str("test.aleo").unwrap(),
+            Identifier::from_str("foo").unwrap(),
+            vec![
+                Argument::Plaintext(Plaintext::from_str("{ first: [ 1u8, 2u8 ] }").unwrap()),
+                Argument::Future(inner.clone()),
+                Argument::DynamicFuture(DynamicFuture::from_future(&inner).unwrap()),
+            ],
+        );
+        let member = |name: &str| Access::Member(Identifier::from_str(name).unwrap());
+        let index = |index: u32| Access::Index(U32::new(index));
+
+        // A path to a plaintext leads to a reference to the plaintext that `find` returns.
+        for path in [vec![index(0)], vec![index(0), member("first")], vec![index(0), member("first"), index(1)], vec![
+            index(1),
+            index(0),
+        ]] {
+            let Value::Plaintext(expected) = future.find(&path).unwrap() else { panic!("Expected a plaintext") };
+            assert_eq!(future.find_plaintext_ref(&path).unwrap(), Some(&expected));
+        }
+        let Argument::Plaintext(argument) = &future.arguments()[0] else { panic!("Expected a plaintext") };
+        assert!(std::ptr::eq(future.find_plaintext_ref(&[index(0)]).unwrap().unwrap(), argument));
+
+        // A path to a future or to a dynamic future leads to no plaintext.
+        for path in [vec![index(1)], vec![index(2)]] {
+            assert!(!matches!(future.find(&path).unwrap(), Value::Plaintext(..)));
+            assert_eq!(future.find_plaintext_ref(&path).unwrap(), None);
+        }
+
+        // Each path fails with the given error.
+        for (path, expected) in [
+            (vec![], "Attempted to find an argument with an empty path."),
+            (vec![index(3)], "Index '3u32' is out of bounds"),
+            (vec![member("first")], "Invalid access `.first`"),
+            (vec![index(0), member("second")], "Failed to locate member 'second'"),
+            (vec![index(0), member("first"), index(2)], "Index '2u32' is out of bounds"),
+            (vec![index(0), member("first"), index(0), index(0)], "Invalid access `[0u32]`"),
+            (vec![index(2), index(0)], "Invalid access `[0u32]`"),
+        ] {
+            assert_eq!(future.find(&path).unwrap_err().to_string(), expected);
+            assert_eq!(future.find_plaintext_ref(&path).unwrap_err().to_string(), expected);
+        }
     }
 }
