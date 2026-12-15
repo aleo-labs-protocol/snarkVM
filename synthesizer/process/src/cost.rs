@@ -733,6 +733,8 @@ const ECDSA_VERIFY_ETH_BASE_COST: u64 = 75_000;
 // `ecdsa.verify.digest` (9.00 on an AWS c7i.4xlarge).
 const ECDSA_VERIFY_P521_SHA512_BASE_COST: u64 = 540_000;
 
+const MLDSA65_VERIFY_BASE_COST: u64 = 115_000;
+
 const SNARK_VERIFY_BASE_COST: u64 = 100_000;
 const SNARK_VERIFY_PER_BYTE_COST: u64 = 50;
 
@@ -1200,6 +1202,11 @@ pub fn cost_per_command<N: Network>(
         Command::Instruction(Instruction::IsNeq(_)) => Ok(500),
         Command::Instruction(Instruction::LessThan(_)) => Ok(500),
         Command::Instruction(Instruction::LessThanOrEqual(_)) => Ok(500),
+        Command::Instruction(Instruction::MLDSA65Verify(mldsa)) => {
+            // The base cost covers the fixed-size key and signature; the message is priced by its size.
+            let message = mldsa.operands().get(2).ok_or_else(|| anyhow!("Missing the message of '{mldsa}'"))?;
+            cost_in_size(stack, finalize_types, [message], HASH_PER_BYTE_COST, MLDSA65_VERIFY_BASE_COST)
+        }
         Command::Instruction(Instruction::Modulo(_)) => Ok(500),
         Command::Instruction(Instruction::Mul(mul)) => {
             // Ensure `mul` has exactly two operands.

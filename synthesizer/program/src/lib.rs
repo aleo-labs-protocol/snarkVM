@@ -1477,14 +1477,14 @@ impl<N: Network> ProgramCore<N> {
     }
 
     /// Returns `true` if a program contains any V25 syntax.
-    /// This includes the `ecdsa.verify.p521.sha512` opcode.
+    /// This includes the `ecdsa.verify.p521.sha512` and `mldsa65.verify` opcodes.
     ///
     /// This is enforced to be `false` for programs before `ConsensusVersion::V25`.
     ///
-    /// Note that `contains_v11_syntax` also returns `true` for this opcode, as it starts with `ecdsa.verify`.
+    /// Note that `contains_v11_syntax` also returns `true` for `ecdsa.verify.p521.sha512`, as it starts with `ecdsa.verify`.
     #[inline]
     pub fn contains_v25_syntax(&self) -> bool {
-        let is_v25 = |instruction: &Instruction<N>| matches!(instruction, Instruction::ECDSAVerifyP521Sha512(_));
+        let is_v25 = |instruction: &Instruction<N>| matches!(instruction, Instruction::ECDSAVerifyP521Sha512(_) | Instruction::MLDSA65Verify(_));
 
         // Determine if any function or closure instructions contain the new syntax.
         let instruction_contains = cfg_iter!(self.functions())

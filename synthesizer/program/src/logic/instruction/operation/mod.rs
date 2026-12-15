@@ -48,6 +48,9 @@ pub use literals::*;
 
 mod macros;
 
+mod mldsa65_verify;
+pub use mldsa65_verify::*;
+
 mod serialize;
 pub use serialize::*;
 
