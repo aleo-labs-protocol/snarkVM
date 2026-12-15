@@ -3694,6 +3694,7 @@ dependencies = [
  "indexmap 2.14.0",
  "itertools 0.15.0",
  "k256",
+ "p521",
  "rand",
  "rand_chacha",
  "rayon",
