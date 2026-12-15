@@ -826,6 +826,7 @@ fn signature_verify_cost<N: Network, const VARIANT: u8>(
 ) -> Result<u64> {
     let base_cost = match SignatureVerifyVariant::new(VARIANT) {
         SignatureVerifyVariant::P521Sha512 => ECDSA_VERIFY_P521_SHA512_BASE_COST,
+        SignatureVerifyVariant::MLDSA65 => MLDSA65_VERIFY_BASE_COST,
     };
     let message = verify.operands().get(2).ok_or_else(|| anyhow!("Instruction '{verify}' is missing its message"))?;
     cost_in_size(stack, finalize_types, [message], HASH_PER_BYTE_COST, base_cost)
@@ -1202,10 +1203,8 @@ pub fn cost_per_command<N: Network>(
         Command::Instruction(Instruction::IsNeq(_)) => Ok(500),
         Command::Instruction(Instruction::LessThan(_)) => Ok(500),
         Command::Instruction(Instruction::LessThanOrEqual(_)) => Ok(500),
-        Command::Instruction(Instruction::MLDSA65Verify(mldsa)) => {
-            // The base cost covers the fixed-size key and signature; the message is priced by its size.
-            let message = mldsa.operands().get(2).ok_or_else(|| anyhow!("Missing the message of '{mldsa}'"))?;
-            cost_in_size(stack, finalize_types, [message], HASH_PER_BYTE_COST, MLDSA65_VERIFY_BASE_COST)
+        Command::Instruction(Instruction::MLDSA65Verify(verify)) => {
+            signature_verify_cost(stack, finalize_types, verify)
         }
         Command::Instruction(Instruction::Modulo(_)) => Ok(500),
         Command::Instruction(Instruction::Mul(mul)) => {
@@ -1749,9 +1748,10 @@ finalize price:
     #[test]
     fn test_signature_verify_cost() -> Result<()> {
         // Each case is an (opcode, signature type, public key type, base cost).
-        for (opcode, signature_type, public_key_type, base_cost) in
-            [("ecdsa.verify.p521.sha512", "[u8; 132u32]", "[u8; 67u32]", ECDSA_VERIFY_P521_SHA512_BASE_COST)]
-        {
+        for (opcode, signature_type, public_key_type, base_cost) in [
+            ("ecdsa.verify.p521.sha512", "[u8; 132u32]", "[u8; 67u32]", ECDSA_VERIFY_P521_SHA512_BASE_COST),
+            ("mldsa65.verify", "[[u8; 1103u32]; 3u32]", "[u8; 1952u32]", MLDSA65_VERIFY_BASE_COST),
+        ] {
             let program = Program::<MainnetV0>::from_str(&format!(
                 r"
 program verify.aleo;

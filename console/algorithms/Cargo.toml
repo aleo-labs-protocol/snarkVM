@@ -29,11 +29,6 @@ path = "benches/keccak.rs"
 harness = false
 
 [[bench]]
-name = "mldsa65"
-path = "benches/mldsa65.rs"
-harness = false
-
-[[bench]]
 name = "poseidon"
 path = "benches/poseidon.rs"
 harness = false
@@ -102,3 +97,5 @@ workspace = true
 features = [ "test-helpers" ]
 
 [features]
+# Helpers for tests. They are not part of the API, and semver does not cover them.
+test-helpers = [ ]

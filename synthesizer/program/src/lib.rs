@@ -1484,7 +1484,9 @@ impl<N: Network> ProgramCore<N> {
     /// Note that `contains_v11_syntax` also returns `true` for `ecdsa.verify.p521.sha512`, as it starts with `ecdsa.verify`.
     #[inline]
     pub fn contains_v25_syntax(&self) -> bool {
-        let is_v25 = |instruction: &Instruction<N>| matches!(instruction, Instruction::ECDSAVerifyP521Sha512(_) | Instruction::MLDSA65Verify(_));
+        let is_v25 = |instruction: &Instruction<N>| {
+            matches!(instruction, Instruction::ECDSAVerifyP521Sha512(_) | Instruction::MLDSA65Verify(_))
+        };
 
         // Determine if any function or closure instructions contain the new syntax.
         let instruction_contains = cfg_iter!(self.functions())
@@ -2096,7 +2098,7 @@ finalize foo:
     #[test]
     fn test_contains_v25_syntax() -> Result<()> {
         // Each V25 opcode, in each scope that can hold an instruction.
-        for opcode in ["ecdsa.verify.p521.sha512"] {
+        for opcode in ["ecdsa.verify.p521.sha512", "mldsa65.verify"] {
             let programs = [
                 format!(
                     r"program test.aleo;

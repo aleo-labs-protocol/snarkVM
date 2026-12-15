@@ -13,17 +13,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
+use super::{mldsa65_acvp_vector as vector, *};
 use ml_dsa::{EncodedSignature, KeySizeUser};
 
-/// Returns the hex-decoded vector called `name` from `resources/acvp_vectors.txt`.
-fn vector(name: &str) -> Vec<u8> {
-    let line = include_str!("resources/acvp_vectors.txt")
-        .lines()
-        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
-        .unwrap_or_else(|| panic!("missing test vector '{name}'"));
-    hex::decode(line).unwrap()
-}
+/// The size of an encoded ML-DSA-65 signature in bytes.
+const SIGNATURE_SIZE_IN_BYTES: usize = 3309;
+/// The size of an encoded ML-DSA-65 verifying key in bytes.
+const VERIFYING_KEY_SIZE_IN_BYTES: usize = 1952;
 
 /// Returns a copy of `bytes` with bit `bit` flipped.
 fn flip_bit(bytes: &[u8], bit: usize) -> Vec<u8> {
@@ -34,21 +30,21 @@ fn flip_bit(bytes: &[u8], bit: usize) -> Vec<u8> {
 
 #[test]
 fn test_sizes_match_ml_dsa() {
-    assert_eq!(MLDSA65::VERIFYING_KEY_SIZE_IN_BYTES, <VerifyingKey<MlDsa65> as KeySizeUser>::key_size());
-    assert_eq!(MLDSA65::SIGNATURE_SIZE_IN_BYTES, EncodedSignature::<MlDsa65>::default().len());
+    assert_eq!(VERIFYING_KEY_SIZE_IN_BYTES, <VerifyingKey<MlDsa65> as KeySizeUser>::key_size());
+    assert_eq!(SIGNATURE_SIZE_IN_BYTES, EncodedSignature::<MlDsa65>::default().len());
 }
 
 #[test]
 fn test_acvp_valid_signature() {
     let (key, message, signature) = (vector("valid_public_key"), vector("valid_message"), vector("valid_signature"));
-    assert!(MLDSA65::verify(&key, &message, &signature));
+    assert!(MLDSA65::verify(&signature, &key, &message));
 }
 
 #[test]
 fn test_acvp_invalid_signature() {
     let (key, message, signature) =
         (vector("invalid_public_key"), vector("invalid_message"), vector("invalid_signature"));
-    assert!(!MLDSA65::verify(&key, &message, &signature));
+    assert!(!MLDSA65::verify(&signature, &key, &message));
 }
 
 #[test]
@@ -57,19 +53,19 @@ fn test_flipped_bit_is_rejected() {
 
     // Flip a bit at the start, middle and end of each input.
     for bit in [0, message.len() * 4, message.len() * 8 - 1] {
-        assert!(!MLDSA65::verify(&key, &flip_bit(&message, bit), &signature), "message bit {bit}");
+        assert!(!MLDSA65::verify(&signature, &key, &flip_bit(&message, bit)), "message bit {bit}");
     }
     // The signature holds the commitment hash (bytes 0..48), the response `z`, and the hint (the last 61 bytes).
     for bit in [0, 48 * 8, signature.len() * 4, signature.len() * 8 - 1] {
-        assert!(!MLDSA65::verify(&key, &message, &flip_bit(&signature, bit)), "signature bit {bit}");
+        assert!(!MLDSA65::verify(&flip_bit(&signature, bit), &key, &message), "signature bit {bit}");
     }
     // The key holds the seed `rho` (bytes 0..32) and `t1`.
     for bit in [0, 32 * 8, key.len() * 4, key.len() * 8 - 1] {
-        assert!(!MLDSA65::verify(&flip_bit(&key, bit), &message, &signature), "key bit {bit}");
+        assert!(!MLDSA65::verify(&signature, &flip_bit(&key, bit), &message), "key bit {bit}");
     }
     // A longer or shorter message is rejected.
-    assert!(!MLDSA65::verify(&key, &message[1..], &signature));
-    assert!(!MLDSA65::verify(&key, &[message.as_slice(), &[0]].concat(), &signature));
+    assert!(!MLDSA65::verify(&signature, &key, &message[1..]));
+    assert!(!MLDSA65::verify(&signature, &key, &[message.as_slice(), &[0]].concat()));
 }
 
 #[test]
@@ -78,20 +74,20 @@ fn test_malformed_key_or_signature_is_rejected() {
 
     // Keys of the wrong length.
     for key in [&[][..], &key[1..], &[key.as_slice(), &[0]].concat()] {
-        assert!(!MLDSA65::verify(key, &message, &signature), "key of length {}", key.len());
+        assert!(!MLDSA65::verify(&signature, key, &message), "key of length {}", key.len());
     }
     // Garbage keys of the right length.
     for byte in [0x00, 0xff] {
-        assert!(!MLDSA65::verify(&[byte; MLDSA65::VERIFYING_KEY_SIZE_IN_BYTES], &message, &signature));
+        assert!(!MLDSA65::verify(&signature, &[byte; VERIFYING_KEY_SIZE_IN_BYTES], &message));
     }
 
     // Signatures of the wrong length.
     for signature in [&[][..], &signature[1..], &[signature.as_slice(), &[0]].concat()] {
-        assert!(!MLDSA65::verify(&key, &message, signature), "signature of length {}", signature.len());
+        assert!(!MLDSA65::verify(signature, &key, &message), "signature of length {}", signature.len());
     }
     // Garbage signatures of the right length. An all-`0xff` signature does not decode, since its hint is malformed.
     for byte in [0x00, 0xff] {
-        assert!(!MLDSA65::verify(&key, &message, &[byte; MLDSA65::SIGNATURE_SIZE_IN_BYTES]));
+        assert!(!MLDSA65::verify(&[byte; SIGNATURE_SIZE_IN_BYTES], &key, &message));
     }
-    assert!(Signature::<MlDsa65>::try_from(&[0xff; MLDSA65::SIGNATURE_SIZE_IN_BYTES][..]).is_err());
+    assert!(Signature::<MlDsa65>::try_from(&[0xff; SIGNATURE_SIZE_IN_BYTES][..]).is_err());
 }

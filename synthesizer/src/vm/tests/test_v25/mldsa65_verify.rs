@@ -15,7 +15,7 @@
 
 use super::*;
 
-use console::types::U8;
+use console::{algorithms::mldsa65_acvp_vector as vector, types::U8};
 
 /// A program whose `verify` finalize scope stores the result of `mldsa65.verify` in `results[r3]`.
 const PROGRAM: &str = r"
@@ -45,20 +45,7 @@ constructor:
     assert.eq true true;
 ";
 
-/// Returns the hex-decoded NIST ACVP vector called `name`.
-fn vector(name: &str) -> Vec<u8> {
-    let vectors = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../console/algorithms/src/mldsa65/resources/acvp_vectors.txt"
-    ));
-    let line = vectors
-        .lines()
-        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
-        .unwrap_or_else(|| panic!("missing test vector '{name}'"));
-    hex::decode(line).unwrap()
-}
-
-/// Returns `bytes` as a `[[u8; bytes.len() / parts]; parts]` value.
+/// Returns `bytes` as a `[[u8; bytes.len() / parts]; parts]` value, or a `[u8; bytes.len()]` value if `parts` is 1.
 fn nested_byte_array(bytes: &[u8], parts: usize) -> Value<CurrentNetwork> {
     let byte_array = |bytes: &[u8]| {
         Plaintext::Array(
@@ -80,23 +67,7 @@ fn nested_byte_array(bytes: &[u8], parts: usize) -> Value<CurrentNetwork> {
 fn test_mldsa65_verify_across_v25() -> Result<()> {
     let rng = &mut TestRng::default();
     let caller_private_key = sample_genesis_private_key();
-    let program = Program::from_str(PROGRAM)?;
-
-    // Transactions are checked at the consensus version of the latest block, which is one before V25.
-    let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
-    let vm = sample_vm_at_height(v25_height - 1, rng);
-
-    let deployment = vm.deploy(&caller_private_key, &program, None, 0, None, rng)?;
-    let block = sample_next_block(&vm, &caller_private_key, &[deployment], rng)?;
-    assert_eq!(block.transactions().num_accepted(), 0);
-    assert_eq!(block.aborted_transaction_ids().len(), 1);
-    vm.add_next_block(&block)?;
-    assert_eq!(vm.block_store().current_block_height(), v25_height);
-
-    let deployment = vm.deploy(&caller_private_key, &program, None, 0, None, rng)?;
-    let block = sample_next_block(&vm, &caller_private_key, &[deployment], rng)?;
-    assert_eq!(block.transactions().num_accepted(), 1);
-    vm.add_next_block(&block)?;
+    let vm = deploy_across_v25(&Program::from_str(PROGRAM)?, V25_SYNTAX_ERROR, rng);
 
     let signature = nested_byte_array(&vector("valid_signature"), 3);
     let public_key = nested_byte_array(&vector("valid_public_key"), 1);
@@ -124,35 +95,5 @@ fn test_mldsa65_verify_across_v25() -> Result<()> {
         )?;
         assert_eq!(stored, Some(Value::from_str(&expected.to_string())?), "results[{key}u8]");
     }
-    Ok(())
-}
-
-// `mldsa65.verify` costs a base of 115,000 plus 30 per byte of the message. The key and signature are not priced by
-// size.
-#[test]
-#[ignore = "slow"]
-fn test_mldsa65_verify_cost() -> Result<()> {
-    use snarkvm_synthesizer_process::{ConsensusFeeVersion, cost_per_command};
-
-    // These two values mirror their counterparts in cost.rs within synthesizer/process.
-    const MLDSA65_VERIFY_BASE_COST: u64 = 115_000;
-    const HASH_PER_BYTE_COST: u64 = 30;
-
-    let program = Program::<CurrentNetwork>::from_str(PROGRAM)?;
-    let process = Process::<CurrentNetwork>::load()?;
-    process.lock().add_program(&program)?;
-    let stack = process.get_stack(program.id())?;
-
-    let finalize = program.get_function_ref(&Identifier::from_str("verify")?)?.finalize_logic().unwrap().clone();
-    let finalize_types = stack.get_finalize_types(finalize.name())?;
-    let command = finalize
-        .commands()
-        .iter()
-        .find(|command| matches!(command, Command::Instruction(crate::Instruction::MLDSA65Verify(_))))
-        .unwrap();
-    let cost =
-        cost_per_command(&stack, &finalize_types, command, ConsensusFeeVersion::V3, Some(ConsensusVersion::V25))?;
-    // The message is a `[[u8; 662u32]; 5u32]`.
-    assert_eq!(cost, MLDSA65_VERIFY_BASE_COST + HASH_PER_BYTE_COST * 3310);
     Ok(())
 }

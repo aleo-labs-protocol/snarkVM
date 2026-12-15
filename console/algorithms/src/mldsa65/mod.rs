@@ -22,24 +22,30 @@ use ml_dsa::{EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};
 pub struct MLDSA65;
 
 impl MLDSA65 {
-    /// The size of an encoded ML-DSA-65 signature in bytes.
-    pub const SIGNATURE_SIZE_IN_BYTES: usize = 3309;
-    /// The size of an encoded ML-DSA-65 verifying key in bytes.
-    pub const VERIFYING_KEY_SIZE_IN_BYTES: usize = 1952;
-
-    /// Returns `true` if `signature` is a valid ML-DSA-65 signature on `message` under `verifying_key`.
+    /// Returns `true` if `signature` is a valid ML-DSA-65 signature on `message` under `public_key`.
     ///
     /// This is `ML-DSA.Verify` (FIPS 204, Algorithm 3) with an empty context string; it is not HashML-DSA.
     /// A key or signature of the wrong length, or a signature that does not decode, returns `false`.
-    pub fn verify(verifying_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
-        let Ok(encoded_verifying_key) = EncodedVerifyingKey::<MlDsa65>::try_from(verifying_key) else {
-            return false;
-        };
+    pub fn verify(signature: &[u8], public_key: &[u8], message: &[u8]) -> bool {
         // `Signature::try_from` checks the length and rejects encodings that `sigDecode` maps to `⊥`.
-        let Ok(signature) = Signature::<MlDsa65>::try_from(signature) else {
+        let (Ok(signature), Ok(public_key)) =
+            (Signature::<MlDsa65>::try_from(signature), EncodedVerifyingKey::<MlDsa65>::try_from(public_key))
+        else {
             return false;
         };
         // Every byte string of the right length decodes to a verifying key (FIPS 204, Algorithm 23).
-        VerifyingKey::<MlDsa65>::decode(&encoded_verifying_key).verify_with_context(message, &[], &signature)
+        VerifyingKey::<MlDsa65>::decode(&public_key).verify_with_context(message, &[], &signature)
     }
+}
+
+/// Returns the hex-decoded NIST ACVP vector called `name` from `resources/acvp_vectors.txt`.
+///
+/// It is a helper for tests. It is not part of the API, and semver does not cover it.
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn mldsa65_acvp_vector(name: &str) -> Vec<u8> {
+    let line = include_str!("resources/acvp_vectors.txt")
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+        .unwrap_or_else(|| panic!("missing test vector '{name}'"));
+    hex::decode(line).unwrap()
 }

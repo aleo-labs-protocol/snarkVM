@@ -23,7 +23,7 @@ use crate::{
     StackTrait,
 };
 use console::{
-    algorithms::ECDSAP521Sha512,
+    algorithms::{ECDSAP521Sha512, MLDSA65},
     network::prelude::*,
     program::{
         Boolean,
@@ -43,6 +43,9 @@ use snarkvm_utilities::bytes_from_bits_le;
 /// Computes whether `signature` is a valid ECDSA signature over NIST P-521 for `public_key`
 /// on the SHA-512 digest of the raw bits of `message`, storing the outcome in `destination`.
 pub type ECDSAVerifyP521Sha512<N> = SignatureVerify<N, { SignatureVerifyVariant::P521Sha512 as u8 }>;
+/// Computes whether `signature` is a valid ML-DSA-65 signature on the raw bits of `message` under `public_key`,
+/// storing the outcome in `destination`.
+pub type MLDSA65Verify<N> = SignatureVerify<N, { SignatureVerifyVariant::MLDSA65 as u8 }>;
 
 /// The signature scheme of a [`SignatureVerify`] instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +54,10 @@ pub enum SignatureVerifyVariant {
     /// The signature is `r || s`, where each scalar is big-endian, and the public key is a compressed SEC1 point.
     /// The value of `s` is not normalized, so `(r, s)` and `(r, n - s)` are both valid.
     P521Sha512,
+    /// ML-DSA-65 (FIPS 204), with an empty context string; it is not HashML-DSA.
+    /// The signature is longer than the largest array, so it is held in three arrays whose concatenation is
+    /// the encoded signature. The public key is the encoded verifying key.
+    MLDSA65,
 }
 
 impl SignatureVerifyVariant {
@@ -58,6 +65,7 @@ impl SignatureVerifyVariant {
     pub const fn new(variant: u8) -> Self {
         match variant {
             0 => Self::P521Sha512,
+            1 => Self::MLDSA65,
             _ => panic!("Invalid signature verification instruction opcode"),
         }
     }
@@ -66,6 +74,7 @@ impl SignatureVerifyVariant {
     pub const fn opcode(self) -> Opcode {
         match self {
             Self::P521Sha512 => Opcode::ECDSA("ecdsa.verify.p521.sha512"),
+            Self::MLDSA65 => Opcode::MLDSA("mldsa65.verify"),
         }
     }
 
@@ -73,6 +82,7 @@ impl SignatureVerifyVariant {
     pub fn signature_type<N: Network>(self) -> Result<PlaintextType<N>> {
         PlaintextType::from_str(match self {
             Self::P521Sha512 => "[u8; 132u32]",
+            Self::MLDSA65 => "[[u8; 1103u32]; 3u32]",
         })
     }
 
@@ -80,6 +90,7 @@ impl SignatureVerifyVariant {
     pub fn public_key_type<N: Network>(self) -> Result<PlaintextType<N>> {
         PlaintextType::from_str(match self {
             Self::P521Sha512 => "[u8; 67u32]",
+            Self::MLDSA65 => "[u8; 1952u32]",
         })
     }
 
@@ -88,6 +99,7 @@ impl SignatureVerifyVariant {
     pub fn verify(self, signature: &[u8], public_key: &[u8], message: &[u8]) -> bool {
         match self {
             Self::P521Sha512 => ECDSAP521Sha512::verify(signature, public_key, message),
+            Self::MLDSA65 => MLDSA65::verify(signature, public_key, message),
         }
     }
 }
@@ -464,8 +476,10 @@ mod tests {
     type CurrentNetwork = MainnetV0;
 
     /// The variants and their opcodes.
-    const VARIANTS: [(SignatureVerifyVariant, &str); 1] =
-        [(SignatureVerifyVariant::P521Sha512, "ecdsa.verify.p521.sha512")];
+    const VARIANTS: [(SignatureVerifyVariant, &str); 2] = [
+        (SignatureVerifyVariant::P521Sha512, "ecdsa.verify.p521.sha512"),
+        (SignatureVerifyVariant::MLDSA65, "mldsa65.verify"),
+    ];
 
     fn byte_array(bytes: &[u8]) -> Plaintext<CurrentNetwork> {
         Plaintext::Array(
@@ -499,6 +513,18 @@ mod tests {
             // Too few operands, or a missing destination, do not parse.
             for invalid in [format!("{opcode} r0 r1 into r3;"), format!("{opcode} r0 r1 r2;")] {
                 assert!(Instruction::<CurrentNetwork>::from_str(&invalid).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_operand_types_encode_as_values() -> Result<()> {
+        // Each element of an array is encoded with a 16-bit length, so each inner array of an operand must fit in
+        // `u16::MAX` bits for the operand to be passed as an input or stored in a mapping. Encoding halts otherwise.
+        for (variant, _) in VARIANTS {
+            for plaintext_type in [variant.signature_type()?, variant.public_key_type()?] {
+                Value::<CurrentNetwork>::Plaintext(filled(&plaintext_type, 0)).to_bits_le();
             }
         }
         Ok(())
