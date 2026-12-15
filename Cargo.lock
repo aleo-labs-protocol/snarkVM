@@ -3677,6 +3677,7 @@ dependencies = [
  "criterion",
  "indexmap 2.14.0",
  "itertools 0.15.0",
+ "k256",
  "rand",
  "rand_chacha",
  "rayon",

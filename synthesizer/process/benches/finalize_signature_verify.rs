@@ -1,0 +1,186 @@
+// Copyright (c) 2019-2026 Provable Inc.
+// This file is part of the snarkVM library.
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at:
+
+// http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Benchmarks the signature verification opcodes as a finalize scope runs them: each iteration runs the
+//! instruction of a program on a `Stack` and its `FinalizeRegisters`, so it includes loading the operands from
+//! the registers and storing the output.
+
+#[macro_use]
+extern crate criterion;
+
+use snarkvm_console::{
+    algorithms::{ECDSASignature, Keccak256, RecoveryID},
+    network::{MainnetV0, prelude::*},
+    program::{Identifier, Literal, Plaintext, Register, Value},
+    types::{Boolean, U8},
+};
+use snarkvm_synthesizer_process::{FinalizeRegisters, Process, Stack};
+use snarkvm_synthesizer_program::{Command, FinalizeGlobalState, Operand, Program, RegistersTrait, StackTrait};
+use snarkvm_utilities::TestRng;
+
+use criterion::{BatchSize, Criterion};
+use k256::{
+    ecdsa::{SigningKey, VerifyingKey, signature::hazmat::PrehashSigner},
+    elliptic_curve::Generate,
+};
+
+type CurrentNetwork = MainnetV0;
+
+/// A single array of `u8`s is too long to pass as an input from 1,311 elements, so the long message is nested.
+const LONG_MESSAGE_TYPE: &str = "[[u8; 662u32]; 5u32]";
+const LONG_MESSAGE_SIZE: usize = 3310;
+
+/// Returns `bytes` as a `[u8; bytes.len()]` value.
+fn byte_array(bytes: &[u8]) -> Value<CurrentNetwork> {
+    let elements = bytes.iter().map(|byte| Plaintext::from(Literal::U8(U8::new(*byte)))).collect();
+    Value::Plaintext(Plaintext::Array(elements, Default::default()))
+}
+
+/// Returns `bytes` as a `[[u8; bytes.len() / parts]; parts]` value.
+fn nested_byte_array(bytes: &[u8], parts: usize) -> Value<CurrentNetwork> {
+    let elements = bytes.chunks(bytes.len() / parts).map(|chunk| match byte_array(chunk) {
+        Value::Plaintext(plaintext) => plaintext,
+        _ => unreachable!("A byte array is a plaintext"),
+    });
+    Value::Plaintext(Plaintext::Array(elements.collect(), Default::default()))
+}
+
+/// Returns `size` random bytes.
+fn random_bytes(size: usize, rng: &mut TestRng) -> Vec<u8> {
+    (0..size).map(|_| u8::rand(rng)).collect()
+}
+
+/// Returns a program whose finalize scope `run` takes inputs of the given types and runs `commands`.
+fn program(input_types: &[&str], structs: &str, commands: &str) -> Program<CurrentNetwork> {
+    let inputs: String = input_types
+        .iter()
+        .enumerate()
+        .map(|(i, input_type)| format!("    input r{i} as {input_type}.public;\n"))
+        .collect();
+    let registers = (0..input_types.len()).map(|i| format!("r{i}")).collect::<Vec<_>>().join(" ");
+    let future = input_types.len();
+    Program::from_str(&format!(
+        "program testing.aleo;
+{structs}
+function run:
+{inputs}    async run {registers} into r{future};
+    output r{future} as testing.aleo/run.future;
+finalize run:
+{inputs}{commands}"
+    ))
+    .unwrap()
+}
+
+/// Benchmarks the last command of the finalize scope `run` of `program`, on registers that hold `inputs` and
+/// the outputs of the commands before it. The command must be a signature verification that outputs `true`.
+fn bench_last_command(
+    c: &mut Criterion,
+    name: &str,
+    process: &Process<CurrentNetwork>,
+    program: &Program<CurrentNetwork>,
+    inputs: &[Value<CurrentNetwork>],
+) {
+    let stack = Stack::new(process, program).unwrap();
+    let function_name = Identifier::from_str("run").unwrap();
+    let function = stack.get_function_ref(&function_name).unwrap();
+    let commands = function.finalize_logic().unwrap().commands();
+    // An `await` only marks its future as awaited, so it is not run.
+    let instructions: Vec<_> = commands
+        .iter()
+        .filter_map(|command| match command {
+            Command::Instruction(instruction) => Some(instruction),
+            _ => None,
+        })
+        .collect();
+    let (instruction, setup) = instructions.split_last().unwrap();
+
+    // Run the finalize scope at the height of the latest consensus version.
+    let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::latest()).unwrap();
+    let mut registers = FinalizeRegisters::<CurrentNetwork>::new(
+        FinalizeGlobalState::from(1, height, None, [0; 32], None, None),
+        Some(<CurrentNetwork as Network>::TransitionID::default()),
+        function_name,
+        stack.get_finalize_types(&function_name).unwrap(),
+        Some(0),
+    );
+    for (index, input) in inputs.iter().enumerate() {
+        registers.store(&stack, &Register::Locator(index as u64), input.clone()).unwrap();
+    }
+    for instruction in setup {
+        instruction.finalize(&stack, None, &mut registers).unwrap();
+    }
+
+    // Check that the signature verifies.
+    let mut checked = registers.clone();
+    instruction.finalize(&stack, None, &mut checked).unwrap();
+    let output = checked.load(&stack, &Operand::Register(instruction.destinations()[0].clone())).unwrap();
+    assert_eq!(output, Value::Plaintext(Plaintext::from(Literal::Boolean(Boolean::new(true)))), "{name}");
+
+    // The registers accept one write to the destination, so each iteration runs on its own copy of them.
+    // The copy is made just before its iteration, as a finalize scope stores its inputs just before it runs,
+    // and it is made, and dropped, outside the measurement.
+    c.bench_function(name, |b| {
+        b.iter_batched_ref(
+            || registers.clone(),
+            |registers| instruction.finalize(&stack, None, registers).unwrap(),
+            BatchSize::PerIteration,
+        )
+    });
+}
+
+/// Benchmarks `opcode` on a signature, a public key and a message that are the inputs of the finalize scope.
+fn bench_opcode(
+    c: &mut Criterion,
+    name: &str,
+    process: &Process<CurrentNetwork>,
+    opcode: &str,
+    input_types: [&str; 3],
+    inputs: &[Value<CurrentNetwork>; 3],
+) {
+    let program = program(&input_types, "", &format!("    {opcode} r0 r1 r2 into r3;"));
+    bench_last_command(c, name, process, &program, inputs);
+}
+
+fn ecdsa_verify(c: &mut Criterion) {
+    let rng = &mut TestRng::default();
+    let process = Process::<CurrentNetwork>::load().unwrap();
+
+    let digest = random_bytes(32, rng);
+    let signing_key = SigningKey::generate_from_rng(rng);
+    let (signature, recovery_id) = signing_key.sign_prehash(&digest).unwrap();
+    let signature = ECDSASignature { signature, recovery_id: RecoveryID { recovery_id, chain_id: None } };
+    let signature = signature.to_bytes_le().unwrap();
+    let public_key = VerifyingKey::from(&signing_key).to_sec1_point(true).as_bytes().to_vec();
+
+    let input_types = ["[u8; 65u32]", "[u8; 33u32]", "[u8; 32u32]"];
+    let inputs = [byte_array(&signature), byte_array(&public_key), byte_array(&digest)];
+    bench_opcode(c, "ecdsa.verify.digest | 32-byte digest", &process, "ecdsa.verify.digest", input_types, &inputs);
+
+    // The opcode hashes the raw bits of a long message.
+    let message = nested_byte_array(&random_bytes(LONG_MESSAGE_SIZE, rng), 5);
+    let signature = ECDSASignature::sign(&signing_key, &Keccak256::default(), &message.to_bits_raw_le()).unwrap();
+    let input_types = ["[u8; 65u32]", "[u8; 33u32]", LONG_MESSAGE_TYPE];
+    let inputs = [byte_array(&signature.to_bytes_le().unwrap()), byte_array(&public_key), message];
+    let opcode = "ecdsa.verify.keccak256.raw";
+    bench_opcode(c, "ecdsa.verify.keccak256.raw | 3310-byte message", &process, opcode, input_types, &inputs);
+}
+
+criterion_group! {
+    name = finalize_signature_verify;
+    config = Criterion::default().sample_size(100);
+    targets = ecdsa_verify
+}
+
+criterion_main!(finalize_signature_verify);
