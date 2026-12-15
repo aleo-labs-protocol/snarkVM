@@ -40,6 +40,8 @@ use console::{
 };
 use snarkvm_utilities::bytes_from_bits_le;
 
+use std::borrow::Cow;
+
 /// The ECDSA signature verification instruction using a precomputed digest.
 pub type ECDSAVerifyDigest<N> = ECDSAVerify<N, { ECDSAVerifyVariant::Digest as u8 }>;
 /// The ECDSA signature verification instruction using a precomputed digest and an Ethereum address.
@@ -375,14 +377,20 @@ impl<N: Network, const VARIANT: u8> ECDSAVerify<N, VARIANT> {
             bail!("Instruction '{}' expects 3 operands, found {} operands", Self::opcode(), self.operands.len())
         }
 
-        // Retrieve the inputs.
-        let signature = registers.load(stack, &self.operands[0])?;
-        let public_key = registers.load(stack, &self.operands[1])?;
-        let message = registers.load(stack, &self.operands[2])?;
+        // Retrieve the inputs. The signature and the public key are only read.
+        let variant = ECDSAVerifyVariant::new(VARIANT);
+        let signature = registers.load_cow(stack, &self.operands[0])?;
+        let public_key = registers.load_cow(stack, &self.operands[1])?;
+        // The variants that read the raw bits of the message only read it. The other variants call `to_bits_le`,
+        // which caches the bits inside the message, so they take a copy and leave the registers as they are.
+        let message = match variant.requires_byte_alignment() {
+            true => registers.load_cow(stack, &self.operands[2])?,
+            false => Cow::Owned(registers.load(stack, &self.operands[2])?),
+        };
 
         // Perform the verification.
         let output = evaluate_ecdsa_verification_internal(
-            ECDSAVerifyVariant::new(VARIANT),
+            variant,
             &signature,
             &public_key,
             &message,

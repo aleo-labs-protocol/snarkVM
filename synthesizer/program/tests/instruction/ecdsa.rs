@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::helpers::sample::shared_process;
+use crate::helpers::sample::{has_cached_bits, shared_process};
 
 use console::{
     algorithms::{ECDSASignature, Keccak256, Keccak384, Keccak512, RecoveryID, Sha3_256, Sha3_384, Sha3_512},
@@ -47,6 +47,7 @@ use snarkvm_synthesizer_program::{
     ECDSAVerifySha3_512Raw,
     ECDSAVerifyVariant,
     FinalizeGlobalState,
+    Instruction,
     Opcode,
     Operand,
     Program,
@@ -390,3 +391,54 @@ test_ecdsa!(ecdsa_verify_sha3_384_eth, Sha3_384, ECDSAVerifySha3_384Eth, HashSha
 test_ecdsa!(ecdsa_verify_sha3_512, Sha3_512, ECDSAVerifySha3_512, HashSha3_512, ITERATIONS);
 test_ecdsa!(ecdsa_verify_sha3_512_raw, Sha3_512, ECDSAVerifySha3_512Raw, HashSha3_512Raw, ITERATIONS);
 test_ecdsa!(ecdsa_verify_sha3_512_eth, Sha3_512, ECDSAVerifySha3_512Eth, HashSha3_512Eth, ITERATIONS);
+
+#[test]
+fn test_ecdsa_finalize_leaves_no_cached_bits_in_the_registers() {
+    let rng = &mut TestRng::default();
+    let function_name = Identifier::from_str("run").unwrap();
+
+    // Sample a key and a signature. The signature parses, and it need not verify.
+    let signing_key = SigningKey::generate_from_rng(rng);
+    let verifying_key = VerifyingKey::from(&signing_key);
+    let (signature, recovery_id) = signing_key.sign_prehash(&[7u8; 32]).unwrap();
+    let signature = ECDSASignature { signature, recovery_id: RecoveryID { recovery_id, chain_id: None } };
+    let signature = signature.to_bytes_le().unwrap();
+
+    for variant in (0..20).map(ECDSAVerifyVariant::new) {
+        let opcode = variant.opcode();
+        let key = match opcode.ends_with("eth") {
+            true => ECDSASignature::ethereum_address_from_public_key(&verifying_key).unwrap().to_vec(),
+            false => verifying_key.to_sec1_point(true).as_bytes().to_vec(),
+        };
+        let byte_array_type = |length: usize| PlaintextType::from_str(&format!("[u8; {length}u32]")).unwrap();
+        let (stack, operands, destination) = sample_stack(
+            Opcode::ECDSA(opcode),
+            byte_array_type(65),
+            byte_array_type(key.len()),
+            byte_array_type(32),
+            circuit::Mode::Public,
+        )
+        .unwrap();
+        let message = Plaintext::from_str(&format!("[ {} ]", vec!["7u8"; 32].join(", "))).unwrap();
+        let mut registers =
+            sample_ecdsa_finalize_registers(&stack, &function_name, &signature, &key, key.len(), message).unwrap();
+
+        // Returns `true` if an operand that the registers hold has cached bits. A load copies them with the value.
+        let operands_have_cached_bits = |registers: &FinalizeRegisters<CurrentNetwork>| {
+            operands.iter().any(|operand| match registers.load(&stack, operand).unwrap() {
+                Value::Plaintext(plaintext) => has_cached_bits(&plaintext),
+                value => panic!("Unexpected operand '{value}'"),
+            })
+        };
+        assert!(!operands_have_cached_bits(&registers), "'{opcode}' starts with cached bits");
+
+        let instruction = Instruction::<CurrentNetwork>::from_str(&format!("{opcode} r0 r1 r2 into {destination};"));
+        instruction.unwrap().finalize(&stack, None, &mut registers).unwrap();
+        assert!(!operands_have_cached_bits(&registers), "'{opcode}' left cached bits in the registers");
+
+        // The check finds the bits that `to_bits_le` caches.
+        let Value::Plaintext(message) = registers.load(&stack, &operands[2]).unwrap() else { unreachable!() };
+        message.to_bits_le();
+        assert!(has_cached_bits(&message));
+    }
+}
