@@ -1065,7 +1065,7 @@ impl<N: Network> FinalizeTypes<N> {
                 );
                 // Ensure the instruction is the correct one.
                 ensure!(
-                    matches!(instruction, Instruction::MLDSA65Verify(..)),
+                    matches!(instruction, Instruction::MLDSA65Verify(..) | Instruction::MLDSA65VerifyCtx(..)),
                     "Instruction '{instruction}' is not for opcode '{opcode}'."
                 );
             }

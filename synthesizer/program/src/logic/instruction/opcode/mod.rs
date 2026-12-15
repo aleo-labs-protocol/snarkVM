@@ -42,7 +42,7 @@ pub enum Opcode {
     Is(&'static str),
     /// The opcode is for a literal operation (i.e. `add`).
     Literal(&'static str),
-    /// The opcode is for ML-DSA signature verification (i.e. `mldsa65.verify`).
+    /// The opcode is for ML-DSA signature verification (e.g. `mldsa65.verify`).
     MLDSA(&'static str),
     /// The opcode is for a serialize operation. (i.e. `serialize.bytes.raw`).
     Serialize(&'static str),

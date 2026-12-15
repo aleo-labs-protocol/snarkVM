@@ -24,7 +24,7 @@ use console::{
     program::{Identifier, Literal, Plaintext, Register, Value},
 };
 use snarkvm_synthesizer_process::Stack;
-use snarkvm_synthesizer_program::{MLDSA65Verify, Operand, Program, RegistersTrait as _};
+use snarkvm_synthesizer_program::{MLDSA65Verify, MLDSA65VerifyCtx, Operand, Program, RegistersTrait as _};
 
 type CurrentNetwork = MainnetV0;
 
@@ -151,6 +151,71 @@ function dummy:",
     for program in [function, closure] {
         let Err(error) = Stack::new(shared_process(), &program) else { panic!("'{program}' should be rejected") };
         assert!(error.to_string().contains("Forbidden operation"), "Unexpected error: {error}");
+    }
+    Ok(())
+}
+
+/// Returns a program whose `run` finalize scope calls `mldsa65.verify.ctx` with a context of the given type.
+fn program_with_context(context_type: &str) -> Result<Program<CurrentNetwork>> {
+    let inputs = format!(
+        "    input r0 as [u8; 3309u32].public;
+    input r1 as [u8; 1952u32].public;
+    input r2 as [u8; 565u32].public;
+    input r3 as {context_type}.public;"
+    );
+    Program::from_str(&format!(
+        "program testing.aleo;
+function run:
+{inputs}
+    async run r0 r1 r2 r3 into r4;
+    output r4 as testing.aleo/run.future;
+finalize run:
+{inputs}
+    mldsa65.verify.ctx r0 r1 r2 r3 into r4;"
+    ))
+}
+
+#[test]
+fn test_mldsa65_verify_ctx_finalize() -> Result<()> {
+    let finalize = |context: &[u8]| -> Result<bool> {
+        let program = program_with_context(&format!("[u8; {}u32]", context.len()))?;
+        let stack = Stack::new(shared_process(), &program)?;
+        let inputs = [
+            byte_array(&vector("context_signature")),
+            byte_array(&vector("context_public_key")),
+            byte_array(&vector("context_message")),
+            byte_array(context),
+        ];
+        let mut registers = sample_finalize_registers(&stack, &Identifier::from_str("run")?, &inputs)?;
+
+        let operands = (0..4).map(|locator| Operand::Register(Register::Locator(locator))).collect();
+        MLDSA65VerifyCtx::new(operands, Register::Locator(4))?.finalize(&stack, None, &mut registers)?;
+        match registers.load(&stack, &Operand::Register(Register::Locator(4)))? {
+            Value::Plaintext(Plaintext::Literal(Literal::Boolean(output), _)) => Ok(*output),
+            output => bail!("Unexpected output '{output}'"),
+        }
+    };
+
+    // The NIST ACVP signature verifies with its context, and with no other.
+    let context = vector("context_context");
+    assert!(finalize(&context)?);
+    let mut flipped = context.clone();
+    flipped[0] ^= 1;
+    assert!(!finalize(&flipped)?);
+    assert!(!finalize(&context[1..])?);
+    Ok(())
+}
+
+#[test]
+fn test_mldsa65_verify_ctx_operand_types() -> Result<()> {
+    for context_type in ["[u8; 1u32]", "[u8; 255u32]"] {
+        Stack::new(shared_process(), &program_with_context(context_type)?)?;
+    }
+    for context_type in ["[u8; 256u32]", "[i8; 5u32]", "[[u8; 5u32]; 1u32]", "u8"] {
+        let Err(error) = Stack::new(shared_process(), &program_with_context(context_type)?) else {
+            panic!("'{context_type}' should be rejected");
+        };
+        assert!(error.to_string().contains("expects the fourth input"), "Unexpected error: {error}");
     }
     Ok(())
 }

@@ -22,11 +22,13 @@ use ml_dsa::{EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};
 pub struct MLDSA65;
 
 impl MLDSA65 {
-    /// Returns `true` if `signature` is a valid ML-DSA-65 signature on `message` under `public_key`.
+    /// Returns `true` if `signature` is a valid ML-DSA-65 signature on `message` under `public_key`,
+    /// with the context string `context`.
     ///
-    /// This is `ML-DSA.Verify` (FIPS 204, Algorithm 3) with an empty context string; it is not HashML-DSA.
-    /// A key or signature of the wrong length, or a signature that does not decode, returns `false`.
-    pub fn verify(signature: &[u8], public_key: &[u8], message: &[u8]) -> bool {
+    /// This is `ML-DSA.Verify` (FIPS 204, Algorithm 3); it is not HashML-DSA.
+    /// A key or signature of the wrong length, a signature that does not decode, or a context of more than 255 bytes
+    /// returns `false`.
+    pub fn verify(signature: &[u8], public_key: &[u8], message: &[u8], context: &[u8]) -> bool {
         // `Signature::try_from` checks the length and rejects encodings that `sigDecode` maps to `⊥`.
         let (Ok(signature), Ok(public_key)) =
             (Signature::<MlDsa65>::try_from(signature), EncodedVerifyingKey::<MlDsa65>::try_from(public_key))
@@ -34,7 +36,7 @@ impl MLDSA65 {
             return false;
         };
         // Every byte string of the right length decodes to a verifying key (FIPS 204, Algorithm 23).
-        VerifyingKey::<MlDsa65>::decode(&public_key).verify_with_context(message, &[], &signature)
+        VerifyingKey::<MlDsa65>::decode(&public_key).verify_with_context(message, context, &signature)
     }
 }
 

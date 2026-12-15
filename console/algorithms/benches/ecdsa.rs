@@ -142,7 +142,7 @@ fn signature_verify(c: &mut Criterion) {
         let message: Vec<u8> = (0..message_size).map(|_| u8::rand(rng)).collect();
         let signature = signing_key.sign_deterministic(&message, &[]).unwrap().encode();
         c.bench_function(&format!("ML-DSA-65 verify - input size {message_size}"), |b| {
-            b.iter(|| assert!(MLDSA65::verify(&signature, &key, &message)))
+            b.iter(|| assert!(MLDSA65::verify(&signature, &key, &message, &[])))
         });
     }
 }

@@ -267,6 +267,8 @@ pub enum Instruction<N: Network> {
     LessThanOrEqual(LessThanOrEqual<N>),
     /// Computes whether `signature` is a valid ML-DSA-65 signature on `message` under `public_key`.
     MLDSA65Verify(MLDSA65Verify<N>),
+    /// Computes whether `signature` is a valid ML-DSA-65 signature on `message` under `public_key` with `context`.
+    MLDSA65VerifyCtx(MLDSA65VerifyCtx<N>),
     /// Computes `first` mod `second`, storing the outcome in `destination`.
     Modulo(Modulo<N>),
     /// Multiplies `first` with `second`, storing the outcome in `destination`.
@@ -492,6 +494,7 @@ macro_rules! instruction {
             // New opcodes added in `ConsensusVersion::V25`
             ECDSAVerifyP521Sha512,
             MLDSA65Verify,
+            MLDSA65VerifyCtx,
 
             // New opcodes should be added here, with a comment on which consensus version they were added in.
         }}
@@ -762,7 +765,7 @@ mod tests {
         // Sanity check the number of instructions is unchanged.
         // Note that the number of opcodes **MUST NOT** exceed u16::MAX.
         assert_eq!(
-            131,
+            132,
             Instruction::<CurrentNetwork>::OPCODES.len(),
             "Update me if the number of instructions changes."
         );

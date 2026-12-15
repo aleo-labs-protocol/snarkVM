@@ -1477,7 +1477,7 @@ impl<N: Network> ProgramCore<N> {
     }
 
     /// Returns `true` if a program contains any V25 syntax.
-    /// This includes the `ecdsa.verify.p521.sha512` and `mldsa65.verify` opcodes.
+    /// This includes the `ecdsa.verify.p521.sha512`, `mldsa65.verify` and `mldsa65.verify.ctx` opcodes.
     ///
     /// This is enforced to be `false` for programs before `ConsensusVersion::V25`.
     ///
@@ -1485,7 +1485,12 @@ impl<N: Network> ProgramCore<N> {
     #[inline]
     pub fn contains_v25_syntax(&self) -> bool {
         let is_v25 = |instruction: &Instruction<N>| {
-            matches!(instruction, Instruction::ECDSAVerifyP521Sha512(_) | Instruction::MLDSA65Verify(_))
+            matches!(
+                instruction,
+                Instruction::ECDSAVerifyP521Sha512(_)
+                    | Instruction::MLDSA65Verify(_)
+                    | Instruction::MLDSA65VerifyCtx(_)
+            )
         };
 
         // Determine if any function or closure instructions contain the new syntax.
@@ -2098,7 +2103,9 @@ finalize foo:
     #[test]
     fn test_contains_v25_syntax() -> Result<()> {
         // Each V25 opcode, in each scope that can hold an instruction.
-        for opcode in ["ecdsa.verify.p521.sha512", "mldsa65.verify"] {
+        for (opcode, context) in
+            [("ecdsa.verify.p521.sha512", ""), ("mldsa65.verify", ""), ("mldsa65.verify.ctx", " 0u8")]
+        {
             let programs = [
                 format!(
                     r"program test.aleo;
@@ -2108,33 +2115,33 @@ function foo:
     output r1 as test.aleo/foo.future;
 finalize foo:
     input r0 as u8.public;
-    {opcode} r0 r0 r0 into r1;"
+    {opcode} r0 r0 r0{context} into r1;"
                 ),
                 format!(
                     r"program test.aleo;
 function foo:
     input r0 as u8.public;
-    {opcode} r0 r0 r0 into r1;"
+    {opcode} r0 r0 r0{context} into r1;"
                 ),
                 format!(
                     r"program test.aleo;
 closure foo:
     input r0 as u8;
-    {opcode} r0 r0 r0 into r1;
+    {opcode} r0 r0 r0{context} into r1;
     output r1 as boolean;"
                 ),
                 format!(
                     r"program test.aleo;
 function dummy:
 constructor:
-    {opcode} 0u8 0u8 0u8 into r0;"
+    {opcode} 0u8 0u8 0u8{context} into r0;"
                 ),
                 format!(
                     r"program test.aleo;
 function dummy:
 view foo:
     input r0 as u8.public;
-    {opcode} r0 r0 r0 into r1;
+    {opcode} r0 r0 r0{context} into r1;
     output r1 as boolean.public;"
                 ),
             ];
