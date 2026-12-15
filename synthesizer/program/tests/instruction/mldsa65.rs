@@ -48,8 +48,8 @@ finalize run:
 
 /// Runs the opcode in the finalize scope of a program whose message has type `message_type`, and returns its output.
 fn finalize(message_type: &str, message: Plaintext<CurrentNetwork>) -> Result<bool> {
-    let stack = Stack::new(shared_process(), &program("[[u8; 1103u32]; 3u32]", "[u8; 1952u32]", message_type)?)?;
-    let inputs = [nested_byte_array(&vector("valid_signature"), 3), byte_array(&vector("valid_public_key")), message];
+    let stack = Stack::new(shared_process(), &program("[u8; 3309u32]", "[u8; 1952u32]", message_type)?)?;
+    let inputs = [byte_array(&vector("valid_signature")), byte_array(&vector("valid_public_key")), message];
     let mut registers = sample_finalize_registers(&stack, &Identifier::from_str("run")?, &inputs)?;
 
     let operands = (0..3).map(|locator| Operand::Register(Register::Locator(locator))).collect();
@@ -64,19 +64,19 @@ fn finalize(message_type: &str, message: Plaintext<CurrentNetwork>) -> Result<bo
 fn test_mldsa65_verify_finalize() -> Result<()> {
     let message = vector("valid_message");
     // The NIST ACVP signature verifies, whatever the shape of the array that holds its message.
-    assert!(finalize("[[u8; 662u32]; 5u32]", nested_byte_array(&message, 5))?);
+    assert!(finalize("[u8; 3310u32]", byte_array(&message))?);
     assert!(finalize("[[u8; 1655u32]; 2u32]", nested_byte_array(&message, 2))?);
 
     // Another message does not verify.
     let mut flipped = message;
     flipped[0] ^= 1;
-    assert!(!finalize("[[u8; 662u32]; 5u32]", nested_byte_array(&flipped, 5))?);
+    assert!(!finalize("[u8; 3310u32]", byte_array(&flipped))?);
     Ok(())
 }
 
 #[test]
 fn test_mldsa65_verify_operand_types() -> Result<()> {
-    let (signature_type, key_type) = ("[[u8; 1103u32]; 3u32]", "[u8; 1952u32]");
+    let (signature_type, key_type) = ("[u8; 3309u32]", "[u8; 1952u32]");
 
     // The opcode type-checks in a finalize scope with the expected operand types.
     for message_type in ["u8", "u128", "[u8; 32u32]", "[[u8; 662u32]; 5u32]", "[boolean; 8u32]", "[u16; 3u32]"] {
@@ -91,7 +91,7 @@ mapping keys:
     value as [u8; 1952u32].public;
 mapping signatures:
     key as u8.public;
-    value as [[u8; 1103u32]; 3u32].public;
+    value as [u8; 3309u32].public;
 function dummy:
 constructor:
     get keys[0u8] into r0;
@@ -103,11 +103,10 @@ constructor:
 
     // Any other shape of the signature or the key is rejected.
     for (signature_type, key_type) in [
-        ("[[u8; 3u32]; 1103u32]", key_type),
-        ("[[u8; 1104u32]; 3u32]", key_type),
-        ("[[i8; 1103u32]; 3u32]", key_type),
-        ("[[[u8; 1103u32]; 1u32]; 3u32]", key_type),
-        ("[u8; 2048u32]", key_type),
+        ("[u8; 3308u32]", key_type),
+        ("[u8; 3310u32]", key_type),
+        ("[i8; 3309u32]", key_type),
+        ("[[u8; 1103u32]; 3u32]", key_type),
         (signature_type, "[u8; 1951u32]"),
         (signature_type, "[i8; 1952u32]"),
         (signature_type, "[[u8; 976u32]; 2u32]"),
@@ -133,7 +132,7 @@ fn test_mldsa65_verify_is_finalize_only() -> Result<()> {
     let function = Program::<CurrentNetwork>::from_str(
         "program testing.aleo;
 function run:
-    input r0 as [[u8; 1103u32]; 3u32].public;
+    input r0 as [u8; 3309u32].public;
     input r1 as [u8; 1952u32].public;
     input r2 as u8.public;
     mldsa65.verify r0 r1 r2 into r3;
@@ -142,7 +141,7 @@ function run:
     let closure = Program::<CurrentNetwork>::from_str(
         "program testing.aleo;
 closure run:
-    input r0 as [[u8; 1103u32]; 3u32];
+    input r0 as [u8; 3309u32];
     input r1 as [u8; 1952u32];
     input r2 as u8;
     mldsa65.verify r0 r1 r2 into r3;

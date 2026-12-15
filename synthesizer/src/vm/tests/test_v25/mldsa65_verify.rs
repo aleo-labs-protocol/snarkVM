@@ -26,17 +26,17 @@ mapping results:
     value as boolean.public;
 
 function verify:
-    input r0 as [[u8; 1103u32]; 3u32].public;
+    input r0 as [u8; 3309u32].public;
     input r1 as [u8; 1952u32].public;
-    input r2 as [[u8; 662u32]; 5u32].public;
+    input r2 as [u8; 3310u32].public;
     input r3 as u8.public;
     async verify r0 r1 r2 r3 into r4;
     output r4 as mldsa65_verify.aleo/verify.future;
 
 finalize verify:
-    input r0 as [[u8; 1103u32]; 3u32].public;
+    input r0 as [u8; 3309u32].public;
     input r1 as [u8; 1952u32].public;
-    input r2 as [[u8; 662u32]; 5u32].public;
+    input r2 as [u8; 3310u32].public;
     input r3 as u8.public;
     mldsa65.verify r0 r1 r2 into r4;
     set r4 into results[r3];
@@ -45,19 +45,10 @@ constructor:
     assert.eq true true;
 ";
 
-/// Returns `bytes` as a `[[u8; bytes.len() / parts]; parts]` value, or a `[u8; bytes.len()]` value if `parts` is 1.
-fn nested_byte_array(bytes: &[u8], parts: usize) -> Value<CurrentNetwork> {
-    let byte_array = |bytes: &[u8]| {
-        Plaintext::Array(
-            bytes.iter().map(|byte| Plaintext::from(Literal::U8(U8::new(*byte)))).collect(),
-            Default::default(),
-        )
-    };
-    let plaintext = match parts {
-        1 => byte_array(bytes),
-        _ => Plaintext::Array(bytes.chunks(bytes.len() / parts).map(byte_array).collect(), Default::default()),
-    };
-    Value::Plaintext(plaintext)
+/// Returns `bytes` as a `[u8; bytes.len()]` value.
+fn byte_array(bytes: &[u8]) -> Value<CurrentNetwork> {
+    let elements = bytes.iter().map(|byte| Plaintext::from(Literal::U8(U8::new(*byte)))).collect();
+    Value::Plaintext(Plaintext::Array(elements, Default::default()))
 }
 
 // A program that uses `mldsa65.verify` is rejected before V25 and accepted from V25. Its finalize scope stores `true`
@@ -69,19 +60,15 @@ fn test_mldsa65_verify_across_v25() -> Result<()> {
     let caller_private_key = sample_genesis_private_key();
     let vm = deploy_across_v25(&Program::from_str(PROGRAM)?, V25_SYNTAX_ERROR, rng);
 
-    let signature = nested_byte_array(&vector("valid_signature"), 3);
-    let public_key = nested_byte_array(&vector("valid_public_key"), 1);
+    let signature = byte_array(&vector("valid_signature"));
+    let public_key = byte_array(&vector("valid_public_key"));
     let message = vector("valid_message");
     let mut flipped_message = message.clone();
     flipped_message[0] ^= 1;
 
     for (key, message, expected) in [(0u8, &message, true), (1u8, &flipped_message, false)] {
-        let inputs = [
-            signature.clone(),
-            public_key.clone(),
-            nested_byte_array(message, 5),
-            Value::from_str(&format!("{key}u8"))?,
-        ];
+        let inputs =
+            [signature.clone(), public_key.clone(), byte_array(message), Value::from_str(&format!("{key}u8"))?];
         let execution =
             vm.execute(&caller_private_key, ("mldsa65_verify.aleo", "verify"), inputs.into_iter(), None, 0, None, rng)?;
         let block = sample_next_block(&vm, &caller_private_key, &[execution], rng)?;

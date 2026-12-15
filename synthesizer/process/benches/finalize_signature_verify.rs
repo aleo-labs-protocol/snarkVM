@@ -40,25 +40,15 @@ use p521::ecdsa::{Signature as P521Signature, SigningKey as P521SigningKey, sign
 
 type CurrentNetwork = MainnetV0;
 
-const MLDSA65_SIGNATURE_TYPE: &str = "[[u8; 1103u32]; 3u32]";
+const MLDSA65_SIGNATURE_TYPE: &str = "[u8; 3309u32]";
 const MLDSA65_PUBLIC_KEY_TYPE: &str = "[u8; 1952u32]";
-/// A single array of `u8`s is too long to pass as an input from 1,311 elements, so the long message is nested.
-const LONG_MESSAGE_TYPE: &str = "[[u8; 662u32]; 5u32]";
+const LONG_MESSAGE_TYPE: &str = "[u8; 3310u32]";
 const LONG_MESSAGE_SIZE: usize = 3310;
 
 /// Returns `bytes` as a `[u8; bytes.len()]` value.
 fn byte_array(bytes: &[u8]) -> Value<CurrentNetwork> {
     let elements = bytes.iter().map(|byte| Plaintext::from(Literal::U8(U8::new(*byte)))).collect();
     Value::Plaintext(Plaintext::Array(elements, Default::default()))
-}
-
-/// Returns `bytes` as a `[[u8; bytes.len() / parts]; parts]` value.
-fn nested_byte_array(bytes: &[u8], parts: usize) -> Value<CurrentNetwork> {
-    let elements = bytes.chunks(bytes.len() / parts).map(|chunk| match byte_array(chunk) {
-        Value::Plaintext(plaintext) => plaintext,
-        _ => unreachable!("A byte array is a plaintext"),
-    });
-    Value::Plaintext(Plaintext::Array(elements.collect(), Default::default()))
 }
 
 /// Returns `size` random bytes.
@@ -173,7 +163,7 @@ fn ecdsa_verify(c: &mut Criterion) {
     bench_opcode(c, "ecdsa.verify.digest | 32-byte digest", &process, "ecdsa.verify.digest", input_types, &inputs);
 
     // The opcode hashes the raw bits of a long message.
-    let message = nested_byte_array(&random_bytes(LONG_MESSAGE_SIZE, rng), 5);
+    let message = byte_array(&random_bytes(LONG_MESSAGE_SIZE, rng));
     let signature = ECDSASignature::sign(&signing_key, &Keccak256::default(), &message.to_bits_raw_le()).unwrap();
     let input_types = ["[u8; 65u32]", "[u8; 33u32]", LONG_MESSAGE_TYPE];
     let inputs = [byte_array(&signature.to_bytes_le().unwrap()), byte_array(&public_key), message];
@@ -197,16 +187,12 @@ fn ecdsa_verify_p521_sha512(c: &mut Criterion) {
 }
 
 /// Returns an ML-DSA-65 signature, its public key, and the signed message of `message_size` bytes, as values of
-/// the types that `mldsa65.verify` takes. A long message is nested, as `LONG_MESSAGE_TYPE`.
+/// the types that `mldsa65.verify` takes.
 fn sample_mldsa65(message_size: usize, rng: &mut TestRng) -> [Value<CurrentNetwork>; 3] {
     let message = random_bytes(message_size, rng);
     let signing_key = ExpandedSigningKey::<MlDsa65>::from_seed(&Seed::from([7u8; 32]));
     let signature = signing_key.sign_deterministic(&message, &[]).unwrap().encode();
-    let message = match message_size == LONG_MESSAGE_SIZE {
-        true => nested_byte_array(&message, 5),
-        false => byte_array(&message),
-    };
-    [nested_byte_array(&signature, 3), byte_array(&signing_key.verifying_key().encode()), message]
+    [byte_array(&signature), byte_array(&signing_key.verifying_key().encode()), byte_array(&message)]
 }
 
 fn mldsa65_verify(c: &mut Criterion) {

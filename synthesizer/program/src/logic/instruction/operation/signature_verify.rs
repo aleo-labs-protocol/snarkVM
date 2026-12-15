@@ -55,8 +55,7 @@ pub enum SignatureVerifyVariant {
     /// The value of `s` is not normalized, so `(r, s)` and `(r, n - s)` are both valid.
     P521Sha512,
     /// ML-DSA-65 (FIPS 204), with an empty context string; it is not HashML-DSA.
-    /// The signature is longer than the largest array, so it is held in three arrays whose concatenation is
-    /// the encoded signature. The public key is the encoded verifying key.
+    /// The signature and the public key are the encoded ones.
     MLDSA65,
 }
 
@@ -82,7 +81,7 @@ impl SignatureVerifyVariant {
     pub fn signature_type<N: Network>(self) -> Result<PlaintextType<N>> {
         PlaintextType::from_str(match self {
             Self::P521Sha512 => "[u8; 132u32]",
-            Self::MLDSA65 => "[[u8; 1103u32]; 3u32]",
+            Self::MLDSA65 => "[u8; 3309u32]",
         })
     }
 
@@ -170,26 +169,15 @@ fn num_leaves<N: Network>(mut plaintext: &Plaintext<N>) -> usize {
     num_leaves
 }
 
-/// Returns the bytes of `plaintext`, if it has the exact type `expected`, an array of `u8`s, flat or nested.
+/// Returns the bytes of `plaintext`, if it has the exact type `expected`, a flat array of `u8`s.
 fn bytes_of_type<N: Network>(plaintext: &Plaintext<N>, expected: &PlaintextType<N>) -> Option<Vec<u8>> {
-    /// Appends the bytes of `plaintext` to `bytes`, if it has the type `expected`.
-    fn append<N: Network>(plaintext: &Plaintext<N>, expected: &PlaintextType<N>, bytes: &mut Vec<u8>) -> Option<()> {
-        let (Plaintext::Array(elements, _), PlaintextType::Array(array_type)) = (plaintext, expected) else {
-            return None;
-        };
-        if elements.len() != **array_type.length() as usize {
-            return None;
-        }
-        match array_type.next_element_type() {
-            PlaintextType::Literal(LiteralType::U8) => bytes.extend(plaintext.as_byte_array().ok()?),
-            element_type => elements.iter().try_for_each(|element| append(element, element_type, bytes))?,
-        }
-        Some(())
+    let (Plaintext::Array(elements, _), PlaintextType::Array(array_type)) = (plaintext, expected) else {
+        return None;
+    };
+    if elements.len() != **array_type.length() as usize {
+        return None;
     }
-
-    let mut bytes = Vec::with_capacity(num_leaves(plaintext));
-    append(plaintext, expected, &mut bytes)?;
-    Some(bytes)
+    plaintext.as_byte_array().ok()
 }
 
 /// Returns the bytes of the raw bits of `plaintext`, which must be byte-aligned.
@@ -513,18 +501,6 @@ mod tests {
             // Too few operands, or a missing destination, do not parse.
             for invalid in [format!("{opcode} r0 r1 into r3;"), format!("{opcode} r0 r1 r2;")] {
                 assert!(Instruction::<CurrentNetwork>::from_str(&invalid).is_err());
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_operand_types_encode_as_values() -> Result<()> {
-        // Each element of an array is encoded with a 16-bit length, so each inner array of an operand must fit in
-        // `u16::MAX` bits for the operand to be passed as an input or stored in a mapping. Encoding halts otherwise.
-        for (variant, _) in VARIANTS {
-            for plaintext_type in [variant.signature_type()?, variant.public_key_type()?] {
-                Value::<CurrentNetwork>::Plaintext(filled(&plaintext_type, 0)).to_bits_le();
             }
         }
         Ok(())

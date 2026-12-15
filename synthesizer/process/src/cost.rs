@@ -1752,7 +1752,7 @@ finalize price:
         // Each case is an (opcode, signature type, public key type, base cost).
         for (opcode, signature_type, public_key_type, base_cost) in [
             ("ecdsa.verify.p521.sha512", "[u8; 132u32]", "[u8; 67u32]", ECDSA_VERIFY_P521_SHA512_BASE_COST),
-            ("mldsa65.verify", "[[u8; 1103u32]; 3u32]", "[u8; 1952u32]", MLDSA65_VERIFY_BASE_COST),
+            ("mldsa65.verify", "[u8; 3309u32]", "[u8; 1952u32]", MLDSA65_VERIFY_BASE_COST),
         ] {
             let program = Program::<MainnetV0>::from_str(&format!(
                 r"
