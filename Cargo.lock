@@ -3098,6 +3098,7 @@ name = "snarkvm-console-collections"
 version = "5.1.0"
 dependencies = [
  "bincode",
+ "blake2s_simd",
  "criterion",
  "indexmap 2.14.0",
  "rayon",

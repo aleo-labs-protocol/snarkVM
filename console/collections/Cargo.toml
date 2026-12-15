@@ -25,6 +25,9 @@ workspace = true
 workspace = true
 features = [ "field", "integers" ]
 
+[dependencies.blake2s_simd]
+workspace = true
+
 [dependencies.rayon]
 workspace = true
 
