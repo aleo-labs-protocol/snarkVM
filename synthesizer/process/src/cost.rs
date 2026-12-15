@@ -729,7 +729,9 @@ const HASH_PSD_PER_BYTE_COST: u64 = 75;
 
 const ECDSA_VERIFY_BASE_COST: u64 = 60_000;
 const ECDSA_VERIFY_ETH_BASE_COST: u64 = 75_000;
-const ECDSA_VERIFY_P521_SHA512_BASE_COST: u64 = 360_000;
+// `ECDSA_VERIFY_BASE_COST` scaled by the finalize time of `ecdsa.verify.p521.sha512` over that of
+// `ecdsa.verify.digest` (8.85 on an AWS c7i.4xlarge), rounded up to a multiple of 10,000.
+const ECDSA_VERIFY_P521_SHA512_BASE_COST: u64 = 540_000;
 
 const SNARK_VERIFY_BASE_COST: u64 = 100_000;
 const SNARK_VERIFY_PER_BYTE_COST: u64 = 50;
