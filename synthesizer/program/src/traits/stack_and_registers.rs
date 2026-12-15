@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 use crate::{FinalizeGlobalState, FinalizeStoreTrait, Function, Operand, Program};
 use console::{
@@ -455,6 +455,18 @@ pub trait RegistersTrait<N: Network>: crate::sealed_execution::Sealed {
     /// In the case of register members, this method should halt if the member is not found.
     fn load(&self, stack: &impl StackTrait<N>, operand: &Operand<N>) -> Result<Value<N>>;
 
+    /// Loads the value of a given operand, as `load` does, without copying a value that the registers can lend.
+    /// Use it where the value is only read.
+    ///
+    /// A borrowed value is the one that the registers hold, so what a method caches inside the value, as
+    /// `to_bits_le` caches the bits of a plaintext, stays in the registers and is copied by each later `load`.
+    ///
+    /// # Errors
+    /// This method should halt as `load` does.
+    fn load_cow<'a>(&'a self, stack: &impl StackTrait<N>, operand: &Operand<N>) -> Result<Cow<'a, Value<N>>> {
+        self.load(stack, operand).map(Cow::Owned)
+    }
+
     /// Loads the literal of a given operand.
     ///
     /// # Errors
@@ -488,6 +500,22 @@ pub trait RegistersTrait<N: Network>: crate::sealed_execution::Sealed {
                 bail!("Operand must be a plaintext")
             }
         }
+    }
+
+    /// Loads the plaintext of a given operand, as `load_plaintext` does, without copying a plaintext that the
+    /// registers can lend. Use it where the plaintext is only read.
+    ///
+    /// A borrowed plaintext is the one that the registers hold, so what a method caches inside the plaintext, as
+    /// `to_bits_le` caches its bits, stays in the registers and is copied by each later `load`.
+    ///
+    /// # Errors
+    /// This method should halt as `load_plaintext` does.
+    fn load_plaintext_cow<'a>(
+        &'a self,
+        stack: &impl StackTrait<N>,
+        operand: &Operand<N>,
+    ) -> Result<Cow<'a, Plaintext<N>>> {
+        self.load_plaintext(stack, operand).map(Cow::Owned)
     }
 
     /// Assigns the given value to the given register, assuming the register is not already assigned.
