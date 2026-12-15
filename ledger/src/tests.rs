@@ -2669,7 +2669,8 @@ mod valid_solutions {
     use super::*;
     use crate::is_solution_limit_reached::stake_requirements_per_solution;
     use rand::prelude::SliceRandom;
-    use snarkvm_ledger_puzzle::Solution;
+    use snarkvm_ledger_block::{Header, Metadata, Solutions, block_reward, to_next_targets};
+    use snarkvm_ledger_puzzle::{PuzzleSolutions, Solution};
     use std::collections::HashSet;
 
     // Helper function to set up a prover's account with sufficient balance to generate solutions.
@@ -3329,6 +3330,253 @@ mod valid_solutions {
         // Check that the aborted solution is correct.
         let block_aborted_solution_id = block.aborted_solution_ids().first().unwrap();
         assert_eq!(*block_aborted_solution_id, invalid_solution.id(), "Aborted solutions do not match");
+    }
+
+    /// Returns a solution by the given prover that meets the latest proof target of the ledger.
+    fn sample_valid_solution(
+        ledger: &CurrentLedger,
+        prover_address: Address<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Result<Solution<CurrentNetwork>> {
+        loop {
+            let solution = ledger.puzzle().prove(ledger.latest_epoch_hash()?, prover_address, rng.random(), None)?;
+            if ledger.puzzle().get_proof_target(&solution)? >= ledger.latest_proof_target() {
+                return Ok(solution);
+            }
+        }
+    }
+
+    #[test]
+    fn test_solutions_aborted_from_v25() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let mut builder = TestChainBuilder::<CurrentNetwork>::new()?;
+        let ledger = builder.instantiate_ledger();
+        let prover_address = builder.validator_address(0);
+
+        // Advance to the second-to-last block before V25.
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        while ledger.latest_height() + 2 < v25_height {
+            let block = builder.generate_block(rng)?;
+            ledger.advance_to_next_block(&block)?;
+        }
+
+        // Before V25, a valid solution is accepted.
+        let solution = sample_valid_solution(&ledger, prover_address, rng)?;
+        let block = builder
+            .generate_block_with_opts(GenerateBlockOptions { solutions: vec![solution], ..Default::default() }, rng)?;
+        ledger.check_next_block(&block, rng)?;
+        ledger.advance_to_next_block(&block)?;
+        assert_eq!(block.solutions().solution_ids().collect::<Vec<_>>(), [&solution.id()]);
+        assert!(block.aborted_solution_ids().is_empty());
+
+        // From V25, every solution is aborted, including a valid one and a second transmission of it.
+        let previous_block = ledger.latest_block();
+        let solution = sample_valid_solution(&ledger, prover_address, rng)?;
+        let malleated_solution = Solution::new(*solution.partial_solution(), solution.target().wrapping_sub(1));
+        let block = builder.generate_block_with_opts(
+            GenerateBlockOptions { solutions: vec![solution, malleated_solution], ..Default::default() },
+            rng,
+        )?;
+        assert_eq!(block.height(), v25_height);
+        ledger.check_next_block(&block, rng)?;
+        ledger.advance_to_next_block(&block)?;
+        assert!(block.solutions().is_none());
+        assert_eq!(block.aborted_solution_ids(), &vec![solution.id()]);
+
+        // The puzzle reward is zero and remains the second ratification.
+        let expected_block_reward = block_reward::<CurrentNetwork>(
+            block.height(),
+            CurrentNetwork::STARTING_SUPPLY,
+            CurrentNetwork::BLOCK_TIME,
+            block.timestamp().saturating_sub(previous_block.timestamp()),
+            0,
+            0,
+        )?;
+        assert_eq!(block.ratifications().iter().collect::<Vec<_>>(), [
+            &Ratify::BlockReward(expected_block_reward),
+            &Ratify::PuzzleReward(0)
+        ]);
+        assert_eq!(block.cumulative_weight(), previous_block.cumulative_weight());
+
+        Ok(())
+    }
+
+    /// From V25, a solution in the committed subdag is listed as aborted unless the ledger already
+    /// contains it, whether as accepted or as aborted. Block construction and verification agree
+    /// on this, as they do before V25.
+    #[test]
+    fn test_solutions_in_ledger_are_not_aborted_from_v25() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let mut builder = TestChainBuilder::<CurrentNetwork>::new()?;
+        let ledger = builder.instantiate_ledger();
+        let prover_address = builder.validator_address(0);
+
+        // Advance to the second-to-last block before V25.
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        while ledger.latest_height() + 2 < v25_height {
+            let block = builder.generate_block(rng)?;
+            ledger.advance_to_next_block(&block)?;
+        }
+
+        // Before V25, a valid solution is accepted.
+        let accepted_solution = sample_valid_solution(&ledger, prover_address, rng)?;
+        let block = builder.generate_block_with_opts(
+            GenerateBlockOptions { solutions: vec![accepted_solution], ..Default::default() },
+            rng,
+        )?;
+        ledger.check_next_block(&block, rng)?;
+        ledger.advance_to_next_block(&block)?;
+        assert_eq!(block.solutions().solution_ids().collect::<Vec<_>>(), [&accepted_solution.id()]);
+
+        // Constructs the next block from a subdag with the given solutions, leaving out the
+        // transmissions that the ledger contains, as a validator does when it commits a subdag.
+        let mut next_block = |solutions: Vec<Solution<CurrentNetwork>>, rng: &mut TestRng| -> Result<_> {
+            let (subdag, mut transmissions, leader_certificate) = builder
+                .build_quorum_subdag_and_transmissions_for_next_block(
+                    GenerateBlockOptions { solutions, ..Default::default() },
+                    rng,
+                )?;
+            for transmission_id in transmissions.keys().copied().collect::<Vec<_>>() {
+                if let TransmissionID::Solution(solution_id, _) = transmission_id
+                    && ledger.contains_solution_id(&solution_id)?
+                {
+                    transmissions.shift_remove(&transmission_id);
+                }
+            }
+            let block = ledger.prepare_advance_to_next_quorum_block(subdag, transmissions, rng)?;
+            ledger.check_next_block(&block, rng)?;
+            ledger.advance_to_next_block(&block)?;
+            builder.apply_prepared_quorum_block(&block, leader_certificate)?;
+            Ok(block)
+        };
+        // Returns a solution, which from V25 need not meet the proof target.
+        let sample_solution = |rng: &mut TestRng| -> Result<_> {
+            ledger.puzzle().prove(ledger.latest_epoch_hash()?, prover_address, rng.random(), None)
+        };
+
+        // The first V25 block commits the solution that the previous block accepted, and a new one.
+        // Only the new one is aborted.
+        let aborted_solution = sample_solution(rng)?;
+        let block = next_block(vec![accepted_solution, aborted_solution], rng)?;
+        assert_eq!(block.height(), v25_height);
+        assert!(block.solutions().is_none());
+        assert_eq!(block.aborted_solution_ids(), &vec![aborted_solution.id()]);
+
+        // The next block commits the solution that the previous block aborted, and a new one.
+        // Only the new one is aborted.
+        let solution = sample_solution(rng)?;
+        let block = next_block(vec![aborted_solution, solution], rng)?;
+        assert_eq!(block.height(), v25_height + 1);
+        assert!(block.solutions().is_none());
+        assert_eq!(block.aborted_solution_ids(), &vec![solution.id()]);
+
+        // A block whose subdag has no new solution aborts none.
+        let block = next_block(vec![accepted_solution, aborted_solution, solution], rng)?;
+        assert!(block.solutions().is_none());
+        assert!(block.aborted_solution_ids().is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_v25_block_with_solutions_is_rejected() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let mut builder = TestChainBuilder::<CurrentNetwork>::new()?;
+        let ledger = builder.instantiate_ledger();
+        let prover_address = builder.validator_address(0);
+
+        // Advance to the last block before V25.
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        while ledger.latest_height() + 1 < v25_height {
+            let block = builder.generate_block(rng)?;
+            ledger.advance_to_next_block(&block)?;
+        }
+
+        // Construct the first V25 block, with a valid solution in its subdag.
+        let previous_block = ledger.latest_block();
+        let solution = sample_valid_solution(&ledger, prover_address, rng)?;
+        let (subdag, transmissions, leader_certificate) = builder
+            .build_quorum_subdag_and_transmissions_for_next_block(
+                GenerateBlockOptions { solutions: vec![solution], ..Default::default() },
+                rng,
+            )?;
+        let block = ledger.prepare_advance_to_next_quorum_block(subdag.clone(), transmissions, rng)?;
+        assert_eq!(block.height(), v25_height);
+        assert_eq!(block.aborted_solution_ids(), &vec![solution.id()]);
+
+        // Forge a variant of the block that accepts the solution, with a header consistent with it.
+        let solutions = PuzzleSolutions::new(vec![solution])?;
+        let (
+            coinbase_target,
+            proof_target,
+            cumulative_proof_target,
+            cumulative_weight,
+            last_coinbase_target,
+            last_coinbase_timestamp,
+        ) = to_next_targets::<CurrentNetwork>(
+            ConsensusVersion::V25,
+            previous_block.cumulative_proof_target(),
+            ledger.puzzle().get_combined_proof_target(&solutions)?,
+            previous_block.coinbase_target(),
+            previous_block.cumulative_weight(),
+            previous_block.last_coinbase_target(),
+            previous_block.last_coinbase_timestamp(),
+            block.timestamp(),
+        )?;
+        let metadata = Metadata::new(
+            CurrentNetwork::ID,
+            block.round(),
+            block.height(),
+            cumulative_weight,
+            cumulative_proof_target,
+            coinbase_target,
+            proof_target,
+            last_coinbase_target,
+            last_coinbase_timestamp,
+            block.timestamp(),
+        )?;
+        let header = Header::from(
+            block.header().previous_state_root(),
+            block.header().transactions_root(),
+            block.header().finalize_root(),
+            block.header().ratifications_root(),
+            solutions.to_accumulator_point()?,
+            block.header().subdag_root(),
+            metadata,
+        )?;
+        let block_with_solutions = Block::new_quorum(
+            block.previous_hash(),
+            header,
+            subdag.clone(),
+            block.ratifications().clone(),
+            Solutions::from(Some(solutions)),
+            vec![],
+            block.transactions().clone(),
+            block.aborted_transaction_ids().clone(),
+        )?;
+        let error = ledger.check_next_block(&block_with_solutions, rng).unwrap_err();
+        assert!(error.to_string().contains("the prover puzzle is retired"), "{error}");
+
+        // Forge a variant of the block that omits the solution from the aborted solution IDs.
+        let block_without_aborted_solution = Block::new_quorum(
+            block.previous_hash(),
+            *block.header(),
+            subdag,
+            block.ratifications().clone(),
+            block.solutions().clone(),
+            vec![],
+            block.transactions().clone(),
+            block.aborted_transaction_ids().clone(),
+        )?;
+        let error = ledger.check_next_block(&block_without_aborted_solution, rng).unwrap_err();
+        assert!(error.to_string().contains("PreviousSolutionNotFound"), "{error}");
+
+        // The block itself is valid.
+        ledger.check_next_block(&block, rng)?;
+        ledger.advance_to_next_block(&block)?;
+        builder.apply_prepared_quorum_block(&block, leader_certificate)?;
+
+        Ok(())
     }
 }
 
