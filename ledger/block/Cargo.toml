@@ -58,6 +58,9 @@ workspace = true
 [dependencies.anyhow]
 version = "1"
 
+[dependencies.hex]
+workspace = true
+
 [dependencies.indexmap]
 workspace = true
 features = [ "serde" ]

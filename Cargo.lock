@@ -3344,6 +3344,7 @@ version = "5.1.0"
 dependencies = [
  "anyhow",
  "bincode",
+ "hex",
  "indexmap 2.14.0",
  "itertools 0.15.0",
  "rayon",

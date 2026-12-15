@@ -781,6 +781,7 @@ pub mod test_helpers {
             ratifications.to_ratifications_root().unwrap(),
             Field::zero(),
             Field::zero(),
+            None,
             Metadata::genesis().unwrap(),
         )
         .unwrap();

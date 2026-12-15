@@ -53,6 +53,10 @@ impl<N: Network> Header<N> {
         else if id == &self.subdag_root {
             Ok(HeaderLeaf::<N>::new(5, self.subdag_root))
         }
+        // If the ID is the hash of the commitments root, return the 6th leaf.
+        else if self.commitments_root.is_some() && id == &self.to_commitments_root_hash()? {
+            Ok(HeaderLeaf::<N>::new(6, *id))
+        }
         // If the ID is the metadata hash, then return the 7th leaf.
         else if id == &self.metadata.to_hash()? {
             Ok(HeaderLeaf::<N>::new(7, *id))
@@ -60,6 +64,15 @@ impl<N: Network> Header<N> {
         // Otherwise, bail.
         else {
             bail!("Non-existent block header leaf ID: {id}")
+        }
+    }
+
+    /// Returns the ID of the 6th leaf of the header tree: the hash of the commitments root, or zero for a
+    /// header without one.
+    pub fn to_commitments_root_hash(&self) -> Result<Field<N>> {
+        match &self.commitments_root {
+            Some(commitments_root) => N::hash_bhp512(&commitments_root.to_bits_le()),
+            None => Ok(Field::zero()),
         }
     }
 
@@ -76,7 +89,7 @@ impl<N: Network> Header<N> {
         leaves.push(HeaderLeaf::<N>::new(3, self.ratifications_root).to_bits_le());
         leaves.push(HeaderLeaf::<N>::new(4, self.solutions_root).to_bits_le());
         leaves.push(HeaderLeaf::<N>::new(5, self.subdag_root).to_bits_le());
-        leaves.push(HeaderLeaf::<N>::new(6, Field::zero()).to_bits_le());
+        leaves.push(HeaderLeaf::<N>::new(6, self.to_commitments_root_hash()?).to_bits_le());
         leaves.push(HeaderLeaf::<N>::new(7, self.metadata.to_hash()?).to_bits_le());
 
         // Ensure the correct number of leaves are allocated.
@@ -116,6 +129,71 @@ mod tests {
     }
 
     #[test]
+    fn test_sixth_leaf() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let header_v1 = crate::header::test_helpers::pinned_v1_header();
+        let header_v2 = crate::header::test_helpers::sample_block_header_v2(rng);
+        let commitments_root = header_v2.commitments_root().unwrap();
+
+        // Returns the header root of `header` with `leaf_6` as its 6th leaf.
+        let root_with_leaf_6 = |header: &Header<CurrentNetwork>, leaf_6: Field<CurrentNetwork>| {
+            let leaves = [
+                *header.previous_state_root(),
+                header.transactions_root(),
+                header.finalize_root(),
+                header.ratifications_root(),
+                header.solutions_root(),
+                header.subdag_root(),
+                leaf_6,
+                header.metadata().to_hash()?,
+            ];
+            let leaves = leaves
+                .into_iter()
+                .zip(0u8..)
+                .map(|(leaf, index)| HeaderLeaf::<CurrentNetwork>::new(index, leaf).to_bits_le())
+                .collect::<Vec<_>>();
+            Ok::<_, Error>(*CurrentNetwork::merkle_tree_bhp::<HEADER_DEPTH>(&leaves)?.root())
+        };
+
+        // The 6th leaf is zero without a commitments root, and the hash of the commitments root otherwise.
+        let commitments_root_hash = CurrentNetwork::hash_bhp512(&commitments_root.to_bits_le())?;
+        assert_ne!(commitments_root_hash, Field::zero());
+        assert_eq!(header_v1.to_root()?, root_with_leaf_6(&header_v1, Field::zero())?);
+        assert_eq!(header_v2.to_root()?, root_with_leaf_6(&header_v2, commitments_root_hash)?);
+
+        // The header has a path to the 6th leaf only with a commitments root.
+        let leaf = header_v2.to_leaf(&commitments_root_hash)?;
+        assert_eq!(leaf.index(), 6);
+        check_path(header_v2.to_path(&leaf)?, header_v2.to_root()?, &leaf)?;
+        assert!(header_v1.to_leaf(&Field::zero()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_header_root_binds_every_bit_of_the_commitments_root() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let header = crate::header::test_helpers::sample_block_header_v2(rng);
+        let commitments_root = header.commitments_root().unwrap();
+        let header_root = header.to_root()?;
+
+        // Flipping any one bit of the commitments root changes the header root.
+        for bit in 0..256 {
+            let mut other_root = commitments_root;
+            other_root[bit / 8] ^= 1 << (bit % 8);
+            let other = crate::header::test_helpers::with_commitments_root(&header, Some(other_root))?;
+            assert_ne!(header_root, other.to_root()?);
+        }
+
+        // An all-zero commitments root does not give the header root of a header without one.
+        let zero = crate::header::test_helpers::with_commitments_root(&header, Some([0u8; 32]))?;
+        let none = crate::header::test_helpers::with_commitments_root(&header, None)?;
+        assert_ne!(zero.to_root()?, none.to_root()?);
+        Ok(())
+    }
+
+    #[test]
     fn test_merkle() -> Result<()> {
         let rng = &mut TestRng::default();
 
@@ -130,6 +208,7 @@ mod tests {
                 Field::rand(rng),
                 Field::rand(rng),
                 Field::rand(rng),
+                None,
                 Metadata::new(
                     CurrentNetwork::ID,
                     u64::rand(rng),
@@ -145,44 +224,60 @@ mod tests {
                 .with_context(|| "Failed to generate block metadata")?,
             )
             .with_context(|| "Failed to create block header")?;
+            let header_v2 = crate::header::test_helpers::with_commitments_root(&header, Some(rng.random()))?;
 
-            // Compute the header root.
-            let root = header.to_root()?;
+            // A commitments root changes the header root.
+            assert_ne!(header.to_root()?, header_v2.to_root()?);
 
-            // Check the 0th leaf.
-            let leaf = header.to_leaf(&*header.previous_state_root())?;
-            assert_eq!(leaf.index(), 0);
-            check_path(header.to_path(&leaf)?, root, &leaf)?;
+            for header in [header, header_v2] {
+                // Compute the header root.
+                let root = header.to_root()?;
 
-            // Check the 1st leaf.
-            let leaf = header.to_leaf(&header.transactions_root())?;
-            assert_eq!(leaf.index(), 1);
-            check_path(header.to_path(&leaf)?, root, &leaf)?;
+                // Check the 0th leaf.
+                let leaf = header.to_leaf(&*header.previous_state_root())?;
+                assert_eq!(leaf.index(), 0);
+                check_path(header.to_path(&leaf)?, root, &leaf)?;
 
-            // Check the 2nd leaf.
-            let leaf = header.to_leaf(&header.finalize_root())?;
-            assert_eq!(leaf.index(), 2);
-            check_path(header.to_path(&leaf)?, root, &leaf)?;
+                // Check the 1st leaf.
+                let leaf = header.to_leaf(&header.transactions_root())?;
+                assert_eq!(leaf.index(), 1);
+                check_path(header.to_path(&leaf)?, root, &leaf)?;
 
-            // Check the 3rd leaf.
-            let leaf = header.to_leaf(&header.ratifications_root())?;
-            assert_eq!(leaf.index(), 3);
-            check_path(header.to_path(&leaf)?, root, &leaf)?;
+                // Check the 2nd leaf.
+                let leaf = header.to_leaf(&header.finalize_root())?;
+                assert_eq!(leaf.index(), 2);
+                check_path(header.to_path(&leaf)?, root, &leaf)?;
 
-            // Check the 4th leaf.
-            let leaf = header.to_leaf(&header.solutions_root())?;
-            assert_eq!(leaf.index(), 4);
-            check_path(header.to_path(&leaf)?, root, &leaf)?;
+                // Check the 3rd leaf.
+                let leaf = header.to_leaf(&header.ratifications_root())?;
+                assert_eq!(leaf.index(), 3);
+                check_path(header.to_path(&leaf)?, root, &leaf)?;
 
-            // Check the 5th leaf.
-            let leaf = header.to_leaf(&header.subdag_root())?;
-            assert_eq!(leaf.index(), 5);
-            check_path(header.to_path(&leaf)?, root, &leaf)?;
+                // Check the 4th leaf.
+                let leaf = header.to_leaf(&header.solutions_root())?;
+                assert_eq!(leaf.index(), 4);
+                check_path(header.to_path(&leaf)?, root, &leaf)?;
 
-            // Check the 7th leaf.
-            let leaf = header.to_leaf(&CurrentNetwork::hash_bhp1024(&header.metadata().to_bits_le())?)?;
-            assert_eq!(leaf.index(), 7);
-            check_path(header.to_path(&leaf)?, root, &leaf)?;
+                // Check the 5th leaf.
+                let leaf = header.to_leaf(&header.subdag_root())?;
+                assert_eq!(leaf.index(), 5);
+                check_path(header.to_path(&leaf)?, root, &leaf)?;
+
+                // Check the 6th leaf, which exists only with a commitments root.
+                match header.commitments_root() {
+                    Some(_) => {
+                        let leaf = header.to_leaf(&header.to_commitments_root_hash()?)?;
+                        assert_eq!(leaf.index(), 6);
+                        check_path(header.to_path(&leaf)?, root, &leaf)?;
+                    }
+                    None => assert!(header.to_leaf(&Field::zero()).is_err()),
+                }
+
+                // Check the 7th leaf.
+                let leaf = header.to_leaf(&CurrentNetwork::hash_bhp1024(&header.metadata().to_bits_le())?)?;
+                assert_eq!(leaf.index(), 7);
+                check_path(header.to_path(&leaf)?, root, &leaf)?;
+            }
         }
 
         Ok(())
