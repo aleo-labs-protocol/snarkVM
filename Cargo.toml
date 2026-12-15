@@ -28,6 +28,11 @@ rust-version = "1.96.0" # Attention - Change the MSRV in rust-toolchain as well
 members = [
   "algorithms",
   "algorithms/cuda",
+  "algorithms/fn-dsa/fn-dsa",
+  "algorithms/fn-dsa/fn-dsa-comm",
+  "algorithms/fn-dsa/fn-dsa-kgen",
+  "algorithms/fn-dsa/fn-dsa-sign",
+  "algorithms/fn-dsa/fn-dsa-vrfy",
   "circuit",
   "circuit/account",
   "circuit/algorithms",
