@@ -158,8 +158,8 @@ fn num_leaves<N: Network>(mut plaintext: &Plaintext<N>) -> usize {
     num_leaves
 }
 
-/// Returns the bytes of `value`, if it has the exact type `expected`, an array of `u8`s, flat or nested.
-fn bytes_of_type<N: Network>(value: &Value<N>, expected: &PlaintextType<N>) -> Option<Vec<u8>> {
+/// Returns the bytes of `plaintext`, if it has the exact type `expected`, an array of `u8`s, flat or nested.
+fn bytes_of_type<N: Network>(plaintext: &Plaintext<N>, expected: &PlaintextType<N>) -> Option<Vec<u8>> {
     /// Appends the bytes of `plaintext` to `bytes`, if it has the type `expected`.
     fn append<N: Network>(plaintext: &Plaintext<N>, expected: &PlaintextType<N>, bytes: &mut Vec<u8>) -> Option<()> {
         let (Plaintext::Array(elements, _), PlaintextType::Array(array_type)) = (plaintext, expected) else {
@@ -175,14 +175,13 @@ fn bytes_of_type<N: Network>(value: &Value<N>, expected: &PlaintextType<N>) -> O
         Some(())
     }
 
-    let Value::Plaintext(plaintext) = value else { return None };
     let mut bytes = Vec::with_capacity(num_leaves(plaintext));
     append(plaintext, expected, &mut bytes)?;
     Some(bytes)
 }
 
-/// Returns the bytes of the raw bits of `message`, which must be a byte-aligned plaintext.
-fn message_bytes<N: Network>(opcode: Opcode, message: &Value<N>) -> Result<Vec<u8>> {
+/// Returns the bytes of the raw bits of `plaintext`, which must be byte-aligned.
+fn message_bytes<N: Network>(opcode: Opcode, plaintext: &Plaintext<N>) -> Result<Vec<u8>> {
     /// Appends the elements of `plaintext` to `bytes`, if it is an array of `u8`s, flat or nested.
     fn append_u8_leaves<N: Network>(plaintext: &Plaintext<N>, bytes: &mut Vec<u8>) -> Option<()> {
         match plaintext {
@@ -196,10 +195,6 @@ fn message_bytes<N: Network>(opcode: Opcode, message: &Value<N>) -> Result<Vec<u
         }
     }
 
-    let Value::Plaintext(plaintext) = message else {
-        bail!("Instruction '{opcode}' expects the message to be a plaintext")
-    };
-
     // The raw bits of an array of `u8`s are the bits of its elements in order, so read the elements directly.
     let mut bytes = Vec::with_capacity(num_leaves(plaintext));
     if append_u8_leaves(plaintext, &mut bytes).is_some() {
@@ -209,7 +204,7 @@ fn message_bytes<N: Network>(opcode: Opcode, message: &Value<N>) -> Result<Vec<u
     // Otherwise, read the bytes from the raw bits.
     let bits = plaintext.to_bits_raw_le();
     ensure!(
-        bits.len() % 8 == 0,
+        bits.len().is_multiple_of(8),
         "Instruction '{opcode}' expects the message to be a multiple of 8 bits, found {} bits",
         bits.len()
     );
@@ -229,12 +224,35 @@ pub fn evaluate_signature_verification<N: Network>(
     public_key: &Value<N>,
     message: &Value<N>,
 ) -> Result<bool> {
-    let read = |value: &Value<N>, expected: PlaintextType<N>, name: &str| {
-        bytes_of_type(value, &expected)
+    /// Returns `value` as a plaintext, if it is one.
+    fn plaintext<N: Network>(value: &Value<N>) -> Option<&Plaintext<N>> {
+        match value {
+            Value::Plaintext(plaintext) => Some(plaintext),
+            Value::Record(..) | Value::Future(..) | Value::DynamicRecord(..) | Value::DynamicFuture(..) => None,
+        }
+    }
+
+    evaluate_plaintexts(variant, plaintext(signature), plaintext(public_key), plaintext(message))
+}
+
+/// Evaluates a signature verification of the given variant on operands that are plaintexts.
+/// An operand that is not a plaintext is `None`.
+fn evaluate_plaintexts<N: Network>(
+    variant: SignatureVerifyVariant,
+    signature: Option<&Plaintext<N>>,
+    public_key: Option<&Plaintext<N>>,
+    message: Option<&Plaintext<N>>,
+) -> Result<bool> {
+    let read = |plaintext: Option<&Plaintext<N>>, expected: PlaintextType<N>, name: &str| {
+        plaintext
+            .and_then(|plaintext| bytes_of_type(plaintext, &expected))
             .ok_or_else(|| anyhow!("Instruction '{}' expects the {name} to be a '{expected}'", variant.opcode()))
     };
     let signature = read(signature, variant.signature_type()?, "signature")?;
     let public_key = read(public_key, variant.public_key_type()?, "public key")?;
+    let Some(message) = message else {
+        bail!("Instruction '{}' expects the message to be a plaintext", variant.opcode())
+    };
     let message = message_bytes(variant.opcode(), message)?;
     Ok(variant.verify(&signature, &public_key, &message))
 }
@@ -269,14 +287,14 @@ impl<N: Network, const VARIANT: u8> SignatureVerify<N, VARIANT> {
             bail!("Instruction '{}' expects 3 operands, found {} operands", Self::opcode(), self.operands.len())
         }
 
-        // Retrieve the inputs.
-        let signature = registers.load(stack, &self.operands[0])?;
-        let public_key = registers.load(stack, &self.operands[1])?;
-        let message = registers.load(stack, &self.operands[2])?;
+        // Retrieve the inputs. The verification only reads them, and it caches nothing inside them.
+        let signature = registers.load_plaintext_cow(stack, &self.operands[0])?;
+        let public_key = registers.load_plaintext_cow(stack, &self.operands[1])?;
+        let message = registers.load_plaintext_cow(stack, &self.operands[2])?;
 
         // Perform the verification.
-        let output =
-            evaluate_signature_verification(SignatureVerifyVariant::new(VARIANT), &signature, &public_key, &message)?;
+        let variant = SignatureVerifyVariant::new(VARIANT);
+        let output = evaluate_plaintexts(variant, Some(&signature), Some(&public_key), Some(&message))?;
         let output = Literal::Boolean(Boolean::new(output));
 
         // Store the output.
@@ -542,9 +560,38 @@ mod tests {
             u16_array,
         ];
         for message in messages {
-            let message = Value::<CurrentNetwork>::Plaintext(message);
             let opcode = SignatureVerifyVariant::P521Sha512.opcode();
             assert_eq!(message_bytes(opcode, &message)?, bytes_from_bits_le(&message.to_bits_raw_le()), "{message}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_evaluate_operands_that_are_not_plaintexts() -> Result<()> {
+        use console::program::{Future, ProgramID};
+
+        let future = Value::<CurrentNetwork>::Future(Future::new(
+            ProgramID::from_str("testing.aleo")?,
+            Identifier::from_str("run")?,
+            vec![],
+        ));
+        let message = Value::Plaintext(byte_array(b"message"));
+        for (variant, opcode) in VARIANTS {
+            let signature_type = variant.signature_type()?;
+            let public_key_type = variant.public_key_type()?;
+            let signature = Value::Plaintext(filled(&signature_type, 0));
+            let public_key = Value::Plaintext(filled(&public_key_type, 0));
+
+            // The first operand that is not a plaintext produces the error.
+            for (signature, public_key, message, expected) in [
+                (&future, &future, &future, format!("expects the signature to be a '{signature_type}'")),
+                (&signature, &future, &future, format!("expects the public key to be a '{public_key_type}'")),
+                (&signature, &public_key, &future, "expects the message to be a plaintext".to_string()),
+            ] {
+                let error = evaluate_signature_verification(variant, signature, public_key, message).unwrap_err();
+                assert_eq!(error.to_string(), format!("Instruction '{opcode}' {expected}"));
+            }
+            assert!(!evaluate_signature_verification(variant, &signature, &public_key, &message)?);
         }
         Ok(())
     }

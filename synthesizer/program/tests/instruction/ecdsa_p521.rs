@@ -15,16 +15,24 @@
 
 //! The edge cases of P-521 verification itself are covered by the Wycheproof test in `console/algorithms`.
 
-use crate::helpers::sample::{byte_array, sample_finalize_registers, shared_process};
+use crate::helpers::sample::{byte_array, has_cached_bits, sample_finalize_registers, shared_process};
 
 use console::{
     network::MainnetV0,
     prelude::*,
-    program::{Identifier, Literal, Plaintext, Register, Value},
+    program::{Argument, Future, Identifier, Literal, Plaintext, ProgramID, Register, Value},
     types::U16,
 };
-use snarkvm_synthesizer_process::Stack;
-use snarkvm_synthesizer_program::{ECDSAVerifyP521Sha512, Operand, Program, RegistersTrait as _};
+use snarkvm_synthesizer_process::{FinalizeRegisters, Process, Stack};
+use snarkvm_synthesizer_program::{
+    Command,
+    ECDSAVerifyP521Sha512,
+    FinalizeGlobalState,
+    Operand,
+    Program,
+    RegistersTrait as _,
+    StackTrait as _,
+};
 
 type CurrentNetwork = MainnetV0;
 
@@ -149,6 +157,104 @@ fn test_ecdsa_p521_sha512_is_finalize_only() -> Result<()> {
     for program in [function, closure] {
         let Err(error) = Stack::new(shared_process(), &program) else { panic!("'{program}' should be rejected") };
         assert!(error.to_string().contains("Forbidden operation"), "Unexpected error: {error}");
+    }
+    Ok(())
+}
+
+/// Runs the instructions of the finalize scope `run` of `stack` on `registers`, and returns the output of the last one.
+/// It checks that the instructions leave no cached bits in the plaintexts that the registers hold.
+fn run_finalize(stack: &Stack<CurrentNetwork>, registers: &mut FinalizeRegisters<CurrentNetwork>) -> Result<bool> {
+    let function = stack.get_function_ref(&Identifier::from_str("run")?)?;
+    let mut destination = None;
+    for command in function.finalize_logic().unwrap().commands() {
+        // An `await` only marks its future as awaited.
+        if let Command::Instruction(instruction) = command {
+            instruction.finalize(stack, None, registers)?;
+            destination = instruction.destinations().pop();
+        }
+    }
+    let destination = destination.unwrap();
+    for locator in 0..destination.locator() {
+        if let Value::Plaintext(plaintext) = registers.load(stack, &Operand::Register(Register::Locator(locator)))? {
+            assert!(!has_cached_bits(&plaintext), "'r{locator}' holds cached bits");
+        }
+    }
+    match registers.load(stack, &Operand::Register(destination))? {
+        Value::Plaintext(Plaintext::Literal(Literal::Boolean(output), _)) => Ok(*output),
+        output => bail!("Unexpected output '{output}'"),
+    }
+}
+
+#[test]
+fn test_ecdsa_p521_sha512_reads_members_and_future_arguments() -> Result<()> {
+    let function_name = Identifier::from_str("run")?;
+    let inputs = |message: &[u8]| {
+        Ok::<_, Error>([
+            byte_array(&hex::decode(SIGNATURE_LOW_S)?),
+            byte_array(&hex::decode(PUBLIC_KEY)?),
+            byte_array(message),
+        ])
+    };
+    let messages = [(hex::decode(MESSAGE)?, true), (b"123401".to_vec(), false)];
+
+    // The operands are the members of a struct that the finalize scope builds.
+    let members = Program::<CurrentNetwork>::from_str(
+        "program testing.aleo;
+            struct signed:
+                sig as [u8; 132u32];
+                pk as [u8; 67u32];
+                msg as [u8; 6u32];
+            function run:
+                input r0 as [u8; 132u32].public;
+                input r1 as [u8; 67u32].public;
+                input r2 as [u8; 6u32].public;
+                async run r0 r1 r2 into r3;
+                output r3 as testing.aleo/run.future;
+            finalize run:
+                input r0 as [u8; 132u32].public;
+                input r1 as [u8; 67u32].public;
+                input r2 as [u8; 6u32].public;
+                cast r0 r1 r2 into r3 as signed;
+                ecdsa.verify.p521.sha512 r3.sig r3.pk r3.msg into r4;",
+    )?;
+    let stack = Stack::new(shared_process(), &members)?;
+    for (message, expected) in &messages {
+        let mut registers = sample_finalize_registers(&stack, &function_name, &inputs(message)?)?;
+        assert_eq!(run_finalize(&stack, &mut registers)?, *expected);
+    }
+
+    // The operands are the arguments of the future of another program.
+    let process = Process::<CurrentNetwork>::load()?;
+    let child = program("[u8; 132u32]", "[u8; 67u32]", "[u8; 6u32]")?.to_string().replace("testing.aleo", "child.aleo");
+    process.lock().add_program(&Program::from_str(&child)?)?;
+    let parent = Program::<CurrentNetwork>::from_str(
+        "import child.aleo;
+            program testing.aleo;
+            function run:
+                input r0 as [u8; 132u32].public;
+                input r1 as [u8; 67u32].public;
+                input r2 as [u8; 6u32].public;
+                call child.aleo/run r0 r1 r2 into r3;
+                async run r3 into r4;
+                output r4 as testing.aleo/run.future;
+            finalize run:
+                input r0 as child.aleo/run.future;
+                await r0;
+                ecdsa.verify.p521.sha512 r0[0u32] r0[1u32] r0[2u32] into r1;",
+    )?;
+    let stack = Stack::new(&process, &parent)?;
+    for (message, expected) in &messages {
+        let arguments = inputs(message)?.into_iter().map(Argument::Plaintext).collect();
+        let future = Future::new(ProgramID::from_str("child.aleo")?, function_name, arguments);
+        let mut registers = FinalizeRegisters::<CurrentNetwork>::new(
+            FinalizeGlobalState::from(1, 1, None, [0; 32], None, None),
+            Some(<CurrentNetwork as Network>::TransitionID::default()),
+            function_name,
+            stack.get_finalize_types(&function_name)?,
+            Some(0u64),
+        );
+        registers.store(&stack, &Register::Locator(0), Value::Future(future))?;
+        assert_eq!(run_finalize(&stack, &mut registers)?, *expected);
     }
     Ok(())
 }
