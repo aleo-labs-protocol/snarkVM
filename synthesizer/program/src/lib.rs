@@ -2032,49 +2032,50 @@ constructor:
 
     #[test]
     fn test_contains_v25_syntax() -> Result<()> {
-        // The opcode in each scope that can hold an instruction.
-        let programs = [
-            r"program test.aleo;
+        // Each V25 opcode, in each scope that can hold an instruction.
+        for opcode in ["ecdsa.verify.p521.sha512"] {
+            let programs = [
+                format!(
+                    r"program test.aleo;
 function foo:
-    input r0 as [u8; 132u32].public;
-    input r1 as [u8; 67u32].public;
-    input r2 as u8.public;
-    async foo r0 r1 r2 into r3;
-    output r3 as test.aleo/foo.future;
+    input r0 as u8.public;
+    async foo r0 into r1;
+    output r1 as test.aleo/foo.future;
 finalize foo:
-    input r0 as [u8; 132u32].public;
-    input r1 as [u8; 67u32].public;
-    input r2 as u8.public;
-    ecdsa.verify.p521.sha512 r0 r1 r2 into r3;",
-            r"program test.aleo;
+    input r0 as u8.public;
+    {opcode} r0 r0 r0 into r1;"
+                ),
+                format!(
+                    r"program test.aleo;
 function foo:
-    input r0 as [u8; 132u32].public;
-    input r1 as [u8; 67u32].public;
-    input r2 as u8.public;
-    ecdsa.verify.p521.sha512 r0 r1 r2 into r3;",
-            r"program test.aleo;
+    input r0 as u8.public;
+    {opcode} r0 r0 r0 into r1;"
+                ),
+                format!(
+                    r"program test.aleo;
 closure foo:
-    input r0 as [u8; 132u32];
-    input r1 as [u8; 67u32];
-    input r2 as u8;
-    ecdsa.verify.p521.sha512 r0 r1 r2 into r3;
-    output r3 as boolean;",
-            r"program test.aleo;
+    input r0 as u8;
+    {opcode} r0 r0 r0 into r1;
+    output r1 as boolean;"
+                ),
+                format!(
+                    r"program test.aleo;
 function dummy:
 constructor:
-    ecdsa.verify.p521.sha512 0u8 0u8 0u8 into r0;",
-            r"program test.aleo;
+    {opcode} 0u8 0u8 0u8 into r0;"
+                ),
+                format!(
+                    r"program test.aleo;
 function dummy:
 view foo:
-    input r0 as [u8; 132u32].public;
-    input r1 as [u8; 67u32].public;
-    input r2 as u8.public;
-    ecdsa.verify.p521.sha512 r0 r1 r2 into r3;
-    output r3 as boolean.public;",
-        ];
-        for program in programs {
-            let program = Program::<CurrentNetwork>::from_str(program)?;
-            assert!(program.contains_v25_syntax());
+    input r0 as u8.public;
+    {opcode} r0 r0 r0 into r1;
+    output r1 as boolean.public;"
+                ),
+            ];
+            for program in programs {
+                assert!(Program::<CurrentNetwork>::from_str(&program)?.contains_v25_syntax(), "{opcode}");
+            }
         }
 
         // The secp256k1 opcodes are not V25 syntax.

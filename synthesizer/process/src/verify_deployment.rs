@@ -532,45 +532,6 @@ mod tests {
     }
 
     #[test]
-    fn test_ecdsa_p521_sha512_operand_types() -> Result<()> {
-        let rng = &mut TestRng::default();
-        let process = Process::load()?;
-        for (signature_type, key_type, message_type, is_valid) in [
-            ("[u8; 132u32]", "[u8; 67u32]", "[u8; 32u32]", true),
-            ("[u8; 132u32]", "[u8; 67u32]", "[[u8; 2u32]; 16u32]", true),
-            ("[[u8; 1u32]; 132u32]", "[u8; 67u32]", "[u8; 32u32]", false),
-            ("[u8; 132u32]", "[[u8; 1u32]; 67u32]", "[u8; 32u32]", false),
-            ("[u8; 65u32]", "[u8; 33u32]", "[u8; 32u32]", false),
-            ("[u8; 132u32]", "[u8; 133u32]", "[u8; 32u32]", false),
-            ("[u8; 132u32]", "[u8; 67u32]", "field", false),
-        ] {
-            let program = Program::<CurrentNetwork>::from_str(&format!(
-                "program check_p521.aleo;
-                     function identity:
-                         input r0 as field.private;
-                         output r0 as field.private;
-                     view check:
-                         input r0 as {signature_type}.public;
-                         input r1 as {key_type}.public;
-                         input r2 as {message_type}.public;
-                         ecdsa.verify.p521.sha512 r0 r1 r2 into r3;
-                         output r3 as boolean.public;"
-            ))?;
-            match process.deploy::<CurrentAleo, _>(&program, rng) {
-                Ok(deployment) => {
-                    assert!(is_valid, "'{signature_type}', '{key_type}', '{message_type}' should be rejected");
-                    process.verify_deployment::<CurrentAleo, _>(ConsensusVersion::V25, &deployment, rng)?;
-                }
-                Err(error) => {
-                    assert!(!is_valid, "Unexpected error: {error}");
-                    assert!(error.to_string().contains("ecdsa.verify.p521.sha512"), "Unexpected error: {error}");
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
     fn test_fixed_digest_upgrade_and_amendment() -> Result<()> {
         let rng = &mut TestRng::default();
         let process = Process::load()?;

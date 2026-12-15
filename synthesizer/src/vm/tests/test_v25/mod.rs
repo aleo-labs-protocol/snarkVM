@@ -17,3 +17,34 @@
 mod ecdsa_p521_sha512;
 
 use super::*;
+
+/// Returns a VM at the V25 height in which `program` is deployed.
+///
+/// Checks that the deployment is aborted in the block before V25, and accepted in the first block of V25.
+fn deploy_across_v25(program: &Program<CurrentNetwork>, rng: &mut TestRng) -> VM<CurrentNetwork, LedgerType> {
+    let caller_private_key = sample_genesis_private_key();
+
+    // Initialize the VM at one less than the V25 height.
+    let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap();
+    let vm = sample_vm_at_height(v25_height - 1, rng);
+
+    // The deployment is aborted before V25.
+    let deployment = vm.deploy(&caller_private_key, program, None, 0, None, rng).unwrap();
+    let error = vm.check_transaction(&deployment, None, rng).unwrap_err();
+    assert!(error.to_string().contains("not allowed before `ConsensusVersion::V25`"), "Unexpected error: {error}");
+    let block = sample_next_block(&vm, &caller_private_key, &[deployment], rng).unwrap();
+    assert_eq!(block.transactions().num_accepted(), 0);
+    assert_eq!(block.transactions().num_rejected(), 0);
+    assert_eq!(block.aborted_transaction_ids().len(), 1);
+    vm.add_next_block(&block).unwrap();
+    assert_eq!(vm.block_store().current_block_height(), v25_height);
+
+    // The deployment is accepted at V25.
+    let deployment = vm.deploy(&caller_private_key, program, None, 0, None, rng).unwrap();
+    let block = sample_next_block(&vm, &caller_private_key, &[deployment], rng).unwrap();
+    assert_eq!(block.transactions().num_accepted(), 1);
+    assert_eq!(block.transactions().num_rejected(), 0);
+    assert_eq!(block.aborted_transaction_ids().len(), 0);
+    vm.add_next_block(&block).unwrap();
+    vm
+}
