@@ -29,6 +29,11 @@ path = "benches/keccak.rs"
 harness = false
 
 [[bench]]
+name = "mldsa65"
+path = "benches/mldsa65.rs"
+harness = false
+
+[[bench]]
 name = "poseidon"
 path = "benches/poseidon.rs"
 harness = false
