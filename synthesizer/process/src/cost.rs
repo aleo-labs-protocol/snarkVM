@@ -26,7 +26,16 @@ use console::{
 use indexmap::IndexMap;
 use snarkvm_algorithms::snark::varuna::VarunaVersion;
 use snarkvm_ledger_block::{Deployment, Execution, Transaction};
-use snarkvm_synthesizer_program::{CallDynamic, CastType, Command, GetRecordDynamic, Instruction, Operand};
+use snarkvm_synthesizer_program::{
+    CallDynamic,
+    CastType,
+    Command,
+    GetRecordDynamic,
+    Instruction,
+    Operand,
+    SignatureVerify,
+    SignatureVerifyVariant,
+};
 use snarkvm_synthesizer_snark::proof_size;
 
 pub type MinimumCost = u64;
@@ -804,6 +813,20 @@ fn cost_in_size<'a, N: Network>(
     Ok(base_cost.saturating_add(byte_multiplier.saturating_mul(size_of_operands)))
 }
 
+/// Returns the cost of a `SignatureVerify` instruction: the variant's base cost, plus a per-byte cost on the message.
+/// The signature and the public key have fixed sizes, so they are covered by the base cost.
+fn signature_verify_cost<N: Network, const VARIANT: u8>(
+    stack: &Stack<N>,
+    finalize_types: &FinalizeTypes<N>,
+    verify: &SignatureVerify<N, VARIANT>,
+) -> Result<u64> {
+    let base_cost = match SignatureVerifyVariant::new(VARIANT) {
+        SignatureVerifyVariant::P521Sha512 => ECDSA_VERIFY_P521_SHA512_BASE_COST,
+    };
+    let message = verify.operands().get(2).ok_or_else(|| anyhow!("Instruction '{verify}' is missing its message"))?;
+    cost_in_size(stack, finalize_types, [message], HASH_PER_BYTE_COST, base_cost)
+}
+
 /// Returns the the cost of a command in a finalize scope.
 ///
 /// It is public for other snarkVM crates, but it is not part of the API, and semver does not cover it.
@@ -1027,10 +1050,8 @@ pub fn cost_per_command<N: Network>(
         Command::Instruction(Instruction::ECDSAVerifySha3_512Eth(ecdsa)) => {
             cost_in_size(stack, finalize_types, ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_ETH_BASE_COST)
         }
-        Command::Instruction(Instruction::ECDSAVerifyP521Sha512(ecdsa)) => {
-            // The signature and the public key have fixed sizes, so only the message is charged per byte.
-            let message = ecdsa.operands().get(2).ok_or_else(|| anyhow!("'{}' is missing its message", ecdsa))?;
-            cost_in_size(stack, finalize_types, [message], HASH_PER_BYTE_COST, ECDSA_VERIFY_P521_SHA512_BASE_COST)
+        Command::Instruction(Instruction::ECDSAVerifyP521Sha512(verify)) => {
+            signature_verify_cost(stack, finalize_types, verify)
         }
         Command::Instruction(Instruction::GetRecordDynamic(_)) => {
             bail!("'{}' is not supported in finalize", GetRecordDynamic::<N>::opcode())
@@ -1714,6 +1735,53 @@ finalize price:
         let v16_max_tx_size =
             consensus_config_value_by_version!(N, MAX_TRANSACTION_SIZE, ConsensusVersion::V16).unwrap();
         assert_eq!(execution_storage_cost::<N>(v16_max_tx_size as u64), V16_STORAGE_COST_MAX);
+    }
+
+    #[test]
+    fn test_signature_verify_cost() -> Result<()> {
+        // Each case is an (opcode, signature type, public key type, base cost).
+        for (opcode, signature_type, public_key_type, base_cost) in
+            [("ecdsa.verify.p521.sha512", "[u8; 132u32]", "[u8; 67u32]", ECDSA_VERIFY_P521_SHA512_BASE_COST)]
+        {
+            let program = Program::<MainnetV0>::from_str(&format!(
+                r"
+program verify.aleo;
+
+function verify:
+    input r0 as {signature_type}.public;
+    input r1 as {public_key_type}.public;
+    input r2 as [u8; 6u32].public;
+    input r3 as [[u16; 2u32]; 2u32].public;
+    async verify r0 r1 r2 r3 into r4;
+    output r4 as verify.aleo/verify.future;
+
+finalize verify:
+    input r0 as {signature_type}.public;
+    input r1 as {public_key_type}.public;
+    input r2 as [u8; 6u32].public;
+    input r3 as [[u16; 2u32]; 2u32].public;
+    {opcode} r0 r1 r2 into r4;
+    {opcode} r0 r1 r3 into r5;
+"
+            ))?;
+            let process = Process::<MainnetV0>::load()?;
+            let stack = Stack::new(&process, &program)?;
+            let function_name = Identifier::from_str("verify")?;
+            let finalize = stack.get_function_ref(&function_name)?.finalize_logic().unwrap();
+            let finalize_types = stack.get_finalize_types(&function_name)?;
+            // Only the message is priced by its size: 6 bytes, then 8 bytes.
+            for (command, message_bytes) in finalize.commands().iter().zip_eq([6, 8]) {
+                let cost = cost_per_command(
+                    &stack,
+                    &finalize_types,
+                    command,
+                    ConsensusFeeVersion::V3,
+                    Some(ConsensusVersion::V25),
+                )?;
+                assert_eq!(cost, base_cost + HASH_PER_BYTE_COST * message_bytes, "{command}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

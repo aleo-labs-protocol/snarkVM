@@ -131,7 +131,7 @@ fn ecdsa_p521_sha512(c: &mut Criterion) {
     let signature: P521Signature = signing_key.sign(&message);
     let (key, signature) = (signing_key.verifying_key().to_sec1_point(true).as_bytes().to_vec(), signature.to_bytes());
     c.bench_function("ECDSA P-521 SHA-512 verify - input size 32", |b| {
-        b.iter(|| ECDSAP521Sha512::verify(&key, &signature, &message).unwrap())
+        b.iter(|| assert!(ECDSAP521Sha512::verify(&signature, &key, &message)))
     });
 }
 

@@ -34,9 +34,6 @@ pub use deserialize::*;
 mod ecdsa_verify;
 pub use ecdsa_verify::*;
 
-mod ecdsa_verify_p521;
-pub use ecdsa_verify_p521::*;
-
 mod get_record_dynamic;
 pub use get_record_dynamic::*;
 
@@ -56,6 +53,9 @@ pub use serialize::*;
 
 mod sign_verify;
 pub use sign_verify::*;
+
+mod signature_verify;
+pub use signature_verify::*;
 
 mod snark_verify;
 pub use snark_verify::*;

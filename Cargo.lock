@@ -3719,6 +3719,7 @@ version = "5.1.0"
 dependencies = [
  "bincode",
  "enum-iterator",
+ "hex",
  "indexmap 2.14.0",
  "k256",
  "paste",

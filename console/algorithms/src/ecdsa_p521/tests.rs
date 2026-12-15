@@ -16,13 +16,19 @@
 use super::*;
 
 use p521::{
+    NistP521,
     Scalar,
     ecdsa::{SigningKey, signature::Signer},
-    elliptic_curve::Generate,
+    elliptic_curve::{Curve, Generate, array::typenum::Unsigned},
 };
 use serde::Deserialize;
 
 const ITERATIONS: usize = 20;
+
+/// The size of a P-521 scalar in bytes.
+const SCALAR_SIZE_IN_BYTES: usize = 66;
+/// The size of a signature `r || s` in bytes.
+const SIGNATURE_SIZE_IN_BYTES: usize = 2 * SCALAR_SIZE_IN_BYTES;
 
 type Ecdsa = ECDSAP521Sha512;
 
@@ -30,7 +36,7 @@ type Ecdsa = ECDSAP521Sha512;
 fn order() -> Vec<u8> {
     let order = <NistP521 as Curve>::ORDER.to_be_bytes();
     // The order has 521 bits, so the leading bytes of the 576-bit integer are zero.
-    let (zeros, order) = order.split_at(order.len() - Ecdsa::SCALAR_SIZE_IN_BYTES);
+    let (zeros, order) = order.split_at(order.len() - SCALAR_SIZE_IN_BYTES);
     assert!(zeros.iter().all(|byte| *byte == 0));
     order.to_vec()
 }
@@ -74,9 +80,7 @@ fn flip_bit(bytes: &[u8], bit: usize) -> Vec<u8> {
 
 #[test]
 fn test_sizes() {
-    assert_eq!(Ecdsa::SCALAR_SIZE_IN_BYTES, 66);
-    assert_eq!(Ecdsa::SIGNATURE_SIZE_IN_BYTES, 132);
-    assert_eq!(Ecdsa::VERIFYING_KEY_SIZE_IN_BYTES, 67);
+    assert_eq!(<NistP521 as Curve>::FieldBytesSize::USIZE, SCALAR_SIZE_IN_BYTES);
 }
 
 #[test]
@@ -84,29 +88,29 @@ fn test_sign_and_verify() {
     let rng = &mut TestRng::default();
     for i in 0..ITERATIONS {
         let (verifying_key, message, signature) = sample(i * 7, rng);
-        Ecdsa::verify(&verifying_key, &signature, &message).unwrap();
+        assert!(Ecdsa::verify(&signature, &verifying_key, &message));
 
         // The signer does not normalize `s`, so the signature and its high-s form must both verify.
         let other = high_s_form(&signature);
         assert_ne!(signature, other);
-        Ecdsa::verify(&verifying_key, &other, &message).unwrap();
+        assert!(Ecdsa::verify(&other, &verifying_key, &message));
 
         // A flipped bit in any input invalidates the signature.
         for bit in [0, 7, 8 * message.len().saturating_sub(1)] {
             if !message.is_empty() {
-                assert!(Ecdsa::verify(&verifying_key, &signature, &flip_bit(&message, bit)).is_err());
+                assert!(!Ecdsa::verify(&signature, &verifying_key, &flip_bit(&message, bit)));
             }
         }
         for bit in [7, 8, 8 * 66 + 7, 8 * 131] {
-            assert!(Ecdsa::verify(&verifying_key, &flip_bit(&signature, bit), &message).is_err());
+            assert!(!Ecdsa::verify(&flip_bit(&signature, bit), &verifying_key, &message));
         }
         for bit in [8 * 66, 8 * 40 + 3, 8 * 66 + 7] {
-            assert!(Ecdsa::verify(&flip_bit(&verifying_key, bit), &signature, &message).is_err());
+            assert!(!Ecdsa::verify(&signature, &flip_bit(&verifying_key, bit), &message));
         }
         // Flipping the low bit of the tag selects the other point with the same x-coordinate.
-        assert!(Ecdsa::verify(&flip_bit(&verifying_key, 0), &signature, &message).is_err());
+        assert!(!Ecdsa::verify(&signature, &flip_bit(&verifying_key, 0), &message));
         // A longer message is a different message.
-        assert!(Ecdsa::verify(&verifying_key, &signature, &[message.as_slice(), &[0]].concat()).is_err());
+        assert!(!Ecdsa::verify(&signature, &verifying_key, &[message.as_slice(), &[0]].concat()));
     }
 }
 
@@ -114,11 +118,11 @@ fn test_sign_and_verify() {
 fn test_out_of_range_scalars() {
     let rng = &mut TestRng::default();
     let (verifying_key, message, signature) = sample(32, rng);
-    let (r, s) = signature.split_at(Ecdsa::SCALAR_SIZE_IN_BYTES);
-    let zero = vec![0u8; Ecdsa::SCALAR_SIZE_IN_BYTES];
+    let (r, s) = signature.split_at(SCALAR_SIZE_IN_BYTES);
+    let zero = vec![0u8; SCALAR_SIZE_IN_BYTES];
     let n = order();
     let n_plus_r = add_be(&n, r);
-    let max = vec![0xFFu8; Ecdsa::SCALAR_SIZE_IN_BYTES];
+    let max = vec![0xFFu8; SCALAR_SIZE_IN_BYTES];
 
     // `r` and `s` must each lie in `[1, n - 1]`.
     for (r, s) in [
@@ -133,7 +137,7 @@ fn test_out_of_range_scalars() {
     ] {
         let candidate = [r, s].concat();
         assert!(Ecdsa::signature_from_bytes(&candidate).is_err());
-        assert!(Ecdsa::verify(&verifying_key, &candidate, &message).is_err());
+        assert!(!Ecdsa::verify(&candidate, &verifying_key, &message));
     }
 
     // `n - 1` is in range.
@@ -145,7 +149,7 @@ fn test_out_of_range_scalars() {
     for length in [0, 131, 133, 139] {
         let mut candidate = signature.clone();
         candidate.resize(length, 0);
-        assert!(Ecdsa::verify(&verifying_key, &candidate, &message).is_err());
+        assert!(!Ecdsa::verify(&candidate, &verifying_key, &message));
     }
 }
 
@@ -158,23 +162,23 @@ fn test_invalid_verifying_keys() {
     let signature = signature.to_bytes().to_vec();
     let compressed = signing_key.verifying_key().to_sec1_point(true).as_bytes().to_vec();
     let uncompressed = signing_key.verifying_key().to_sec1_point(false).as_bytes().to_vec();
-    Ecdsa::verify(&compressed, &signature, message).unwrap();
+    assert!(Ecdsa::verify(&signature, &compressed, message));
 
     // The uncompressed encoding of the same key is rejected.
     assert_eq!(uncompressed.len(), 133);
-    assert!(Ecdsa::verify(&uncompressed, &signature, message).is_err());
+    assert!(!Ecdsa::verify(&signature, &uncompressed, message));
     // A 67-byte prefix of the uncompressed encoding has the uncompressed tag.
-    assert!(Ecdsa::verify(&uncompressed[..67], &signature, message).is_err());
+    assert!(!Ecdsa::verify(&signature, &uncompressed[..67], message));
 
     // The SEC1 encoding of the identity, and a zero tag padded to 67 bytes, are rejected.
-    assert!(Ecdsa::verify(&[0u8], &signature, message).is_err());
-    assert!(Ecdsa::verify(&[0u8; 67], &signature, message).is_err());
+    assert!(!Ecdsa::verify(&signature, &[0u8], message));
+    assert!(!Ecdsa::verify(&signature, &[0u8; 67], message));
 
     // A compressed key with any other tag is rejected.
     for tag in [0x00, 0x01, 0x04, 0x05, 0x06, 0x07, 0xFF] {
         let mut candidate = compressed.clone();
         candidate[0] = tag;
-        assert!(Ecdsa::verify(&candidate, &signature, message).is_err());
+        assert!(!Ecdsa::verify(&signature, &candidate, message));
     }
 
     // An x-coordinate that is not reduced modulo p is rejected.
@@ -194,13 +198,13 @@ fn test_invalid_verifying_keys() {
         }
     }
     assert!(found, "Failed to find an x-coordinate that is not on the curve");
-    assert!(Ecdsa::verify(&candidate, &signature, message).is_err());
+    assert!(!Ecdsa::verify(&signature, &candidate, message));
 
     // Keys must be exactly 67 bytes.
     for length in [0, 33, 66, 68] {
         let mut candidate = compressed.clone();
         candidate.resize(length, 0);
-        assert!(Ecdsa::verify(&candidate, &signature, message).is_err());
+        assert!(!Ecdsa::verify(&signature, &candidate, message));
     }
 }
 
@@ -266,7 +270,7 @@ fn test_wycheproof() {
                 result => panic!("Test {} has result '{result}', which has no expected outcome", test.tc_id),
             };
             match test.encoding.as_str() {
-                "fixed" => assert_eq!(signature.len(), Ecdsa::SIGNATURE_SIZE_IN_BYTES),
+                "fixed" => assert_eq!(signature.len(), SIGNATURE_SIZE_IN_BYTES),
                 "der" => {
                     num_der += 1;
                     assert!(!expected, "Test {} is valid but has no fixed-width signature", test.tc_id);
@@ -274,15 +278,15 @@ fn test_wycheproof() {
                 encoding => panic!("Test {} has unknown encoding '{encoding}'", test.tc_id),
             }
 
-            let result = Ecdsa::verify(&compressed, &signature, &message);
-            assert_eq!(result.is_ok(), expected, "Test {} ({:?}): {result:?}", test.tc_id, test.flags);
+            let result = Ecdsa::verify(&signature, &compressed, &message);
+            assert_eq!(result, expected, "Test {} ({:?})", test.tc_id, test.flags);
             if expected {
                 let parsed = Ecdsa::signature_from_bytes(&signature).unwrap();
                 num_valid_high_s += usize::from(parsed.normalize_s() != parsed);
             }
 
             // The uncompressed key is never accepted.
-            assert!(Ecdsa::verify(&uncompressed, &signature, &message).is_err());
+            assert!(!Ecdsa::verify(&signature, &uncompressed, &message));
         }
     }
     assert_eq!(num_tests, file.number_of_tests);
