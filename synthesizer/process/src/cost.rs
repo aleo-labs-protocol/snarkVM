@@ -733,6 +733,8 @@ const ECDSA_VERIFY_ETH_BASE_COST: u64 = 75_000;
 // `ecdsa.verify.digest` (9.00 on an AWS c7i.4xlarge).
 const ECDSA_VERIFY_P521_SHA512_BASE_COST: u64 = 540_000;
 
+// `ECDSA_VERIFY_BASE_COST` scaled by the finalize time of `mldsa65.verify` with a 32-byte message over that of
+// `ecdsa.verify.digest` (1.89 on an AWS c7i.4xlarge), rounded up to a multiple of 5,000.
 const MLDSA65_VERIFY_BASE_COST: u64 = 115_000;
 
 const SNARK_VERIFY_BASE_COST: u64 = 100_000;
