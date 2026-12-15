@@ -27,6 +27,7 @@ impl<N: Network> Header<N> {
         expected_ratifications_root: Field<N>,
         expected_solutions_root: Field<N>,
         expected_subdag_root: Field<N>,
+        expected_commitments_root: Option<[u8; 32]>,
         expected_round: u64,
         expected_height: u32,
         expected_cumulative_weight: u128,
@@ -85,6 +86,23 @@ impl<N: Network> Header<N> {
             self.subdag_root,
             expected_subdag_root
         );
+        // Ensure the commitments root is correct.
+        match (self.commitments_root, expected_commitments_root) {
+            (None, None) => (),
+            (Some(found), None) => bail!(
+                "Commitments root is present in block {expected_height} (found '{}', expected none)",
+                hex::encode(found)
+            ),
+            (None, Some(expected)) => {
+                bail!("Commitments root is missing in block {expected_height} (expected '{}')", hex::encode(expected))
+            }
+            (Some(found), Some(expected)) => ensure!(
+                found == expected,
+                "Commitments root is incorrect in block {expected_height} (found '{}', expected '{}')",
+                hex::encode(found),
+                hex::encode(expected)
+            ),
+        }
         // Ensure the block metadata is correct.
         self.metadata.verify(
             expected_round,
@@ -98,5 +116,59 @@ impl<N: Network> Header<N> {
             expected_timestamp,
             current_timestamp,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use console::network::MainnetV0;
+
+    type CurrentNetwork = MainnetV0;
+
+    /// Verifies `header` against its own fields, and against `expected_commitments_root`.
+    fn verify_with(header: &Header<CurrentNetwork>, expected_commitments_root: Option<[u8; 32]>) -> Result<()> {
+        header.verify(
+            header.previous_state_root(),
+            header.transactions_root(),
+            header.finalize_root(),
+            header.ratifications_root(),
+            header.solutions_root(),
+            header.subdag_root(),
+            expected_commitments_root,
+            header.round(),
+            header.height(),
+            header.cumulative_weight(),
+            header.cumulative_proof_target(),
+            header.coinbase_target(),
+            header.proof_target(),
+            header.last_coinbase_target(),
+            header.last_coinbase_timestamp(),
+            header.timestamp(),
+            header.timestamp(),
+        )
+    }
+
+    #[test]
+    fn test_verify_commitments_root() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let header_v1 = crate::header::test_helpers::pinned_v1_header();
+        let header_v2 = crate::header::test_helpers::sample_block_header_v2(rng);
+        let commitments_root = header_v2.commitments_root().unwrap();
+        let other_root: [u8; 32] = rng.random();
+        assert_ne!(commitments_root, other_root);
+
+        // A header verifies only against its own commitments root, or against none if it has none.
+        verify_with(&header_v1, None)?;
+        verify_with(&header_v2, Some(commitments_root))?;
+
+        let error = verify_with(&header_v1, Some(commitments_root)).unwrap_err();
+        assert!(error.to_string().contains("Commitments root is missing"), "{error}");
+        let error = verify_with(&header_v2, None).unwrap_err();
+        assert!(error.to_string().contains("Commitments root is present"), "{error}");
+        let error = verify_with(&header_v2, Some(other_root)).unwrap_err();
+        assert!(error.to_string().contains("Commitments root is incorrect"), "{error}");
+        Ok(())
     }
 }
