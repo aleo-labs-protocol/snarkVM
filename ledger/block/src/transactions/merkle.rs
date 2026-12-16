@@ -39,20 +39,22 @@ impl<N: Network> Transactions<N> {
 }
 
 impl<N: Network> Transactions<N> {
-    /// Returns the transactions root, by computing the root for a Merkle tree of the transaction IDs.
+    /// Returns the transactions root, by computing the root for a Merkle tree of the transaction inclusion roots.
     pub fn to_transactions_root(&self) -> Result<Field<N>> {
         Ok(*self.to_tree()?.root())
     }
 
     /// Returns the Merkle path for the transactions leaf.
     pub fn to_path(&self, transaction_id: N::TransactionID) -> Result<TransactionsPath<N>> {
-        match self.transactions.get_index_of(&transaction_id) {
-            Some(transaction_index) => self.to_tree()?.prove(transaction_index, &transaction_id.to_bits_le()),
+        match self.transactions.get_full(&transaction_id) {
+            Some((transaction_index, _, transaction)) => {
+                self.to_tree()?.prove(transaction_index, &transaction.inclusion_root().to_bits_le())
+            }
             None => bail!("The transaction '{transaction_id}' is not in the block transactions"),
         }
     }
 
-    /// The Merkle tree of transaction IDs for the block.
+    /// The Merkle tree of transaction inclusion roots for the block.
     pub fn to_tree(&self) -> Result<TransactionsTree<N>> {
         Self::transactions_tree(&self.transactions)
     }
@@ -69,7 +71,7 @@ impl<N: Network> Transactions<N> {
             transactions.len()
         );
         // Prepare the leaves.
-        let leaves = transactions.values().map(|transaction| transaction.id().to_bits_le());
+        let leaves = transactions.values().map(|transaction| transaction.inclusion_root().to_bits_le());
         // Compute the transactions tree.
         N::merkle_tree_bhp::<TRANSACTIONS_DEPTH>(&leaves.collect::<Vec<_>>())
     }

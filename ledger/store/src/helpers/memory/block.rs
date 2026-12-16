@@ -19,6 +19,7 @@ use crate::{
     ConfirmedTxType,
     TransactionStore,
     TransitionStore,
+    block::block_tree_leaf,
     helpers::{
         memory::{MemoryMap, TransactionMemory, TransitionMemory},
         traits::MapRead,
@@ -250,7 +251,7 @@ impl<N: Network> BlockStorage<N> for BlockMemory<N> {
             .id_map()
             .iter_confirmed()
             .sorted_unstable_by(|(h1, _), (h2, _)| h1.cmp(h2))
-            .map(|(_, hash)| hash.to_bits_le())
+            .map(|(_, hash)| block_tree_leaf::<N>(&hash).to_bits_le())
             .collect::<Vec<Vec<bool>>>();
 
         // Construct the block tree.

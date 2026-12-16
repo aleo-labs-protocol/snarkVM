@@ -21,7 +21,7 @@ pub struct InclusionV0Assignment<N: Network> {
     commitment: Field<N>,
     gamma: Group<N>,
     serial_number: Field<N>,
-    local_state_root: N::TransactionID,
+    local_state_root: Field<N>,
     is_global: bool,
 }
 
@@ -32,7 +32,7 @@ impl<N: Network> InclusionV0Assignment<N> {
         commitment: Field<N>,
         gamma: Group<N>,
         serial_number: Field<N>,
-        local_state_root: N::TransactionID,
+        local_state_root: Field<N>,
         is_global: bool,
     ) -> Self {
         Self { state_path, commitment, gamma, serial_number, local_state_root, is_global }
@@ -67,7 +67,7 @@ impl<N: Network> InclusionV0Assignment<N> {
         let gamma = circuit::Group::<A>::new(circuit::Mode::Private, self.gamma);
 
         // Inject the local state root as `Mode::Public`.
-        let local_state_root = circuit::Field::<A>::new(circuit::Mode::Public, *self.local_state_root);
+        let local_state_root = circuit::Field::<A>::new(circuit::Mode::Public, self.local_state_root);
         // Inject the 'is_global' flag as `Mode::Private`.
         let is_global = circuit::Boolean::<A>::new(circuit::Mode::Private, self.is_global);
 

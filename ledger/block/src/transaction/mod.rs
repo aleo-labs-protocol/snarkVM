@@ -224,6 +224,11 @@ impl<N: Network> Transaction<N> {
         }
     }
 
+    /// Returns the root of the transaction tree, which is the transaction's node on a record's state path.
+    pub fn inclusion_root(&self) -> Field<N> {
+        *self.id()
+    }
+
     /// Returns the transaction total fee.
     pub fn fee_amount(&self) -> Result<U64<N>> {
         match self {
