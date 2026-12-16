@@ -51,7 +51,15 @@ impl<N: Network> FromBytes for Rejected<N> {
 
 impl<N: Network> ToBytes for Rejected<N> {
     /// Writes the rejected transaction to a buffer.
-    fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
+    fn write_le<W: Write>(&self, writer: W) -> IoResult<()> {
+        self.write_le_internal(writer, true)
+    }
+}
+
+impl<N: Network> Rejected<N> {
+    /// Writes the rejected transaction to a buffer. If `include_proof` is `false`, this writes the proof of
+    /// an execution as absent.
+    pub(crate) fn write_le_internal<W: Write>(&self, mut writer: W, include_proof: bool) -> IoResult<()> {
         match self {
             Self::Deployment(program_owner, deployment) => {
                 // Write the variant.
@@ -65,7 +73,7 @@ impl<N: Network> ToBytes for Rejected<N> {
                 // Write the variant.
                 1u8.write_le(&mut writer)?;
                 // Write the execution.
-                execution.write_le(&mut writer)
+                execution.write_le_internal(&mut writer, include_proof)
             }
         }
     }

@@ -69,7 +69,14 @@ impl<N: Network> FromBytes for Execution<N> {
 
 impl<N: Network> ToBytes for Execution<N> {
     /// Writes the execution to a buffer.
-    fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
+    fn write_le<W: Write>(&self, writer: W) -> IoResult<()> {
+        self.write_le_internal(writer, true)
+    }
+}
+
+impl<N: Network> Execution<N> {
+    /// Writes the execution to a buffer. If `include_proof` is `false`, this writes the proof as absent.
+    pub(crate) fn write_le_internal<W: Write>(&self, mut writer: W, include_proof: bool) -> IoResult<()> {
         // Write the version.
         1u8.write_le(&mut writer)?;
         // Write the number of transitions.
@@ -82,11 +89,11 @@ impl<N: Network> ToBytes for Execution<N> {
         self.global_state_root.write_le(&mut writer)?;
         // Write the proof.
         match self.proof {
-            None => 0u8.write_le(&mut writer)?,
-            Some(ref proof) => {
+            Some(ref proof) if include_proof => {
                 1u8.write_le(&mut writer)?;
                 proof.write_le(&mut writer)?;
             }
+            _ => 0u8.write_le(&mut writer)?,
         }
         Ok(())
     }

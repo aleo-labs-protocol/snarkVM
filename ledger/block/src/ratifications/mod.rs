@@ -19,7 +19,8 @@ mod string;
 
 use crate::Ratify;
 use console::{
-    network::prelude::*,
+    collections::blake2b_merkle_tree::Blake2bMerkleTree,
+    network::{RATIFICATIONS_ROOT_PERSONALIZATION, prelude::*},
     program::{RATIFICATIONS_DEPTH, RatificationsPath, RatificationsTree},
     types::Field,
 };

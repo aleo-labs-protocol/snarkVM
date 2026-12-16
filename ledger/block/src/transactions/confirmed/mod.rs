@@ -18,7 +18,12 @@ mod serialize;
 mod string;
 
 use crate::{Transaction, rejected::Rejected};
-use console::{network::prelude::*, program::FINALIZE_ID_DEPTH, types::Field};
+use console::{
+    collections::blake2b_merkle_tree::Blake2bMerkleTree,
+    network::{FINALIZE_ID_PERSONALIZATION, prelude::*},
+    program::FINALIZE_ID_DEPTH,
+    types::Field,
+};
 use snarkvm_synthesizer_program::FinalizeOperation;
 
 pub type NumFinalizeSize = u16;
@@ -294,6 +299,22 @@ impl<N: Network> ConfirmedTransaction<N> {
         // Compute the finalize ID.
         // Note: This call will ensure the number of finalize operations is within the size of the Merkle tree.
         Ok(*N::merkle_tree_bhp::<FINALIZE_ID_DEPTH>(&leaves)?.root())
+    }
+
+    /// Returns the digest finalize ID of the confirmed transaction: the digest finalize ID of its ordered
+    /// finalize operations.
+    pub fn to_finalize_digest_id(&self) -> Result<[u8; 64]> {
+        Self::finalize_digest_id(self.finalize_operations())
+    }
+
+    /// Returns the digest finalize ID of the given finalize operations: the root of the BLAKE2b Merkle tree of
+    /// depth `FINALIZE_ID_DEPTH`, under `FINALIZE_ID_PERSONALIZATION`, whose leaves are the bytes of each
+    /// finalize operation in order.
+    pub(crate) fn finalize_digest_id(finalize_operations: &[FinalizeOperation<N>]) -> Result<[u8; 64]> {
+        // Prepare the leaves.
+        let leaves = finalize_operations.iter().map(ToBytes::to_bytes_le).collect::<Result<Vec<_>>>()?;
+        // Compute the finalize ID.
+        Blake2bMerkleTree::<FINALIZE_ID_DEPTH>::root_of(&FINALIZE_ID_PERSONALIZATION, &leaves)
     }
 
     /// Returns the rejected ID, if the confirmed transaction is rejected.
