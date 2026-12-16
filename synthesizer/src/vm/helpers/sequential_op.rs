@@ -92,6 +92,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 }
 
 /// An operation intended to be executed only in a sequential fashion.
+// Each variant is large, and a `Box` in one of them makes the other the large variant.
+#[allow(clippy::large_enum_variant)]
 pub enum SequentialOperation<N: Network> {
     AddNextBlock(Block<N>),
     /// The last field is whether deployments are frozen in this block, read once by the caller.

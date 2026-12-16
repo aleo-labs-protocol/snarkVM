@@ -1133,7 +1133,7 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
 
         // Construct the block header path.
         let header_root = block_header.to_root()?;
-        let header_leaf = HeaderLeaf::<N>::new(1, block_header.transactions_root());
+        let header_leaf = HeaderLeaf::<N>::new(1, block_header.transactions_root().to_legacy_field()?);
         let header_path = block_header.to_path(&header_leaf)?;
 
         Ok(StatePath::from(

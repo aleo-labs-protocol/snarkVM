@@ -623,7 +623,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     }
 
     /// Returns the latest block solutions root.
-    pub fn latest_solutions_root(&self) -> Field<N> {
+    pub fn latest_solutions_root(&self) -> HeaderRoot<N> {
         self.current_block.read().header().solutions_root()
     }
 

@@ -54,13 +54,20 @@ impl<N: Network> Header<N> {
             return Ok(false);
         }
 
+        // The genesis header is a version 1 header.
+        let HeaderRoots::V1 { transactions_root, finalize_root, ratifications_root, solutions_root, subdag_root } =
+            &self.roots
+        else {
+            bail!("Invalid header version");
+        };
+
         // Ensure the header is valid otherwise
         ensure!(*self.previous_state_root == Field::zero(), "Invalid previous state root");
-        ensure!(self.transactions_root != Field::zero(), "Invalid transactions root");
-        ensure!(self.finalize_root != Field::zero(), "Invalid finalize root");
-        ensure!(self.ratifications_root != Field::zero(), "Invalid ratifications root");
-        ensure!(self.solutions_root == Field::zero(), "Invalid solutions root");
-        ensure!(self.subdag_root == Field::zero(), "Invalid subdag root");
+        ensure!(*transactions_root != Field::zero(), "Invalid transactions root");
+        ensure!(*finalize_root != Field::zero(), "Invalid finalize root");
+        ensure!(*ratifications_root != Field::zero(), "Invalid ratifications root");
+        ensure!(*solutions_root == Field::zero(), "Invalid solutions root");
+        ensure!(*subdag_root == Field::zero(), "Invalid subdag root");
 
         Ok(true)
     }
@@ -114,8 +121,8 @@ mod tests {
 
         // Ensure the genesis block contains the following.
         assert_eq!(*header.previous_state_root(), Field::zero());
-        assert_eq!(header.solutions_root(), Field::zero());
-        assert_eq!(header.subdag_root(), Field::zero());
+        assert_eq!(header.solutions_root().to_legacy_field().unwrap(), Field::zero());
+        assert_eq!(header.subdag_root().to_legacy_field().unwrap(), Field::zero());
         assert_eq!(header.network(), CurrentNetwork::ID);
         assert_eq!(header.round(), 0);
         assert_eq!(header.height(), 0);
@@ -127,8 +134,8 @@ mod tests {
         assert_eq!(header.timestamp(), CurrentNetwork::GENESIS_TIMESTAMP);
 
         // Ensure the genesis block does *not* contain the following.
-        assert_ne!(header.transactions_root(), Field::zero());
-        assert_ne!(header.finalize_root(), Field::zero());
-        assert_ne!(header.ratifications_root(), Field::zero());
+        assert_ne!(header.transactions_root().to_legacy_field().unwrap(), Field::zero());
+        assert_ne!(header.finalize_root().to_legacy_field().unwrap(), Field::zero());
+        assert_ne!(header.ratifications_root().to_legacy_field().unwrap(), Field::zero());
     }
 }
