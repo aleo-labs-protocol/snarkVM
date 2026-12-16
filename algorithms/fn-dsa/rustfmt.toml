@@ -1,0 +1,3 @@
+# This code follows the formatting of its upstream, pornin/rust-fn-dsa, so
+# that it can be compared and merged with it.
+disable_all_formatting = true

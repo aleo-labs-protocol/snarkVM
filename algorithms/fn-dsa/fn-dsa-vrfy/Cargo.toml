@@ -1,0 +1,30 @@
+[package]
+name = "fn-dsa-vrfy"
+version = "0.4.0"
+authors = [ "Thomas Pornin <thomas.pornin@nccgroup.com>" ]
+categories = [ "cryptography" ]
+description = "FN-DSA signature scheme: verification (Poseidon-hashed variant)"
+edition = "2021"
+keywords = [ "cryptography", "fn-dsa", "falcon" ]
+license = "Unlicense"
+readme = "../README.md"
+repository = "https://github.com/pornin/rust-fn-dsa"
+rust-version = "1.96"
+publish = false
+
+[dependencies]
+fn-dsa-comm = { version = "0.4", path = "../fn-dsa-comm" }
+
+[dev-dependencies]
+hex.workspace = true
+
+[features]
+default = []
+no_avx2 = []
+
+# Upstream code style (pornin/rust-fn-dsa) trips many style, complexity and
+# perf lints; correctness and suspicious lints stay enabled.
+[lints.clippy]
+style = { level = "allow", priority = -1 }
+complexity = { level = "allow", priority = -1 }
+perf = { level = "allow", priority = -1 }

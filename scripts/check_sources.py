@@ -18,6 +18,8 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LICENSE_HEADER = (REPO_ROOT / ".resources" / "license_header").read_bytes()
+# Third-party code under its own license (Unlicense), which does not carry this header.
+THIRD_PARTY = Path("algorithms") / "fn-dsa"
 
 
 def rust_files(root):
@@ -53,6 +55,8 @@ def main():
 
     for path in rust_files(root):
         name = path.relative_to(root)
+        if name.is_relative_to(THIRD_PARTY):
+            continue
         try:
             contents = path.read_bytes()
         except OSError as error:

@@ -446,6 +446,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - name: fn-dsa
+            os: ubuntu-latest
+            runs: nextest run -p fn-dsa -p fn-dsa-comm -p fn-dsa-kgen -p fn-dsa-sign -p fn-dsa-vrfy
           - name: console
             os: ubuntu-latest
             runs: >-
