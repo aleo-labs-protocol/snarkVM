@@ -103,7 +103,7 @@ pub mod test_helpers {
         // Append sample transaction IDs.
         for _ in 0..5 {
             let id = TransmissionID::Transaction(
-                <CurrentNetwork as Network>::TransactionID::from(Field::rand(rng)),
+                <CurrentNetwork as Network>::TransactionID::from_legacy_field(Field::rand(rng)),
                 <CurrentNetwork as Network>::TransmissionChecksum::from(rng.random::<u128>()),
             );
             sample.push(id);

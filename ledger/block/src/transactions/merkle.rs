@@ -48,7 +48,7 @@ impl<N: Network> Transactions<N> {
     pub fn to_path(&self, transaction_id: N::TransactionID) -> Result<TransactionsPath<N>> {
         match self.transactions.get_full(&transaction_id) {
             Some((transaction_index, _, transaction)) => {
-                self.to_tree()?.prove(transaction_index, &transaction.inclusion_root().to_bits_le())
+                self.to_tree()?.prove(transaction_index, &transaction.inclusion_root()?.to_bits_le())
             }
             None => bail!("The transaction '{transaction_id}' is not in the block transactions"),
         }
@@ -71,9 +71,12 @@ impl<N: Network> Transactions<N> {
             transactions.len()
         );
         // Prepare the leaves.
-        let leaves = transactions.values().map(|transaction| transaction.inclusion_root().to_bits_le());
+        let leaves = transactions
+            .values()
+            .map(|transaction| transaction.inclusion_root().map(|root| root.to_bits_le()))
+            .collect::<Result<Vec<_>>>()?;
         // Compute the transactions tree.
-        N::merkle_tree_bhp::<TRANSACTIONS_DEPTH>(&leaves.collect::<Vec<_>>())
+        N::merkle_tree_bhp::<TRANSACTIONS_DEPTH>(&leaves)
     }
 }
 

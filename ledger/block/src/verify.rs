@@ -133,16 +133,19 @@ impl<N: Network> Block<N> {
             bail!("Failed to compute the Merkle root of the block header");
         };
         // Compute the block hash.
-        let candidate_hash = match N::hash_bhp1024(&to_bits_le![previous_hash, header_root]) {
-            Ok(candidate_hash) => candidate_hash,
+        let candidate_hash = match previous_hash
+            .to_legacy_field()
+            .and_then(|previous_hash| N::hash_bhp1024(&to_bits_le![previous_hash, header_root]))
+        {
+            Ok(candidate_hash) => N::BlockHash::from_legacy_field(candidate_hash),
             Err(error) => bail!("Failed to compute the block hash for block {expected_height} - {error}"),
         };
         // Ensure the block hash matches.
         ensure!(
-            *self.block_hash == candidate_hash,
+            self.block_hash == candidate_hash,
             "Block hash is incorrect in block {expected_height} (found '{}', expected '{}')",
             self.block_hash,
-            Into::<N::BlockHash>::into(candidate_hash)
+            candidate_hash
         );
         // Return success.
         Ok(())
@@ -213,7 +216,7 @@ impl<N: Network> Block<N> {
                 );
                 // Ensure the signature is valid.
                 ensure!(
-                    signature.verify(&signer, &[*self.block_hash]),
+                    signature.verify(&signer, &[self.block_hash.to_legacy_field()?]),
                     "Signature is invalid in block {expected_height}"
                 );
 
@@ -695,5 +698,63 @@ impl<N: Network> Block<N> {
             .collect();
 
         Ok((existing_solution_ids, existing_transaction_ids))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type CurrentNetwork = console::network::MainnetV0;
+
+    #[test]
+    fn test_digest_block_hash_is_rejected() {
+        let rng = &mut TestRng::default();
+
+        let block = crate::test_helpers::sample_genesis_block(rng);
+        let digest = <CurrentNetwork as Network>::BlockHash::from_digest([rng.random(); 64]);
+
+        // Returns a copy of `block` with the given block hash and previous block hash.
+        let with_hashes = |block_hash, previous_hash| {
+            Block::<CurrentNetwork>::from_unchecked(
+                block_hash,
+                previous_hash,
+                *block.header(),
+                block.authority().clone(),
+                block.ratifications().clone(),
+                block.solutions().clone(),
+                block.aborted_solution_ids().clone(),
+                block.transactions().clone(),
+                block.aborted_transaction_ids().clone(),
+            )
+            .unwrap()
+        };
+
+        // The copy with the block's own hashes passes.
+        let copy = with_hashes(block.hash(), block.previous_hash());
+        assert!(copy.verify_hash(0, block.previous_hash()).is_ok());
+        assert_eq!(copy.inclusion_hash().unwrap(), block.hash().to_legacy_field().unwrap());
+
+        // A digest as the block hash is rejected, and has no leaf in the block tree.
+        let candidate = with_hashes(digest, block.previous_hash());
+        assert!(candidate.verify_hash(0, block.previous_hash()).is_err());
+        assert!(candidate.inclusion_hash().is_err());
+
+        // A digest as the previous block hash is rejected.
+        let candidate = with_hashes(block.hash(), digest);
+        assert!(candidate.verify_hash(0, digest).is_err());
+        assert!(
+            Block::<CurrentNetwork>::from(
+                digest,
+                *block.header(),
+                block.authority().clone(),
+                block.ratifications().clone(),
+                block.solutions().clone(),
+                block.aborted_solution_ids().clone(),
+                block.transactions().clone(),
+                block.aborted_transaction_ids().clone(),
+            )
+            .is_err()
+        );
     }
 }

@@ -100,7 +100,7 @@ impl<N: Network> Block<N> {
         rng: &mut R,
     ) -> Result<Self> {
         // Compute the block hash.
-        let block_hash = N::hash_bhp1024(&to_bits_le![previous_hash, header.to_root()?])?;
+        let block_hash = N::hash_bhp1024(&to_bits_le![previous_hash.to_legacy_field()?, header.to_root()?])?;
         // Construct the beacon authority.
         let authority = Authority::new_beacon(private_key, block_hash, rng)?;
         // Construct the block.
@@ -187,7 +187,7 @@ impl<N: Network> Block<N> {
         }
 
         // Compute the block hash.
-        let block_hash = N::hash_bhp1024(&to_bits_le![previous_hash, header.to_root()?])?;
+        let block_hash = N::hash_bhp1024(&to_bits_le![previous_hash.to_legacy_field()?, header.to_root()?])?;
 
         // Verify the authority.
         match &authority {
@@ -227,7 +227,7 @@ impl<N: Network> Block<N> {
 
         // Return the block.
         Self::from_unchecked(
-            block_hash.into(),
+            N::BlockHash::from_legacy_field(block_hash),
             previous_hash,
             header,
             authority,
@@ -276,9 +276,9 @@ impl<N: Network> Block<N> {
         self.block_hash
     }
 
-    /// Returns the block's leaf in the block tree.
-    pub fn inclusion_hash(&self) -> Field<N> {
-        *self.block_hash
+    /// Returns the block's leaf in the block tree. Returns an error if the block hash is a digest.
+    pub fn inclusion_hash(&self) -> Result<Field<N>> {
+        self.block_hash.to_legacy_field()
     }
 
     /// Returns the previous block hash.
