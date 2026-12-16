@@ -1,0 +1,37 @@
+[package]
+name = "fn-dsa-comm"
+version = "0.4.0"
+authors = [ "Thomas Pornin <thomas.pornin@nccgroup.com>" ]
+categories = [ "cryptography" ]
+description = "FN-DSA signature scheme: common utilities (Poseidon-hashed variant)"
+edition = "2021"
+keywords = [ "cryptography", "fn-dsa", "falcon" ]
+license = "Unlicense"
+readme = "../README.md"
+repository = "https://github.com/pornin/rust-fn-dsa"
+rust-version = "1.96"
+publish = false
+
+[dependencies]
+rand_core = "0.6"
+snarkvm-console-algorithms.workspace = true
+snarkvm-console-types = { workspace = true, features = [ "field" ] }
+
+[target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))'.dependencies]
+cpufeatures = "0.2"
+
+[dev-dependencies]
+hex.workspace = true
+snarkvm-console-network.workspace = true
+snarkvm-console-program.workspace = true
+
+[features]
+default = []
+no_avx2 = []
+
+# Upstream code style (pornin/rust-fn-dsa) trips many style, complexity and
+# perf lints; correctness and suspicious lints stay enabled.
+[lints.clippy]
+style = { level = "allow", priority = -1 }
+complexity = { level = "allow", priority = -1 }
+perf = { level = "allow", priority = -1 }

@@ -1,0 +1,53 @@
+[package]
+name = "fn-dsa"
+version = "0.4.0"
+authors = [ "Thomas Pornin <thomas.pornin@nccgroup.com>" ]
+categories = [ "cryptography" ]
+description = "FN-DSA signature scheme (Poseidon-hashed variant)"
+edition = "2021"
+keywords = [ "cryptography", "fn-dsa", "falcon" ]
+license = "Unlicense"
+readme = "../README.md"
+repository = "https://github.com/pornin/rust-fn-dsa"
+rust-version = "1.96"
+publish = false
+
+[dependencies]
+fn-dsa-comm = { version = "0.4", path = "../fn-dsa-comm" }
+fn-dsa-kgen = { version = "0.4", path = "../fn-dsa-kgen" }
+fn-dsa-sign = { version = "0.4", path = "../fn-dsa-sign" }
+fn-dsa-vrfy = { version = "0.4", path = "../fn-dsa-vrfy" }
+
+[dev-dependencies]
+hex.workspace = true
+
+[features]
+default = []
+no_avx2 = [
+    "fn-dsa-comm/no_avx2",
+    "fn-dsa-kgen/no_avx2",
+    "fn-dsa-sign/no_avx2",
+    "fn-dsa-vrfy/no_avx2",
+]
+
+[[bench]]
+name = "keygen"
+path = "benches/keygen.rs"
+harness = false
+
+[[bench]]
+name = "sign"
+path = "benches/sign.rs"
+harness = false
+
+[[bench]]
+name = "verify"
+path = "benches/verify.rs"
+harness = false
+
+# Upstream code style (pornin/rust-fn-dsa) trips many style, complexity and
+# perf lints; correctness and suspicious lints stay enabled.
+[lints.clippy]
+style = { level = "allow", priority = -1 }
+complexity = { level = "allow", priority = -1 }
+perf = { level = "allow", priority = -1 }
