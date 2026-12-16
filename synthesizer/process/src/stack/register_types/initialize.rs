@@ -604,6 +604,9 @@ impl<N: Network> RegisterTypes<N> {
             Opcode::ECDSA(opcode) => {
                 bail!("Forbidden operation: Instruction '{instruction}' cannot invoke command '{opcode}'.")
             }
+            Opcode::Falcon(opcode) => {
+                bail!("Forbidden operation: Instruction '{instruction}' cannot invoke command '{opcode}'.")
+            }
             Opcode::GetRecordDynamic(_) => {
                 ensure!(instruction.operands().len() == 1, "Expected 1 operand.");
                 ensure!(
@@ -1270,6 +1273,103 @@ constructor:
             bail!("Expected `Stack::new` to reject the program")
         };
         assert_eq!(error.root_cause().to_string(), "Function 'credits.aleo/missing' is not defined.");
+        Ok(())
+    }
+
+    /// `falcon512.verify` type-checks only outside of functions, and only on byte arrays of the exact lengths.
+    #[test]
+    fn test_falcon512_verify_operand_types() -> Result<()> {
+        use snarkvm_synthesizer_program::{
+            FALCON512_MESSAGE_SIZE_IN_BYTES,
+            FALCON512_PUBLIC_KEY_SIZE_IN_BYTES,
+            FALCON512_SALT_SIZE_IN_BYTES,
+            FALCON512_SIGNATURE_SIZE_IN_BYTES,
+        };
+
+        let operand_shapes = [
+            ("signature", FALCON512_SIGNATURE_SIZE_IN_BYTES),
+            ("public key", FALCON512_PUBLIC_KEY_SIZE_IN_BYTES),
+            ("message", FALCON512_MESSAGE_SIZE_IN_BYTES),
+            ("salt", FALCON512_SALT_SIZE_IN_BYTES),
+        ];
+        let valid_types = operand_shapes.map(|(_, length)| format!("[u8; {length}u32]"));
+
+        // Returns a program that verifies operands of the given types in a finalize scope and in a view.
+        let program = |[t0, t1, t2, t3]: &[String; 4]| {
+            Program::<CurrentNetwork>::from_str(&format!(
+                r"
+program falcon_types.aleo;
+
+function verify:
+    input r0 as {t0}.public;
+    input r1 as {t1}.public;
+    input r2 as {t2}.public;
+    input r3 as {t3}.public;
+    async verify r0 r1 r2 r3 into r4;
+    output r4 as falcon_types.aleo/verify.future;
+
+finalize verify:
+    input r0 as {t0}.public;
+    input r1 as {t1}.public;
+    input r2 as {t2}.public;
+    input r3 as {t3}.public;
+    falcon512.verify r0 r1 r2 r3 into r4;
+    assert.eq r4 true;
+
+view check:
+    input r0 as {t0}.public;
+    input r1 as {t1}.public;
+    input r2 as {t2}.public;
+    input r3 as {t3}.public;
+    falcon512.verify r0 r1 r2 r3 into r4;
+    output r4 as boolean.public;
+
+constructor:
+    assert.eq true true;"
+            ))
+        };
+
+        let process = Process::<CurrentNetwork>::load()?;
+        Stack::new(&process, &program(&valid_types)?)?;
+
+        // Each operand must be a one-dimensional array of `u8` of exactly the expected length.
+        for (index, (name, length)) in operand_shapes.into_iter().enumerate() {
+            for malformed in
+                [format!("[u8; {}u32]", length + 1), format!("[[u8; 1u32]; {length}u32]"), format!("[i8; {length}u32]")]
+            {
+                let mut types = valid_types.clone();
+                types[index] = malformed;
+                let Err(error) = Stack::new(&process, &program(&types)?) else {
+                    bail!("Expected `Stack::new` to reject {name} type '{}'", types[index])
+                };
+                assert!(
+                    format!("{error:#}").contains(&format!("expects the {name} to be a {length}-byte array")),
+                    "{error:#}"
+                );
+            }
+        }
+
+        // The opcode is forbidden in a function body.
+        let [t0, t1, t2, t3] = &valid_types;
+        let function = Program::<CurrentNetwork>::from_str(&format!(
+            r"
+program falcon_function.aleo;
+
+function verify:
+    input r0 as {t0}.public;
+    input r1 as {t1}.public;
+    input r2 as {t2}.public;
+    input r3 as {t3}.public;
+    falcon512.verify r0 r1 r2 r3 into r4;
+    output r4 as boolean.public;
+
+constructor:
+    assert.eq true true;"
+        ))?;
+        let Err(error) = Stack::new(&process, &function) else {
+            bail!("Expected `Stack::new` to reject `falcon512.verify` in a function")
+        };
+        assert!(format!("{error:#}").contains("Forbidden operation"), "{error:#}");
         Ok(())
     }
 }

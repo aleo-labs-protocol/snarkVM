@@ -1476,6 +1476,33 @@ impl<N: Network> ProgramCore<N> {
         command_contains || view_output_contains
     }
 
+    /// Returns `true` if a program contains any V25 syntax.
+    /// This includes the `falcon512.verify` opcode.
+    /// This is enforced to be `false` for programs before `ConsensusVersion::V25`.
+    #[inline]
+    pub fn contains_v25_syntax(&self) -> bool {
+        // Helper to check if an instruction is a V25 instruction.
+        let is_v25_instruction = |instruction: &Instruction<N>| matches!(instruction, Instruction::Falcon512Verify(_));
+
+        // Determine if any function instructions contain the new syntax.
+        let function_contains =
+            cfg_iter!(self.functions()).flat_map(|(_, function)| function.instructions()).any(is_v25_instruction);
+
+        // Determine if any closure instructions contain the new syntax.
+        let closure_contains =
+            cfg_iter!(self.closures()).flat_map(|(_, closure)| closure.instructions()).any(is_v25_instruction);
+
+        // Determine if any finalize, constructor, or view commands contain the new syntax.
+        let command_contains = cfg_iter!(self.functions())
+            .flat_map(|(_, function)| function.finalize_logic().map(|finalize| finalize.commands()))
+            .flatten()
+            .chain(cfg_iter!(self.constructor).flat_map(|constructor| constructor.commands()))
+            .chain(cfg_iter!(self.views).flat_map(|(_, view)| view.commands()))
+            .any(|command| matches!(command, Command::Instruction(instruction) if is_v25_instruction(instruction)));
+
+        function_contains || closure_contains || command_contains
+    }
+
     /// Returns `true` if a program contains any string type.
     /// Before ConsensusVersion::V12, variable-length string sampling when using them as inputs caused deployment synthesis to be inconsistent and abort with probability 63/64.
     /// After ConsensusVersion::V12, string types are disallowed.
@@ -1999,6 +2026,50 @@ constructor:
     assert.eq aleo::GENERATOR aleo::GENERATOR;",
         )?;
         assert!(constructor_v14.contains_v14_syntax()?);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_contains_v25_syntax() -> Result<()> {
+        // A baseline program with no V25 syntax.
+        let baseline = r"program test.aleo;
+function dummy:
+    input r0 as field.public;
+    output r0 as field.public;";
+        assert!(!Program::<CurrentNetwork>::from_str(baseline)?.contains_v25_syntax());
+
+        // `falcon512.verify` is detected in every scope, including scopes in which the type checker rejects it.
+        for scope in [
+            r"
+function foo:
+    input r0 as [u8; 4u32].public;
+    falcon512.verify r0 r0 r0 r0 into r1;",
+            r"
+closure foo:
+    input r0 as [u8; 4u32];
+    falcon512.verify r0 r0 r0 r0 into r1;
+    output r1 as boolean;",
+            r"
+function foo:
+    input r0 as [u8; 4u32].public;
+    async foo r0 into r1;
+    output r1 as test.aleo/foo.future;
+finalize foo:
+    input r0 as [u8; 4u32].public;
+    falcon512.verify r0 r0 r0 r0 into r1;",
+            r"
+constructor:
+    falcon512.verify 0u8 0u8 0u8 0u8 into r0;",
+            r"
+view foo:
+    input r0 as [u8; 4u32].public;
+    falcon512.verify r0 r0 r0 r0 into r1;
+    output r1 as boolean.public;",
+        ] {
+            let program = Program::<CurrentNetwork>::from_str(&format!("{baseline}{scope}"))?;
+            assert!(program.contains_v25_syntax(), "{scope}");
+        }
 
         Ok(())
     }

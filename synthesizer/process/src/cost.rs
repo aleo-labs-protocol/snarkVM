@@ -721,6 +721,9 @@ const HASH_PSD_PER_BYTE_COST: u64 = 75;
 const ECDSA_VERIFY_BASE_COST: u64 = 60_000;
 const ECDSA_VERIFY_ETH_BASE_COST: u64 = 75_000;
 
+// TODO (falcon): Replace the placeholder with a benchmarked cost for `falcon512.verify`.
+const FALCON512_VERIFY_BASE_COST: u64 = 60_000;
+
 const SNARK_VERIFY_BASE_COST: u64 = 100_000;
 const SNARK_VERIFY_PER_BYTE_COST: u64 = 50;
 
@@ -1026,6 +1029,7 @@ pub fn cost_per_command<N: Network>(
         Command::Instruction(Instruction::ECDSAVerifySha3_512Eth(ecdsa)) => {
             cost_in_size(stack, finalize_types, ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_ETH_BASE_COST)
         }
+        Command::Instruction(Instruction::Falcon512Verify(_)) => Ok(FALCON512_VERIFY_BASE_COST),
         Command::Instruction(Instruction::GetRecordDynamic(_)) => {
             bail!("'{}' is not supported in finalize", GetRecordDynamic::<N>::opcode())
         }
@@ -1684,6 +1688,44 @@ finalize price:
                 expected.into_iter().sum::<u64>(),
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_falcon512_verify_cost() -> Result<()> {
+        use snarkvm_synthesizer_program::{
+            FALCON512_MESSAGE_SIZE_IN_BYTES,
+            FALCON512_PUBLIC_KEY_SIZE_IN_BYTES,
+            FALCON512_SALT_SIZE_IN_BYTES,
+            FALCON512_SIGNATURE_SIZE_IN_BYTES,
+        };
+
+        let inputs = [
+            FALCON512_SIGNATURE_SIZE_IN_BYTES,
+            FALCON512_PUBLIC_KEY_SIZE_IN_BYTES,
+            FALCON512_MESSAGE_SIZE_IN_BYTES,
+            FALCON512_SALT_SIZE_IN_BYTES,
+        ]
+        .iter()
+        .enumerate()
+        .map(|(index, length)| format!("    input r{index} as [u8; {length}u32].public;\n"))
+        .collect::<String>();
+        let program = Program::from_str(&format!(
+            "program falcon_cost.aleo;\n\nfunction verify:\n{inputs}    async verify r0 r1 r2 r3 into r4;\n    \
+             output r4 as falcon_cost.aleo/verify.future;\n\nfinalize verify:\n{inputs}    \
+             falcon512.verify r0 r1 r2 r3 into r4;\n"
+        ))?;
+        let process = Process::<MainnetV0>::load()?;
+        let stack = Stack::new(&process, &program)?;
+        let function_name = Identifier::from_str("verify")?;
+        let finalize = stack.get_function_ref(&function_name)?.finalize_logic().expect("verify has a finalize block");
+        let finalize_types = stack.get_finalize_types(&function_name)?;
+
+        let [command] = finalize.commands() else { bail!("Expected a single finalize command") };
+        assert_eq!(
+            cost_per_command(&stack, &finalize_types, command, ConsensusFeeVersion::V3, Some(ConsensusVersion::V25))?,
+            FALCON512_VERIFY_BASE_COST
+        );
         Ok(())
     }
 

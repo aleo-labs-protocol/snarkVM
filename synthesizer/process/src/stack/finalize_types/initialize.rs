@@ -1042,6 +1042,21 @@ impl<N: Network> FinalizeTypes<N> {
             Opcode::Commit(opcode) => RegisterTypes::check_commit_opcode(opcode, instruction)?,
             Opcode::Deserialize(opcode) => RegisterTypes::check_deserialize_opcode(opcode, instruction)?,
             Opcode::ECDSA(opcode) => RegisterTypes::check_ecdsa_opcode(opcode, instruction)?,
+            Opcode::Falcon(opcode) => {
+                // Ensure the instruction has one destination register.
+                ensure!(
+                    instruction.destinations().len() == 1,
+                    "Instruction '{instruction}' has multiple destinations."
+                );
+                // Ensure the instruction is the correct one.
+                match opcode {
+                    "falcon512.verify" => ensure!(
+                        matches!(instruction, Instruction::Falcon512Verify(..)),
+                        "Instruction '{instruction}' is not for opcode '{opcode}'."
+                    ),
+                    _ => bail!("Instruction '{instruction}' is not for opcode '{opcode}'."),
+                }
+            }
             Opcode::GetRecordDynamic(_) => {
                 bail!("Illegal operation: Cannot read from a dynamic record in a finalize scope.")
             }

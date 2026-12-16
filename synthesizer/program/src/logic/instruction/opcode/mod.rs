@@ -34,6 +34,8 @@ pub enum Opcode {
     Deserialize(&'static str),
     /// The opcode is for ECDSA signature verification (i.e. `ecdsa.verify.keccak`).
     ECDSA(&'static str),
+    /// The opcode is for Falcon signature verification (i.e. `falcon512.verify`).
+    Falcon(&'static str),
     /// The opcode is for a get.record.dynamic operation (i.e. `get.record.dynamic`).
     GetRecordDynamic(&'static str),
     /// The opcode is for a hash operation (i.e. `hash.psd4`).
@@ -64,6 +66,7 @@ impl Deref for Opcode {
             Opcode::Commit(opcode) => opcode,
             Opcode::Deserialize(opcode) => opcode,
             Opcode::ECDSA(opcode) => opcode,
+            Opcode::Falcon(opcode) => opcode,
             Opcode::GetRecordDynamic(opcode) => opcode,
             Opcode::Hash(opcode) => opcode,
             Opcode::Is(opcode) => opcode,
@@ -94,6 +97,7 @@ impl Display for Opcode {
             Self::Commit(opcode) => write!(f, "{opcode}"),
             Self::Deserialize(opcode) => write!(f, "{opcode}"),
             Self::ECDSA(opcode) => write!(f, "{opcode}"),
+            Self::Falcon(opcode) => write!(f, "{opcode}"),
             Self::GetRecordDynamic(opcode) => write!(f, "{opcode}"),
             Self::Hash(opcode) => write!(f, "{opcode}"),
             Self::Is(opcode) => write!(f, "{opcode}"),

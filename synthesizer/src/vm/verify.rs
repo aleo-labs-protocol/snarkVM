@@ -416,6 +416,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         "Invalid deployment transaction '{id}' - program uses syntax that is not allowed before `ConsensusVersion::V16`"
                     );
                 }
+                if consensus_version < ConsensusVersion::V25 {
+                    ensure!(
+                        !deployment.program().contains_v25_syntax(),
+                        "Invalid deployment transaction '{id}' - program uses syntax that is not allowed before `ConsensusVersion::V25`"
+                    );
+                }
 
                 // Checks required for current and future consensus versions (>= V9).
                 //
