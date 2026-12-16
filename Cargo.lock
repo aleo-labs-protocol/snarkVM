@@ -3750,6 +3750,7 @@ dependencies = [
  "anyhow",
  "bincode",
  "criterion",
+ "fn-dsa",
  "hex",
  "indexmap 2.14.0",
  "itertools 0.15.0",
@@ -3830,6 +3831,8 @@ version = "5.1.0"
 dependencies = [
  "bincode",
  "enum-iterator",
+ "fn-dsa",
+ "fn-dsa-vrfy",
  "indexmap 2.14.0",
  "k256",
  "paste",

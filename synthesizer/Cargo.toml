@@ -144,6 +144,9 @@ workspace = true
 [dev-dependencies.criterion]
 workspace = true
 
+[dev-dependencies.fn-dsa]
+path = "../algorithms/fn-dsa/fn-dsa"
+
 [dev-dependencies.hex]
 workspace = true
 

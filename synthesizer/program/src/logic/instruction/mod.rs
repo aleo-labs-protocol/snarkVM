@@ -156,7 +156,7 @@ pub enum Instruction<N: Network> {
     ECDSAVerifySha3_512Raw(ECDSAVerifySha3_512Raw<N>),
     /// Computes whether `signature` is valid for the given Ethereum `address` and `message` using ECDSA with SHA3-512 and raw inputs.
     ECDSAVerifySha3_512Eth(ECDSAVerifySha3_512Eth<N>),
-    /// Computes whether `signature` and `salt` form a valid Falcon-512 signature on `message` for `public_key`.
+    /// Computes whether `signature` is a valid Falcon-512 signature on `message` for `public_key` and `context`.
     Falcon512Verify(Falcon512Verify<N>),
     /// Gets a dynamic record entry.
     GetRecordDynamic(GetRecordDynamic<N>),

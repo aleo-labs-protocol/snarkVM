@@ -1694,9 +1694,9 @@ finalize price:
     #[test]
     fn test_falcon512_verify_cost() -> Result<()> {
         use snarkvm_synthesizer_program::{
+            FALCON512_CONTEXT_SIZE_IN_BYTES,
             FALCON512_MESSAGE_SIZE_IN_BYTES,
             FALCON512_PUBLIC_KEY_SIZE_IN_BYTES,
-            FALCON512_SALT_SIZE_IN_BYTES,
             FALCON512_SIGNATURE_SIZE_IN_BYTES,
         };
 
@@ -1704,7 +1704,7 @@ finalize price:
             FALCON512_SIGNATURE_SIZE_IN_BYTES,
             FALCON512_PUBLIC_KEY_SIZE_IN_BYTES,
             FALCON512_MESSAGE_SIZE_IN_BYTES,
-            FALCON512_SALT_SIZE_IN_BYTES,
+            FALCON512_CONTEXT_SIZE_IN_BYTES,
         ]
         .iter()
         .enumerate()

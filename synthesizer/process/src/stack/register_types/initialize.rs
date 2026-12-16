@@ -1280,9 +1280,9 @@ constructor:
     #[test]
     fn test_falcon512_verify_operand_types() -> Result<()> {
         use snarkvm_synthesizer_program::{
+            FALCON512_CONTEXT_SIZE_IN_BYTES,
             FALCON512_MESSAGE_SIZE_IN_BYTES,
             FALCON512_PUBLIC_KEY_SIZE_IN_BYTES,
-            FALCON512_SALT_SIZE_IN_BYTES,
             FALCON512_SIGNATURE_SIZE_IN_BYTES,
         };
 
@@ -1290,7 +1290,7 @@ constructor:
             ("signature", FALCON512_SIGNATURE_SIZE_IN_BYTES),
             ("public key", FALCON512_PUBLIC_KEY_SIZE_IN_BYTES),
             ("message", FALCON512_MESSAGE_SIZE_IN_BYTES),
-            ("salt", FALCON512_SALT_SIZE_IN_BYTES),
+            ("context", FALCON512_CONTEXT_SIZE_IN_BYTES),
         ];
         let valid_types = operand_shapes.map(|(_, length)| format!("[u8; {length}u32]"));
 
