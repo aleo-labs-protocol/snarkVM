@@ -721,8 +721,8 @@ const HASH_PSD_PER_BYTE_COST: u64 = 75;
 const ECDSA_VERIFY_BASE_COST: u64 = 60_000;
 const ECDSA_VERIFY_ETH_BASE_COST: u64 = 75_000;
 
-// TODO (falcon): Replace the placeholder with a benchmarked cost for `falcon512.verify`.
-const FALCON512_VERIFY_BASE_COST: u64 = 60_000;
+// TODO (falcon): Confirm the cost of `falcon512.verify` on reference validator hardware.
+const FALCON512_VERIFY_BASE_COST: u64 = 8_000_000;
 
 const SNARK_VERIFY_BASE_COST: u64 = 100_000;
 const SNARK_VERIFY_PER_BYTE_COST: u64 = 50;
