@@ -379,6 +379,30 @@ pub mod test_helpers {
     pub(crate) fn sample_block_transactions(rng: &mut TestRng) -> Transactions<CurrentNetwork> {
         crate::test_helpers::sample_genesis_block(rng).transactions().clone()
     }
+
+    /// Returns the transactions with the contents of `transactions`, where each transaction holds its digest ID.
+    pub(crate) fn with_digest_ids<N: Network>(transactions: &Transactions<N>) -> Transactions<N> {
+        transactions
+            .iter()
+            .map(|confirmed| {
+                let transaction = crate::transaction::test_helpers::with_digest_id(confirmed.transaction());
+                match confirmed.clone() {
+                    ConfirmedTransaction::AcceptedDeploy(index, _, finalize_operations) => {
+                        ConfirmedTransaction::AcceptedDeploy(index, transaction, finalize_operations)
+                    }
+                    ConfirmedTransaction::AcceptedExecute(index, _, finalize_operations) => {
+                        ConfirmedTransaction::AcceptedExecute(index, transaction, finalize_operations)
+                    }
+                    ConfirmedTransaction::RejectedDeploy(index, _, rejected, finalize_operations) => {
+                        ConfirmedTransaction::RejectedDeploy(index, transaction, rejected, finalize_operations)
+                    }
+                    ConfirmedTransaction::RejectedExecute(index, _, rejected, finalize_operations) => {
+                        ConfirmedTransaction::RejectedExecute(index, transaction, rejected, finalize_operations)
+                    }
+                }
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
