@@ -718,4 +718,40 @@ mod tests {
             assert_eq!(Subdag::<CurrentNetwork>::min_certificates(n), min_certs);
         }
     }
+
+    /// The bytes of a subdag of two rounds, encoded as hex. Round 1 holds two certificates. Round 2 holds the leader
+    /// certificate, whose previous certificates are those two. Each certificate has no transmissions and one signature.
+    const PINNED_SUBDAG_HEX: &str = "01020000000100000000000000020001019a4cf1130b8938394fea0bd30824c2585d556aac97210dfe46d186b24a12ff0f1491bd71c3c68aac237fd153ee0120ea18ef86f578566a48f662dbb87b48c80d010000000000000001f1536500000000d20a3fce96f1cfaccb9869d7c22f162fba394466378926f42d4cecca2d000000000000000000815c033959b65a04ae8f3eb23d4f5cdc254f218c2130cbc18c753c9a7fc27701f9fb6a7da85bf135e6c31122d3b9c4ad4238b58d7cea41f6c319e0218a842e043ab4ca050db50986cdef8488e88a81e3334643549ffb2b4f821fbf6796a4121193d217533c3597df44df85963349b5ffc3ec2ca2be33dace0633c353aaf8ac0c010059f213ed629d1f7616fc2e7b92c70d1aa7d88007fc4fe29017f03460535de20116aad4e961cf3fe97fc4974389fdf7c4a5bec5d9424beb6600ac79273ed18700fe4178d26209f9aeb480001105db11c010a8b8efbaa1e2590a832a8d6ce1f40be6f6b6f4553920cc3c9587f5289b677222f4c152bf5666ca0bb751686b7fd30701017443e5a3bed3e013c4940187fb9018a91c28dfbf5f11e04cedf4fa55396b440dcef764eb9abd1170f3e9647f1fd2000de4775e831401095a7a83bb0d3b2c3212010000000000000002f1536500000000d20a3fce96f1cfaccb9869d7c22f162fba394466378926f42d4cecca2d000000000000000000e0c13440deda7b0161232888f23c697d61c51a729ced59acf79272173b65e5020ff9903e220ceed0b1c705625057f511e82cb3c5f90a003aff465cfd143b7704fe4178d26209f9aeb480001105db11c010a8b8efbaa1e2590a832a8d6ce1f40be6f6b6f4553920cc3c9587f5289b677222f4c152bf5666ca0bb751686b7fd307010089c028c618434cec78800e45c1f51a872fa49cfd254d7a7e682f41057c8c9c001a6a2d1b148e41f9ccc3e5e36f3d93886f79645b48387a3fae9dd021df51a4043331797a1f45f18d9c18cfb940bc4fdb6d430f034a1a05ae3ec6ee5665ed820009d14d4a3d01532aa30a09d2e60a75f19f969aa29336791f8dd614e60a885c100200000000000000010001012c030fafa8f7364561b13944a931f89d713e31f8e6a29ead6395fd3b6436fa06e39f4cfabb2db4d1ca8cada3d7185398bda6fb847db328b92e12b126a8955b02020000000000000003f1536500000000d20a3fce96f1cfaccb9869d7c22f162fba394466378926f42d4cecca2d0000000000000002009a4cf1130b8938394fea0bd30824c2585d556aac97210dfe46d186b24a12ff0f7443e5a3bed3e013c4940187fb9018a91c28dfbf5f11e04cedf4fa55396b440d67d75eae6534224a312d563e1499ff6a19958802f3ba5221a181da6ce9940201b98e1afb51c33ed4a674dd014c5fb8aba5c144a8563c2d7b070082f8094496003331797a1f45f18d9c18cfb940bc4fdb6d430f034a1a05ae3ec6ee5665ed820009d14d4a3d01532aa30a09d2e60a75f19f969aa29336791f8dd614e60a885c10010014ad081d9028180c13a85a8c60a847c6412d758389f4acb6de4f37d150a311022128f6e64ca63d339cf5f02a3e65616a03b7b096ba2819215bd412dd5cf5aa033ab4ca050db50986cdef8488e88a81e3334643549ffb2b4f821fbf6796a4121193d217533c3597df44df85963349b5ffc3ec2ca2be33dace0633c353aaf8ac0c";
+
+    /// Returns the bytes that the hex string `hex` encodes.
+    fn decode_hex(hex: &str) -> Vec<u8> {
+        // The hex constants in these tests are well-formed, so `unwrap` does not panic.
+        (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn test_subdag_root_is_pinned() {
+        let expected_bytes = decode_hex(PINNED_SUBDAG_HEX);
+        let subdag = Subdag::<CurrentNetwork>::read_le(&expected_bytes[..]).unwrap();
+        assert_eq!(subdag.to_bytes_le().unwrap(), expected_bytes);
+
+        // Check the certificate IDs, from the earliest round to the leader certificate.
+        let certificate_ids = subdag.certificate_ids().map(|id| id.to_string()).collect::<Vec<_>>();
+        let expected_certificate_ids = [
+            "7235364975538828044290252736326553873497148825375824269555976432630902115482field",
+            "6000952664618242210277424870306584380403722081800173328402479307559109215092field",
+            "3155964254309331249298518969561879809861946724523560240694204748998168740652field",
+        ];
+        assert_eq!(certificate_ids, expected_certificate_ids);
+        assert_eq!(subdag.keys().copied().collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(subdag.leader_certificate().id().to_string(), expected_certificate_ids[2]);
+        // The certificates are in the canonical order.
+        subdag.check_certificate_order(u32::MAX).unwrap();
+
+        // Check the subdag root.
+        assert_eq!(
+            subdag.to_subdag_root().unwrap().to_string(),
+            "1570889376524129257915030219510997354535065488843017796337311703005419184583field"
+        );
+    }
 }
