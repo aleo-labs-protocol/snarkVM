@@ -33,7 +33,7 @@ pub use register_table::*;
 
 use console::{
     network::Network,
-    prelude::{FromBytes, ToBytes},
+    prelude::{Bech32ChainID, FromBytes, ToBytes},
     program::LiteralType,
 };
 use snarkvm_synthesizer_program::Instruction;
@@ -56,7 +56,7 @@ pub(crate) fn sample_instructions<N: Network>(
     register_table: &mut RegisterTable,
 ) -> Result<IndexSet<Instruction<N>>> {
     // Initialize the RNG from the lower 64 bits of the epoch hash.
-    let lower = u64::from_bytes_le(&epoch_hash.to_bytes_le()?[0..8])?;
+    let lower = u64::from_bytes_le(&epoch_hash.to_legacy_field()?.to_bytes_le()?[0..8])?;
     let mut rng = ChaChaRng::seed_from_u64(lower);
 
     // Initialize storage for the instructions.

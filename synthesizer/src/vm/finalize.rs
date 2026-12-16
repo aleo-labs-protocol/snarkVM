@@ -663,7 +663,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                                                     .write()
                                                     .insert(confirmed_tx.id(), rejected_reason.clone());
                                                 store
-                                                    .insert_rejected_reason(*confirmed_tx.id(), rejected_reason)
+                                                    .insert_rejected_reason(
+                                                        confirmed_tx.id().to_legacy_field()?,
+                                                        rejected_reason,
+                                                    )
                                                     .map_err(|e| anyhow!("Failed to store rejection reason: {e}"))?;
                                                 Ok(confirmed_tx)
                                             })
@@ -757,8 +760,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                                                         .write()
                                                         .insert(confirmed_tx.id(), rejected_reason.clone());
                                                     store
-                                                        .insert_rejected_reason(*confirmed_tx.id(), rejected_reason)
-                                                        .map_err(|e| anyhow!("Failed to store rejection reason: {e}"))?;
+                                                        .insert_rejected_reason(
+                                                            confirmed_tx.id().to_legacy_field()?,
+                                                            rejected_reason,
+                                                        )
+                                                        .map_err(|e| {
+                                                            anyhow!("Failed to store rejection reason: {e}")
+                                                        })?;
                                                     Ok(confirmed_tx)
                                                 })
                                                 .map_err(|e| e.to_string())
@@ -1062,9 +1070,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                                 }
 
                                 if let Some(rejected_reason) = self.pending_rejected_reasons.write().remove(fee_tx_id) {
-                                    store.insert_rejected_reason(**fee_tx_id, rejected_reason.clone()).map_err(
-                                        |_| "Couldn't store the reason behind a rejected deployment".to_string(),
-                                    )?;
+                                    fee_tx_id
+                                        .to_legacy_field()
+                                        .and_then(|id| store.insert_rejected_reason(id, rejected_reason.clone()))
+                                        .map_err(|_| {
+                                            "Couldn't store the reason behind a rejected deployment".to_string()
+                                        })?;
                                 }
                             }
                             // Note: This will abort the entire atomic batch.
@@ -1107,9 +1118,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                                 }
 
                                 if let Some(rejected_reason) = self.pending_rejected_reasons.write().remove(fee_tx_id) {
-                                    store.insert_rejected_reason(**fee_tx_id, rejected_reason.clone()).map_err(
-                                        |_| "Couldn't store the reason behind a rejected execute".to_string(),
-                                    )?;
+                                    fee_tx_id
+                                        .to_legacy_field()
+                                        .and_then(|id| store.insert_rejected_reason(id, rejected_reason.clone()))
+                                        .map_err(|_| {
+                                            "Couldn't store the reason behind a rejected execute".to_string()
+                                        })?;
                                 }
                             }
                             // Note: This will abort the entire atomic batch.
@@ -4221,7 +4235,11 @@ finalize compute:
                 let rejected_transaction = next_block.transactions().iter().next().unwrap();
                 assert!(rejected_transaction.is_rejected());
                 vm.add_next_block(&next_block).unwrap();
-                let is_stored = vm.finalize_store().get_rejected_reason(&rejected_transaction.id()).unwrap().is_some();
+                let is_stored = vm
+                    .finalize_store()
+                    .get_rejected_reason(&rejected_transaction.id().to_legacy_field().unwrap())
+                    .unwrap()
+                    .is_some();
                 (next_block, is_stored)
             };
 

@@ -15,7 +15,7 @@
 
 use console::{
     network::Network,
-    prelude::{FromBytes, ToBits as TBits, ToBytes, Uniform, cfg_into_iter},
+    prelude::{Bech32ChainID, FromBytes, ToBits as TBits, ToBytes, Uniform, cfg_into_iter},
     types::Field,
 };
 use snarkvm_ledger_puzzle::PuzzleTrait;
@@ -69,7 +69,7 @@ impl<N: Network> MerklePuzzle<N> {
     /// Returns the number of leaves given the epoch hash.
     pub fn num_leaves(&self, epoch_hash: N::BlockHash) -> Result<usize> {
         // Prepare the seed.
-        let seed = u64::from_bytes_le(&epoch_hash.to_bytes_le()?[0..8])?;
+        let seed = u64::from_bytes_le(&epoch_hash.to_legacy_field()?.to_bytes_le()?[0..8])?;
         // Seed a random number generator from the epoch hash.
         let mut epoch_rng = ChaChaRng::seed_from_u64(seed);
         // Sample a random number of leaves.
@@ -96,6 +96,12 @@ mod tests {
         assert_eq!(num_leaves, 102436);
         // Ensure the number of leaves is within the expected range.
         assert!((MIN_NUMBER_OF_LEAVES..=MAX_NUMBER_OF_LEAVES).contains(&num_leaves));
+    }
+
+    #[test]
+    fn test_num_leaves_rejects_digest() {
+        let epoch_hash = <CurrentNetwork as Network>::BlockHash::from_digest([0u8; 64]);
+        assert!(MerklePuzzle::<CurrentNetwork>::new().num_leaves(epoch_hash).is_err());
     }
 
     #[test]

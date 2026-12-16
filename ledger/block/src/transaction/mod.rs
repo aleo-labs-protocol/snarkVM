@@ -80,7 +80,13 @@ impl<N: Network> Transaction<N> {
             )
         }
         // Construct the deployment transaction.
-        Ok(Self::Deploy(transaction_id.into(), deployment_id, owner, Box::new(deployment), fee))
+        Ok(Self::Deploy(
+            N::TransactionID::from_legacy_field(transaction_id),
+            deployment_id,
+            owner,
+            Box::new(deployment),
+            fee,
+        ))
     }
 
     /// Initializes a new execution transaction.
@@ -94,7 +100,7 @@ impl<N: Network> Transaction<N> {
         // Compute the transaction ID.
         let transaction_id = *Self::transaction_tree(execution_tree, fee.as_ref())?.root();
         // Construct the execution transaction.
-        Ok(Self::Execute(transaction_id.into(), execution_id, Box::new(execution), fee))
+        Ok(Self::Execute(N::TransactionID::from_legacy_field(transaction_id), execution_id, Box::new(execution), fee))
     }
 
     /// Initializes a new fee transaction.
@@ -104,7 +110,7 @@ impl<N: Network> Transaction<N> {
         // Compute the transaction ID.
         let id = *Self::fee_tree(&fee)?.root();
         // Construct the execution transaction.
-        Ok(Self::Fee(id.into(), fee))
+        Ok(Self::Fee(N::TransactionID::from_legacy_field(id), fee))
     }
 }
 
@@ -225,8 +231,9 @@ impl<N: Network> Transaction<N> {
     }
 
     /// Returns the root of the transaction tree, which is the transaction's node on a record's state path.
-    pub fn inclusion_root(&self) -> Field<N> {
-        *self.id()
+    /// Returns an error if the transaction ID is a digest.
+    pub fn inclusion_root(&self) -> Result<Field<N>> {
+        self.id().to_legacy_field()
     }
 
     /// Returns the transaction total fee.
@@ -660,14 +667,14 @@ mod tests {
                 // Compare against transaction IDs created using `deployment_tree`.
                 Transaction::Deploy(transaction_id, deployment_id, _, ref deployment, _) => {
                     let expected_transaction_id = *expected.clone().to_tree()?.root();
-                    assert_eq!(expected_transaction_id, *transaction_id);
+                    assert_eq!(expected_transaction_id, transaction_id.to_legacy_field()?);
                     let expected_deployment_id = *Transaction::deployment_tree(deployment)?.root();
                     assert_eq!(expected_deployment_id, deployment_id);
                 }
                 // Compare against transaction IDs created using `execution_tree`.
                 Transaction::Execute(transaction_id, execution_id, ref execution, _) => {
                     let expected_transaction_id = *expected.clone().to_tree()?.root();
-                    assert_eq!(expected_transaction_id, *transaction_id);
+                    assert_eq!(expected_transaction_id, transaction_id.to_legacy_field()?);
                     let expected_execution_id = *Transaction::execution_tree(execution)?.root();
                     assert_eq!(expected_execution_id, execution_id);
                 }

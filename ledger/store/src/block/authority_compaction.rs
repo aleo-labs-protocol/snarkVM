@@ -1061,8 +1061,10 @@ mod tests {
             database.set_options(&[("disable_auto_compactions", "true")]).unwrap();
             database.flush().unwrap();
             let authority = snarkvm_ledger_authority::test_helpers::sample_beacon_authority(&mut TestRng::default());
-            let hash = |slice: u16, row: u32| -> <CurrentNetwork as Network>::BlockHash {
-                Field::<CurrentNetwork>::from_u32(u32::from(slice) * 0x40 + row).into()
+            let hash = |slice: u16, row: u32| {
+                <CurrentNetwork as Network>::BlockHash::from_legacy_field(Field::from_u32(
+                    u32::from(slice) * 0x40 + row,
+                ))
             };
             for slice in 0..SLICES {
                 storage.authority_map().insert(hash(slice, 0), authority.clone()).unwrap();
