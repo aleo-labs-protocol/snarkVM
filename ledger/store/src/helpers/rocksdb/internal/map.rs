@@ -212,6 +212,7 @@ impl<
                 // Prepare the prefixed key and serialized value.
                 let raw_key = self.create_prefixed_key(&key)?;
                 let raw_value = bincode::serialize(&value)?;
+                count_put(&self.context, &raw_key, &raw_value);
                 self.database.put(raw_key, raw_value)?;
             }
         }
@@ -355,7 +356,10 @@ impl<
             let mut atomic_batch = self.database.atomic_batch.lock();
             for (raw_key, raw_value) in prepared_operations {
                 match raw_value {
-                    Some(raw_value) => atomic_batch.put(raw_key, raw_value),
+                    Some(raw_value) => {
+                        count_put(&self.context, &raw_key, &raw_value);
+                        atomic_batch.put(raw_key, raw_value)
+                    }
                     None => atomic_batch.delete(raw_key),
                 };
             }

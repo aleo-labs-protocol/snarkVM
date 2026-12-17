@@ -84,6 +84,12 @@ pub mod rocksdb {
     pub const COMPACT_WRITE_BYTES: &str = "snarkvm_rocksdb_compact_write_bytes_total";
     /// Cumulative bytes written by memtable flushes.
     pub const FLUSH_WRITE_BYTES: &str = "snarkvm_rocksdb_flush_write_bytes_total";
+    /// Cumulative key and value bytes written by the node, before compression.
+    pub const USER_WRITE_BYTES: &str = "snarkvm_rocksdb_user_write_bytes_total";
+    /// Cumulative bytes written to the write-ahead log.
+    pub const WAL_WRITE_BYTES: &str = "snarkvm_rocksdb_wal_write_bytes_total";
+    /// Cumulative bytes written to blob files, by flushes and compactions.
+    pub const BLOB_WRITE_BYTES: &str = "snarkvm_rocksdb_blob_write_bytes_total";
     /// Number of snapshots currently held (non-zero blocks deletion of old SST files).
     pub const NUM_SNAPSHOTS: &str = "snarkvm_rocksdb_num_snapshots";
     /// Number of SST files per LSM level (levels 0–6).

@@ -49,6 +49,36 @@ use std::{
 
 pub const PREFIX_LEN: usize = 4; // N::ID (u16) + DataID (u16)
 
+/// Sets the minimum value size, in bytes, that RocksDB stores in blob files. Unset: no blob files.
+const ENV_BLOB_MIN_SIZE: &str = "PQ_ROCKSDB_BLOB_MIN_SIZE";
+/// Set to 1 to garbage-collect blob files during compaction.
+const ENV_BLOB_GC: &str = "PQ_ROCKSDB_BLOB_GC";
+/// Sets the period, in seconds, of RocksDB's stats dump to its `LOG`, and logs a line of write counters
+/// with every metrics export.
+const ENV_STATS_SECS: &str = "PQ_ROCKSDB_STATS_SECS";
+
+/// Reads a load-test setting from the environment.
+fn env_u64(name: &str) -> Result<Option<u64>> {
+    match std::env::var(name) {
+        Ok(value) => match value.trim().parse() {
+            Ok(value) => Ok(Some(value)),
+            Err(error) => bail!("Invalid '{name}' value '{value}': {error}"),
+        },
+        Err(_) => Ok(None),
+    }
+}
+
+/// The key and value bytes put into each map, indexed by `DataID`.
+static PUT_BYTES: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
+
+/// Counts a put into the map with the given context (network ID, then `DataID`).
+pub(super) fn count_put(context: &[u8], key: &[u8], value: &[u8]) {
+    let id = u16::from_le_bytes([context[2], context[3]]);
+    if let Some(bytes) = PUT_BYTES.get(usize::from(id)) {
+        bytes.fetch_add((key.len() + value.len()) as u64, Ordering::Relaxed);
+    }
+}
+
 /// Returns the first key after every key that starts with `prefix`.
 fn prefix_end(prefix: [u8; PREFIX_LEN]) -> Result<[u8; PREFIX_LEN]> {
     Ok(u32::from_be_bytes(prefix)
@@ -368,6 +398,14 @@ impl Database for RocksDB {
                 options.set_max_background_jobs(4);
                 options.create_if_missing(true);
                 options.set_max_open_files(i32::from(MAX_OPEN_FILES));
+                if let Some(min_blob_size) = env_u64(ENV_BLOB_MIN_SIZE)? {
+                    options.set_enable_blob_files(true);
+                    options.set_min_blob_size(min_blob_size);
+                    options.set_enable_blob_gc(env_u64(ENV_BLOB_GC)? == Some(1));
+                }
+                if let Some(seconds) = env_u64(ENV_STATS_SECS)? {
+                    options.set_stats_dump_period_sec(u32::try_from(seconds)?);
+                }
                 // Ticker statistics, without histograms or timers.
                 #[cfg(feature = "metrics")]
                 {
@@ -576,6 +614,18 @@ impl RocksDB {
             names::FLUSH_WRITE_BYTES,
             self.options.get_ticker_count(rocksdb::statistics::Ticker::FlushWriteBytes),
         );
+        snarkvm_metrics::counter(
+            names::USER_WRITE_BYTES,
+            self.options.get_ticker_count(rocksdb::statistics::Ticker::BytesWritten),
+        );
+        snarkvm_metrics::counter(
+            names::WAL_WRITE_BYTES,
+            self.options.get_ticker_count(rocksdb::statistics::Ticker::WalFileBytes),
+        );
+        snarkvm_metrics::counter(
+            names::BLOB_WRITE_BYTES,
+            self.options.get_ticker_count(rocksdb::statistics::Ticker::BlobDbBlobFileBytesWritten),
+        );
 
         // `rocksdb.estimate-num-keys` is not published.
         // It includes overwritten copies, subtracts each deletion twice, and after a restart it is
@@ -593,6 +643,45 @@ impl RocksDB {
                 snarkvm_metrics::gauge(name, v as f64);
             }
         }
+
+        if matches!(env_u64(ENV_STATS_SECS), Ok(Some(_))) {
+            tracing::info!("{}", self.stats_line());
+        }
+    }
+
+    /// Returns one line of cumulative write counters, in bytes: RocksDB's tickers, the live file sizes, and
+    /// for each map that took at least 1 MiB of puts, by `DataID`, its puts and its approximate size in table files.
+    #[cfg(feature = "metrics")]
+    fn stats_line(&self) -> String {
+        use rocksdb::statistics::Ticker;
+
+        let ticker = |ticker| self.options.get_ticker_count(ticker);
+        let prop = |key: &str| self.rocksdb.property_int_value(key).ok().flatten().unwrap_or(0);
+        let stored = |id: u16| {
+            let network = self.network_id.to_le_bytes();
+            let (start, end) = ([network, id.to_le_bytes()].concat(), [network, (id + 1).to_le_bytes()].concat());
+            self.rocksdb.get_approximate_sizes(&[rocksdb::Range::new(&start, &end)])[0]
+        };
+        let maps = (0u16..)
+            .zip(&PUT_BYTES)
+            .map(|(id, bytes)| (id, bytes.load(Ordering::Relaxed)))
+            .filter(|(_, bytes)| *bytes >= 1 << 20)
+            .map(|(id, bytes)| format!("{id}:{bytes}/{}", stored(id)))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "RocksDB writes: user={} wal={} flush={} compact_write={} compact_read={} blob={} blob_gc={} \
+             live_sst={} live_blob={} maps(put/stored)={{{maps}}}",
+            ticker(Ticker::BytesWritten),
+            ticker(Ticker::WalFileBytes),
+            ticker(Ticker::FlushWriteBytes),
+            ticker(Ticker::CompactWriteBytes),
+            ticker(Ticker::CompactReadBytes),
+            ticker(Ticker::BlobDbBlobFileBytesWritten),
+            ticker(Ticker::BlobDbGcBytesRelocated),
+            prop("rocksdb.live-sst-files-size"),
+            prop("rocksdb.live-blob-file-size"),
+        )
     }
 }
 

@@ -69,6 +69,7 @@ impl From<MapID> for u16 {
 pub enum BFTMap {
     Transmissions = DataID::BFTTransmissionsMap as u16,
     AbortedTransmissionIDs = DataID::BFTAbortedTransmissionIDsMap as u16,
+    TransmissionCertificateIDs = DataID::BFTTransmissionCertificateIDsMap as u16,
 }
 
 /// The RocksDB map prefix for block-related entries.
@@ -409,6 +410,8 @@ enum DataID {
     ProgramMappingHistoryMap,
     ProgramKeyHistoryMap,
     ProgramHistoryRangeMap,
+
+    BFTTransmissionCertificateIDsMap,
 
     // Testing
     #[cfg(test)]
