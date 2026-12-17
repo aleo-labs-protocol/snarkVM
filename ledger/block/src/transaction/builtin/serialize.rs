@@ -70,6 +70,26 @@ impl<N: Network> SignedBuiltin<N> {
             "signer": body.signer,
         });
         match body.action {
+            BuiltinAction::BondValidator { withdrawal, amount, commission } => {
+                fields["withdrawal"] = json!(withdrawal);
+                fields["amount"] = json!(amount);
+                fields["commission"] = json!(commission);
+            }
+            BuiltinAction::BondPublic { validator, withdrawal, amount } => {
+                fields["validator"] = json!(validator);
+                fields["withdrawal"] = json!(withdrawal);
+                fields["amount"] = json!(amount);
+            }
+            BuiltinAction::UnbondPublic { staker, amount } => {
+                fields["staker"] = json!(staker);
+                fields["amount"] = json!(amount);
+            }
+            BuiltinAction::ClaimUnbondPublic { staker } => {
+                fields["staker"] = json!(staker);
+            }
+            BuiltinAction::SetValidatorState { is_open } => {
+                fields["is_open"] = json!(is_open);
+            }
             BuiltinAction::TransferPublic { recipient, amount } => {
                 fields["recipient"] = json!(recipient);
                 fields["amount"] = json!(amount);
@@ -108,6 +128,24 @@ impl<N: Network> BuiltinAction<N> {
     /// Takes the arguments of `function` out of `fields`.
     fn from_json<'de, D: Deserializer<'de>>(function: &str, fields: &mut Value) -> Result<Self, D::Error> {
         match function {
+            "bond_validator" => Ok(Self::BondValidator {
+                withdrawal: canonical_address::<D, N>(fields, "withdrawal")?,
+                amount: take::<D, _>(fields, "amount")?,
+                commission: take::<D, _>(fields, "commission")?,
+            }),
+            "bond_public" => Ok(Self::BondPublic {
+                validator: canonical_address::<D, N>(fields, "validator")?,
+                withdrawal: canonical_address::<D, N>(fields, "withdrawal")?,
+                amount: take::<D, _>(fields, "amount")?,
+            }),
+            "unbond_public" => Ok(Self::UnbondPublic {
+                staker: canonical_address::<D, N>(fields, "staker")?,
+                amount: take::<D, _>(fields, "amount")?,
+            }),
+            "claim_unbond_public" => {
+                Ok(Self::ClaimUnbondPublic { staker: canonical_address::<D, N>(fields, "staker")? })
+            }
+            "set_validator_state" => Ok(Self::SetValidatorState { is_open: take::<D, _>(fields, "is_open")? }),
             "transfer_public" => Ok(Self::TransferPublic {
                 recipient: canonical_address::<D, N>(fields, "recipient")?,
                 amount: take::<D, _>(fields, "amount")?,

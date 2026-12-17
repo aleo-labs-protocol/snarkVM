@@ -15,6 +15,7 @@
 
 //! Built-in `transfer_public` transactions through the VM: the activation version, the checks at
 //! inclusion, the three finalize outcomes, the block spend limit, and the block checker's refusals.
+//! The staking built-ins are in `test_builtin_staking`.
 
 use super::{
     test_deployment_freeze::{Env, outcome},
@@ -25,18 +26,18 @@ use crate::vm::BUILTIN_CONSENSUS_VERSION;
 use snarkvm_ledger_block::{BuiltinAction, BuiltinBody, SignedBuiltin, Transactions};
 
 /// The priority fee of every built-in in these tests.
-const PRIORITY_FEE: u64 = 5;
+pub(super) const PRIORITY_FEE: u64 = 5;
 
 /// The compute spend of a `transfer_public` built-in at the built-in version.
 const TRANSFER_PUBLIC_SPEND: u64 = 1_305;
 
 /// Returns the first block height of the built-in version.
-fn activation_height() -> u32 {
+pub(super) fn activation_height() -> u32 {
     CurrentNetwork::CONSENSUS_HEIGHT(BUILTIN_CONSENSUS_VERSION).unwrap()
 }
 
 /// Returns an env whose next block is the first of the built-in version.
-fn env_before_activation(rng: &mut TestRng) -> Env {
+pub(super) fn env_before_activation(rng: &mut TestRng) -> Env {
     let env = Env::new(rng);
     env.advance_to(activation_height() - 1, rng);
     env
@@ -52,6 +53,18 @@ fn body(
     blocks_valid: u32,
     salt: u8,
 ) -> BuiltinBody<CurrentNetwork> {
+    action_body(env, signer, BuiltinAction::TransferPublic { recipient, amount }, blocks_valid, salt)
+}
+
+/// Returns an unsigned built-in of `action` from `signer` for the env's next block, at the minimum
+/// base fee, which expires `blocks_valid` blocks after that block.
+pub(super) fn action_body(
+    env: &Env,
+    signer: Address<CurrentNetwork>,
+    action: BuiltinAction<CurrentNetwork>,
+    blocks_valid: u32,
+    salt: u8,
+) -> BuiltinBody<CurrentNetwork> {
     let block_store = env.vm.block_store();
     BuiltinBody::new(
         block_store.get_block_hash(0).unwrap().unwrap(),
@@ -60,13 +73,13 @@ fn body(
         PRIORITY_FEE,
         [salt; 32],
         signer,
-        BuiltinAction::TransferPublic { recipient, amount },
+        action,
     )
     .unwrap()
 }
 
 /// Signs `body` with `key` and wraps it in a transaction.
-fn sign(
+pub(super) fn sign(
     body: BuiltinBody<CurrentNetwork>,
     key: &PrivateKey<CurrentNetwork>,
     rng: &mut TestRng,
@@ -87,16 +100,16 @@ fn transfer(
     sign(body(env, env.address(signer), recipient, amount, 10, salt), &env.keys[signer], rng)
 }
 
-fn total_fee(transaction: &Transaction<CurrentNetwork>) -> u64 {
+pub(super) fn total_fee(transaction: &Transaction<CurrentNetwork>) -> u64 {
     *transaction.fee_amount().unwrap()
 }
 
-fn fresh_address(rng: &mut TestRng) -> Address<CurrentNetwork> {
+pub(super) fn fresh_address(rng: &mut TestRng) -> Address<CurrentNetwork> {
     Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap()
 }
 
 /// Returns the finalize operations of the confirmed form of `transaction` in `block`.
-fn confirmed_operations(
+pub(super) fn confirmed_operations(
     block: &Block<CurrentNetwork>,
     transaction: &Transaction<CurrentNetwork>,
 ) -> Vec<FinalizeOperation<CurrentNetwork>> {
@@ -169,7 +182,7 @@ fn test_builtin_transfer_public_accepted() {
     let amount = 123_456_789;
     let transaction = transfer(&env, 1, recipient, amount, 1, rng);
     let fee = total_fee(&transaction);
-    assert_eq!(fee, 1_000 + 388 + PRIORITY_FEE);
+    assert_eq!(fee, 1_000 + 389 + PRIORITY_FEE);
     let signer_before = env.public_balance(signer);
 
     let block = env.add_block(std::slice::from_ref(&transaction), rng);
@@ -567,7 +580,7 @@ type Speculation =
     (Ratifications<CurrentNetwork>, Transactions<CurrentNetwork>, Vec<(Transaction<CurrentNetwork>, String)>);
 
 /// Speculates on `candidates` in the env's next block under the given block spend limit.
-fn speculate_with_spend_limit(
+pub(super) fn speculate_with_spend_limit(
     env: &Env,
     candidates: &[Transaction<CurrentNetwork>],
     block_spend_limit: u64,
@@ -624,7 +637,7 @@ fn test_builtin_compute_spend_matches_execution() {
     assert_eq!(builtin_spend, TRANSFER_PUBLIC_SPEND);
 
     // The fee of the built-in does not include its compute spend.
-    assert_eq!(total_fee(&builtin), 1_000 + 388 + PRIORITY_FEE);
+    assert_eq!(total_fee(&builtin), 1_000 + 389 + PRIORITY_FEE);
 }
 
 #[test]

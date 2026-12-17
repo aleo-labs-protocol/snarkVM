@@ -67,8 +67,24 @@ impl<N: Network> FromBytes for BuiltinBody<N> {
 impl<N: Network> BuiltinAction<N> {
     fn write_arguments<W: Write>(&self, mut writer: W) -> IoResult<()> {
         match self {
+            Self::BondValidator { withdrawal, amount, commission } => {
+                write_address(withdrawal, &mut writer)?;
+                amount.write_le(&mut writer)?;
+                commission.write_le(writer)
+            }
+            Self::BondPublic { validator, withdrawal, amount } => {
+                write_address(validator, &mut writer)?;
+                write_address(withdrawal, &mut writer)?;
+                amount.write_le(writer)
+            }
+            Self::UnbondPublic { staker, amount } => {
+                write_address(staker, &mut writer)?;
+                amount.write_le(writer)
+            }
+            Self::ClaimUnbondPublic { staker } => write_address(staker, writer),
+            Self::SetValidatorState { is_open } => is_open.write_le(writer),
             Self::TransferPublic { recipient, amount } => {
-                recipient.write_le(&mut writer)?;
+                write_address(recipient, &mut writer)?;
                 amount.write_le(writer)
             }
         }
@@ -76,12 +92,41 @@ impl<N: Network> BuiltinAction<N> {
 
     fn read_arguments<R: Read>(tag: u8, mut reader: R) -> IoResult<Self> {
         match tag {
+            BOND_VALIDATOR_TAG => Ok(Self::BondValidator {
+                withdrawal: read_address(&mut reader)?,
+                amount: u64::read_le(&mut reader)?,
+                commission: u8::read_le(reader)?,
+            }),
+            BOND_PUBLIC_TAG => Ok(Self::BondPublic {
+                validator: read_address(&mut reader)?,
+                withdrawal: read_address(&mut reader)?,
+                amount: u64::read_le(reader)?,
+            }),
+            UNBOND_PUBLIC_TAG => {
+                Ok(Self::UnbondPublic { staker: read_address(&mut reader)?, amount: u64::read_le(reader)? })
+            }
+            CLAIM_UNBOND_PUBLIC_TAG => Ok(Self::ClaimUnbondPublic { staker: read_address(reader)? }),
+            SET_VALIDATOR_STATE_TAG => Ok(Self::SetValidatorState { is_open: bool::read_le(reader)? }),
             TRANSFER_PUBLIC_TAG => {
-                Ok(Self::TransferPublic { recipient: Address::read_le(&mut reader)?, amount: u64::read_le(reader)? })
+                Ok(Self::TransferPublic { recipient: read_address(&mut reader)?, amount: u64::read_le(reader)? })
             }
             _ => Err(error("Invalid built-in function tag")),
         }
     }
+}
+
+/// Writes an address argument: the kind byte of an account address, then the address.
+fn write_address<N: Network, W: Write>(address: &Address<N>, mut writer: W) -> IoResult<()> {
+    LEGACY_SIGNER_KIND.write_le(&mut writer)?;
+    address.write_le(writer)
+}
+
+/// Reads an address argument, and refuses a kind byte other than that of an account address.
+fn read_address<N: Network, R: Read>(mut reader: R) -> IoResult<Address<N>> {
+    if u8::read_le(&mut reader)? != LEGACY_SIGNER_KIND {
+        return Err(error("Invalid built-in address kind"));
+    }
+    Address::read_le(reader)
 }
 
 impl<N: Network> BuiltinAuthorization<N> {

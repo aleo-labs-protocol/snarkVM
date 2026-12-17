@@ -51,11 +51,12 @@ const OFFSET_ID: usize = 2;
 const OFFSET_CALL_VERSION: usize = 34;
 const OFFSET_NETWORK: usize = 35;
 const OFFSET_FUNCTION_TAG: usize = 69;
-const OFFSET_SIGNER_KIND: usize = 194;
-const OFFSET_AUTHORIZATION_TAG: usize = 227;
-const OFFSET_AUTHORIZATION_ADDRESS: usize = 228;
-const OFFSET_SIGNATURE: usize = 260;
-const WIRE_SIZE: usize = 388;
+const OFFSET_RECIPIENT_KIND: usize = 70;
+const OFFSET_SIGNER_KIND: usize = 195;
+const OFFSET_AUTHORIZATION_TAG: usize = 228;
+const OFFSET_AUTHORIZATION_ADDRESS: usize = 229;
+const OFFSET_SIGNATURE: usize = 261;
+const WIRE_SIZE: usize = 389;
 /// The domain field that starts the message of a built-in authorization: `2^252` plus the little-endian
 /// integer of the bytes of `aleo/builtin/v1`.
 const BUILTIN_DOMAIN_FIELD: &str = "7237005577332262213973186563042994240829630861230831166173197841851595713633field";
@@ -73,7 +74,7 @@ fn vector_body() -> Result<(BuiltinBody<CurrentNetwork>, PrivateKey<CurrentNetwo
         genesis: CurrentField::from_u64(1).into(),
         state_root: CurrentField::from_u64(2).into(),
         expires_at: 420,
-        base_fee: 1_388,
+        base_fee: 1_389,
         priority_fee: 7,
         salt: std::array::from_fn(|index| u8::try_from(index).expect("Salt has 32 bytes")),
         signer: Address::try_from(&key)?,
@@ -94,7 +95,7 @@ fn sign(
 fn vector_transfer_public() -> Result<()> {
     let (body, key) = vector_body()?;
     let signer = body.signer;
-    let BuiltinAction::TransferPublic { recipient, amount } = body.action;
+    let BuiltinAction::TransferPublic { recipient, amount } = body.action else { panic!("The vector is a transfer") };
     let signer_bytes = signer.to_bytes_le()?;
     let genesis = CurrentField::from_u64(1).to_bytes_le()?;
     let state_root = CurrentField::from_u64(2).to_bytes_le()?;
@@ -105,12 +106,13 @@ fn vector_transfer_public() -> Result<()> {
         &CurrentNetwork::ID.to_le_bytes(),
         &genesis,
         &[11],
+        &[0],
         &recipient.to_bytes_le()?,
         &100_000_000u64.to_le_bytes(),
         &body.salt,
         &state_root,
         &420u32.to_le_bytes(),
-        &1_388u64.to_le_bytes(),
+        &1_389u64.to_le_bytes(),
         &7u64.to_le_bytes(),
         &[0],
         &signer_bytes,
@@ -171,8 +173,8 @@ fn vector_transfer_public() -> Result<()> {
     assert_eq!(body.to_bytes_le()?, unsigned);
     assert_eq!(BuiltinBody::from_bytes_le(&unsigned)?, body);
     assert_eq!(body.intent_field()?, intent);
-    assert_eq!(body.minimum_base_fee()?, 1_388);
-    assert_eq!(body.total_fee()?, 1_395);
+    assert_eq!(body.minimum_base_fee()?, 1_389);
+    assert_eq!(body.total_fee()?, 1_396);
     assert_eq!(body.function_name(), "transfer_public");
     let signed = sign(body.clone(), &key, SIGNATURE_RNG_SEED)?;
     let signed_wire = [unsigned, authorization.clone()].concat();
@@ -198,7 +200,7 @@ fn vector_transfer_public() -> Result<()> {
                 "genesis": body.genesis,
                 "state_root": body.state_root,
                 "expires_at": 420,
-                "base_fee": 1_388,
+                "base_fee": 1_389,
                 "priority_fee": 7,
                 "salt": body.salt,
                 "signer": signer,
@@ -222,8 +224,8 @@ fn vector_transfer_public() -> Result<()> {
     assert_eq!(transaction.transition_ids().count(), 0);
     assert_eq!(transaction.clone().into_transitions().next(), None);
     assert_eq!(transaction.fee_transition(), None);
-    assert_eq!(*transaction.fee_amount()?, 1_395);
-    assert_eq!(*transaction.base_fee_amount()?, 1_388);
+    assert_eq!(*transaction.fee_amount()?, 1_396);
+    assert_eq!(*transaction.base_fee_amount()?, 1_389);
     assert_eq!(*transaction.priority_fee_amount()?, 7);
     assert_eq!(transaction.builtin().map(|signed| &signed.body), Some(&body));
     assert!(transaction.execution().is_none());
@@ -334,12 +336,13 @@ fn bad_frames_are_rejected() -> Result<()> {
     reject(&bad_id, "a changed ID");
     // The network.
     reject(&mutate(OFFSET_NETWORK, CurrentNetwork::ID as u8 + 1), "another network");
-    // The reserved function tags.
+    // The reserved function tags, and the tags of the staking functions, whose arguments have other layouts.
     for tag in (0..=10).chain([12, 13, 255]) {
         reject(&mutate(OFFSET_FUNCTION_TAG, tag), &format!("function tag {tag}"));
     }
-    // The reserved signer kinds and authorization tags.
+    // The reserved address kinds, signer kinds and authorization tags.
     for kind in [1, 2, 255] {
+        reject(&mutate(OFFSET_RECIPIENT_KIND, kind), &format!("recipient kind {kind}"));
         reject(&mutate(OFFSET_SIGNER_KIND, kind), &format!("signer kind {kind}"));
         reject(&mutate(OFFSET_AUTHORIZATION_TAG, kind), &format!("authorization tag {kind}"));
     }

@@ -31,19 +31,52 @@ const CALL_VERSION: u8 = 1;
 const INTENT_DOMAIN: &[u8] = b"aleo/builtin/intent/v1";
 /// The fixed part of the minimum base fee, in microcredits.
 const OPERATION_COST: u64 = 1_000;
-/// The signer-kind byte and the authorization tag of an Aleo account signer.
-/// Kinds `1` and `2` are reserved for signers that are not Aleo accounts.
+/// The kind byte of an Aleo account address. It precedes the signer and every address argument in
+/// the body, and it is the tag of the authorization.
+/// Kinds `1` and `2` are reserved for addresses that are not Aleo accounts.
 const LEGACY_SIGNER_KIND: u8 = 0;
 /// The byte size of an account signature: two scalars and a compute key.
 const LEGACY_SIGNATURE_SIZE: usize = 128;
 /// The byte size of the authorization envelope: the kind byte, the address and the signature.
 const LEGACY_AUTHORIZATION_SIZE: usize = 1 + 32 + LEGACY_SIGNATURE_SIZE;
-/// The function tag of `transfer_public`. Tags `0..=10` and `12` are reserved.
+/// The function tag of `bond_validator`. Tags `0..=2` are reserved.
+const BOND_VALIDATOR_TAG: u8 = 3;
+/// The function tag of `bond_public`.
+const BOND_PUBLIC_TAG: u8 = 4;
+/// The function tag of `unbond_public`.
+const UNBOND_PUBLIC_TAG: u8 = 5;
+/// The function tag of `claim_unbond_public`.
+const CLAIM_UNBOND_PUBLIC_TAG: u8 = 6;
+/// The function tag of `set_validator_state`.
+const SET_VALIDATOR_STATE_TAG: u8 = 7;
+/// The function tag of `transfer_public`. Tags `8..=10` and `12` are reserved.
 const TRANSFER_PUBLIC_TAG: u8 = 11;
+/// The least amount, in microcredits, that the bodies of `credits.aleo/bond_validator` and
+/// `credits.aleo/bond_public` accept.
+const MIN_BOND_AMOUNT: u64 = 1_000_000;
+/// The greatest commission, in percent, that the body of `credits.aleo/bond_validator` accepts.
+const MAX_COMMISSION: u8 = 100;
 
 /// The typed arguments to a built-in public call.
+///
+/// Every action but `TransferPublic` is a staking action: the node runs the finalize scope of the
+/// `credits.aleo` function of the same name on the signer and these arguments, and `validate`
+/// checks what the body of that function asserts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuiltinAction<N: Network> {
+    /// Bonds `amount` microcredits of the signer to itself as a validator, with `withdrawal` as its
+    /// withdrawal address and `commission` percent as its commission.
+    BondValidator { withdrawal: Address<N>, amount: u64, commission: u8 },
+    /// Bonds `amount` microcredits of the signer to `validator`, with `withdrawal` as the signer's
+    /// withdrawal address.
+    BondPublic { validator: Address<N>, withdrawal: Address<N>, amount: u64 },
+    /// Unbonds `amount` microcredits of `staker`. The signer is a withdrawal address: the staker's,
+    /// or that of the staker's validator.
+    UnbondPublic { staker: Address<N>, amount: u64 },
+    /// Moves the unbonded microcredits of `staker` to its withdrawal address.
+    ClaimUnbondPublic { staker: Address<N> },
+    /// Opens the signer, a validator, to new stakers, or closes it.
+    SetValidatorState { is_open: bool },
     /// Moves `amount` microcredits from the signer's public balance to `recipient`.
     TransferPublic { recipient: Address<N>, amount: u64 },
 }
@@ -52,6 +85,11 @@ impl<N: Network> BuiltinAction<N> {
     /// Returns the function tag written in the body.
     pub const fn tag(&self) -> u8 {
         match self {
+            Self::BondValidator { .. } => BOND_VALIDATOR_TAG,
+            Self::BondPublic { .. } => BOND_PUBLIC_TAG,
+            Self::UnbondPublic { .. } => UNBOND_PUBLIC_TAG,
+            Self::ClaimUnbondPublic { .. } => CLAIM_UNBOND_PUBLIC_TAG,
+            Self::SetValidatorState { .. } => SET_VALIDATOR_STATE_TAG,
             Self::TransferPublic { .. } => TRANSFER_PUBLIC_TAG,
         }
     }
@@ -59,6 +97,11 @@ impl<N: Network> BuiltinAction<N> {
     /// Returns the name of the `credits.aleo` function this action mirrors.
     pub const fn function_name(&self) -> &'static str {
         match self {
+            Self::BondValidator { .. } => "bond_validator",
+            Self::BondPublic { .. } => "bond_public",
+            Self::UnbondPublic { .. } => "unbond_public",
+            Self::ClaimUnbondPublic { .. } => "claim_unbond_public",
+            Self::SetValidatorState { .. } => "set_validator_state",
             Self::TransferPublic { .. } => "transfer_public",
         }
     }
@@ -66,8 +109,36 @@ impl<N: Network> BuiltinAction<N> {
     /// Returns the consensus version from which a block may contain a built-in transaction with this action.
     pub const fn consensus_version(&self) -> ConsensusVersion {
         match self {
-            Self::TransferPublic { .. } => BUILTIN_CONSENSUS_VERSION,
+            Self::BondValidator { .. }
+            | Self::BondPublic { .. }
+            | Self::UnbondPublic { .. }
+            | Self::ClaimUnbondPublic { .. }
+            | Self::SetValidatorState { .. }
+            | Self::TransferPublic { .. } => BUILTIN_CONSENSUS_VERSION,
         }
+    }
+
+    /// Checks the arguments against `signer`, without ledger state. For a staking action, these
+    /// are the assertions in the body of the `credits.aleo` function, which no proof enforces here.
+    ///
+    /// The body of each of these functions and this method must assert the same conditions.
+    pub fn validate(&self, signer: &Address<N>) -> Result<()> {
+        match self {
+            Self::BondValidator { withdrawal, amount, commission } => {
+                ensure!(signer != withdrawal, "The withdrawal address of a validator must not be the validator");
+                ensure!(*amount >= MIN_BOND_AMOUNT, "The bond amount is below {MIN_BOND_AMOUNT} microcredits");
+                ensure!(*commission <= MAX_COMMISSION, "The commission exceeds {MAX_COMMISSION} percent");
+            }
+            Self::BondPublic { validator, amount, .. } => {
+                ensure!(*amount >= MIN_BOND_AMOUNT, "The bond amount is below {MIN_BOND_AMOUNT} microcredits");
+                ensure!(signer != validator, "A validator must bond to itself with 'bond_validator'");
+            }
+            Self::UnbondPublic { .. }
+            | Self::ClaimUnbondPublic { .. }
+            | Self::SetValidatorState { .. }
+            | Self::TransferPublic { .. } => {}
+        }
+        Ok(())
     }
 }
 
@@ -134,11 +205,11 @@ impl<N: Network> BuiltinBody<N> {
     }
 
     /// Checks the fields that do not depend on ledger state.
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         ensure!(self.network == N::ID, "Built-in network ID mismatch");
         ensure!(self.expires_at != 0, "Built-in expiry height is zero");
         self.total_fee()?;
-        Ok(())
+        self.action.validate(&self.signer)
     }
 }
 

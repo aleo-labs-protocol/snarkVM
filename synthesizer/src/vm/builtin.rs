@@ -14,11 +14,14 @@
 // limitations under the License.
 
 //! The VM side of built-in transactions: the checks a signed built-in call must pass to enter a
-//! block, and its finalization against `credits.aleo/account`.
+//! block, and its finalization. A transfer settles against `credits.aleo/account`. A staking
+//! action runs the finalize scope of the `credits.aleo` function of the same name.
 
 use super::*;
 
+use console::types::Boolean;
 use snarkvm_ledger_block::{BuiltinAction, SignedBuiltin};
+use snarkvm_synthesizer_process::ProcessExclusiveGuard;
 
 /// The outcome of finalizing a built-in transaction in the block's speculative state.
 pub(super) enum BuiltinOutcome<N: Network> {
@@ -167,7 +170,16 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// Debits the fee from the signer, then applies the action in a nested checkpoint of the
     /// block's atomic scope. A refused action rewinds to the fee debit. An action that is accepted
     /// without a write is an error.
-    pub(super) fn finalize_builtin(&self, signed: &SignedBuiltin<N>, height: u32) -> Result<BuiltinOutcome<N>> {
+    ///
+    /// The fee debit is in the store before the action runs. The finalize scope of a staking action
+    /// reads the signer's balance from the store, so it sees the balance after the fee.
+    pub(super) fn finalize_builtin(
+        &self,
+        process: &ProcessExclusiveGuard<'_, N>,
+        signed: &SignedBuiltin<N>,
+        state: FinalizeGlobalState,
+    ) -> Result<BuiltinOutcome<N>> {
+        let height = state.block_height();
         let body = &signed.body;
         ensure!(
             Self::is_builtin_action_active_at(&body.action, height),
@@ -194,6 +206,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             BuiltinAction::TransferPublic { recipient, amount } => {
                 self.finalize_builtin_transfer_public(account, signer_key, *recipient, balance_after_fee, *amount)
             }
+            staking => self.finalize_builtin_staking(process, state, body.signer, staking),
         };
         match action {
             // An accepted action must write. An accepted and a rejected built-in keep the same ID, so only
@@ -216,6 +229,57 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             Err(error) => {
                 store.atomic_rewind();
                 Err(error)
+            }
+        }
+    }
+
+    /// Runs the finalize scope of the `credits.aleo` function that the staking action mirrors, for a
+    /// call by `signer`. Returns `None` if the scope fails; the scope then leaves no write.
+    ///
+    /// The body of the function does not run. `SignedBuiltin::verify` checks its assertions.
+    /// A `bond_validator` that would grow the committee past its maximum size also returns `None`, as
+    /// `prepare_for_execution` rejects its execution.
+    fn finalize_builtin_staking(
+        &self,
+        process: &ProcessExclusiveGuard<'_, N>,
+        state: FinalizeGlobalState,
+        signer: Address<N>,
+        action: &BuiltinAction<N>,
+    ) -> Result<Option<Vec<FinalizeOperation<N>>>> {
+        if let BuiltinAction::BondValidator { .. } = action
+            && let Err(error) =
+                self.ensure_committee_size_after_bonds(state, self.finalize_store(), HashSet::from([signer]))
+        {
+            trace!("Failed to finalize the built-in 'credits.aleo/bond_validator' - {error}");
+            return Ok(None);
+        }
+        // The arguments are the operands of the `async` instruction in the body of the function.
+        let signer = address_value(signer);
+        let arguments = match action {
+            BuiltinAction::BondValidator { withdrawal, amount, commission } => {
+                let commission = Value::from(Literal::U8(U8::new(*commission)));
+                vec![signer, address_value(*withdrawal), amount_value(*amount), commission]
+            }
+            BuiltinAction::BondPublic { validator, withdrawal, amount } => {
+                vec![signer, address_value(*validator), address_value(*withdrawal), amount_value(*amount)]
+            }
+            BuiltinAction::UnbondPublic { staker, amount } => {
+                vec![signer, address_value(*staker), amount_value(*amount)]
+            }
+            BuiltinAction::ClaimUnbondPublic { staker } => vec![address_value(*staker)],
+            BuiltinAction::SetValidatorState { is_open } => {
+                vec![signer, Value::from(Literal::Boolean(Boolean::new(*is_open)))]
+            }
+            BuiltinAction::TransferPublic { .. } => {
+                bail!("Built-in '{}' is not a staking action", action.function_name())
+            }
+        };
+        let function_name = Identifier::from_str(action.function_name())?;
+        match process.finalize_credits_function(state, self.finalize_store(), &function_name, arguments) {
+            Ok(operations) => Ok(Some(operations)),
+            Err(error) => {
+                trace!("Failed to finalize the built-in 'credits.aleo/{function_name}' - {error}");
+                Ok(None)
             }
         }
     }
@@ -250,6 +314,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let credit_operation = store.update_key_value(program_id, account, recipient_key, amount_value(credit))?;
         Ok(Some(vec![debit_operation, credit_operation]))
     }
+}
+
+/// Returns the value for `address`.
+fn address_value<N: Network>(address: Address<N>) -> Value<N> {
+    Value::from(Literal::Address(address))
 }
 
 /// Returns the `u64` mapping value for `amount`.

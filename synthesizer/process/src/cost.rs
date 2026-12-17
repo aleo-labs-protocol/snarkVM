@@ -243,9 +243,10 @@ pub fn transaction_compute_spend_in_microcredits<N: Network>(
 /// Like the compute spend of an execution, this limits the single-threaded compute of a transaction, a batch
 /// and a block. This does NOT represent the fee of a built-in transaction, which is `BuiltinBody::minimum_base_fee`.
 ///
-/// A `transfer_public` action performs the reads and writes of the finalize scope of `credits.aleo/transfer_public`.
-/// Its spend is the finalize cost of that scope, so it equals the compute spend of an execution of one
-/// `credits.aleo/transfer_public` transition at the same consensus version.
+/// A built-in action performs the reads and writes of the finalize scope of the `credits.aleo` function it
+/// mirrors: a staking action runs that scope, and `transfer_public` writes what it writes. The spend is the
+/// finalize cost of that scope, so it equals the compute spend of an execution of one transition of that function
+/// at the same consensus version.
 pub fn builtin_compute_spend_in_microcredits<N: Network>(
     process: &Process<N>,
     action: &BuiltinAction<N>,

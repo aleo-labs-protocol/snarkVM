@@ -161,7 +161,18 @@ impl<N: Network> ConfirmedTransaction<N> {
         let Transaction::Builtin(_, signed) = transaction else {
             bail!("Transaction '{}' is not a built-in transaction", transaction.id())
         };
+        // For a staking action, the range holds the fee debit and the writes of every path through the
+        // finalize scope of the `credits.aleo` function. A `set` writes once. A `remove` writes once, as
+        // each one removes a key that the scope has read with `get`. A rejected built-in holds the fee
+        // debit alone, so every range starts above 1.
         Ok(match signed.body.action {
+            BuiltinAction::BondValidator { .. } => 5..=7,
+            BuiltinAction::BondPublic { .. } => 4..=6,
+            // A validator's own unbond never takes the branch to `end` on `r28 = nor r13 r27`, as `r13` is
+            // `true`. Every path writes at least three times.
+            BuiltinAction::UnbondPublic { .. } => 4..=10,
+            BuiltinAction::ClaimUnbondPublic { .. } => 3..=4,
+            BuiltinAction::SetValidatorState { .. } => 2..=2,
             // The fee debit, then the payer debit and the recipient credit.
             BuiltinAction::TransferPublic { .. } => 3..=3,
         })
