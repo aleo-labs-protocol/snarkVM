@@ -30,6 +30,7 @@ mod test_v18;
 mod test_v20;
 mod test_v22;
 mod test_v23;
+mod test_v24;
 
 // Tests for the deployment freeze, enforced from `DEPLOYMENT_FREEZE_CONSENSUS_VERSION`.
 mod test_deployment_freeze;
