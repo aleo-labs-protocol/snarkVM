@@ -327,6 +327,15 @@ impl<N: Network> Block<N> {
         let height = self.height();
         let timestamp = self.timestamp();
 
+        // From V25, the prover puzzle is retired, so the block must not accept any solutions.
+        if N::CONSENSUS_VERSION(height)? >= ConsensusVersion::V25 {
+            ensure!(
+                self.solutions.is_none(),
+                "Block {height} contains solutions, but the prover puzzle is retired from {}",
+                ConsensusVersion::V25
+            );
+        }
+
         // Ensure the number of solutions is within the allowed range.
         // This check is redundant if the block has been created via `Block::from()`.
         ensure!(

@@ -1985,6 +1985,135 @@ mod tests {
     }
 
     #[test]
+    fn test_rewards_without_solutions() {
+        let mut rng = TestRng::default();
+
+        for _ in 0..ITERATIONS {
+            let block_timestamp = rng.random_range(
+                CurrentNetwork::GENESIS_TIMESTAMP..timestamp_at_year(CurrentNetwork::GENESIS_TIMESTAMP, 20),
+            );
+            let coinbase_target = rng.random_range(CurrentNetwork::GENESIS_COINBASE_TARGET..u64::MAX / 2);
+            let cumulative_proof_target = rng.random_range(0..coinbase_target / 2);
+            let time_since_last_block = rng.random_range(-V2_MAX_BLOCK_INTERVAL..2 * V2_MAX_BLOCK_INTERVAL);
+            let transaction_fees = rng.random_range(0..CurrentNetwork::STARTING_SUPPLY);
+
+            // A block without solutions has a combined proof target of zero.
+            let coinbase_reward = coinbase_reward_v2(
+                block_timestamp,
+                CurrentNetwork::GENESIS_TIMESTAMP,
+                CurrentNetwork::STARTING_SUPPLY,
+                CurrentNetwork::REWARD_ANCHOR_TIME,
+                0,
+                cumulative_proof_target,
+                coinbase_target,
+            )
+            .unwrap();
+            assert_eq!(coinbase_reward, 0);
+            assert_eq!(puzzle_reward(coinbase_reward), 0);
+
+            // The block reward is the staking reward for the block interval plus the transaction fees.
+            let block_interval = time_since_last_block.clamp(V2_MIN_BLOCK_INTERVAL, V2_MAX_BLOCK_INTERVAL) as u64;
+            let expected_block_reward =
+                CurrentNetwork::STARTING_SUPPLY / 20 * block_interval / SECONDS_IN_A_YEAR as u64 + transaction_fees;
+            let block_reward = block_reward_v2(
+                CurrentNetwork::STARTING_SUPPLY,
+                time_since_last_block,
+                coinbase_reward,
+                transaction_fees,
+            );
+            assert_eq!(block_reward, expected_block_reward);
+        }
+    }
+
+    /// Applies `to_next_targets` over many blocks without solutions, from an elevated coinbase
+    /// target and the given cumulative proof target, and returns the number of blocks at which
+    /// the cumulative proof target reset to zero.
+    fn num_resets_without_solutions(initial_cumulative_proof_target: u128) -> u32 {
+        const NUM_BLOCKS: i64 = 100_000;
+
+        let cumulative_weight = u128::from(u64::MAX);
+        let mut coinbase_target = CurrentNetwork::GENESIS_COINBASE_TARGET << 20;
+        let mut latest_proof_target = 0;
+        let mut cumulative_proof_target = initial_cumulative_proof_target;
+        let mut last_coinbase_target = coinbase_target;
+        let mut last_coinbase_timestamp = 0;
+        let mut num_resets = 0;
+
+        for height in 1..=NUM_BLOCKS {
+            let timestamp = height * CurrentNetwork::BLOCK_TIME as i64;
+            let (
+                next_coinbase_target,
+                next_proof_target,
+                next_cumulative_proof_target,
+                next_cumulative_weight,
+                next_last_coinbase_target,
+                next_last_coinbase_timestamp,
+            ) = to_next_targets::<CurrentNetwork>(
+                ConsensusVersion::V25,
+                cumulative_proof_target,
+                0,
+                coinbase_target,
+                cumulative_weight,
+                last_coinbase_target,
+                last_coinbase_timestamp,
+                timestamp,
+            )
+            .unwrap();
+
+            assert_eq!(next_cumulative_weight, cumulative_weight);
+            assert!(next_coinbase_target >= CurrentNetwork::GENESIS_COINBASE_TARGET);
+            // The cumulative proof target resets to zero at the block where the coinbase threshold,
+            // half of the previous coinbase target, has fallen to it. It is otherwise carried over.
+            let is_coinbase_threshold_reached = cumulative_proof_target >= u128::from(coinbase_target / 2);
+            if is_coinbase_threshold_reached {
+                assert_eq!(next_cumulative_proof_target, 0);
+                assert_eq!(next_last_coinbase_target, next_coinbase_target);
+                assert_eq!(next_last_coinbase_timestamp, timestamp);
+                num_resets += 1;
+            } else {
+                assert_eq!(next_cumulative_proof_target, cumulative_proof_target);
+                assert_eq!(next_last_coinbase_target, last_coinbase_target);
+                assert_eq!(next_last_coinbase_timestamp, last_coinbase_timestamp);
+            }
+
+            coinbase_target = next_coinbase_target;
+            latest_proof_target = next_proof_target;
+            cumulative_proof_target = next_cumulative_proof_target;
+            last_coinbase_target = next_last_coinbase_target;
+            last_coinbase_timestamp = next_last_coinbase_timestamp;
+        }
+
+        // The targets decay to the genesis floor, with or without a reset on the way.
+        assert_eq!(coinbase_target, CurrentNetwork::GENESIS_COINBASE_TARGET);
+        assert_eq!(latest_proof_target, CurrentNetwork::GENESIS_PROOF_TARGET);
+        // The cumulative proof target is the one carried in, unless it reset.
+        assert_eq!(cumulative_proof_target, if num_resets == 0 { initial_cumulative_proof_target } else { 0 });
+
+        num_resets
+    }
+
+    #[test]
+    fn test_to_next_targets_without_solutions() {
+        assert_eq!(
+            consensus_config_value_by_version!(CurrentNetwork, ANCHOR_TIMES, ConsensusVersion::V25),
+            consensus_config_value_by_version!(CurrentNetwork, ANCHOR_TIMES, ConsensusVersion::V22),
+        );
+
+        // Half of the genesis coinbase target, below which the decaying coinbase threshold never falls.
+        let threshold_floor = u128::from(CurrentNetwork::GENESIS_COINBASE_TARGET / 2);
+
+        // A cumulative proof target that the decaying coinbase threshold reaches resets to zero
+        // once, and from zero the threshold is never reached again.
+        assert_eq!(num_resets_without_solutions(u128::from(CurrentNetwork::GENESIS_COINBASE_TARGET)), 1);
+        assert_eq!(num_resets_without_solutions(threshold_floor), 1);
+        // A cumulative proof target below half of the genesis coinbase target is never reset.
+        assert_eq!(num_resets_without_solutions(threshold_floor - 1), 0);
+        assert_eq!(num_resets_without_solutions(1), 0);
+        // A cumulative proof target of zero stays zero.
+        assert_eq!(num_resets_without_solutions(0), 0);
+    }
+
+    #[test]
     fn test_target_anchor_time_sensitivity() {
         // Covers three timestamp diff regimes to show how anchor_time governs retargeting direction.
         // diff < anchor_time → blocks are fast → target increases (harder).

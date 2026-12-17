@@ -390,11 +390,23 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         CheckBlockError<N>,
     > {
         let subdag = kind.subdag();
+        // Compute the next height.
+        let next_height = previous_block.height().saturating_add(1);
 
         // Construct the solutions.
         let (solutions, aborted_solutions, solutions_root, combined_proof_target) = match candidate_solutions.is_empty()
         {
             true => (None, vec![], Field::<N>::zero(), 0u128),
+            // From V25, the prover puzzle is retired, so every candidate solution is aborted unverified.
+            false if N::CONSENSUS_VERSION(next_height)? >= ConsensusVersion::V25 => {
+                // Keep the first candidate for each solution ID, as validators deduplicate the subdag's solution IDs.
+                let mut seen_solution_ids = HashSet::with_capacity(candidate_solutions.len());
+                let aborted_solutions = candidate_solutions
+                    .into_iter()
+                    .filter(|solution| seen_solution_ids.insert(solution.id()))
+                    .collect();
+                (None, aborted_solutions, Field::<N>::zero(), 0u128)
+            }
             false => {
                 // Retrieve the latest epoch hash directly from the previous block.
                 // (so we avoid read-locking current_block again)
@@ -479,8 +491,6 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             }
             None => previous_block.round().saturating_add(1),
         };
-        // Compute the next height.
-        let next_height = previous_block.height().saturating_add(1);
         // Determine the timestamp for the next block.
         let next_timestamp = match kind {
             BlockTemplateKind::Quorum(subdag) => {
