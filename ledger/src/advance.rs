@@ -217,8 +217,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         // Hold this lock until the caches are updated, so that no other advance, check, or preparation runs.
         let _advance_guard = self.advance_lock.write();
         // Only an advance changes the latest block, so it stays the same until the swap below.
+        // The genesis check uses `rayon`, so it runs on a snapshot and not under the lock of `current_block`.
         let (current_height, current_is_genesis) = {
-            let current_block = self.current_block.read();
+            let current_block = self.latest_block_snapshot();
             (current_block.height(), current_block.is_genesis()?)
         };
 
