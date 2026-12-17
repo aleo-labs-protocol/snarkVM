@@ -144,6 +144,19 @@ pub fn prepare_quorum_block<N: Network, C: ConsensusStorage<N>>(
     transactions: Vec<Transaction<N>>,
     rng: &mut (impl Rng + CryptoRng),
 ) -> Result<Block<N>> {
+    let timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    prepare_quorum_block_at(ledger, validators, solutions, transactions, timestamp, rng)
+}
+
+/// Returns the next block on `ledger` (see [`prepare_quorum_block`]), with certificates at `timestamp`.
+pub fn prepare_quorum_block_at<N: Network, C: ConsensusStorage<N>>(
+    ledger: &Ledger<N, C>,
+    validators: &[PrivateKey<N>],
+    solutions: Vec<Solution<N>>,
+    transactions: Vec<Transaction<N>>,
+    timestamp: i64,
+    rng: &mut (impl Rng + CryptoRng),
+) -> Result<Block<N>> {
     let keys = validators.iter().map(|key| Ok((Address::try_from(key)?, key))).collect::<Result<IndexMap<_, _>>>()?;
     let checksum = |transmission: &Transmission<N>| {
         transmission.to_checksum()?.ok_or_else(|| anyhow!("A transmission object has no checksum"))
@@ -177,7 +190,6 @@ pub fn prepare_quorum_block<N: Network, C: ConsensusStorage<N>>(
         }
     };
     let anchor_round = latest_block.round() + 2;
-    let timestamp = OffsetDateTime::now_utc().unix_timestamp();
 
     let mut rounds = BTreeMap::new();
     for round in first_round..=anchor_round {

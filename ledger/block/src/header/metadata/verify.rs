@@ -72,6 +72,8 @@ impl<N: Network> Metadata<N> {
             "Last coinbase timestamp is incorrect in block {expected_height}"
         );
         ensure_equals!(self.timestamp, expected_timestamp, "Timestamp is incorrect in block {expected_height}");
+        // The ledger passes `i64::MAX` as `current_timestamp` and makes this check itself. Any other use of
+        // `current_timestamp` in the block verification does not see the clock of the node.
         ensure!(
             self.timestamp <= current_timestamp,
             "Timestamp is in the future in block {expected_height} (found '{}', expected before '{}')",
