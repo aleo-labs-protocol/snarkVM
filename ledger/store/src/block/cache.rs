@@ -48,10 +48,10 @@ impl<N: Network> BlockCache<N> {
         Ok(Self { blocks: VecDeque::from(blocks) })
     }
 
-    /// Insert a new block into the cache.
+    /// Insert a new block into the cache, and return the evicted block, if any.
     /// Must be the successor of the last block inserted into the cache.
     #[inline]
-    pub fn insert(&mut self, block: Block<N>) -> Result<()> {
+    pub fn insert(&mut self, block: Block<N>) -> Result<Option<Block<N>>> {
         ensure!(block.height() != 0, "Cannot cache the genesis block");
 
         if let Some(prev) = self.blocks.back() {
@@ -62,12 +62,18 @@ impl<N: Network> BlockCache<N> {
             );
         }
 
-        self.blocks.push_back(block.clone());
+        self.blocks.push_back(block);
         if self.blocks.len() > (Self::BLOCK_CACHE_SIZE as usize) {
-            self.blocks.pop_front();
+            return Ok(self.blocks.pop_front());
         }
 
-        Ok(())
+        Ok(None)
+    }
+
+    /// Remove all blocks from the cache.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.blocks.clear();
     }
 
     /// Return the block at the given height if it is in the cache.i
@@ -90,13 +96,12 @@ impl<N: Network> BlockCache<N> {
         self.blocks.iter().find(|block| &block.hash() == block_hash)
     }
 
-    /// Remove the last `n` blocks from the cache.
+    /// Removes the cached blocks at `height` and above.
     #[inline]
-    pub fn remove_last_n(&mut self, n: u32) -> Result<()> {
-        for _ in 0..n {
+    pub fn remove_from_height(&mut self, height: u32) {
+        while self.blocks.back().is_some_and(|block| block.height() >= height) {
             self.blocks.pop_back();
         }
-        Ok(())
     }
 }
 
