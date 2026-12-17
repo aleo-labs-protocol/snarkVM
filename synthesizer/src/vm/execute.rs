@@ -969,6 +969,43 @@ constructor:
 
         #[test]
         #[ignore = "memory intensive"]
+        fn test_join_proves_the_same_on_a_rayon_pool() {
+            let rng = &mut TestRng::default();
+
+            let caller_private_key = crate::vm::test_helpers::sample_genesis_private_key();
+            let caller_view_key = ViewKey::try_from(&caller_private_key).unwrap();
+            // Past `ConsensusVersion::V8`, where `join` can create a record.
+            let (vm, block) = crate::vm::test_helpers::sample_vm_past_v8();
+            let records = block.transitions().cloned().flat_map(Transition::into_records).collect::<IndexMap<_, _>>();
+            let mut records = records.values().map(|record| Value::Record(record.decrypt(&caller_view_key).unwrap()));
+            let inputs: [Value<CurrentNetwork>; 2] = [records.next().unwrap(), records.next().unwrap()];
+
+            let seed = rng.random();
+            let execute = || {
+                let rng = &mut TestRng::fixed(seed);
+                vm.execute(
+                    &caller_private_key,
+                    ("credits.aleo", "join"),
+                    inputs.clone().into_iter(),
+                    None,
+                    0,
+                    None,
+                    rng,
+                )
+                .unwrap()
+            };
+            let serial = execute();
+            let pooled = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap().install(|| {
+                assert!(rayon::current_thread_index().is_some());
+                execute()
+            });
+
+            vm.check_transaction(&pooled, None, rng).unwrap();
+            assert_eq!(serial, pooled);
+        }
+
+        #[test]
+        #[ignore = "memory intensive"]
         fn test_fee_private_transition_size() {
             let rng = &mut TestRng::default();
 
