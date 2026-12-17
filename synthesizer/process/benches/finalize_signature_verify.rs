@@ -96,7 +96,7 @@ fn bench_last_command(
     let function_name = Identifier::from_str("run").unwrap();
     let function = stack.get_function_ref(&function_name).unwrap();
     let commands = function.finalize_logic().unwrap().commands();
-    // An `await` only marks its future as awaited, so it is not run.
+    // The callee's finalize scope, which an `await` runs, writes nothing to these registers, so `await`s are skipped.
     let instructions: Vec<_> = commands
         .iter()
         .filter_map(|command| match command {

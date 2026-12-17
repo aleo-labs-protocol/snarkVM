@@ -381,8 +381,9 @@ impl<N: Network, const VARIANT: u8> ECDSAVerify<N, VARIANT> {
         let variant = ECDSAVerifyVariant::new(VARIANT);
         let signature = registers.load_cow(stack, &self.operands[0])?;
         let public_key = registers.load_cow(stack, &self.operands[1])?;
-        // The variants that read the raw bits of the message only read it. The other variants call `to_bits_le`,
-        // which caches the bits inside the message, so they take a copy and leave the registers as they are.
+        // The variants that read the raw bits of a plaintext message only read it. The other variants call
+        // `to_bits_le`, which caches the bits inside the message, so they take a copy and leave the registers as
+        // they are.
         let message = match variant.requires_byte_alignment() {
             true => registers.load_cow(stack, &self.operands[2])?,
             false => Cow::Owned(registers.load(stack, &self.operands[2])?),
