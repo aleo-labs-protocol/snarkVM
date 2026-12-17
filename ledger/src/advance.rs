@@ -218,9 +218,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         let _advance_guard = self.advance_lock.write();
         // Only an advance changes the latest block, so it stays the same until the swap below.
         // The genesis check uses `rayon`, so it runs on a snapshot and not under the lock of `current_block`.
-        let (current_height, current_is_genesis) = {
-            let current_block = self.latest_block_snapshot();
-            (current_block.height(), current_block.is_genesis()?)
+        let (current_height, current_is_genesis, current_epoch_hash) = {
+            let LatestBlock { block: current_block, epoch_hash } = self.latest_snapshot();
+            (current_block.height(), current_block.is_genesis()?, epoch_hash)
         };
 
         // Check again for any possible race conditions.
@@ -247,13 +247,14 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         }
 
         // If the block is the start of a new epoch, or the epoch hash has not been set,
-        // update the current epoch hash and clear the epoch prover cache.
-        if block.height().is_multiple_of(N::NUM_BLOCKS_PER_EPOCH) || self.current_epoch_hash.read().is_none() {
-            // Update and log the current epoch hash.
+        // compute the epoch hash to publish with the block, and clear the epoch prover cache.
+        let mut next_epoch_hash = current_epoch_hash;
+        if block.height().is_multiple_of(N::NUM_BLOCKS_PER_EPOCH) || current_epoch_hash.is_none() {
+            // Update and log the epoch hash.
             match self.get_epoch_hash(block.height()).ok() {
                 Some(epoch_hash) => {
                     trace!("Updating the current epoch hash at block {} to '{epoch_hash}'", block.height());
-                    *self.current_epoch_hash.write() = Some(epoch_hash);
+                    next_epoch_hash = Some(epoch_hash);
                 }
                 None => {
                     error!("Failed to update the current epoch hash at block {}", block.height());
@@ -274,9 +275,10 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             }
         }
 
-        // Update the current block last, so that a getter never sees the new block with the caches of the previous one.
+        // Update the current block and its epoch hash last, so that a getter never sees the new block
+        // with the caches of the previous one.
         // The write lock is held only for the swap, not for the drop of the previous block.
-        let next_block = Arc::new(block.clone());
+        let next_block = LatestBlock { block: Arc::new(block.clone()), epoch_hash: next_epoch_hash };
         let previous_block = std::mem::replace(&mut *self.current_block.write(), next_block);
         drop(previous_block);
 
@@ -413,7 +415,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             true => (None, vec![], Field::<N>::zero(), 0u128),
             false => {
                 // Retrieve the latest epoch hash.
-                let cached_epoch_hash = *self.current_epoch_hash.read();
+                let cached_epoch_hash = self.current_block.read().epoch_hash;
                 let latest_epoch_hash = match cached_epoch_hash {
                     Some(epoch_hash) => epoch_hash,
                     None => self.get_epoch_hash(previous_block.height())?,

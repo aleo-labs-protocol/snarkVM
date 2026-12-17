@@ -214,7 +214,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     ) -> Result<(), CheckBlockError<N>> {
         // Hold this lock for the whole check, so that the ledger does not advance during it.
         let _advance_guard = self.advance_lock.read();
-        let latest_block = self.latest_block_snapshot();
+        let LatestBlock { block: latest_block, epoch_hash: cached_epoch_hash } = self.latest_snapshot();
         let latest_block_timestamp = latest_block.timestamp();
 
         // Ensure, again, that the ledger has not advanced yet. This prevents cryptic errors form appearing during the block check.
@@ -249,7 +249,6 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         };
 
         // Get the latest epoch hash.
-        let cached_epoch_hash = *self.current_epoch_hash.read();
         let latest_epoch_hash = match cached_epoch_hash {
             Some(epoch_hash) => epoch_hash,
             None => self.get_epoch_hash(latest_block.height())?,

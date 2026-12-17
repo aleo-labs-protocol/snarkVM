@@ -209,8 +209,9 @@ pub enum RecordsFilter<N: Network> {
 /// and each one sees `current_block`, the caches, and the stores of one block.
 ///
 /// The other locks hold values that the ledger caches:
-/// - `current_block`: the latest block. [`Ledger::advance_to_next_block`] writes it only to swap in the new block.
-/// - `current_committee`, `current_epoch_hash`, and `epoch_provers_cache`: values that come from the latest block
+/// - `current_block`: the latest block and its epoch hash. [`Ledger::advance_to_next_block`] writes it only to swap
+///   in both at once.
+/// - `current_committee` and `epoch_provers_cache`: values that come from the latest block
 ///   and the stores. [`Ledger::advance_to_next_block`] writes them before it swaps `current_block`.
 ///   [`Ledger::epoch_provers`] gives out `epoch_provers_cache` to other crates, which must follow the same rules.
 /// - `committee_cache`: recent committees by round. Any committee lookup fills it, also from `rayon` tasks.
@@ -232,8 +233,9 @@ pub enum RecordsFilter<N: Network> {
 /// - The caches can be those of block N+1 while `current_block` is still block N,
 ///   from the update of the caches to the swap of `current_block`.
 ///   For example, [`Ledger::is_solution_limit_reached`] can pair the timestamp of block N
-///   with the prover counts of block N+1, and [`Ledger::latest_epoch_hash`] can be that of block N+1
-///   while [`Ledger::latest_proof_target`] is that of block N.
+///   with the prover counts of block N+1.
+///
+/// [`Ledger::latest_epoch_hash`] changes with `current_block`. Two separate getter calls can still straddle the swap.
 ///
 /// ## Lock order
 ///
@@ -279,11 +281,6 @@ pub struct InnerLedger<N: Network, C: ConsensusStorage<N>> {
     /// Take it before any other lock of the ledger. See the locking section of [`Ledger`].
     advance_lock: RwLock<()>,
 
-    /// The current epoch hash.
-    ///
-    /// A leaf lock. See the locking section of [`Ledger`].
-    current_epoch_hash: RwLock<Option<N::BlockHash>>,
-
     /// The committee resulting from all the on-chain staking activity.
     ///
     /// This includes any bonding and unbonding transactions in the latest block.
@@ -303,10 +300,10 @@ pub struct InnerLedger<N: Network, C: ConsensusStorage<N>> {
     /// A leaf lock. See the locking section of [`Ledger`].
     current_committee: RwLock<Option<Committee<N>>>,
 
-    /// The latest block that was added to the ledger.
+    /// The latest block that was added to the ledger, and its epoch hash.
     ///
     /// A leaf lock. See the locking section of [`Ledger`].
-    current_block: RwLock<Arc<Block<N>>>,
+    current_block: RwLock<LatestBlock<N>>,
 
     /// The recent committees of interest paired with their applicable rounds.
     ///
@@ -330,6 +327,17 @@ pub struct InnerLedger<N: Network, C: ConsensusStorage<N>> {
     /// on-chain `current_committee` continue to read from the finalize store.
     #[cfg(feature = "dev-committee-override")]
     dev_committee: Option<Committee<N>>,
+}
+
+/// The latest block of the ledger, and the epoch hash that the ledger publishes with it.
+#[derive(Clone)]
+struct LatestBlock<N: Network> {
+    /// The latest block.
+    block: Arc<Block<N>>,
+    /// The epoch hash at the height of `block`, as [`Ledger::get_epoch_hash`] returns it.
+    /// `None` until the ledger first sets it. If an advance fails to compute it at an epoch boundary,
+    /// it keeps the value of the previous block.
+    epoch_hash: Option<N::BlockHash>,
 }
 
 /// Wraps a failure to open the consensus store. The `snarkos clean` advice is left out for an
@@ -374,7 +382,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// the remaining block data is checked.
     fn check_random_blocks(&self) -> Result<()> {
         const NUM_BLOCKS: usize = 10;
-        let latest_height = self.current_block.read().height();
+        let latest_height = self.current_block.read().block.height();
         // The callers have checked that the ledger contains the genesis block, so `max_height` is `Some`.
         debug_assert_eq!(latest_height, self.vm.block_store().max_height().unwrap(), "Mismatch in latest height");
         let num_blocks = usize::try_from(latest_height)?.min(NUM_BLOCKS);
@@ -485,9 +493,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             vm,
             genesis_block: genesis_block.clone(),
             advance_lock: RwLock::new(()),
-            current_epoch_hash: Default::default(),
             current_committee: RwLock::new(current_committee),
-            current_block: RwLock::new(Arc::new(genesis_block.clone())),
+            current_block: RwLock::new(LatestBlock { block: Arc::new(genesis_block.clone()), epoch_hash: None }),
             committee_cache,
             epoch_provers_cache: Default::default(),
             #[cfg(feature = "dev-committee-override")]
@@ -536,12 +543,11 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             .get_block(latest_height)
             .with_context(|| format!("Failed to load block {latest_height} from the ledger"))?;
 
-        // Set the current block.
-        *ledger.current_block.write() = Arc::new(block);
+        // Set the current block and its epoch hash.
+        let epoch_hash = Some(ledger.get_epoch_hash(latest_height)?);
+        *ledger.current_block.write() = LatestBlock { block: Arc::new(block), epoch_hash };
         // Set the current committee (and ensures the latest committee exists).
         *ledger.current_committee.write() = Some(ledger.latest_committee()?);
-        // Set the current epoch hash.
-        *ledger.current_epoch_hash.write() = Some(ledger.get_epoch_hash(latest_height)?);
         // Set the epoch prover cache.
         *ledger.epoch_provers_cache.write() = ledger.load_epoch_provers();
 
@@ -645,21 +651,26 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 
     /// Returns the latest epoch number.
     pub fn latest_epoch_number(&self) -> u32 {
-        self.current_block.read().height() / N::NUM_BLOCKS_PER_EPOCH
+        self.current_block.read().block.height() / N::NUM_BLOCKS_PER_EPOCH
     }
 
     /// Returns the latest epoch hash.
     pub fn latest_epoch_hash(&self) -> Result<N::BlockHash> {
-        let cached_epoch_hash = *self.current_epoch_hash.read();
-        match cached_epoch_hash {
+        let LatestBlock { block, epoch_hash } = self.latest_snapshot();
+        match epoch_hash {
             Some(epoch_hash) => Ok(epoch_hash),
-            None => self.get_epoch_hash(self.latest_height()),
+            None => self.get_epoch_hash(block.height()),
         }
+    }
+
+    /// Returns the latest block and its epoch hash, without a copy of the contents of the block.
+    fn latest_snapshot(&self) -> LatestBlock<N> {
+        self.current_block.read().clone()
     }
 
     /// Returns the latest block, without a copy of its contents.
     fn latest_block_snapshot(&self) -> Arc<Block<N>> {
-        self.current_block.read().clone()
+        self.current_block.read().block.clone()
     }
 
     /// Returns the latest block.
@@ -669,68 +680,68 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 
     /// Returns the latest round number.
     pub fn latest_round(&self) -> u64 {
-        self.current_block.read().round()
+        self.current_block.read().block.round()
     }
 
     /// Returns the latest block height.
     pub fn latest_height(&self) -> u32 {
-        self.current_block.read().height()
+        self.current_block.read().block.height()
     }
 
     /// Returns the latest block hash.
     pub fn latest_hash(&self) -> N::BlockHash {
-        self.current_block.read().hash()
+        self.current_block.read().block.hash()
     }
 
     /// Returns the latest block hash and height, read together from the same block.
     pub fn latest_hash_and_height(&self) -> (N::BlockHash, u32) {
-        let block = self.current_block.read();
-        (block.hash(), block.height())
+        let latest = self.current_block.read();
+        (latest.block.hash(), latest.block.height())
     }
 
     /// Returns the latest block header.
     pub fn latest_header(&self) -> Header<N> {
-        *self.current_block.read().header()
+        *self.current_block.read().block.header()
     }
 
     /// Returns the latest block cumulative weight.
     pub fn latest_cumulative_weight(&self) -> u128 {
-        self.current_block.read().cumulative_weight()
+        self.current_block.read().block.cumulative_weight()
     }
 
     /// Returns the latest block cumulative proof target.
     pub fn latest_cumulative_proof_target(&self) -> u128 {
-        self.current_block.read().cumulative_proof_target()
+        self.current_block.read().block.cumulative_proof_target()
     }
 
     /// Returns the latest block solutions root.
     pub fn latest_solutions_root(&self) -> Field<N> {
-        self.current_block.read().header().solutions_root()
+        self.current_block.read().block.header().solutions_root()
     }
 
     /// Returns the latest block coinbase target.
     pub fn latest_coinbase_target(&self) -> u64 {
-        self.current_block.read().coinbase_target()
+        self.current_block.read().block.coinbase_target()
     }
 
     /// Returns the latest block proof target.
     pub fn latest_proof_target(&self) -> u64 {
-        self.current_block.read().proof_target()
+        self.current_block.read().block.proof_target()
     }
 
     /// Returns the last coinbase target.
     pub fn last_coinbase_target(&self) -> u64 {
-        self.current_block.read().last_coinbase_target()
+        self.current_block.read().block.last_coinbase_target()
     }
 
     /// Returns the last coinbase timestamp.
     pub fn last_coinbase_timestamp(&self) -> i64 {
-        self.current_block.read().last_coinbase_timestamp()
+        self.current_block.read().block.last_coinbase_timestamp()
     }
 
     /// Returns the latest block timestamp.
     pub fn latest_timestamp(&self) -> i64 {
-        self.current_block.read().timestamp()
+        self.current_block.read().block.timestamp()
     }
 
     /// Returns the latest block transactions.

@@ -279,7 +279,7 @@ fn test_failed_advance_leaves_the_ledger_at_the_previous_block() {
 }
 
 #[test]
-fn test_epoch_boundary_publishes_the_epoch_hash_before_the_block() {
+fn test_epoch_boundary_publishes_the_epoch_hash_with_the_block() {
     let rng = &mut TestRng::default();
     let crate::test_helpers::TestEnv { ledger, validators, .. } = crate::test_helpers::sample_test_env(rng);
     let boundary = CurrentNetwork::NUM_BLOCKS_PER_EPOCH;
@@ -299,7 +299,8 @@ fn test_epoch_boundary_publishes_the_epoch_hash_before_the_block() {
     assert_eq!(hash_and_height, (previous_block.hash(), previous_block.height()));
     assert_eq!(epoch_hash.expect("failed to get the epoch hash"), previous_epoch_hash);
 
-    // From the resume to the end of the advance, a reader that sees the boundary block also sees the new epoch hash.
+    // From the resume to the end of the advance, the epoch hash changes together with the latest block.
+    // Two getter calls can straddle the swap, so each order checks one direction.
     let advance_ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let observer = {
         let ledger = ledger.clone();
@@ -307,6 +308,7 @@ fn test_epoch_boundary_publishes_the_epoch_hash_before_the_block() {
         std::thread::spawn(move || {
             loop {
                 let ended = advance_ended.load(std::sync::atomic::Ordering::Acquire);
+                // A reader that sees the boundary block also sees the new epoch hash.
                 let height = ledger.latest_height();
                 let epoch_hash = ledger.latest_epoch_hash().expect("failed to get the epoch hash");
                 if height == boundary {
@@ -314,6 +316,12 @@ fn test_epoch_boundary_publishes_the_epoch_hash_before_the_block() {
                         epoch_hash, previous_epoch_hash,
                         "the boundary block is visible with the previous epoch"
                     );
+                }
+                // A reader that sees the new epoch hash also sees the boundary block.
+                let epoch_hash = ledger.latest_epoch_hash().expect("failed to get the epoch hash");
+                let height = ledger.latest_height();
+                if epoch_hash != previous_epoch_hash {
+                    assert_eq!(height, boundary, "the new epoch hash is visible before the boundary block");
                 }
                 if ended {
                     break;
@@ -324,7 +332,7 @@ fn test_epoch_boundary_publishes_the_epoch_hash_before_the_block() {
     drop(resume);
     advancer.join().expect("the advancing thread panicked").expect("failed to advance to the boundary block");
     advance_ended.store(true, std::sync::atomic::Ordering::Release);
-    observer.join().expect("the observer saw the boundary block with the previous epoch hash");
+    observer.join().expect("the observer saw the epoch hash and the latest block out of step");
 
     assert_eq!(ledger.latest_hash_and_height(), (boundary_block.hash(), boundary));
     let epoch_hash = ledger.latest_epoch_hash().expect("failed to get the epoch hash");
