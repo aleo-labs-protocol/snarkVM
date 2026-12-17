@@ -87,3 +87,34 @@ impl<A: Aleo> ToBits for TransactionLeaf<A> {
         self.id.write_bits_be(vec);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Circuit;
+    use console::ToBits as ConsoleToBits;
+
+    /// Checks that a built-in leaf injects, ejects and serializes like an execution leaf, with the same
+    /// constraint count.
+    #[test]
+    fn test_builtin_leaf_bits_and_constraints() {
+        type Network = <Circuit as Environment>::Network;
+        let id = console::Field::<Network>::one();
+        let execution = console::TransactionLeaf::new_execution(0, id);
+        let builtin = console::TransactionLeaf::new_builtin(id);
+
+        let execution_constraints = Circuit::scope("execution leaf", || {
+            let leaf = TransactionLeaf::<Circuit>::new(Mode::Private, execution);
+            assert_eq!(leaf.to_bits_le().eject_value(), ConsoleToBits::to_bits_le(&execution));
+            Circuit::num_constraints_in_scope()
+        });
+        let builtin_constraints = Circuit::scope("built-in leaf", || {
+            let leaf = TransactionLeaf::<Circuit>::new(Mode::Private, builtin);
+            assert_eq!(leaf.eject_value(), builtin);
+            assert_eq!(leaf.to_bits_le().eject_value(), ConsoleToBits::to_bits_le(&builtin));
+            Circuit::num_constraints_in_scope()
+        });
+        assert_eq!(builtin_constraints, execution_constraints);
+        Circuit::reset();
+    }
+}

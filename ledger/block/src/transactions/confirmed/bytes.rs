@@ -108,7 +108,33 @@ impl<N: Network> FromBytes for ConfirmedTransaction<N> {
                 // Return the confirmed transaction.
                 Self::rejected_execute(index, transaction, rejected, finalize).map_err(error)
             }
-            4.. => Err(error(format!("Failed to decode confirmed transaction variant {variant}"))),
+            4 | 5 => {
+                // Read the index.
+                let index = u32::read_le(&mut reader)?;
+                // Read the transaction.
+                let transaction = Transaction::<N>::read_le_with_unchecked(&mut reader, unchecked)?;
+                // Read the number of finalize operations.
+                let num_finalize = NumFinalizeSize::read_le(&mut reader)?;
+                // Ensure the number of finalize operations is within bounds. A rejected built-in has one.
+                let limit = match variant {
+                    4 => *Self::accepted_builtin_operation_count(&transaction).map_err(error)?.end(),
+                    _ => 1,
+                };
+                if usize::from(num_finalize) > limit {
+                    return Err(error(format!(
+                        "ConfirmedTransaction (from 'read_le') has too many finalize operations ({num_finalize} > {limit})"
+                    )));
+                }
+                // Read the finalize operations.
+                let finalize =
+                    (0..num_finalize).map(|_| FromBytes::read_le(&mut reader)).collect::<Result<Vec<_>, _>>()?;
+                // Return the confirmed transaction.
+                match variant {
+                    4 => Self::accepted_builtin(index, transaction, finalize).map_err(error),
+                    _ => Self::rejected_builtin(index, transaction, finalize).map_err(error),
+                }
+            }
+            6.. => Err(error(format!("Failed to decode confirmed transaction variant {variant}"))),
         }
     }
 
@@ -174,6 +200,22 @@ impl<N: Network> ToBytes for ConfirmedTransaction<N> {
                 transaction.write_le(&mut writer)?;
                 // Write the rejected execution.
                 rejected.write_le(&mut writer)?;
+                // Write the number of finalize operations.
+                NumFinalizeSize::try_from(finalize.len()).map_err(error)?.write_le(&mut writer)?;
+                // Write the finalize operations.
+                finalize.iter().try_for_each(|finalize| finalize.write_le(&mut writer))
+            }
+            Self::AcceptedBuiltin(index, transaction, finalize)
+            | Self::RejectedBuiltin(index, transaction, finalize) => {
+                // Write the variant.
+                match self {
+                    Self::AcceptedBuiltin(..) => 4u8.write_le(&mut writer)?,
+                    _ => 5u8.write_le(&mut writer)?,
+                }
+                // Write the index.
+                index.write_le(&mut writer)?;
+                // Write the transaction.
+                transaction.write_le(&mut writer)?;
                 // Write the number of finalize operations.
                 NumFinalizeSize::try_from(finalize.len()).map_err(error)?.write_le(&mut writer)?;
                 // Write the finalize operations.

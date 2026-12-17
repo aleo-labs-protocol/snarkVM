@@ -17,6 +17,8 @@ mod helpers;
 pub use helpers::*;
 
 mod authorize;
+mod builtin;
+pub use snarkvm_ledger_block::BUILTIN_CONSENSUS_VERSION;
 mod deploy;
 mod deployment_freeze;
 mod execute;
@@ -82,6 +84,7 @@ use snarkvm_synthesizer_process::{
     InclusionVersion,
     Process,
     Trace,
+    builtin_compute_spend_in_microcredits,
     deploy_compute_cost_in_microcredits,
     deployment_cost,
     execute_compute_cost_in_microcredits,
@@ -532,6 +535,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             block_spend_limit,
             block_synthesis_limit,
         )?;
+
+        // Check the built-in transactions while their IDs are not yet in the ledger.
+        self.check_builtins_for_finalize(block.height(), block.transactions())?;
 
         // Pause the atomic writes, so that both the insertion and finalization belong to a single batch.
         #[cfg(feature = "rocks")]

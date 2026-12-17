@@ -126,6 +126,7 @@ pub trait ExecutionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + S
             Transaction::Deploy(..) => bail!("Attempted to insert a deploy transaction into execution storage."),
             Transaction::Execute(transaction_id, _, execution, fee) => (transaction_id, execution, fee),
             Transaction::Fee(..) => bail!("Attempted to insert a fee transaction into execution storage."),
+            Transaction::Builtin(..) => bail!("Attempted to insert a built-in transaction into execution storage."),
         };
 
         // Retrieve the transitions.

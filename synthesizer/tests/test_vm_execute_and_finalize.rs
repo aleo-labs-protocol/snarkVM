@@ -427,9 +427,11 @@ fn run_test(test: &ProgramTest, genesis: &OnceLock<Genesis>) -> serde_yaml::Mapp
                             ConfirmedTransaction::RejectedExecute(_, _, _, _) => {
                                 "the execution was rejected".to_string()
                             }
-                            ConfirmedTransaction::AcceptedDeploy(_, _, _)
-                            | ConfirmedTransaction::RejectedDeploy(_, _, _, _) => {
-                                unreachable!("unexpected deployment transaction")
+                            ConfirmedTransaction::AcceptedDeploy(..)
+                            | ConfirmedTransaction::RejectedDeploy(..)
+                            | ConfirmedTransaction::AcceptedBuiltin(..)
+                            | ConfirmedTransaction::RejectedBuiltin(..) => {
+                                unreachable!("expected an execution outcome")
                             }
                         }),
                     );

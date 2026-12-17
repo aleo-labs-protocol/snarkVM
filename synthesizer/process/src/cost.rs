@@ -25,7 +25,7 @@ use console::{
 };
 use indexmap::IndexMap;
 use snarkvm_algorithms::snark::varuna::VarunaVersion;
-use snarkvm_ledger_block::{Deployment, Execution, Transaction};
+use snarkvm_ledger_block::{BuiltinAction, Deployment, Execution, Transaction};
 use snarkvm_synthesizer_program::{CallDynamic, CastType, Command, GetRecordDynamic, Instruction, Operand};
 use snarkvm_synthesizer_snark::proof_size;
 
@@ -232,8 +232,35 @@ pub fn transaction_compute_spend_in_microcredits<N: Network>(
             let (_, cost_details) = execution_cost(process, execution, consensus_version)?;
             Ok(execute_compute_cost_in_microcredits(cost_details, consensus_version))
         }
+        Transaction::Builtin(_, signed) => {
+            builtin_compute_spend_in_microcredits(process, &signed.body.action, consensus_version)
+        }
         Transaction::Fee(id, _) => bail!("Fee transaction '{id}' does not have deployment or execution spend"),
     }
+}
+
+/// Returns the compute spend for a built-in action in microcredits.
+/// Like the compute spend of an execution, this limits the single-threaded compute of a transaction, a batch
+/// and a block. This does NOT represent the fee of a built-in transaction, which is `BuiltinBody::minimum_base_fee`.
+///
+/// A `transfer_public` action performs the reads and writes of the finalize scope of `credits.aleo/transfer_public`.
+/// Its spend is the finalize cost of that scope, so it equals the compute spend of an execution of one
+/// `credits.aleo/transfer_public` transition at the same consensus version.
+pub fn builtin_compute_spend_in_microcredits<N: Network>(
+    process: &Process<N>,
+    action: &BuiltinAction<N>,
+    consensus_version: ConsensusVersion,
+) -> Result<u64> {
+    let stack = process.get_stack(ProgramID::<N>::credits())?;
+    let function_name = Identifier::from_str(action.function_name())?;
+    // Built-in transactions exist from `ConsensusVersion::V25`, so the execution cost is `execution_cost_v3`.
+    let finalize_cost = finalize_cost_for_single_function_raw(
+        &stack,
+        &function_name,
+        ConsensusFeeVersion::V3,
+        Some(consensus_version),
+    )?;
+    Ok(finalize_cost / N::ARC_0005_COMPUTE_DISCOUNT)
 }
 
 /// Returns the minimum cost in microcredits to publish the given deployment (V5).
@@ -1714,6 +1741,19 @@ finalize price:
     fn test_storage_cost_bounds_for_all_networks() {
         test_storage_cost_bounds::<MainnetV0>();
         test_storage_cost_bounds::<TestnetV0>();
+    }
+
+    /// The minimum base fee of a built-in transaction is `1_000` microcredits plus the execution storage cost of
+    /// its wire size.
+    #[test]
+    fn test_builtin_minimum_base_fee_matches_execution_storage_cost() {
+        let rng = &mut TestRng::default();
+        for _ in 0..4 {
+            let transaction = snarkvm_ledger_test_helpers::sample_builtin_transaction(rng);
+            let size = u64::try_from(transaction.to_bytes_le().unwrap().len()).unwrap();
+            let minimum_base_fee = transaction.builtin().unwrap().body.minimum_base_fee().unwrap();
+            assert_eq!(minimum_base_fee, 1_000 + execution_storage_cost::<MainnetV0>(size));
+        }
     }
 
     #[test]

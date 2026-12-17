@@ -87,6 +87,14 @@ fn to_confirmed_tuple<N: Network>(
             // Return the confirmed tuple.
             Ok((ConfirmedTxType::RejectedExecute(index, rejected), tx, finalize_operations))
         }
+        ConfirmedTransaction::AcceptedBuiltin(index, tx, finalize_operations) => {
+            // Return the confirmed tuple.
+            Ok((ConfirmedTxType::AcceptedBuiltin(index), tx, finalize_operations))
+        }
+        ConfirmedTransaction::RejectedBuiltin(index, tx, finalize_operations) => {
+            // Return the confirmed tuple.
+            Ok((ConfirmedTxType::RejectedBuiltin(index), tx, finalize_operations))
+        }
     }
 }
 
@@ -111,6 +119,14 @@ fn to_confirmed_transaction<N: Network>(
         ConfirmedTxType::RejectedExecute(index, rejected) => {
             // Return the confirmed transaction.
             ConfirmedTransaction::rejected_execute(index, transaction, rejected, finalize_operations)
+        }
+        ConfirmedTxType::AcceptedBuiltin(index) => {
+            // Return the confirmed transaction.
+            ConfirmedTransaction::accepted_builtin(index, transaction, finalize_operations)
+        }
+        ConfirmedTxType::RejectedBuiltin(index) => {
+            // Return the confirmed transaction.
+            ConfirmedTransaction::rejected_builtin(index, transaction, finalize_operations)
         }
     }
 }
@@ -785,10 +801,11 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         };
 
         // Prepare the rejected transaction IDs and their corresponding unconfirmed transaction IDs.
+        // A rejected built-in has no rejected object: it keeps its ID, which the confirmed transactions map indexes.
         let rejected_transaction_ids: Vec<_> = block
             .transactions()
             .iter()
-            .filter(|tx| tx.is_rejected())
+            .filter(|tx| tx.to_rejected().is_some())
             .map(|tx| tx.to_unconfirmed_transaction_id())
             .collect::<Result<Vec<_>>>()?;
 
@@ -905,10 +922,11 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         let aborted_transaction_ids = self.get_block_aborted_transaction_ids(block_hash)?.unwrap_or_default();
 
         // Retrieve the rejected transaction IDs, and the deployment or execution ID.
+        // A rejected built-in has no rejected object: it keeps its ID, which the confirmed transactions map indexes.
         let rejected_transaction_ids_and_deployment_or_execution_id = match self.get_block_transactions(block_hash)? {
             Some(transactions) => transactions
                 .iter()
-                .filter(|tx| tx.is_rejected())
+                .filter(|tx| tx.to_rejected().is_some())
                 .map(|tx| Ok((tx.to_unconfirmed_transaction_id()?, tx.to_rejected_id()?)))
                 .collect::<Result<Vec<_>>>()?,
             None => Vec::new(),

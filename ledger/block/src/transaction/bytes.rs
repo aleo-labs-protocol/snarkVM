@@ -92,7 +92,18 @@ impl<N: Network> FromBytes for Transaction<N> {
                 // Return the ID and the transaction.
                 (id, transaction)
             }
-            3.. => return Err(error("Invalid transaction variant")),
+            3 => {
+                // Read the ID.
+                let id = N::TransactionID::read_le(&mut reader)?;
+                // Read the signed built-in call.
+                let signed = SignedBuiltin::read_unverified(&mut reader)?;
+                // Initialize the transaction. The signature is verified in both modes, because the
+                // transaction ID does not cover it.
+                let transaction = Self::from_builtin(signed).map_err(|e| error(e.to_string()))?;
+                // Return the ID and the transaction.
+                (id, transaction)
+            }
+            4.. => return Err(error("Invalid transaction variant")),
         };
 
         // Ensure the transaction ID matches.
@@ -163,6 +174,14 @@ impl<N: Network> ToBytes for Transaction<N> {
                 // Write the fee.
                 fee.write_le(&mut writer)
             }
+            Self::Builtin(id, signed) => {
+                // Write the variant.
+                3u8.write_le(&mut writer)?;
+                // Write the ID.
+                id.write_le(&mut writer)?;
+                // Write the signed built-in call.
+                signed.write_le(&mut writer)
+            }
         }
     }
 }
@@ -186,6 +205,7 @@ mod tests {
             crate::transaction::test_helpers::sample_deployment_transaction(2, Uniform::rand(rng), true, false, rng),
             crate::transaction::test_helpers::sample_execution_transaction_with_fee(true, rng, 0),
             crate::transaction::test_helpers::sample_execution_transaction_with_fee(false, rng, 0),
+            crate::transaction::test_helpers::sample_builtin_transaction(rng),
         ]
         .into_iter()
         {
