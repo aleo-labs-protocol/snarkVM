@@ -461,6 +461,42 @@ pub fn sample_fee_public_hardcoded(_rng: &mut TestRng) -> Fee<CurrentNetwork> {
 /// Samples a random public fee.
 #[inline]
 pub fn sample_fee_public(deployment_or_execution_id: Field<CurrentNetwork>, rng: &mut TestRng) -> Fee<CurrentNetwork> {
+    sample_fee_public_pair(deployment_or_execution_id, rng).0
+}
+
+/// Returns a public fee authorized by a signature for a fixed ID.
+///
+/// Every call returns the same fee. It does not depend on `_rng`, and `_rng` is not advanced.
+#[inline]
+pub fn sample_fee_public_signature_hardcoded(_rng: &mut TestRng) -> Fee<CurrentNetwork> {
+    static INSTANCE: OnceLock<Fee<CurrentNetwork>> = OnceLock::new();
+    INSTANCE
+        .get_or_init(|| {
+            sample_fixture("fee-public-signature", &genesis_fixture_key(), |rng| {
+                // Sample a deployment or execution ID.
+                let deployment_or_execution_id = Field::rand(rng);
+                // Sample a fee.
+                sample_fee_public_signature(deployment_or_execution_id, rng)
+            })
+        })
+        .clone()
+}
+
+/// Samples a random public fee authorized by a signature.
+#[inline]
+pub fn sample_fee_public_signature(
+    deployment_or_execution_id: Field<CurrentNetwork>,
+    rng: &mut TestRng,
+) -> Fee<CurrentNetwork> {
+    sample_fee_public_pair(deployment_or_execution_id, rng).1
+}
+
+/// Samples a public fee authorized by a proof and the same fee authorized by a signature, over one transition.
+#[inline]
+pub fn sample_fee_public_pair(
+    deployment_or_execution_id: Field<CurrentNetwork>,
+    rng: &mut TestRng,
+) -> (Fee<CurrentNetwork>, Fee<CurrentNetwork>) {
     // Sample the genesis block, transaction, and private key.
     let (block, _, private_key) = crate::sample_genesis_block_and_components(rng);
     // Sample a base fee in microcredits.
@@ -480,6 +516,8 @@ pub fn sample_fee_public(deployment_or_execution_id: Field<CurrentNetwork>, rng:
             rng,
         )
         .unwrap();
+    // Retrieve the signed request.
+    let request = authorization.peek_next().unwrap();
     // Construct the fee trace.
     let (_, mut trace) = process.execute::<CurrentAleo, _>(authorization, rng).unwrap();
 
@@ -492,11 +530,13 @@ pub fn sample_fee_public(deployment_or_execution_id: Field<CurrentNetwork>, rng:
     // Prepare the assignments.
     trace.prepare(&Query::from(block_store)).unwrap();
     // Compute the proof and construct the fee.
-    let fee = trace.prove_fee::<CurrentAleo, _>(VarunaVersion::V1, rng).unwrap();
+    let proof_fee = trace.prove_fee::<CurrentAleo, _>(VarunaVersion::V1, rng).unwrap();
+    // Sign the fee.
+    let signature_fee = trace.sign_fee(&request).unwrap();
 
-    // Convert the fee.
+    // Convert the fees.
     // Note: This is a testing-only hack to adhere to Rust's dependency cycle rules.
-    Fee::from_str(&fee.to_string()).unwrap()
+    (Fee::from_str(&proof_fee.to_string()).unwrap(), Fee::from_str(&signature_fee.to_string()).unwrap())
 }
 
 /******************************************** Program *********************************************/
@@ -734,6 +774,15 @@ pub fn sample_fee_private_transaction(rng: &mut TestRng) -> Transaction<CurrentN
 pub fn sample_fee_public_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
     // Sample a public fee.
     let fee = crate::sample_fee_public_hardcoded(rng);
+    // Construct a fee transaction.
+    Transaction::from_fee(fee).unwrap()
+}
+
+/// Returns the fee transaction of `sample_fee_public_signature_hardcoded`.
+#[inline]
+pub fn sample_fee_public_signature_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
+    // Sample a public fee authorized by a signature.
+    let fee = crate::sample_fee_public_signature_hardcoded(rng);
     // Construct a fee transaction.
     Transaction::from_fee(fee).unwrap()
 }

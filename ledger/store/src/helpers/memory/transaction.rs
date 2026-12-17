@@ -30,6 +30,7 @@ use console::{
     program::{Identifier, ProgramID, ProgramOwner},
     types::U8,
 };
+use snarkvm_ledger_block::FeeAuthorization;
 use snarkvm_synthesizer_program::Program;
 use snarkvm_synthesizer_snark::{Certificate, Proof, VerifyingKey};
 
@@ -310,7 +311,7 @@ impl<N: Network> ExecutionStorage<N> for ExecutionMemory<N> {
 #[allow(clippy::type_complexity)]
 pub struct FeeMemory<N: Network> {
     /// The fee map.
-    fee_map: MemoryMap<N::TransactionID, (N::TransitionID, N::StateRoot, Option<Proof<N>>)>,
+    fee_map: MemoryMap<N::TransactionID, (N::TransitionID, N::StateRoot, FeeAuthorization<N>)>,
     /// The reverse fee map.
     reverse_fee_map: MemoryMap<N::TransitionID, N::TransactionID>,
     /// The transition store.
@@ -321,7 +322,7 @@ impl<N: Network> crate::sealed::Sealed for FeeMemory<N> {}
 
 #[rustfmt::skip]
 impl<N: Network> FeeStorage<N> for FeeMemory<N> {
-    type FeeMap = MemoryMap<N::TransactionID, (N::TransitionID, N::StateRoot, Option<Proof<N>>)>;
+    type FeeMap = MemoryMap<N::TransactionID, (N::TransitionID, N::StateRoot, FeeAuthorization<N>)>;
     type ReverseFeeMap = MemoryMap<N::TransitionID, N::TransactionID>;
     type TransitionStorage = TransitionMemory<N>;
 
