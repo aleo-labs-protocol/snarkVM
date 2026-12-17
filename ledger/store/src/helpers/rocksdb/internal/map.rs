@@ -41,6 +41,8 @@ impl<K: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> Deref for
 
 pub struct InnerDataMap<K: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> {
     pub(super) database: RocksDB,
+    /// Whether the map is in the column family `BFT_CF` rather than the default one.
+    pub(super) in_bft_cf: bool,
     pub(super) context: Vec<u8>,
     /// The tracker for whether a database transaction is in progress.
     pub(super) batch_in_progress: AtomicBool,
@@ -53,6 +55,54 @@ pub struct InnerDataMap<K: Serialize + DeserializeOwned, V: Serialize + Deserial
 }
 
 impl<K: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> InnerDataMap<K, V> {
+    /// Returns the column family that holds the map, unless it is the default one.
+    fn cf(&self) -> Option<&rocksdb::ColumnFamily> {
+        self.in_bft_cf.then(|| self.database.cf_handle(BFT_CF).expect("The BFT column family is open"))
+    }
+
+    /// Fails for a map outside the default column family, which the caller does not support.
+    fn ensure_default_cf(&self) -> Result<()> {
+        ensure!(!self.in_bft_cf, "This operation is not supported on a map in the BFT column family");
+        Ok(())
+    }
+
+    /// Writes the entry now, outside the atomic batch.
+    fn put_now(&self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<()> {
+        match self.cf() {
+            Some(cf) => Ok(self.database.put_cf(cf, key, value)?),
+            None => Ok(self.database.put(key, value)?),
+        }
+    }
+
+    /// Deletes the entry now, outside the atomic batch.
+    fn delete_now(&self, key: impl AsRef<[u8]>) -> Result<()> {
+        match self.cf() {
+            Some(cf) => Ok(self.database.delete_cf(cf, key)?),
+            None => Ok(self.database.delete(key)?),
+        }
+    }
+
+    /// Returns a raw iterator over the map's column family.
+    fn raw_iterator(&self) -> rocksdb::DBRawIterator<'_> {
+        self.raw_iterator_opt(rocksdb::ReadOptions::default())
+    }
+
+    /// Returns a raw iterator over the map's column family, with the given options.
+    fn raw_iterator_opt(&self, options: rocksdb::ReadOptions) -> rocksdb::DBRawIterator<'_> {
+        match self.cf() {
+            Some(cf) => self.database.raw_iterator_cf_opt(cf, options),
+            None => self.database.raw_iterator_opt(options),
+        }
+    }
+
+    /// Returns an iterator over the map's entries.
+    fn prefix_iterator(&self) -> rocksdb::DBIterator<'_> {
+        match self.cf() {
+            Some(cf) => self.database.prefix_iterator_cf(cf, &self.context),
+            None => self.database.prefix_iterator(&self.context),
+        }
+    }
+
     pub fn backup_database<P: AsRef<Path>>(&self, path: P) -> Result<(), String> {
         let checkpoint = rocksdb::checkpoint::Checkpoint::new(&self.database)?;
         checkpoint.create_checkpoint(path).map_err(|e| e.into_string())
@@ -213,7 +263,7 @@ impl<
                 let raw_key = self.create_prefixed_key(&key)?;
                 let raw_value = bincode::serialize(&value)?;
                 count_put(&self.context, &raw_key, &raw_value);
-                self.database.put(raw_key, raw_value)?;
+                self.put_now(raw_key, raw_value)?;
             }
         }
 
@@ -234,7 +284,7 @@ impl<
             false => {
                 // Prepare the prefixed key.
                 let raw_key = self.create_prefixed_key(key)?;
-                self.database.delete(raw_key)?;
+                self.delete_now(raw_key)?;
             }
         }
 
@@ -354,13 +404,16 @@ impl<
 
             // Enqueue all the operations from the map in the database-wide batch.
             let mut atomic_batch = self.database.atomic_batch.lock();
+            let cf = self.cf();
             for (raw_key, raw_value) in prepared_operations {
-                match raw_value {
-                    Some(raw_value) => {
-                        count_put(&self.context, &raw_key, &raw_value);
-                        atomic_batch.put(raw_key, raw_value)
-                    }
-                    None => atomic_batch.delete(raw_key),
+                if let Some(raw_value) = &raw_value {
+                    count_put(&self.context, &raw_key, raw_value);
+                }
+                match (raw_value, cf) {
+                    (Some(raw_value), None) => atomic_batch.put(raw_key, raw_value),
+                    (Some(raw_value), Some(cf)) => atomic_batch.put_cf(cf, raw_key, raw_value),
+                    (None, None) => atomic_batch.delete(raw_key),
+                    (None, Some(cf)) => atomic_batch.delete_cf(cf, raw_key),
                 };
             }
         }
@@ -434,7 +487,7 @@ impl<
     ///
     fn len_confirmed(&self) -> usize {
         // A raw iterator doesn't allocate.
-        let mut iter = self.database.raw_iterator();
+        let mut iter = self.raw_iterator();
         // Find the first key with the map prefix.
         iter.seek(&self.context);
 
@@ -551,7 +604,7 @@ impl<
     {
         let raw_key = self.create_prefixed_key(key)?;
 
-        let mut iter = self.database.raw_iterator();
+        let mut iter = self.raw_iterator();
         iter.seek_for_prev(&raw_key);
 
         if !iter.valid() {
@@ -587,7 +640,7 @@ impl<
         let mut raw_bound = self.context.clone();
         bincode::serialize_into(&mut raw_bound, bound)?;
 
-        let mut iter = self.database.raw_iterator();
+        let mut iter = self.raw_iterator();
         iter.seek(&raw_bound);
 
         if !iter.valid() {
@@ -620,7 +673,7 @@ impl<
     /// Returns an iterator visiting each key-value pair in the map.
     ///
     fn iter_confirmed(&'a self) -> Self::Iterator {
-        Iter::new(self.database.prefix_iterator(&self.context))
+        Iter::new(self.prefix_iterator())
     }
 
     ///
@@ -630,7 +683,7 @@ impl<
     where
         F: FnMut((Cow<'a, K>, Cow<'a, V>)) -> Result<()>,
     {
-        for entry in self.database.prefix_iterator(&self.context) {
+        for entry in self.prefix_iterator() {
             let (key, value) = entry?;
             f((Cow::Owned(unchecked_deserialize(&key[PREFIX_LEN..])?), Cow::Owned(unchecked_deserialize(&value)?)))?;
         }
@@ -641,14 +694,14 @@ impl<
     /// Returns an iterator over each key in the map.
     ///
     fn keys_confirmed(&'a self) -> Self::Keys {
-        Keys::new(self.database.prefix_iterator(&self.context))
+        Keys::new(self.prefix_iterator())
     }
 
     ///
     /// Returns an iterator over each value in the map.
     ///
     fn values_confirmed(&'a self) -> Self::Values {
-        Values::new(self.database.prefix_iterator(&self.context))
+        Values::new(self.prefix_iterator())
     }
 
     ///
@@ -664,7 +717,7 @@ impl<
 
         // Seek to the prefix and collect every key sharing it. The fixed-prefix extractor only spans
         // the map context, so the boundary of the longer prefix is checked explicitly.
-        let mut iter = self.database.raw_iterator();
+        let mut iter = self.raw_iterator();
         iter.seek(&raw_prefix);
 
         let mut keys = Vec::new();
@@ -843,12 +896,14 @@ fn slice_bounds(i: usize, slices: usize) -> ([u8; 2], Option<[u8; 2]>) {
 impl<K: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> DataMap<K, V> {
     /// Compacts this map's keys. See `RocksDB::compact_prefix`.
     pub fn compact(&self) -> Result<()> {
+        self.ensure_default_cf()?;
         self.database.compact_prefix(self.prefix()?)
     }
 
     /// Returns the number of slices (see [`slice_bounds`]) a sliced compaction of this map runs,
     /// from the live SST files that overlap the map after flushing the database.
     pub(crate) fn compaction_slice_count(&self) -> Result<usize> {
+        self.ensure_default_cf()?;
         self.database.flush()?;
         // Slice 0 of 1 is the whole map.
         let (lower, end) = self.slice_key_range(0, 1)?;
@@ -862,12 +917,13 @@ impl<K: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> DataMap<K
     /// Writes the row now, outside the atomic batch, whether or not one is in progress.
     pub(crate) fn put_outside_batch(&self, key: &K, value: &V) -> Result<()> {
         let raw_key = self.create_prefixed_key(key)?;
-        Ok(self.database.put(raw_key, bincode::serialize(value)?)?)
+        self.put_now(raw_key, bincode::serialize(value)?)
     }
 
     /// Compacts slice `i` of `slices` of this map's keys (see [`slice_bounds`]), rewriting
     /// bottom-level files too (see `RocksDB::compact_key_range`).
     pub(crate) fn compact_slice(&self, i: usize, slices: usize) -> Result<()> {
+        self.ensure_default_cf()?;
         let (lower, end) = self.slice_key_range(i, slices)?;
         self.database.compact_key_range(&lower, &end);
         Ok(())
@@ -961,6 +1017,7 @@ impl<K: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> DataMap<K
         retain: impl Fn(&V) -> bool,
     ) -> Result<(usize, usize)> {
         ensure!(!self.batch_in_progress.load(Ordering::SeqCst), "retain_range bypasses the atomic batch");
+        self.ensure_default_cf()?;
         let (lower, upper) = self.key_range(start, end)?;
 
         // Collect only the deletes: a slice that turns out to need the rewrite is scanned again,
@@ -1027,7 +1084,7 @@ impl<K: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> DataMap<K
         options.set_readahead_size(RETAIN_READAHEAD);
         // A one-off scan; keep the block cache for the maps the node reads.
         options.fill_cache(false);
-        let mut iter = self.database.raw_iterator_opt(options);
+        let mut iter = self.raw_iterator_opt(options);
         iter.seek(lower);
         iter
     }
@@ -1056,9 +1113,10 @@ impl<K: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> DataMap<K
         Q: Serialize + ?Sized,
     {
         let raw_key = self.create_prefixed_key(key)?;
-        match self.database.get_pinned_opt(&raw_key, &self.database.default_readopts)? {
-            Some(data) => Ok(Some(data)),
-            None => Ok(None),
+        let options = &self.database.default_readopts;
+        match self.cf() {
+            Some(cf) => Ok(self.database.get_pinned_cf_opt(cf, &raw_key, options)?),
+            None => Ok(self.database.get_pinned_opt(&raw_key, options)?),
         }
     }
 }
@@ -1109,6 +1167,7 @@ mod tests {
         // Return the DataMap.
         DataMap(Arc::new(InnerDataMap {
             database,
+            in_bft_cf: false,
             context,
             atomic_batch: Default::default(),
             batch_in_progress: Default::default(),

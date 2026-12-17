@@ -112,6 +112,53 @@ fn test_maps_on_one_test_storage_share_one_database() {
     assert!(std::sync::Arc::ptr_eq(&first.0.database.atomic_batch, &second.database.atomic_batch));
 }
 
+/// The BFT maps commit with the other maps' batch. With `PQ_ROCKSDB_BFT_COLUMN_FAMILY=1` they are in a column
+/// family of their own, and this covers its reads, writes and scans.
+#[test]
+fn test_bft_map_shares_the_atomic_batch() {
+    use crate::helpers::rocksdb::BFTMap;
+
+    let storage = StorageMode::new_test(None);
+    let bft = RocksDB::open_map::<_, u32, String, _>(0, storage.clone(), MapID::BFT(BFTMap::Transmissions)).unwrap();
+    let other = RocksDB::open_map::<_, u32, String, _>(0, storage, MapID::Test(TestMapID::Test)).unwrap();
+
+    // Writes outside a batch.
+    for i in 0..10 {
+        bft.insert(i, i.to_string()).unwrap();
+    }
+    bft.remove(&0).unwrap();
+    assert_eq!(bft.len_confirmed(), 9);
+    assert!(!bft.contains_key_confirmed(&0).unwrap());
+    assert_eq!(bft.get_confirmed(&9).unwrap().map(|v| v.into_owned()), Some("9".to_string()));
+    assert_eq!(bft.keys_confirmed().map(|k| k.into_owned()).collect::<Vec<_>>(), (1..10).collect::<Vec<_>>());
+    assert_eq!(bft.iter_confirmed().count(), 9);
+    assert_eq!(bft.get_floor_confirmed(&100).unwrap().map(|(k, _)| k.into_owned()), Some(9));
+    assert_eq!(other.len_confirmed(), 0);
+
+    // An aborted batch writes to neither map.
+    bft.start_atomic();
+    other.start_atomic();
+    bft.insert(20, "a".to_string()).unwrap();
+    other.insert(20, "b".to_string()).unwrap();
+    other.abort_atomic();
+    bft.abort_atomic();
+    assert!(!bft.contains_key_confirmed(&20).unwrap() && !other.contains_key_confirmed(&20).unwrap());
+
+    // A finished batch writes to both, and only when the outermost map finishes.
+    bft.start_atomic();
+    other.start_atomic();
+    bft.insert(20, "a".to_string()).unwrap();
+    bft.remove(&1).unwrap();
+    other.insert(20, "b".to_string()).unwrap();
+    other.finish_atomic().unwrap();
+    assert!(!bft.contains_key_confirmed(&20).unwrap() && !other.contains_key_confirmed(&20).unwrap());
+    bft.finish_atomic().unwrap();
+    assert!(bft.contains_key_confirmed(&20).unwrap() && other.contains_key_confirmed(&20).unwrap());
+    assert!(!bft.contains_key_confirmed(&1).unwrap());
+    // Each map sees only its own entries.
+    assert_eq!((bft.len_confirmed(), other.len_confirmed()), (9, 1));
+}
+
 #[test]
 fn test_concurrent_reopen_of_test_storage() {
     const THREADS: u32 = 4;

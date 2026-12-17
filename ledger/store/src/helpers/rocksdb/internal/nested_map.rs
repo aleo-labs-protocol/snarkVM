@@ -871,6 +871,7 @@ mod tests {
         // Return the DataMap.
         DataMap(Arc::new(InnerDataMap {
             database,
+            in_bft_cf: false,
             context,
             atomic_batch: Default::default(),
             batch_in_progress: Default::default(),

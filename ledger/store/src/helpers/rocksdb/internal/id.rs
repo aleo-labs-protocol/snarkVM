@@ -72,6 +72,15 @@ pub enum BFTMap {
     TransmissionCertificateIDs = DataID::BFTTransmissionCertificateIDsMap as u16,
 }
 
+impl BFTMap {
+    /// Returns `true` if the given map ID is one of the BFT maps.
+    pub(super) fn contains(id: u16) -> bool {
+        [Self::Transmissions, Self::AbortedTransmissionIDs, Self::TransmissionCertificateIDs]
+            .iter()
+            .any(|map| *map as u16 == id)
+    }
+}
+
 /// The RocksDB map prefix for block-related entries.
 ///
 /// New variants may be added in minor releases.

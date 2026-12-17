@@ -53,6 +53,15 @@ pub const PREFIX_LEN: usize = 4; // N::ID (u16) + DataID (u16)
 const ENV_BLOB_MIN_SIZE: &str = "PQ_ROCKSDB_BLOB_MIN_SIZE";
 /// Set to 1 to garbage-collect blob files during compaction.
 const ENV_BLOB_GC: &str = "PQ_ROCKSDB_BLOB_GC";
+/// Set to 1 to keep the BFT maps in a column family of their own, whose blob files are set apart from the
+/// ledger's. A ledger must keep the value it was created with.
+const ENV_BFT_COLUMN_FAMILY: &str = "PQ_ROCKSDB_BFT_COLUMN_FAMILY";
+/// `ENV_BLOB_MIN_SIZE` for the BFT column family.
+const ENV_BFT_BLOB_MIN_SIZE: &str = "PQ_ROCKSDB_BFT_BLOB_MIN_SIZE";
+/// `ENV_BLOB_GC` for the BFT column family.
+const ENV_BFT_BLOB_GC: &str = "PQ_ROCKSDB_BFT_BLOB_GC";
+/// The name of the column family of the BFT maps.
+pub(super) const BFT_CF: &str = "bft";
 /// Sets the period, in seconds, of RocksDB's stats dump to its `LOG`, and logs a line of write counters
 /// with every metrics export.
 const ENV_STATS_SECS: &str = "PQ_ROCKSDB_STATS_SECS";
@@ -66,6 +75,15 @@ fn env_u64(name: &str) -> Result<Option<u64>> {
         },
         Err(_) => Ok(None),
     }
+}
+
+/// Applies the blob-file settings in the given variables to the options of a column family.
+fn set_blob_options(options: &mut rocksdb::Options, min_size: &str, gc: &str) -> Result<()> {
+    let min_blob_size = env_u64(min_size)?;
+    options.set_enable_blob_files(min_blob_size.is_some());
+    options.set_min_blob_size(min_blob_size.unwrap_or(0));
+    options.set_enable_blob_gc(min_blob_size.is_some() && env_u64(gc)? == Some(1));
+    Ok(())
 }
 
 /// The key and value bytes put into each map, indexed by `DataID`.
@@ -398,11 +416,7 @@ impl Database for RocksDB {
                 options.set_max_background_jobs(4);
                 options.create_if_missing(true);
                 options.set_max_open_files(i32::from(MAX_OPEN_FILES));
-                if let Some(min_blob_size) = env_u64(ENV_BLOB_MIN_SIZE)? {
-                    options.set_enable_blob_files(true);
-                    options.set_min_blob_size(min_blob_size);
-                    options.set_enable_blob_gc(env_u64(ENV_BLOB_GC)? == Some(1));
-                }
+                set_blob_options(&mut options, ENV_BLOB_MIN_SIZE, ENV_BLOB_GC)?;
                 if let Some(seconds) = env_u64(ENV_STATS_SECS)? {
                     options.set_stats_dump_period_sec(u32::try_from(seconds)?);
                 }
@@ -413,7 +427,27 @@ impl Database for RocksDB {
                     options.set_statistics_level(rocksdb::statistics::StatsLevel::ExceptHistogramOrTimers);
                 }
 
-                Arc::new(rocksdb::DB::open(&options, &primary_path)?)
+                // A ledger keeps the column families it was created with.
+                let bft_cf = env_u64(ENV_BFT_COLUMN_FAMILY)? == Some(1);
+                if let Ok(names) = rocksdb::DB::list_cf(&options, &primary_path) {
+                    ensure!(
+                        names.iter().any(|name| name == BFT_CF) == bft_cf,
+                        "The ledger at '{}' was created {} a BFT column family: set {ENV_BFT_COLUMN_FAMILY} as it \
+                         was then, or start from a fresh ledger",
+                        primary_path.display(),
+                        if bft_cf { "without" } else { "with" }
+                    );
+                }
+                if bft_cf {
+                    let mut bft_options = options.clone();
+                    set_blob_options(&mut bft_options, ENV_BFT_BLOB_MIN_SIZE, ENV_BFT_BLOB_GC)?;
+                    options.create_missing_column_families(true);
+                    let families = [(rocksdb::DEFAULT_COLUMN_FAMILY_NAME, options.clone()), (BFT_CF, bft_options)]
+                        .map(|(name, options)| rocksdb::ColumnFamilyDescriptor::new(name, options));
+                    Arc::new(rocksdb::DB::open_cf_descriptors(&options, &primary_path, families)?)
+                } else {
+                    Arc::new(rocksdb::DB::open(&options, &primary_path)?)
+                }
             };
             // A primary completes pending migrations before any map is opened; a secondary refuses them.
             schema::migrate_storage(&rocksdb, network_id, secondary_path.is_some())?;
@@ -465,12 +499,18 @@ impl Database for RocksDB {
         let database = Self::open(network_id, storage)?;
 
         // Combine contexts to create a new scope.
+        let map_id = map_id.into();
         let mut context = database.network_id.to_le_bytes().to_vec();
-        context.extend_from_slice(&(map_id.into()).to_le_bytes());
+        context.extend_from_slice(&map_id.to_le_bytes());
+
+        // A secondary instance opens only the default column family.
+        let in_bft_cf = BFTMap::contains(map_id) && env_u64(ENV_BFT_COLUMN_FAMILY)? == Some(1);
+        ensure!(!in_bft_cf || database.cf_handle(BFT_CF).is_some(), "This instance did not open the BFT column family");
 
         // Return the DataMap.
         Ok(DataMap(Arc::new(InnerDataMap {
             database,
+            in_bft_cf,
             context,
             batch_in_progress: Default::default(),
             atomic_owner: Default::default(),
@@ -657,11 +697,33 @@ impl RocksDB {
 
         let ticker = |ticker| self.options.get_ticker_count(ticker);
         let prop = |key: &str| self.rocksdb.property_int_value(key).ok().flatten().unwrap_or(0);
+        let bft_cf = self.rocksdb.cf_handle(BFT_CF);
         let stored = |id: u16| {
             let network = self.network_id.to_le_bytes();
             let (start, end) = ([network, id.to_le_bytes()].concat(), [network, (id + 1).to_le_bytes()].concat());
-            self.rocksdb.get_approximate_sizes(&[rocksdb::Range::new(&start, &end)])[0]
+            let ranges = [rocksdb::Range::new(&start, &end)];
+            match bft_cf.filter(|_| BFTMap::contains(id)) {
+                Some(cf) => self.rocksdb.get_approximate_sizes_cf(cf, &ranges)[0],
+                None => self.rocksdb.get_approximate_sizes(&ranges)[0],
+            }
         };
+        // The BFT column family's own figures. RocksDB gives its flush and total write bytes only as text, in GiB.
+        let bft = bft_cf.map_or(String::new(), |cf| {
+            let prop = |key: &str| self.rocksdb.property_int_value_cf(cf, key).ok().flatten().unwrap_or(0);
+            let stats = self.rocksdb.property_value_cf(cf, "rocksdb.cfstats-no-file-histogram").ok().flatten();
+            let gib = |label: &str| {
+                let after = stats.as_deref().and_then(|stats| stats.split(label).nth(1));
+                after.and_then(|rest| rest.split_whitespace().next()).unwrap_or("0").trim_end_matches(',').to_string()
+            };
+            format!(
+                " bft_flush_gib={} bft_write_gib={} bft_live_sst={} bft_live_blob={} bft_blob_garbage={}",
+                gib("Flush(GB): cumulative"),
+                gib("Cumulative compaction:"),
+                prop("rocksdb.live-sst-files-size"),
+                prop("rocksdb.live-blob-file-size"),
+                prop("rocksdb.live-blob-file-garbage-size"),
+            )
+        });
         let maps = (0u16..)
             .zip(&PUT_BYTES)
             .map(|(id, bytes)| (id, bytes.load(Ordering::Relaxed)))
@@ -671,7 +733,7 @@ impl RocksDB {
             .join(",");
         format!(
             "RocksDB writes: user={} wal={} flush={} compact_write={} compact_read={} blob={} blob_gc={} \
-             live_sst={} live_blob={} maps(put/stored)={{{maps}}}",
+             live_sst={} live_blob={} blob_garbage={}{bft} maps(put/stored)={{{maps}}}",
             ticker(Ticker::BytesWritten),
             ticker(Ticker::WalFileBytes),
             ticker(Ticker::FlushWriteBytes),
@@ -681,6 +743,7 @@ impl RocksDB {
             ticker(Ticker::BlobDbGcBytesRelocated),
             prop("rocksdb.live-sst-files-size"),
             prop("rocksdb.live-blob-file-size"),
+            prop("rocksdb.live-blob-file-garbage-size"),
         )
     }
 }
