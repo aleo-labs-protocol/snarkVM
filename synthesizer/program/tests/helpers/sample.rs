@@ -33,6 +33,15 @@ pub fn shared_process() -> &'static Process<CurrentNetwork> {
     PROCESS.get_or_init(|| Process::load().unwrap())
 }
 
+/// Returns `true` if `plaintext`, or a plaintext inside it, holds the bits that `to_bits_le` caches in it.
+pub fn has_cached_bits(plaintext: &Plaintext<CurrentNetwork>) -> bool {
+    match plaintext {
+        Plaintext::Literal(_, bits) => bits.get().is_some(),
+        Plaintext::Struct(members, bits) => bits.get().is_some() || members.values().any(has_cached_bits),
+        Plaintext::Array(elements, bits) => bits.get().is_some() || elements.iter().any(has_cached_bits),
+    }
+}
+
 /// Samples the registers. Note: Do not replicate this for real program use, it is insecure.
 pub fn sample_registers(
     stack: &Stack<CurrentNetwork>,

@@ -44,6 +44,11 @@ name = "check_deployment"
 path = "benches/check_deployment.rs"
 harness = false
 
+[[bench]]
+name = "finalize_signature_verify"
+path = "benches/finalize_signature_verify.rs"
+harness = false
+
 [dependencies.snarkvm-algorithms]
 workspace = true
 
@@ -103,6 +108,9 @@ features = [ "preserve_order" ]
 workspace = true
 
 [dev-dependencies.criterion]
+workspace = true
+
+[dev-dependencies.k256]
 workspace = true
 
 [dev-dependencies.snarkvm-ledger-committee]
