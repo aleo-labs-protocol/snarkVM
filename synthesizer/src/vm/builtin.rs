@@ -15,13 +15,27 @@
 
 //! The VM side of built-in transactions: the checks a signed built-in call must pass to enter a
 //! block, and its finalization. A transfer settles against `credits.aleo/account`. A staking
-//! action runs the finalize scope of the `credits.aleo` function of the same name.
+//! action runs the finalize scope of the `credits.aleo` function of the same name. A protocol vote
+//! is tallied against the committee and settles into `aleo_protocol_controls.aleo/freeze[k]` and
+//! `nonce[k]`, where `k` is the control key of the proof system that the vote names.
 
 use super::*;
 
 use console::types::Boolean;
-use snarkvm_ledger_block::{BuiltinAction, SignedBuiltin};
-use snarkvm_synthesizer_process::ProcessExclusiveGuard;
+use snarkvm_ledger_block::{BuiltinAction, ProtocolVote, SignedBuiltin};
+use snarkvm_synthesizer_process::{
+    ProcessExclusiveGuard,
+    aleo_protocol_controls::{
+        FREEZE_MAPPING,
+        FreezeWindow,
+        NONCE_MAPPING,
+        control_key,
+        is_proof_switch_enforced,
+        protocol_controls_program_id,
+    },
+};
+
+use std::collections::HashSet;
 
 /// The outcome of finalizing a built-in transaction in the block's speculative state.
 pub(super) enum BuiltinOutcome<N: Network> {
@@ -85,11 +99,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let body = &signed.body;
         ensure!(
             Self::is_builtin_action_active_at(&body.action, height),
-            "Built-in transactions are inactive at height {height}"
+            "Built-in '{}' transactions are inactive at height {height}",
+            body.function_name()
         );
         // The restrictions list applies to the call that the action mirrors, as it applies to the transitions
         // of an execution.
-        let (program_id, function_name) = (ProgramID::credits(), Identifier::from_str(body.function_name())?);
+        let (program_id, function_name) =
+            (builtin_program_id(&body.action), Identifier::from_str(body.function_name())?);
         ensure!(
             !self.restrictions.is_call_restricted(&program_id, &function_name, &builtin_inputs(&body.action), height),
             "Built-in transaction calls '{program_id}/{function_name}' with a restriction at height {height}"
@@ -150,9 +166,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         body.total_fee()
     }
 
-    /// Returns the rejected reason stored for a rejected built-in transaction.
+    /// Returns the rejected reason stored for a rejected built-in transaction: the program whose
+    /// function the action mirrors, at its latest edition, and the function name.
     pub(super) fn builtin_rejection_reason(&self, signed: &SignedBuiltin<N>) -> Result<RejectedReason<N>> {
-        let program_id = ProgramID::credits();
+        let program_id = builtin_program_id(&signed.body.action);
         let edition = self.process().get_latest_edition_for_program(&program_id);
         Ok(RejectedReason::VM(Some((program_id, edition)), Some(signed.body.function_name().parse()?)))
     }
@@ -180,17 +197,23 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     ///
     /// The fee debit is in the store before the action runs. The finalize scope of a staking action
     /// reads the signer's balance from the store, so it sees the balance after the fee.
+    ///
+    /// `committee` holds the committee that the tally of a protocol vote builds (see
+    /// `tally_protocol_vote`). The caller passes `None` for the first built-in of a block, and the
+    /// same value for every later built-in of that block.
     pub(super) fn finalize_builtin(
         &self,
         process: &ProcessExclusiveGuard<'_, N>,
         signed: &SignedBuiltin<N>,
         state: FinalizeGlobalState,
+        committee: &mut Option<Committee<N>>,
     ) -> Result<BuiltinOutcome<N>> {
         let height = state.block_height();
         let body = &signed.body;
         ensure!(
             Self::is_builtin_action_active_at(&body.action, height),
-            "Built-in transactions are inactive at height {height}"
+            "Built-in '{}' transactions are inactive at height {height}",
+            body.function_name()
         );
 
         let Some(balance_after_fee) = self.builtin_balance_after_fee(signed)? else {
@@ -213,6 +236,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             BuiltinAction::TransferPublic { recipient, amount } => {
                 self.finalize_builtin_transfer_public(account, signer_key, *recipient, balance_after_fee, *amount)
             }
+            BuiltinAction::ProtocolVote(vote) => self.finalize_builtin_protocol_vote(vote, state, committee),
             staking => self.finalize_builtin_staking(process, state, body.signer, staking),
         };
         match action {
@@ -277,7 +301,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             BuiltinAction::SetValidatorState { is_open } => {
                 vec![signer, Value::from(Literal::Boolean(Boolean::new(*is_open)))]
             }
-            BuiltinAction::TransferPublic { .. } => {
+            BuiltinAction::TransferPublic { .. } | BuiltinAction::ProtocolVote(..) => {
                 bail!("Built-in '{}' is not a staking action", action.function_name())
             }
         };
@@ -323,8 +347,167 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     }
 }
 
-/// Returns the inputs of the `credits.aleo` function that `action` mirrors, in order. The signer is the
-/// caller of the function, and no input.
+impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
+    /// Returns `true` if the proof switch vote would pass in the block at `height`, given the
+    /// committed state at the tip. It writes nothing.
+    ///
+    /// The rule is the one finalize applies (see `tally_protocol_vote`), on the committed nonce and
+    /// switch state of the proof system that the vote names. Finalize reads those from the block's
+    /// speculative state, so the answers differ for a vote that follows a passing vote in the same
+    /// block. Before the proof switch version, no vote passes.
+    ///
+    /// This checks the vote only. `check_transaction` checks the built-in transaction that carries it.
+    pub fn check_protocol_vote(&self, vote: &ProtocolVote<N>, height: u32) -> Result<bool> {
+        if !is_proof_switch_enforced::<N>(height) {
+            return Ok(false);
+        }
+        // The round is the starting round of the tallied committee, which the tally does not read.
+        Ok(self.tally_protocol_vote(vote, height, 0, false, &mut None)?.is_some())
+    }
+
+    /// Tallies a proof switch vote in the block at `state`, and applies it if it passes. Returns
+    /// `None` if the vote fails (see `tally_protocol_vote`, which builds `committee` or reads it).
+    ///
+    /// The nonce and the switch state are read from the block's speculative state, so two votes in
+    /// one block are tallied in order.
+    ///
+    /// A passing vote writes `freeze[k]` and increments `nonce[k]`, where `k` is the control key of
+    /// the proof system that the vote names. It reads and writes no other key.
+    fn finalize_builtin_protocol_vote(
+        &self,
+        vote: &ProtocolVote<N>,
+        state: FinalizeGlobalState,
+        committee: &mut Option<Committee<N>>,
+    ) -> Result<Option<Vec<FinalizeOperation<N>>>> {
+        let height = state.block_height();
+        let Some(nonce) = self.tally_protocol_vote(vote, height, state.block_round(), true, committee)? else {
+            return Ok(None);
+        };
+
+        // Apply the vote: a disable is in force from the next block until an enable.
+        let store = self.finalize_store();
+        let program_id = protocol_controls_program_id::<N>();
+        let key = control_key::<N>(vote.vote.system.control_key());
+        let window = match vote.vote.disables() {
+            true => FreezeWindow { start: height.saturating_add(1), end: u32::MAX },
+            false => FreezeWindow { start: 0, end: 0 },
+        };
+        let next_nonce = nonce.checked_add(1).ok_or_else(|| anyhow!("Proof switch nonce overflow"))?;
+        Ok(Some(vec![
+            store.update_key_value(
+                program_id,
+                Identifier::from_str(FREEZE_MAPPING)?,
+                key.clone(),
+                window.to_value()?,
+            )?,
+            store.update_key_value(program_id, Identifier::from_str(NONCE_MAPPING)?, key, amount_value(next_nonce))?,
+        ]))
+    }
+
+    /// Tallies a proof switch vote for the block at `height`, and returns the nonce it passes on.
+    /// Returns `None` if the vote fails: the message is for another network, carries a reserved
+    /// action, is on a stale nonce, has expired, or does not change the state; the vote has no
+    /// entries; an entry is listed twice, is not a committee member, or its signature does not
+    /// verify; or the signers' stake is short of the quorum threshold. It writes nothing.
+    ///
+    /// The nonce and the switch state are those of the proof system that the vote names. They are
+    /// read from the speculative state of the block in progress if `speculative` is set, and from
+    /// the committed state otherwise. The committee is always the one in the committed state after
+    /// the previous block, as the block rewards read it, so bonds earlier in the block do not count.
+    /// `round` is its starting round.
+    ///
+    /// The committee is needed only by a vote that passes every check on the message, the state and
+    /// the list of signers. The tally reads it from `committee`, or builds it into `committee` if
+    /// that is `None`. The committed state does not change during a block, so the votes of a block
+    /// can share one build.
+    fn tally_protocol_vote(
+        &self,
+        vote: &ProtocolVote<N>,
+        height: u32,
+        round: u64,
+        speculative: bool,
+        committee: &mut Option<Committee<N>>,
+    ) -> Result<Option<u64>> {
+        let message = &vote.vote;
+        if message.validate().is_err() || message.network_id != N::ID || height >= message.expires {
+            return Ok(None);
+        }
+
+        // Read the nonce and switch state.
+        let store = self.finalize_store();
+        let program_id = protocol_controls_program_id::<N>();
+        let freeze_mapping = Identifier::from_str(FREEZE_MAPPING)?;
+        let nonce_mapping = Identifier::from_str(NONCE_MAPPING)?;
+        let key = control_key::<N>(message.system.control_key());
+        let read = |mapping: Identifier<N>| match speculative {
+            true => store.get_value_speculative(program_id, mapping, &key),
+            false => store.get_value_confirmed(program_id, mapping, &key),
+        };
+        let nonce = match read(nonce_mapping)? {
+            None => 0,
+            Some(Value::Plaintext(Plaintext::Literal(Literal::U64(nonce), _))) => *nonce,
+            Some(value) => bail!("Invalid value in '{program_id}/{nonce_mapping}' for key '{key}': {value}"),
+        };
+        if message.nonce != nonce {
+            return Ok(None);
+        }
+        let window = match read(freeze_mapping)? {
+            None => FreezeWindow::default(),
+            Some(value) => FreezeWindow::from_value(&value)?,
+        };
+        // A disable is a change while no disable is in force or pending; an enable while one is.
+        if message.disables() == window.is_policy_active_at(height) {
+            return Ok(None);
+        }
+
+        // The vote lists at least one signer, and each signer once.
+        let mut signers = HashSet::with_capacity(vote.entries.len());
+        if vote.entries.is_empty() || !vote.entries.iter().all(|(address, _)| signers.insert(*address)) {
+            return Ok(None);
+        }
+
+        // Tally the stake: every signer is a member. The signatures are verified only if the listed
+        // stake reaches the threshold, so a list short of it costs no verification.
+        let committee = match committee {
+            Some(committee) => committee,
+            None => committee.insert(self.committed_committee(round)?),
+        };
+        if !signers.iter().all(|address| committee.is_committee_member(*address))
+            || !committee.is_quorum_threshold_reached(&signers)
+        {
+            return Ok(None);
+        }
+        let fields = message.to_fields::<N>()?;
+        if !cfg_iter!(vote.entries).all(|(address, signature)| signature.verify(address, &fields)) {
+            return Ok(None);
+        }
+        Ok(Some(nonce))
+    }
+
+    /// Returns the committee with starting round `round`, built from the committed
+    /// `credits.aleo/committee` and `delegated` mappings.
+    fn committed_committee(&self, round: u64) -> Result<Committee<N>> {
+        let store = self.finalize_store();
+        let credits = ProgramID::credits();
+        let committee_map = store.get_mapping_confirmed(credits, Identifier::from_str("committee")?)?;
+        let delegated_map = store.get_mapping_confirmed(credits, Identifier::from_str("delegated")?)?;
+        let committee = committee_and_delegated_maps_into_committee(round, committee_map, delegated_map)?;
+        #[cfg(test)]
+        self.protocol_vote_committee_builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(committee)
+    }
+}
+
+/// Returns the ID of the program whose function `action` mirrors.
+fn builtin_program_id<N: Network>(action: &BuiltinAction<N>) -> ProgramID<N> {
+    match action.is_protocol_vote() {
+        true => protocol_controls_program_id(),
+        false => ProgramID::credits(),
+    }
+}
+
+/// Returns the inputs of the function that `action` mirrors, in order. The signer is the caller of the
+/// function, and no input. A protocol vote has no inputs: its entries are signatures over the vote.
 fn builtin_inputs<N: Network>(action: &BuiltinAction<N>) -> Vec<Literal<N>> {
     let amount = |amount: &u64| Literal::U64(U64::new(*amount));
     match action {
@@ -342,6 +525,7 @@ fn builtin_inputs<N: Network>(action: &BuiltinAction<N>) -> Vec<Literal<N>> {
         BuiltinAction::TransferPublic { recipient, amount: microcredits } => {
             vec![Literal::Address(*recipient), amount(microcredits)]
         }
+        BuiltinAction::ProtocolVote(..) => vec![],
     }
 }
 

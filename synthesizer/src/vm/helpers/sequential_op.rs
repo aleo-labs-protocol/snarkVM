@@ -94,8 +94,16 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 /// An operation intended to be executed only in a sequential fashion.
 pub enum SequentialOperation<N: Network> {
     AddNextBlock(Block<N>),
-    /// The last field is whether deployments are frozen in this block, read once by the caller.
-    AtomicSpeculate(FinalizeGlobalState, i64, Option<u64>, Vec<Ratify<N>>, Solutions<N>, Vec<Transaction<N>>, bool),
+    /// The last field is the controls in force in this block, read once by the caller.
+    AtomicSpeculate(
+        FinalizeGlobalState,
+        i64,
+        Option<u64>,
+        Vec<Ratify<N>>,
+        Solutions<N>,
+        Vec<Transaction<N>>,
+        BlockControls,
+    ),
 }
 
 impl<N: Network> fmt::Display for SequentialOperation<N> {
@@ -190,8 +198,15 @@ mod tests {
         let responses = (0..8)
             .map(|_| {
                 let (response_tx, response_rx) = oneshot::channel();
-                let op =
-                    SequentialOperation::AtomicSpeculate(state, 0, None, vec![], Solutions::from(None), vec![], false);
+                let op = SequentialOperation::AtomicSpeculate(
+                    state,
+                    0,
+                    None,
+                    vec![],
+                    Solutions::from(None),
+                    vec![],
+                    BlockControls::default(),
+                );
                 vm.sequential_ops_tx
                     .as_ref()
                     .unwrap()

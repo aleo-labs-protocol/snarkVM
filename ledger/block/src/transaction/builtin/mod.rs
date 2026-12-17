@@ -15,6 +15,8 @@
 
 mod bytes;
 pub(super) mod serialize;
+mod vote;
+pub use vote::*;
 
 use super::*;
 use console::{
@@ -43,6 +45,10 @@ const CLAIM_UNBOND_PUBLIC_COMPUTE_CHARGE: u64 = 1_735;
 const SET_VALIDATOR_STATE_COMPUTE_CHARGE: u64 = 714;
 /// The compute charge of `transfer_public`, in microcredits.
 const TRANSFER_PUBLIC_COMPUTE_CHARGE: u64 = 1_305;
+/// The fixed part of the compute cost of `protocol_vote`, before the compute discount.
+const PROTOCOL_VOTE_FIXED_COST: u64 = 24_820;
+/// The compute cost of each entry of `protocol_vote`, before the compute discount.
+const PROTOCOL_VOTE_ENTRY_COST: u64 = 67_490;
 /// The kind byte of an Aleo account address. It precedes the signer and every address argument in
 /// the body, and it is the tag of the authorization.
 /// Kinds `1` and `2` are reserved for addresses that are not Aleo accounts.
@@ -61,8 +67,10 @@ const UNBOND_PUBLIC_TAG: u8 = 5;
 const CLAIM_UNBOND_PUBLIC_TAG: u8 = 6;
 /// The function tag of `set_validator_state`.
 const SET_VALIDATOR_STATE_TAG: u8 = 7;
-/// The function tag of `transfer_public`. Tags `8..=10` and `12` are reserved.
+/// The function tag of `transfer_public`. Tags `8..=10` are reserved.
 const TRANSFER_PUBLIC_TAG: u8 = 11;
+/// The function tag of `protocol_vote`.
+const PROTOCOL_VOTE_TAG: u8 = 12;
 /// The least amount, in microcredits, that the bodies of `credits.aleo/bond_validator` and
 /// `credits.aleo/bond_public` accept.
 const MIN_BOND_AMOUNT: u64 = 1_000_000;
@@ -71,10 +79,10 @@ const MAX_COMMISSION: u8 = 100;
 
 /// The typed arguments to a built-in public call.
 ///
-/// Every action but `TransferPublic` is a staking action: the node runs the finalize scope of the
-/// `credits.aleo` function of the same name on the signer and these arguments, and `validate`
-/// checks what the body of that function asserts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The actions from `BondValidator` to `SetValidatorState` are staking actions: the node runs the
+/// finalize scope of the `credits.aleo` function of the same name on the signer and these
+/// arguments, and `validate` checks what the body of that function asserts.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BuiltinAction<N: Network> {
     /// Bonds `amount` microcredits of the signer to itself as a validator, with `withdrawal` as its
     /// withdrawal address and `commission` percent as its commission.
@@ -91,6 +99,8 @@ pub enum BuiltinAction<N: Network> {
     SetValidatorState { is_open: bool },
     /// Moves `amount` microcredits from the signer's public balance to `recipient`.
     TransferPublic { recipient: Address<N>, amount: u64 },
+    /// Submits validators' signatures over a proof switch vote, tallied against the committee.
+    ProtocolVote(Box<ProtocolVote<N>>),
 }
 
 impl<N: Network> BuiltinAction<N> {
@@ -103,10 +113,12 @@ impl<N: Network> BuiltinAction<N> {
             Self::ClaimUnbondPublic { .. } => CLAIM_UNBOND_PUBLIC_TAG,
             Self::SetValidatorState { .. } => SET_VALIDATOR_STATE_TAG,
             Self::TransferPublic { .. } => TRANSFER_PUBLIC_TAG,
+            Self::ProtocolVote(..) => PROTOCOL_VOTE_TAG,
         }
     }
 
-    /// Returns the name of the `credits.aleo` function this action mirrors.
+    /// Returns the name of the function this action mirrors: a `credits.aleo` function for a
+    /// staking action and a transfer, and `protocol_vote` of `aleo_protocol_controls.aleo` for a vote.
     pub const fn function_name(&self) -> &'static str {
         match self {
             Self::BondValidator { .. } => "bond_validator",
@@ -115,6 +127,7 @@ impl<N: Network> BuiltinAction<N> {
             Self::ClaimUnbondPublic { .. } => "claim_unbond_public",
             Self::SetValidatorState { .. } => "set_validator_state",
             Self::TransferPublic { .. } => "transfer_public",
+            Self::ProtocolVote(..) => "protocol_vote",
         }
     }
 
@@ -127,18 +140,23 @@ impl<N: Network> BuiltinAction<N> {
             | Self::ClaimUnbondPublic { .. }
             | Self::SetValidatorState { .. }
             | Self::TransferPublic { .. } => BUILTIN_CONSENSUS_VERSION,
+            Self::ProtocolVote(..) => PROOF_SWITCH_CONSENSUS_VERSION,
         }
     }
 
-    /// Returns the compute charge in microcredits: what an execution of one transition of the
-    /// mirrored `credits.aleo` function pays in its base fee for the function's finalize scope. That
-    /// is the finalize cost of the scope, divided by `N::ARC_0005_COMPUTE_DISCOUNT`, and it equals
-    /// the compute spend of the action.
+    /// Returns the compute charge in microcredits, which equals the compute spend of the action.
     ///
-    /// The charges are those of every consensus version from `BUILTIN_CONSENSUS_VERSION` to the
-    /// latest. A consensus version that changes the finalize cost of one of these scopes must make
-    /// the charge depend on the consensus version, or the charge will differ from what an execution
-    /// pays.
+    /// For a staking action and a transfer, it is what an execution of one transition of the
+    /// mirrored `credits.aleo` function pays in its base fee for the function's finalize scope: the
+    /// finalize cost of the scope, divided by `N::ARC_0005_COMPUTE_DISCOUNT`. For a protocol vote,
+    /// which has no finalize scope, it is `PROTOCOL_VOTE_FIXED_COST` plus `PROTOCOL_VOTE_ENTRY_COST`
+    /// for each entry, divided the same way. The compute spend of a vote prices its signature checks,
+    /// reads and writes at these costs.
+    ///
+    /// The charges are those of every consensus version from the version of the action to the
+    /// latest. A consensus version that changes the finalize cost of one of these scopes, or the
+    /// cost of a command that a vote is priced by, must make the charge depend on the consensus
+    /// version, or the charge will differ from the compute spend.
     pub fn compute_charge(&self) -> u64 {
         match self {
             Self::BondValidator { .. } => BOND_VALIDATOR_COMPUTE_CHARGE,
@@ -147,13 +165,24 @@ impl<N: Network> BuiltinAction<N> {
             Self::ClaimUnbondPublic { .. } => CLAIM_UNBOND_PUBLIC_COMPUTE_CHARGE,
             Self::SetValidatorState { .. } => SET_VALIDATOR_STATE_COMPUTE_CHARGE,
             Self::TransferPublic { .. } => TRANSFER_PUBLIC_COMPUTE_CHARGE,
+            Self::ProtocolVote(vote) => {
+                let entries = PROTOCOL_VOTE_ENTRY_COST.saturating_mul(vote.entries.len() as u64);
+                PROTOCOL_VOTE_FIXED_COST.saturating_add(entries) / N::ARC_0005_COMPUTE_DISCOUNT
+            }
         }
+    }
+
+    /// Returns `true` if the action is a protocol vote, which mirrors `protocol_vote` of
+    /// `aleo_protocol_controls.aleo`. Every other action mirrors a `credits.aleo` function.
+    pub const fn is_protocol_vote(&self) -> bool {
+        matches!(self, Self::ProtocolVote(..))
     }
 
     /// Checks the arguments against `signer`, without ledger state. For a staking action, these
     /// are the assertions in the body of the `credits.aleo` function, which no proof enforces here.
+    /// A vote carries at most `MAX_PROTOCOL_VOTE_ENTRIES` entries, which is what its encoding can hold.
     ///
-    /// The body of each of these functions and this method must assert the same conditions.
+    /// The body of each of the staking functions and this method must assert the same conditions.
     pub fn validate(&self, signer: &Address<N>) -> Result<()> {
         match self {
             Self::BondValidator { withdrawal, amount, commission } => {
@@ -169,6 +198,7 @@ impl<N: Network> BuiltinAction<N> {
             | Self::ClaimUnbondPublic { .. }
             | Self::SetValidatorState { .. }
             | Self::TransferPublic { .. } => {}
+            Self::ProtocolVote(vote) => vote.check_entries()?,
         }
         Ok(())
     }
@@ -235,7 +265,7 @@ impl<N: Network> BuiltinBody<N> {
         N::hash_bhp1024(&to_bits_le![INTENT_DOMAIN, self.to_bytes_le()?])
     }
 
-    /// Returns the name of the `credits.aleo` function this body mirrors.
+    /// Returns the name of the function this body mirrors. See [`BuiltinAction::function_name`].
     pub const fn function_name(&self) -> &'static str {
         self.action.function_name()
     }

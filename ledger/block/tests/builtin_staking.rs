@@ -25,7 +25,16 @@ use snarkvm_console::{
     program::{FinalizeType, Identifier, TRANSACTION_DEPTH, ValueType},
     types::{Address, Field},
 };
-use snarkvm_ledger_block::{BuiltinAction, BuiltinBody, ConfirmedTransaction, SignedBuiltin, Transaction};
+use snarkvm_ledger_block::{
+    BuiltinAction,
+    BuiltinBody,
+    ConfirmedTransaction,
+    ProofSwitchVote,
+    ProofSystem,
+    ProtocolVote,
+    SignedBuiltin,
+    Transaction,
+};
 use snarkvm_synthesizer_program::{Command, FinalizeCore, FinalizeOperation, Instruction, Operand, Program};
 
 use serde_json::{Value, json};
@@ -55,9 +64,17 @@ const UNBOND_PUBLIC: u8 = 5;
 const CLAIM_UNBOND_PUBLIC: u8 = 6;
 const SET_VALIDATOR_STATE: u8 = 7;
 const TRANSFER_PUBLIC: u8 = 11;
+const PROTOCOL_VOTE: u8 = 12;
 /// The function tags that have a function.
-const ASSIGNED_TAGS: [u8; 6] =
-    [BOND_VALIDATOR, BOND_PUBLIC, UNBOND_PUBLIC, CLAIM_UNBOND_PUBLIC, SET_VALIDATOR_STATE, TRANSFER_PUBLIC];
+const ASSIGNED_TAGS: [u8; 7] = [
+    BOND_VALIDATOR,
+    BOND_PUBLIC,
+    UNBOND_PUBLIC,
+    CLAIM_UNBOND_PUBLIC,
+    SET_VALIDATOR_STATE,
+    TRANSFER_PUBLIC,
+    PROTOCOL_VOTE,
+];
 
 /// The staking functions of `credits.aleo` that a built-in mirrors.
 const STAKING_FUNCTIONS: [&str; 5] =
@@ -170,7 +187,7 @@ fn body(action: &CurrentAction) -> Result<CurrentBody> {
         7,
         [9; 32],
         signer(),
-        *action,
+        action.clone(),
     )
 }
 
@@ -621,7 +638,16 @@ fn accepted_staking_builtins_hold_the_writes_of_their_finalize_scope() -> Result
 /// built-in holds the fee debit alone.
 #[test]
 fn accepted_builtins_hold_more_than_the_fee_debit() -> Result<()> {
-    let actions: Vec<_> = cases()?.into_iter().map(|case| case.action).collect();
+    let mut actions: Vec<_> = cases()?.into_iter().map(|case| case.action).collect();
+    // The range of a vote does not depend on its entries.
+    let vote = ProofSwitchVote {
+        network_id: CurrentNetwork::ID,
+        system: ProofSystem::Varuna,
+        action: ProofSwitchVote::ACTION_DISABLE,
+        nonce: 0,
+        expires: 420,
+    };
+    actions.push(BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(vote, vec![])?)));
     assert_eq!(actions.iter().map(BuiltinAction::tag).collect::<Vec<_>>(), ASSIGNED_TAGS, "An action for each tag");
     let fee_debit = FinalizeOperation::UpdateKeyValue(CurrentField::one(), CurrentField::one(), CurrentField::one());
     for action in &actions {

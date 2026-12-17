@@ -69,7 +69,7 @@ impl<N: Network> SignedBuiltin<N> {
             "salt": body.salt,
             "signer": body.signer,
         });
-        match body.action {
+        match &body.action {
             BuiltinAction::BondValidator { withdrawal, amount, commission } => {
                 fields["withdrawal"] = json!(withdrawal);
                 fields["amount"] = json!(amount);
@@ -93,6 +93,23 @@ impl<N: Network> SignedBuiltin<N> {
             BuiltinAction::TransferPublic { recipient, amount } => {
                 fields["recipient"] = json!(recipient);
                 fields["amount"] = json!(amount);
+            }
+            BuiltinAction::ProtocolVote(vote) => {
+                let ProofSwitchVote { network_id, system, action, nonce, expires } = vote.vote;
+                fields["vote"] = json!({
+                    "network_id": network_id,
+                    "system": system.name(),
+                    "action": action,
+                    "nonce": nonce,
+                    "expires": expires,
+                });
+                fields["signatures"] = vote
+                    .entries
+                    .iter()
+                    .map(|(address, signature)| {
+                        json!({ "kind": LEGACY_SIGNER_KIND, "address": address, "signature": signature })
+                    })
+                    .collect();
             }
         }
         Ok(json!({ "body": fields, "authorization": authorization }))
@@ -150,6 +167,34 @@ impl<N: Network> BuiltinAction<N> {
                 recipient: canonical_address::<D, N>(fields, "recipient")?,
                 amount: take::<D, _>(fields, "amount")?,
             }),
+            "protocol_vote" => {
+                let mut vote: Value = take::<D, _>(fields, "vote")?;
+                let system: String = take::<D, _>(&mut vote, "system")?;
+                let message = ProofSwitchVote {
+                    network_id: take::<D, _>(&mut vote, "network_id")?,
+                    system: ProofSystem::from_name(&system).map_err(de::Error::custom)?,
+                    action: take::<D, _>(&mut vote, "action")?,
+                    nonce: take::<D, _>(&mut vote, "nonce")?,
+                    expires: take::<D, _>(&mut vote, "expires")?,
+                };
+                ensure_consumed::<D::Error>(&vote)?;
+                let signatures: Vec<Value> = take::<D, _>(fields, "signatures")?;
+                let entries = signatures
+                    .into_iter()
+                    .map(|mut entry| {
+                        let kind: u8 = take::<D, _>(&mut entry, "kind")?;
+                        if kind != LEGACY_SIGNER_KIND {
+                            return Err(de::Error::custom("Invalid protocol vote signer kind"));
+                        }
+                        let address = canonical_address::<D, N>(&mut entry, "address")?;
+                        let signature: Signature<N> = take::<D, _>(&mut entry, "signature")?;
+                        ensure_consumed::<D::Error>(&entry)?;
+                        Ok((address, signature))
+                    })
+                    .collect::<Result<Vec<_>, D::Error>>()?;
+                let vote = ProtocolVote::new(message, entries).map_err(de::Error::custom)?;
+                Ok(Self::ProtocolVote(Box::new(vote)))
+            }
             _ => Err(de::Error::custom("Invalid built-in function")),
         }
     }
