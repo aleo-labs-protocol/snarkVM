@@ -69,14 +69,14 @@ fn account(rng: &mut TestRng) -> (CurrentKey, CurrentAddress) {
 }
 
 /// Returns a signed built-in of `action` from `key`, valid for ten blocks from the env's next block.
-fn builtin(
+pub(super) fn builtin(
     env: &Env,
     key: &CurrentKey,
     action: &CurrentAction,
     salt: u8,
     rng: &mut TestRng,
 ) -> Transaction<CurrentNetwork> {
-    sign(action_body(env, Address::try_from(key).unwrap(), *action, 10, salt), key, rng)
+    sign(action_body(env, Address::try_from(key).unwrap(), action.clone(), 10, salt), key, rng)
 }
 
 /// Returns the inputs of the `credits.aleo` function that `action` mirrors.
@@ -92,6 +92,7 @@ fn inputs(action: &CurrentAction) -> Vec<String> {
         BuiltinAction::ClaimUnbondPublic { staker } => vec![staker.to_string()],
         BuiltinAction::SetValidatorState { is_open } => vec![is_open.to_string()],
         BuiltinAction::TransferPublic { recipient, amount } => vec![recipient.to_string(), format!("{amount}u64")],
+        BuiltinAction::ProtocolVote(..) => panic!("A protocol vote mirrors no function of 'credits.aleo'"),
     }
 }
 
@@ -117,12 +118,12 @@ fn entries(env: &Env, name: &str) -> Vec<(Plaintext<CurrentNetwork>, Value<Curre
 }
 
 /// Returns the committed value of `credits.aleo/{name}[{address}]`.
-fn entry(env: &Env, name: &str, address: CurrentAddress) -> Option<Value<CurrentNetwork>> {
+pub(super) fn entry(env: &Env, name: &str, address: CurrentAddress) -> Option<Value<CurrentNetwork>> {
     env.mapping("credits.aleo", name, Plaintext::from(Literal::Address(address)))
 }
 
 /// Returns the value that `literal` spells.
-fn value(literal: &str) -> Option<Value<CurrentNetwork>> {
+pub(super) fn value(literal: &str) -> Option<Value<CurrentNetwork>> {
     Some(Value::from_str(literal).unwrap())
 }
 

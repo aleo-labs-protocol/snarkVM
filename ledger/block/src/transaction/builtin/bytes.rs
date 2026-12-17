@@ -87,6 +87,7 @@ impl<N: Network> BuiltinAction<N> {
                 write_address(recipient, &mut writer)?;
                 amount.write_le(writer)
             }
+            Self::ProtocolVote(vote) => vote.write_arguments(writer),
         }
     }
 
@@ -110,6 +111,7 @@ impl<N: Network> BuiltinAction<N> {
             TRANSFER_PUBLIC_TAG => {
                 Ok(Self::TransferPublic { recipient: read_address(&mut reader)?, amount: u64::read_le(reader)? })
             }
+            PROTOCOL_VOTE_TAG => Ok(Self::ProtocolVote(Box::new(ProtocolVote::read_arguments(reader)?))),
             _ => Err(error("Invalid built-in function tag")),
         }
     }

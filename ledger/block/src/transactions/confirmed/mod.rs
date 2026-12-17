@@ -175,6 +175,8 @@ impl<N: Network> ConfirmedTransaction<N> {
             BuiltinAction::SetValidatorState { .. } => 2..=2,
             // The fee debit, then the payer debit and the recipient credit.
             BuiltinAction::TransferPublic { .. } => 3..=3,
+            // The fee debit, then the writes of `freeze[1u8]` and `nonce[1u8]`.
+            BuiltinAction::ProtocolVote(..) => 3..=3,
         })
     }
 

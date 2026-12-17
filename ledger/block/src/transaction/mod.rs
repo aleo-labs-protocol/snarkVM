@@ -211,6 +211,19 @@ impl<N: Network> Transaction<N> {
         }
     }
 
+    /// Returns the protocol vote if the transaction is a `protocol_vote` built-in transaction. Otherwise, returns
+    /// `None`.
+    #[inline]
+    pub fn protocol_vote(&self) -> Option<&ProtocolVote<N>> {
+        match self {
+            Self::Builtin(_, signed) => match &signed.body.action {
+                BuiltinAction::ProtocolVote(vote) => Some(vote),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Returns the global state roots that the transaction refers to: those of its execution and of its fee, or
     /// the one in its built-in body.
     pub fn global_state_roots(&self) -> impl Iterator<Item = N::StateRoot> + use<N> {

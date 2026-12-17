@@ -23,6 +23,8 @@ mod deploy;
 mod deployment_freeze;
 mod execute;
 mod finalize;
+use finalize::BlockControls;
+mod proof_switch;
 mod verify;
 
 #[cfg(test)]
@@ -150,6 +152,10 @@ pub struct VM<N: Network, C: ConsensusStorage<N>> {
     /// The block transaction cap. Shared, because the sequential worker speculates on its own clone of the VM.
     #[cfg(any(test, feature = "test-helpers"))]
     maximum_confirmed_transactions: Arc<std::sync::atomic::AtomicUsize>,
+    /// The number of committees that proof switch tallies have built from committed state. Shared,
+    /// because the sequential worker speculates on its own clone of the VM.
+    #[cfg(test)]
+    protocol_vote_committee_builds: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
@@ -252,6 +258,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             sequential_ops_thread_id: Default::default(),
             #[cfg(any(test, feature = "test-helpers"))]
             maximum_confirmed_transactions: Arc::new(Self::MAXIMUM_CONFIRMED_TRANSACTIONS.into()),
+            #[cfg(test)]
+            protocol_vote_committee_builds: Default::default(),
         };
 
         // Spawn a thread for sequential operations.
@@ -538,6 +546,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 
         // Check the built-in transactions while their IDs are not yet in the ledger.
         self.check_builtins_for_finalize(block.height(), block.transactions())?;
+
+        // While proofs are disabled, refuse a block that confirms a transaction on the strength of a proof.
+        if self.are_proofs_disabled_at(block.height())? {
+            Self::ensure_no_proof_is_confirmed(block.height(), block.transactions())?;
+        }
 
         // Pause the atomic writes, so that both the insertion and finalization belong to a single batch.
         #[cfg(feature = "rocks")]
