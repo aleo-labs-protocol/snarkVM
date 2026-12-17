@@ -249,6 +249,28 @@ mod tests {
         }
     }
 
+    /// Without values, synthesis does not panic on these values, and gives the circuit of a value with a group element.
+    #[test]
+    fn test_from_x_coordinate_without_values() {
+        let point: console::Group<<Circuit as Environment>::Network> = Uniform::rand(&mut TestRng::default());
+        let synthesize: [fn(Field<Circuit>); 2] =
+            [|x| drop(Group::from_x_coordinate(x)), |x| drop(Group::from_x_coordinate_flagged(x))];
+
+        for synthesize in synthesize {
+            synthesize(Field::new(Mode::Private, point.to_x_coordinate()));
+            let expected = Circuit::count();
+            Circuit::reset();
+
+            for x in PANICKING_X.iter().chain(&NON_PANICKING_X) {
+                let x = console::Field::from_str(&format!("{x}field")).unwrap();
+                Circuit::set_synthesis_mode(snarkvm_circuit_environment::SynthesisMode::WithoutValues);
+                synthesize(Field::new(Mode::Private, x));
+                assert_eq!(expected, Circuit::count(), "x = {x}");
+                Circuit::reset();
+            }
+        }
+    }
+
     #[test]
     fn test_from_x_coordinate_constant() {
         check_from_x_coordinate(Mode::Constant, 9, 0, 0, 0);

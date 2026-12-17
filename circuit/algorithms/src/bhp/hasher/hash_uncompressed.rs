@@ -74,10 +74,11 @@ impl<E: Environment, const NUM_WINDOWS: u8, const WINDOW_SIZE: u8> BHPHasher<E, 
         let coeff_b = Field::constant(console::Group::<E::Network>::MONTGOMERY_B);
 
         // `batched_witnesses` runs outside `witness!`, so a mode that skips witness logic must skip it too.
-        let (mut lambdas, mut edwards) = match batch_inversions.then(|| self.batched_witnesses(&input)).flatten() {
-            Some((lambdas, edwards)) => (Some(lambdas.into_iter().flatten()), Some(edwards.into_iter())),
-            None => (None, None),
-        };
+        let (mut lambdas, mut edwards) =
+            match (batch_inversions && !E::without_values()).then(|| self.batched_witnesses(&input)).flatten() {
+                Some((lambdas, edwards)) => (Some(lambdas.into_iter().flatten()), Some(edwards.into_iter())),
+                None => (None, None),
+            };
 
         // Incomplete addition of two Montgomery points. The denominator is `that_x - this_x`.
         // Setup accepts only non-identity bases, and only a window whose absolute sum is below the group order.

@@ -43,7 +43,7 @@ impl<E: Environment> ToLowerBits for Field<E> {
 
         // Construct a vector of `Boolean`s comprising the bits of the field value.
         // As `k < n`, the bits encode an integer less than the modulus, so the decomposition is unique.
-        let bits = witness!(|self| self.to_bits_le().into_iter().take(k).collect::<Vec<_>>());
+        let bits = witness!([k] | self | self.to_bits_le().into_iter().take(k).collect::<Vec<_>>());
 
         // Reconstruct the bits as a linear combination representing the original field value.
         let mut accumulator = Field::zero();
