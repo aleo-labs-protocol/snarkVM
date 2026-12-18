@@ -372,4 +372,67 @@ mod tests {
             "a batch header repeating a previous certificate ID must be rejected"
         );
     }
+
+    /// The bytes of a batch header that holds the inputs of the pinned batch ID, encoded as hex.
+    const PINNED_BATCH_HEADER_HEX: &str = "01383c59d084a13499e8b68b273bbf821d02b6d364cc5084eea8a6718df2be19081491bd71c3c68aac237fd153ee0120ea18ef86f578566a48f662dbb87b48c80d040000000000000000f1536500000000d20a3fce96f1cfaccb9869d7c22f162fba394466378926f42d4cecca2d0000000200000001efcdab8967452301ffeeddccbbaa998877665544332211000223adc52a8b7cd425ba6fa60b7a0e3d5c6725a317f49c31d82d5e4c000000000000112233445566778899aabbccddeeff0200c7711cc7711cc7715cc79e72158142921ff6e24e7d61dd0cfc7da136290000008ee3388ee3388ee3b88e3de52a0285243fecc59dfac2ba19f8fb426d52000000319d0c4f099a833b0b83e3c08889ddcaaa8c656af53b0e9972d8d70939ebb203336e8faab97d8efd20f24ccacf6f6f735926c6c7bca802c09e2d3073b11520013ab4ca050db50986cdef8488e88a81e3334643549ffb2b4f821fbf6796a4121193d217533c3597df44df85963349b5ffc3ec2ca2be33dace0633c353aaf8ac0c";
+
+    /// The JSON string of the batch header in [`PINNED_BATCH_HEADER_HEX`].
+    const PINNED_BATCH_HEADER_JSON: &str = r#"{"batch_id":"3663991836294360813928360902621917147402797374315467214969053452407511006264field","author":"aleo1zjgm6uwrc692cgml69f7uqfqagvwlph40ptx5j8kvtdms76geqxs2g6suk","round":4,"timestamp":1700000000,"committee_id":"1234567890123456789012345678901234567890123456789012345678901234567890field","transmission_ids":["solution1alx6hzt8g53szynjj9s.88962710306127702866241727433142015","at1ywku225t0n2ztwn05c9h5r3at3njtgch7jwrrkpdtexqqqqqqqqqds22g2.340193404210632335760508365704335069440"],"previous_certificate_ids":["1111111111111111111111111111111111111111111111111111111111111111111111field","2222222222222222222222222222222222222222222222222222222222222222222222field"],"signature":"sign1xxwscncfn2pnkzuru0qg3zwae24gcet275asaxtjmrtsjw0tkgpnxm5042uhmrhayreyejk0dahhxkfxcmrme2qzcz0z6vrnky2jqqf6kn9q2rd4pxrvmmuy3r5g4q0rxdryx4yllv45lqslhanedfqjzxfay96n8s6e0h6ym7zevv6fkhlu8mpv52lr8kkwqceux5a2lzkqcj3swm4"}"#;
+
+    /// Returns the bytes that the hex string `hex` encodes.
+    fn decode_hex(hex: &str) -> Vec<u8> {
+        // The hex constants in these tests are well-formed, so `unwrap` does not panic.
+        (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn test_batch_header_bytes_are_pinned() {
+        use crate::to_id::tests::{PINNED_BATCH_ID, PinnedInputs};
+
+        let expected_bytes = decode_hex(PINNED_BATCH_HEADER_HEX);
+        let header = BatchHeader::<CurrentNetwork>::read_le(&expected_bytes[..]).unwrap();
+
+        // The header holds the pinned inputs and their batch ID.
+        let inputs = PinnedInputs::new();
+        assert_eq!(header.batch_id().to_string(), PINNED_BATCH_ID);
+        assert_eq!(header.batch_id(), header.to_id().unwrap());
+        assert_eq!(header.author(), inputs.author);
+        assert_eq!(header.round(), inputs.round);
+        assert_eq!(header.timestamp(), inputs.timestamp);
+        assert_eq!(header.committee_id(), inputs.committee_id);
+        assert!(header.transmission_ids().iter().eq(&inputs.transmission_ids));
+        assert!(header.previous_certificate_ids().iter().eq(&inputs.previous_certificate_ids));
+
+        // The header re-encodes to the pinned bytes after either reader, and to the pinned JSON string.
+        assert_eq!(header.to_bytes_le().unwrap(), expected_bytes);
+        let unchecked_header = BatchHeader::<CurrentNetwork>::read_le_unchecked(&expected_bytes[..]).unwrap();
+        assert_eq!(unchecked_header.to_bytes_le().unwrap(), expected_bytes);
+        assert_eq!(header.to_string(), PINNED_BATCH_HEADER_JSON);
+        let json_header = BatchHeader::<CurrentNetwork>::from_str(PINNED_BATCH_HEADER_JSON).unwrap();
+        assert_eq!(json_header.to_bytes_le().unwrap(), expected_bytes);
+    }
+
+    #[test]
+    fn test_pinned_batch_header_with_changed_version_or_batch_id() {
+        let expected_bytes = decode_hex(PINNED_BATCH_HEADER_HEX);
+
+        // Both readers reject version 2.
+        let mut version_2 = expected_bytes.clone();
+        version_2[0] = 2;
+        for unchecked in [false, true] {
+            let error = BatchHeader::<CurrentNetwork>::read_le_with_unchecked(&version_2[..], unchecked).unwrap_err();
+            assert_eq!(error.to_string(), "Invalid batch header version");
+        }
+
+        // The stored batch ID follows the version byte. The checked reader rejects one that it does not compute.
+        let mut other_batch_id = expected_bytes.clone();
+        other_batch_id[1] ^= 1;
+        let error = BatchHeader::<CurrentNetwork>::read_le(&other_batch_id[..]).unwrap_err();
+        assert_eq!(error.to_string(), "Invalid batch ID");
+
+        // The unchecked reader computes no batch ID, and keeps the stored one.
+        let header = BatchHeader::<CurrentNetwork>::read_le_unchecked(&other_batch_id[..]).unwrap();
+        assert_ne!(header.batch_id(), header.to_id().unwrap());
+        assert_eq!(header.to_bytes_le().unwrap(), other_batch_id);
+    }
 }
