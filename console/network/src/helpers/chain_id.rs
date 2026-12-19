@@ -53,6 +53,8 @@ pub const SUBDAG_ROOT_PERSONALIZATION: [u8; 16] = *b"AleoSubdagRoot00";
 pub const BATCH_DIGEST_PERSONALIZATION: [u8; 16] = *b"AleoBatchDigest0";
 /// The BLAKE2b personalization of the digest random seed of the finalize global state of a block.
 pub const FINALIZE_SEED_PERSONALIZATION: [u8; 16] = *b"AleoFinalizeSeed";
+/// The BLAKE2b personalization of the digest seed of a `rand.chacha` command.
+pub const RAND_CHACHA_PERSONALIZATION: [u8; 16] = *b"AleoRandChaCha00";
 
 /// An ID that is either a field element or a 64-byte digest, with a bech32m string form.
 ///
@@ -341,6 +343,7 @@ mod tests {
             (SUBDAG_ROOT_PERSONALIZATION, "AleoSubdagRoot00"),
             (BATCH_DIGEST_PERSONALIZATION, "AleoBatchDigest0"),
             (FINALIZE_SEED_PERSONALIZATION, "AleoFinalizeSeed"),
+            (RAND_CHACHA_PERSONALIZATION, "AleoRandChaCha00"),
         ];
         for (i, (personalization, expected)) in personalizations.iter().enumerate() {
             assert_eq!(personalization, expected.as_bytes());
