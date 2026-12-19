@@ -29,7 +29,8 @@ mod string;
 
 use crate::Transition;
 use console::{
-    network::prelude::*,
+    algorithms::Blake2b512,
+    network::{TRANSACTION_ID_PERSONALIZATION, prelude::*},
     program::{
         Ciphertext,
         DeploymentTree,

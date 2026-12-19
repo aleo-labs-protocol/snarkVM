@@ -31,6 +31,27 @@ const PREFIX_STRING_LENGTH: usize = 3;
 /// The number of characters in the checksum of a bech32m string.
 const CHECKSUM_STRING_LENGTH: usize = 6;
 
+/// The BLAKE2b personalization of the digest ID of a transaction.
+pub const TRANSACTION_ID_PERSONALIZATION: [u8; 16] = *b"AleoTransaction0";
+/// The BLAKE2b personalization of the digest hash of a block.
+pub const BLOCK_HASH_PERSONALIZATION: [u8; 16] = *b"AleoBlockHash000";
+/// The BLAKE2b personalization of the digest Merkle tree for the transactions in a block.
+pub const TRANSACTIONS_ROOT_PERSONALIZATION: [u8; 16] = *b"AleoTxsRoot00000";
+/// The BLAKE2b personalization of the digest of the rejected deployment or execution of a rejected transaction.
+pub const REJECTED_DIGEST_PERSONALIZATION: [u8; 16] = *b"AleoRejectedTx00";
+/// The BLAKE2b personalization of the digest Merkle tree for the finalize IDs in a block.
+pub const FINALIZE_ROOT_PERSONALIZATION: [u8; 16] = *b"AleoFinalizeRt00";
+/// The BLAKE2b personalization of the digest Merkle tree for the finalize operations in a transaction.
+pub const FINALIZE_ID_PERSONALIZATION: [u8; 16] = *b"AleoFinOpsRoot00";
+/// The BLAKE2b personalization of the digest Merkle tree for the ratifications in a block.
+pub const RATIFICATIONS_ROOT_PERSONALIZATION: [u8; 16] = *b"AleoRatifyRoot00";
+/// The BLAKE2b personalization of the digest root of the solutions in a block.
+pub const SOLUTIONS_ROOT_PERSONALIZATION: [u8; 16] = *b"AleoSolutionsRt0";
+/// The BLAKE2b personalization of the digest Merkle tree for the subdag certificates in a block.
+pub const SUBDAG_ROOT_PERSONALIZATION: [u8; 16] = *b"AleoSubdagRoot00";
+/// The BLAKE2b personalization of the digest of a batch header.
+pub const BATCH_DIGEST_PERSONALIZATION: [u8; 16] = *b"AleoBatchDigest0";
+
 /// An ID that is either a field element or a 64-byte digest, with a bech32m string form.
 ///
 /// `FromBytes`, `FromStr` and `Deserialize` read a legacy ID only. They reject a digest, because they read
@@ -303,6 +324,28 @@ mod tests {
     type LegacyTransactionID = AleoID<F, { hrp2!("at") }>;
 
     const ITERATIONS: usize = 1000;
+
+    #[test]
+    fn test_personalizations_are_pinned_and_distinct() {
+        let personalizations = [
+            (TRANSACTION_ID_PERSONALIZATION, "AleoTransaction0"),
+            (BLOCK_HASH_PERSONALIZATION, "AleoBlockHash000"),
+            (TRANSACTIONS_ROOT_PERSONALIZATION, "AleoTxsRoot00000"),
+            (REJECTED_DIGEST_PERSONALIZATION, "AleoRejectedTx00"),
+            (FINALIZE_ROOT_PERSONALIZATION, "AleoFinalizeRt00"),
+            (FINALIZE_ID_PERSONALIZATION, "AleoFinOpsRoot00"),
+            (RATIFICATIONS_ROOT_PERSONALIZATION, "AleoRatifyRoot00"),
+            (SOLUTIONS_ROOT_PERSONALIZATION, "AleoSolutionsRt0"),
+            (SUBDAG_ROOT_PERSONALIZATION, "AleoSubdagRoot00"),
+            (BATCH_DIGEST_PERSONALIZATION, "AleoBatchDigest0"),
+        ];
+        for (i, (personalization, expected)) in personalizations.iter().enumerate() {
+            assert_eq!(personalization, expected.as_bytes());
+            for (other, _) in &personalizations[i + 1..] {
+                assert_ne!(personalization, other);
+            }
+        }
+    }
 
     /// Returns the bech32m string over the given bytes.
     fn bech32m(prefix: &str, bytes: &[u8]) -> String {

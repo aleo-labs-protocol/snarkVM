@@ -52,7 +52,8 @@ mod verify;
 
 use console::{
     account::{ComputeKeyCache, PrivateKey},
-    network::prelude::*,
+    algorithms::Blake2b512,
+    network::{BLOCK_HASH_PERSONALIZATION, prelude::*},
     program::{Ciphertext, Record},
     types::{Field, Group, U64},
 };
@@ -267,6 +268,27 @@ impl<N: Network> Block<N> {
             transactions,
             aborted_transaction_ids,
         })
+    }
+}
+
+impl<N: Network> Block<N> {
+    /// Returns the digest hash of the block with the given previous block hash and version 2 block header: the
+    /// BLAKE2b-512 digest, under `BLOCK_HASH_PERSONALIZATION`, of the network ID, then the bytes of the previous
+    /// block hash, then the bytes of the block header.
+    ///
+    /// Returns an error for a block header of any other version.
+    pub fn compute_digest_hash(previous_hash: N::BlockHash, header: &Header<N>) -> Result<N::BlockHash> {
+        // Ensure the block header is a version 2 header.
+        ensure!(header.version() == 2, "A version {} block header has no digest block hash", header.version());
+
+        let mut hasher = Blake2b512::new(&BLOCK_HASH_PERSONALIZATION);
+        // Write the network ID.
+        N::ID.write_le(&mut hasher)?;
+        // Write the previous block hash.
+        previous_hash.write_le(&mut hasher)?;
+        // Write the block header.
+        header.write_le(&mut hasher)?;
+        Ok(N::BlockHash::from_digest(hasher.finalize()))
     }
 }
 
@@ -810,6 +832,18 @@ pub mod test_helpers {
         (block, transaction, private_key)
     }
 
+    /// Returns the lowercase hex string of the given bytes.
+    pub(crate) fn encode_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// Prints the given bytes under the given name, as the line `VECTOR <name> <hex>`.
+    ///
+    /// A check outside of these tests reads the lines, which `--nocapture` shows, to recompute the pinned values.
+    pub(crate) fn print_vector(name: &str, bytes: &[u8]) {
+        println!("VECTOR {name} {}", encode_hex(bytes));
+    }
+
     pub(crate) fn sample_metadata() -> Metadata<CurrentNetwork> {
         let network = CurrentNetwork::ID;
         let round = u64::MAX;
@@ -989,5 +1023,237 @@ mod tests {
         let json_metadata = serde_json::to_string(&metadata).unwrap();
         let deserialized_metadata: Metadata<CurrentNetwork> = serde_json::from_str(&json_metadata).unwrap();
         assert_eq!(metadata, deserialized_metadata);
+    }
+
+    /// The digest hash of the block with the legacy previous hash `pinned_legacy_previous_hash` and the header in
+    /// `PINNED_V2_HEADER_HEX`, encoded as hex.
+    const PINNED_DIGEST_HASH_AFTER_LEGACY_HEX: &str = "59b278ca41b536d595a88dca99607819863a9f46a333e45388a1bf7c3c4db60096b1306c69d2711c0422dc3a256e2ef19b91fca96188f586bb51788f3466da41";
+
+    /// The digest hash of the block with the digest previous hash `pinned_digest_previous_hash` and the header in
+    /// `PINNED_V2_HEADER_HEX`, encoded as hex.
+    const PINNED_DIGEST_HASH_AFTER_DIGEST_HEX: &str = "4595c3fefe615e368e6c0e04ae9a2898b3c51447a7d736ad72ad67da82835a21e5347f61d2e4df8acb88639ffd8df985611bb55dd8dbf669837ff999a57a1935";
+
+    /// The digest hash in `PINNED_DIGEST_HASH_AFTER_LEGACY_HEX`, as a string.
+    const PINNED_DIGEST_HASH_AFTER_LEGACY: &str = "ab1txe83jjpk5mdt9dg3h9fjcrcrxrr486x5ve7g5ug5xlhc0zdkcqfdvfsd35ayuguqs3dcw39dch0rxu3lj5krz84s6a4z7y0x3nd5sgsr9h4y";
+
+    type BlockHash = <CurrentNetwork as Network>::BlockHash;
+
+    /// Returns a legacy block hash.
+    fn pinned_legacy_previous_hash() -> BlockHash {
+        BlockHash::from_legacy_field(Field::from_u64(1234567890))
+    }
+
+    /// Returns a digest block hash.
+    fn pinned_digest_previous_hash() -> BlockHash {
+        BlockHash::from_digest(crate::header::test_helpers::byte_pattern::<64>(200, 3))
+    }
+
+    /// Returns the digest hash of the block with the given previous block hash and the given bytes of a block
+    /// header, on the network with the given ID.
+    fn expected_digest_hash(network_id: u16, previous_hash: &[u8], header: &[u8]) -> [u8; 64] {
+        Blake2b512::hash(&[&network_id.to_le_bytes()[..], previous_hash, header].concat(), b"AleoBlockHash000")
+    }
+
+    #[test]
+    fn test_pinned_digest_hash() -> Result<()> {
+        use crate::header::test_helpers::{
+            PINNED_V2_HEADER_HEX,
+            V2_HEADER_SIZE_IN_BYTES,
+            decode_hex,
+            pinned_v2_header,
+        };
+
+        let header = pinned_v2_header();
+        let header_bytes = decode_hex(PINNED_V2_HEADER_HEX);
+        assert_eq!(header.to_bytes_le()?, header_bytes);
+        assert_eq!((header.version(), header_bytes.len()), (2, V2_HEADER_SIZE_IN_BYTES));
+        test_helpers::print_vector("block_hash.header", &header_bytes);
+
+        for (name, previous_hash, size, pinned) in [
+            ("legacy", pinned_legacy_previous_hash(), 32, PINNED_DIGEST_HASH_AFTER_LEGACY_HEX),
+            ("digest", pinned_digest_previous_hash(), 65, PINNED_DIGEST_HASH_AFTER_DIGEST_HEX),
+        ] {
+            let previous_hash_bytes = previous_hash.to_bytes_le()?;
+            assert_eq!(previous_hash_bytes.len(), size);
+
+            let expected = expected_digest_hash(0, &previous_hash_bytes, &header_bytes);
+            let hash = Block::<CurrentNetwork>::compute_digest_hash(previous_hash, &header)?;
+            assert_eq!(hash, BlockHash::from_digest(expected));
+            assert_eq!(test_helpers::encode_hex(&expected), pinned);
+            // A digest block hash has no field element.
+            assert!(hash.to_legacy_field().is_err());
+
+            test_helpers::print_vector(&format!("block_hash.previous_hash.{name}"), &previous_hash_bytes);
+            test_helpers::print_vector(&format!("block_hash.{name}"), &expected);
+        }
+
+        let hash = Block::<CurrentNetwork>::compute_digest_hash(pinned_legacy_previous_hash(), &header)?;
+        assert_eq!(hash.to_string(), PINNED_DIGEST_HASH_AFTER_LEGACY);
+        Ok(())
+    }
+
+    #[test]
+    fn test_digest_hash_rejects_a_version_1_header() {
+        let rng = &mut TestRng::default();
+
+        let headers = [
+            crate::header::test_helpers::pinned_v1_header(),
+            crate::header::test_helpers::sample_block_header_v1(rng),
+            *test_helpers::sample_genesis_block(rng).header(),
+        ];
+        for header in headers {
+            assert_eq!(header.version(), 1);
+            for previous_hash in [pinned_legacy_previous_hash(), pinned_digest_previous_hash()] {
+                let error = Block::<CurrentNetwork>::compute_digest_hash(previous_hash, &header).unwrap_err();
+                assert_eq!(error.to_string(), "A version 1 block header has no digest block hash");
+            }
+        }
+    }
+
+    /// Returns a version 2 block header of `N` with fixed roots, at a height above 0, whose metadata holds the
+    /// given values in the order of `Metadata::new`, after the network ID.
+    fn header_v2_of<N: Network>(
+        roots: [u8; 7],
+        values: (u64, u32, u128, u128, u64, u64, u64, i64, i64),
+    ) -> Result<Header<N>> {
+        let root = |start: u8| crate::header::test_helpers::byte_pattern::<64>(start, 1);
+        let (round, height, weight, cumulative_proof_target, coinbase_target, proof_target, last_target, last, now) =
+            values;
+        Header::from_digest_roots(
+            Field::<N>::from_u64(u64::from(roots[0])).into(),
+            root(roots[1]),
+            root(roots[2]),
+            root(roots[3]),
+            root(roots[4]),
+            root(roots[5]),
+            [roots[6]; 32],
+            Metadata::new(
+                N::ID,
+                round,
+                height,
+                weight,
+                cumulative_proof_target,
+                coinbase_target,
+                proof_target,
+                last_target,
+                last,
+                now,
+            )?,
+        )
+    }
+
+    /// The roots and the metadata values of a header that `header_v2_of` returns on each network.
+    const ROOTS: [u8; 7] = [10, 20, 30, 40, 50, 60, 70];
+    const VALUES: (u64, u32, u128, u128, u64, u64, u64, i64, i64) =
+        (1000, 500, 7, 8, u64::MAX - 10, u64::MAX - 20, u64::MAX - 30, i64::MAX - 40, i64::MAX - 50);
+
+    #[test]
+    fn test_digest_hash_binds_the_network() -> Result<()> {
+        use console::network::TestnetV0;
+
+        let mainnet_header = header_v2_of::<CurrentNetwork>(ROOTS, VALUES)?;
+        let testnet_header = header_v2_of::<TestnetV0>(ROOTS, VALUES)?;
+
+        // The bytes of the two headers differ in the network ID of the metadata only.
+        let mainnet_bytes = mainnet_header.to_bytes_le()?;
+        let testnet_bytes = testnet_header.to_bytes_le()?;
+        let differences: Vec<_> = (0..mainnet_bytes.len()).filter(|i| mainnet_bytes[*i] != testnet_bytes[*i]).collect();
+        assert_eq!(differences, [1 + 32 + 5 * 64 + 32 + 1]);
+
+        // The same previous hash, on both networks.
+        let digest = crate::header::test_helpers::byte_pattern::<64>(200, 3);
+        let mainnet_previous_hash = BlockHash::from_digest(digest);
+        let testnet_previous_hash = <TestnetV0 as Network>::BlockHash::from_digest(digest);
+        let previous_hash_bytes = mainnet_previous_hash.to_bytes_le()?;
+        assert_eq!(testnet_previous_hash.to_bytes_le()?, previous_hash_bytes);
+
+        let mainnet_hash = Block::<CurrentNetwork>::compute_digest_hash(mainnet_previous_hash, &mainnet_header)?;
+        let testnet_hash = Block::<TestnetV0>::compute_digest_hash(testnet_previous_hash, &testnet_header)?;
+        assert_eq!(mainnet_hash, BlockHash::from_digest(expected_digest_hash(0, &previous_hash_bytes, &mainnet_bytes)));
+        assert_eq!(
+            testnet_hash,
+            <TestnetV0 as Network>::BlockHash::from_digest(expected_digest_hash(
+                1,
+                &previous_hash_bytes,
+                &testnet_bytes
+            ))
+        );
+
+        // The hash binds the network ID apart from the header: each of the four inputs has its own digest.
+        let digests = [
+            expected_digest_hash(0, &previous_hash_bytes, &mainnet_bytes),
+            expected_digest_hash(1, &previous_hash_bytes, &mainnet_bytes),
+            expected_digest_hash(0, &previous_hash_bytes, &testnet_bytes),
+            expected_digest_hash(1, &previous_hash_bytes, &testnet_bytes),
+        ];
+        for (i, digest) in digests.iter().enumerate() {
+            assert!(!digests[i + 1..].contains(digest), "digest {i} is not unique");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_digest_hash_binds_the_previous_hash_and_each_header_field() -> Result<()> {
+        let header = header_v2_of::<CurrentNetwork>(ROOTS, VALUES)?;
+        let previous_hash = pinned_digest_previous_hash();
+        let mut hashes = vec![Block::<CurrentNetwork>::compute_digest_hash(previous_hash, &header)?];
+
+        // Change the previous hash: another digest, a legacy hash, and the legacy hash of the first 31 bytes.
+        let previous_hash_bytes = previous_hash.to_bytes_le()?;
+        let mut other_digest = crate::header::test_helpers::byte_pattern::<64>(200, 3);
+        other_digest[63] ^= 1;
+        let truncated = BlockHash::read_le(&[&previous_hash_bytes[..31], &[0u8][..]].concat()[..])?;
+        assert!(truncated.to_legacy_field().is_ok());
+        for other in [BlockHash::from_digest(other_digest), pinned_legacy_previous_hash(), truncated] {
+            hashes.push(Block::<CurrentNetwork>::compute_digest_hash(other, &header)?);
+        }
+
+        // Change the previous state root and each of the six roots.
+        for i in 0..ROOTS.len() {
+            let mut roots = ROOTS;
+            roots[i] += 1;
+            let other = header_v2_of::<CurrentNetwork>(roots, VALUES)?;
+            hashes.push(Block::<CurrentNetwork>::compute_digest_hash(previous_hash, &other)?);
+        }
+        // Give one root the value of another.
+        let other = header_v2_of::<CurrentNetwork>([10, 30, 20, 40, 50, 60, 70], VALUES)?;
+        hashes.push(Block::<CurrentNetwork>::compute_digest_hash(previous_hash, &other)?);
+
+        // Change each value of the metadata.
+        let (round, height, weight, cumulative_proof_target, coinbase_target, proof_target, last_target, last, now) =
+            VALUES;
+        for values in [
+            (round + 1, height, weight, cumulative_proof_target, coinbase_target, proof_target, last_target, last, now),
+            (round, height + 1, weight, cumulative_proof_target, coinbase_target, proof_target, last_target, last, now),
+            (round, height, weight + 1, cumulative_proof_target, coinbase_target, proof_target, last_target, last, now),
+            (round, height, weight, cumulative_proof_target + 1, coinbase_target, proof_target, last_target, last, now),
+            (round, height, weight, cumulative_proof_target, coinbase_target + 1, proof_target, last_target, last, now),
+            (round, height, weight, cumulative_proof_target, coinbase_target, proof_target + 1, last_target, last, now),
+            (round, height, weight, cumulative_proof_target, coinbase_target, proof_target, last_target + 1, last, now),
+            (round, height, weight, cumulative_proof_target, coinbase_target, proof_target, last_target, last + 1, now),
+            (round, height, weight, cumulative_proof_target, coinbase_target, proof_target, last_target, last, now + 1),
+            // Two values of the metadata swap.
+            (round, height, cumulative_proof_target, weight, coinbase_target, proof_target, last_target, last, now),
+        ] {
+            let other = header_v2_of::<CurrentNetwork>(ROOTS, values)?;
+            assert_ne!(other, header);
+            hashes.push(Block::<CurrentNetwork>::compute_digest_hash(previous_hash, &other)?);
+        }
+
+        // Change one bit of each byte of the six roots, and read the header that the bytes encode.
+        let header_bytes = header.to_bytes_le()?;
+        for index in 1 + 32..1 + 32 + 5 * 64 + 32 {
+            let mut changed = header_bytes.clone();
+            changed[index] ^= 1;
+            let other = Header::<CurrentNetwork>::read_le_any_version(&changed[..])?;
+            assert_eq!(other.to_bytes_le()?, changed);
+            hashes.push(Block::<CurrentNetwork>::compute_digest_hash(previous_hash, &other)?);
+        }
+
+        // Each change gives another hash.
+        assert_eq!(hashes.len(), 1 + 3 + 7 + 1 + 10 + 352);
+        let unique: std::collections::HashSet<_> = hashes.iter().map(|hash| hash.to_string()).collect();
+        assert_eq!(unique.len(), hashes.len());
+        Ok(())
     }
 }
