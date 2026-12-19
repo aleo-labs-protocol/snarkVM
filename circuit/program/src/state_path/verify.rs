@@ -182,7 +182,7 @@ mod tests {
             let console_state_path =
                 console::state_path::test_helpers::sample_local_state_path::<CurrentNetwork>(None, rng).unwrap();
             // Sample the local state root.
-            let local_state_root = **console_state_path.transaction_id();
+            let local_state_root = *console_state_path.transaction_id();
 
             // Ensure the console state path is valid.
             console_state_path.verify(false, local_state_root).unwrap();

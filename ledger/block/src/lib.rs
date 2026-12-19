@@ -276,6 +276,11 @@ impl<N: Network> Block<N> {
         self.block_hash
     }
 
+    /// Returns the block's leaf in the block tree.
+    pub fn inclusion_hash(&self) -> Field<N> {
+        *self.block_hash
+    }
+
     /// Returns the previous block hash.
     pub const fn previous_hash(&self) -> N::BlockHash {
         self.previous_hash

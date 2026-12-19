@@ -46,11 +46,11 @@ type TransitionPath<A> = MerklePath<A, TRANSITION_DEPTH>;
 pub struct StatePath<A: Aleo> {
     /// The global state root (Public).
     global_state_root: Field<A>,
-    /// The Merkle path for the block hash.
+    /// The Merkle path for `block_hash` in the block tree.
     block_path: BlockPath<A>,
-    /// The block hash.
+    /// The block's leaf in the block tree.
     block_hash: Field<A>,
-    /// The previous block hash.
+    /// The previous block's leaf in the block tree.
     previous_block_hash: Field<A>,
     /// The block header root.
     header_root: Field<A>,
@@ -58,9 +58,9 @@ pub struct StatePath<A: Aleo> {
     header_path: HeaderPath<A>,
     /// The block header leaf.
     header_leaf: HeaderLeaf<A>,
-    /// The Merkle path for the transaction ID.
+    /// The Merkle path for `transaction_id` in the transactions tree.
     transactions_path: TransactionsPath<A>,
-    /// The transaction ID.
+    /// The root of the transaction tree, which is the transaction's leaf in the transactions tree.
     transaction_id: Field<A>,
     /// The Merkle path for the transaction leaf.
     transaction_path: TransactionPath<A>,
@@ -96,13 +96,13 @@ impl<A: Aleo> Inject for StatePath<A> {
         Self {
             global_state_root: Field::new(Mode::Public, *state_path.global_state_root()),
             block_path: BlockPath::new(mode, state_path.block_path().clone()),
-            block_hash: Field::new(mode, *state_path.block_hash()),
-            previous_block_hash: Field::new(mode, *state_path.previous_block_hash()),
+            block_hash: Field::new(mode, state_path.block_hash()),
+            previous_block_hash: Field::new(mode, state_path.previous_block_hash()),
             header_root: Field::new(mode, *state_path.header_root()),
             header_path: HeaderPath::new(mode, state_path.header_path().clone()),
             header_leaf: HeaderLeaf::new(mode, *state_path.header_leaf()),
             transactions_path: TransactionsPath::new(mode, state_path.transactions_path().clone()),
-            transaction_id: Field::new(mode, **state_path.transaction_id()),
+            transaction_id: Field::new(mode, *state_path.transaction_id()),
             transaction_path: TransactionPath::new(mode, state_path.transaction_path().clone()),
             transaction_leaf: TransactionLeaf::new(mode, *state_path.transaction_leaf()),
             transition_root: Field::new(mode, *state_path.transition_root()),
@@ -141,13 +141,13 @@ impl<A: Aleo> Eject for StatePath<A> {
         Self::Primitive::from(
             self.global_state_root.eject_value().into(),
             self.block_path.eject_value(),
-            self.block_hash.eject_value().into(),
-            self.previous_block_hash.eject_value().into(),
+            self.block_hash.eject_value(),
+            self.previous_block_hash.eject_value(),
             self.header_root.eject_value(),
             self.header_path.eject_value(),
             self.header_leaf.eject_value(),
             self.transactions_path.eject_value(),
-            self.transaction_id.eject_value().into(),
+            self.transaction_id.eject_value(),
             self.transaction_path.eject_value(),
             self.transaction_leaf.eject_value(),
             self.transition_root.eject_value(),

@@ -29,14 +29,14 @@ impl<N: Network> FromBytes for StatePath<N> {
         let global_state_root = N::StateRoot::read_le(&mut reader)?;
 
         let block_path = BlockPath::read_le(&mut reader)?;
-        let block_hash = N::BlockHash::read_le(&mut reader)?;
-        let previous_block_hash = N::BlockHash::read_le(&mut reader)?;
+        let block_hash = Field::read_le(&mut reader)?;
+        let previous_block_hash = Field::read_le(&mut reader)?;
         let header_root = Field::read_le(&mut reader)?;
         let header_path = HeaderPath::read_le(&mut reader)?;
         let header_leaf = HeaderLeaf::read_le(&mut reader)?;
         let transactions_path = TransactionsPath::read_le(&mut reader)?;
 
-        let transaction_id = FromBytes::read_le(&mut reader)?;
+        let transaction_id = Field::read_le(&mut reader)?;
         let transaction_path = FromBytes::read_le(&mut reader)?;
         let transaction_leaf = FromBytes::read_le(&mut reader)?;
         let transition_root = Field::read_le(&mut reader)?;

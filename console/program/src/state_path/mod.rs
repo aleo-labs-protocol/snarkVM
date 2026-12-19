@@ -38,22 +38,22 @@ use snarkvm_console_types::Field;
 pub struct StatePath<N: Network> {
     /// The global state root (Public).
     global_state_root: N::StateRoot,
-    /// The Merkle path for the block hash.
+    /// The Merkle path for `block_hash` in the block tree.
     block_path: BlockPath<N>,
-    /// The block hash.
-    block_hash: N::BlockHash,
-    /// The previous block hash.
-    previous_block_hash: N::BlockHash,
+    /// The block's leaf in the block tree.
+    block_hash: Field<N>,
+    /// The previous block's leaf in the block tree.
+    previous_block_hash: Field<N>,
     /// The block header root.
     header_root: Field<N>,
     /// The Merkle path for the block header leaf.
     header_path: HeaderPath<N>,
     /// The block header leaf.
     header_leaf: HeaderLeaf<N>,
-    /// The Merkle path for the transaction ID.
+    /// The Merkle path for `transaction_id` in the transactions tree.
     transactions_path: TransactionsPath<N>,
-    /// The transaction ID.
-    transaction_id: N::TransactionID,
+    /// The root of the transaction tree, which is the transaction's leaf in the transactions tree.
+    transaction_id: Field<N>,
     /// The Merkle path for the transaction leaf.
     transaction_path: TransactionPath<N>,
     /// The transaction leaf.
@@ -72,7 +72,7 @@ impl<N: Network> StatePath<N> {
     /// Initializes a new instance of `StatePath`.
     pub fn new_local(
         global_state_root: N::StateRoot,
-        local_state_root: N::TransactionID,
+        local_state_root: Field<N>,
         transaction_path: TransactionPath<N>,
         transaction_leaf: TransactionLeaf<N>,
         transition_root: Field<N>,
@@ -94,8 +94,8 @@ impl<N: Network> StatePath<N> {
         let header_root = *header_tree.root();
 
         // Compute an arbitrary block path.
-        let previous_block_hash: N::BlockHash = Field::<N>::zero().into();
-        let block_hash: N::BlockHash = previous_block_hash;
+        let previous_block_hash = Field::<N>::zero();
+        let block_hash = previous_block_hash;
         let block_hash_bits = block_hash.to_bits_le();
         let block_tree: BlockTree<N> = N::merkle_tree_bhp(std::slice::from_ref(&block_hash_bits))?;
         let block_path = block_tree.prove(0, &block_hash_bits)?;
@@ -125,13 +125,13 @@ impl<N: Network> StatePath<N> {
     pub fn from(
         global_state_root: N::StateRoot,
         block_path: BlockPath<N>,
-        block_hash: N::BlockHash,
-        previous_block_hash: N::BlockHash,
+        block_hash: Field<N>,
+        previous_block_hash: Field<N>,
         header_root: Field<N>,
         header_path: HeaderPath<N>,
         header_leaf: HeaderLeaf<N>,
         transactions_path: TransactionsPath<N>,
-        transaction_id: N::TransactionID,
+        transaction_id: Field<N>,
         transaction_path: TransactionPath<N>,
         transaction_leaf: TransactionLeaf<N>,
         transition_root: Field<N>,
@@ -169,13 +169,13 @@ impl<N: Network> StatePath<N> {
         &self.block_path
     }
 
-    /// Returns the block hash.
-    pub const fn block_hash(&self) -> N::BlockHash {
+    /// Returns the block's leaf in the block tree.
+    pub const fn block_hash(&self) -> Field<N> {
         self.block_hash
     }
 
-    /// Returns the previous block hash.
-    pub const fn previous_block_hash(&self) -> N::BlockHash {
+    /// Returns the previous block's leaf in the block tree.
+    pub const fn previous_block_hash(&self) -> Field<N> {
         self.previous_block_hash
     }
 
@@ -199,8 +199,8 @@ impl<N: Network> StatePath<N> {
         &self.transactions_path
     }
 
-    /// Returns the transaction ID.
-    pub const fn transaction_id(&self) -> &N::TransactionID {
+    /// Returns the root of the transaction tree.
+    pub const fn transaction_id(&self) -> &Field<N> {
         &self.transaction_id
     }
 
@@ -281,8 +281,8 @@ pub mod test_helpers {
         let header_root = header_tree.root();
         let header_path = header_tree.prove(1, &header_leaf.to_bits_le())?;
 
-        let previous_block_hash: N::BlockHash = Field::<N>::rand(rng).into();
-        let preimage = (*previous_block_hash).to_bits_le().into_iter().chain(header_root.to_bits_le());
+        let previous_block_hash = Field::<N>::rand(rng);
+        let preimage = previous_block_hash.to_bits_le().into_iter().chain(header_root.to_bits_le());
         let block_hash = N::hash_bhp1024(&preimage.collect::<Vec<_>>())?;
 
         // Construct the global state root and block path.
@@ -293,13 +293,13 @@ pub mod test_helpers {
         Ok(StatePath::<N>::from(
             global_state_root.into(),
             block_path,
-            block_hash.into(),
+            block_hash,
             previous_block_hash,
             *header_root,
             header_path,
             header_leaf,
             transactions_path,
-            transaction_id.into(),
+            transaction_id,
             transaction_path,
             transaction_leaf,
             transition_root,
@@ -353,8 +353,8 @@ pub mod test_helpers {
         let header_root = header_tree.root();
         let header_path = header_tree.prove(random_header_index as usize, &header_leaf.to_bits_le())?;
 
-        let previous_block_hash: N::BlockHash = Field::<N>::rand(rng).into();
-        let block_hash: N::BlockHash = Field::<N>::rand(rng).into();
+        let previous_block_hash = Field::<N>::rand(rng);
+        let block_hash = Field::<N>::rand(rng);
 
         // Construct the global state root and block path.
         let block_tree: BlockTree<N> = N::merkle_tree_bhp(&[block_hash.to_bits_le()])?;
@@ -370,7 +370,7 @@ pub mod test_helpers {
             header_path,
             header_leaf,
             transactions_path,
-            transaction_id.into(),
+            transaction_id,
             transaction_path,
             transaction_leaf,
             transition_root,

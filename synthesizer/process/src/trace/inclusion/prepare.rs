@@ -68,7 +68,7 @@ macro_rules! prepare_impl {
                 Some(tasks) => {
                     for task in tasks {
                         // Retrieve the local state root.
-                        let local_state_root = (*transaction_tree.root()).into();
+                        let local_state_root = *transaction_tree.root();
 
                         // Construct the state path.
                         let state_path = match &task.local {
