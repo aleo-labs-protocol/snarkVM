@@ -21,6 +21,7 @@
 use super::{
     test_builtin::{
         PRIORITY_FEE,
+        TRANSFER_PUBLIC_SPEND,
         action_body,
         activation_height,
         confirmed_operations,
@@ -507,7 +508,7 @@ fn test_builtin_staking_cycle() {
     // Fund the new accounts. The withdrawal address of the delegator gets the fee of one unbond.
     let unbond = BuiltinAction::UnbondPublic { staker: delegator, amount: MIN_DELEGATOR_STAKE };
     let unbond_fee = total_fee(&builtin(&env, &delegator_withdrawal_key, &unbond, 0, rng));
-    assert_eq!(unbond_fee, 1_000 + 389 + PRIORITY_FEE);
+    assert_eq!(unbond_fee, 1_000 + 389 + UNBOND_PUBLIC_SPEND + PRIORITY_FEE);
     let funding = [
         (validator, MIN_VALIDATOR_STAKE + CREDIT),
         (validator_withdrawal, CREDIT),
@@ -515,14 +516,14 @@ fn test_builtin_staking_cycle() {
         (delegator_withdrawal, unbond_fee),
     ];
     fund(&env, &funding, rng);
-    let mut fees = funding.iter().map(|_| 1_000 + 389 + PRIORITY_FEE).sum::<u64>();
+    let mut fees = funding.iter().map(|_| 1_000 + 389 + TRANSFER_PUBLIC_SPEND + PRIORITY_FEE).sum::<u64>();
     assert_eq!(supply(&env) + fees, supply_before);
 
     // A new validator bonds, and joins the committee, open to stakers.
     let action =
         BuiltinAction::BondValidator { withdrawal: validator_withdrawal, amount: MIN_VALIDATOR_STAKE, commission: 10 };
     let fee = accept(&env, &validator_key, &action, 7, rng);
-    assert_eq!(fee, 1_000 + 390 + PRIORITY_FEE);
+    assert_eq!(fee, 1_000 + 390 + BOND_VALIDATOR_SPEND + PRIORITY_FEE);
     fees += fee;
     assert_eq!(entry(&env, "committee", validator), value("{ is_open: true, commission: 10u8 }"));
     assert_eq!(
@@ -537,7 +538,7 @@ fn test_builtin_staking_cycle() {
     // A delegator bonds to the new validator.
     let action = BuiltinAction::BondPublic { validator, withdrawal: delegator_withdrawal, amount: MIN_DELEGATOR_STAKE };
     let fee = accept(&env, &delegator_key, &action, 6, rng);
-    assert_eq!(fee, 1_000 + 422 + PRIORITY_FEE);
+    assert_eq!(fee, 1_000 + 422 + BOND_PUBLIC_SPEND + PRIORITY_FEE);
     fees += fee;
     assert_eq!(
         entry(&env, "bonded", delegator),
@@ -551,7 +552,7 @@ fn test_builtin_staking_cycle() {
 
     // The validator closes to new stakers, and opens again.
     let fee = accept(&env, &validator_key, &BuiltinAction::SetValidatorState { is_open: false }, 2, rng);
-    assert_eq!(fee, 1_000 + 349 + PRIORITY_FEE);
+    assert_eq!(fee, 1_000 + 349 + SET_VALIDATOR_STATE_SPEND + PRIORITY_FEE);
     fees += fee;
     assert_eq!(entry(&env, "committee", validator), value("{ is_open: false, commission: 10u8 }"));
     fees += accept(&env, &validator_key, &BuiltinAction::SetValidatorState { is_open: true }, 2, rng);
@@ -613,7 +614,7 @@ fn test_builtin_staking_cycle() {
     // The balances add up: every microcredit is in a public balance, or it was a fee.
     assert_eq!(supply(&env) + fees, supply_before);
     let validator_fees = balance(&env, validator_withdrawal) - MIN_VALIDATOR_STAKE;
-    assert_eq!(validator_fees, CREDIT - (1_000 + 389 + PRIORITY_FEE));
+    assert_eq!(validator_fees, CREDIT - (1_000 + 389 + UNBOND_PUBLIC_SPEND + PRIORITY_FEE));
     assert_eq!(entries(&env, "unbonding").len(), 0);
 }
 

@@ -74,7 +74,7 @@ fn vector_body() -> Result<(BuiltinBody<CurrentNetwork>, PrivateKey<CurrentNetwo
         genesis: CurrentField::from_u64(1).into(),
         state_root: CurrentField::from_u64(2).into(),
         expires_at: 420,
-        base_fee: 1_389,
+        base_fee: 2_694,
         priority_fee: 7,
         salt: std::array::from_fn(|index| u8::try_from(index).expect("Salt has 32 bytes")),
         signer: Address::try_from(&key)?,
@@ -112,7 +112,7 @@ fn vector_transfer_public() -> Result<()> {
         &body.salt,
         &state_root,
         &420u32.to_le_bytes(),
-        &1_389u64.to_le_bytes(),
+        &2_694u64.to_le_bytes(),
         &7u64.to_le_bytes(),
         &[0],
         &signer_bytes,
@@ -173,8 +173,8 @@ fn vector_transfer_public() -> Result<()> {
     assert_eq!(body.to_bytes_le()?, unsigned);
     assert_eq!(BuiltinBody::from_bytes_le(&unsigned)?, body);
     assert_eq!(body.intent_field()?, intent);
-    assert_eq!(body.minimum_base_fee()?, 1_389);
-    assert_eq!(body.total_fee()?, 1_396);
+    assert_eq!(body.minimum_base_fee()?, 2_694);
+    assert_eq!(body.total_fee()?, 2_701);
     assert_eq!(body.function_name(), "transfer_public");
     let signed = sign(body.clone(), &key, SIGNATURE_RNG_SEED)?;
     let signed_wire = [unsigned, authorization.clone()].concat();
@@ -200,7 +200,7 @@ fn vector_transfer_public() -> Result<()> {
                 "genesis": body.genesis,
                 "state_root": body.state_root,
                 "expires_at": 420,
-                "base_fee": 1_389,
+                "base_fee": 2_694,
                 "priority_fee": 7,
                 "salt": body.salt,
                 "signer": signer,
@@ -224,8 +224,8 @@ fn vector_transfer_public() -> Result<()> {
     assert_eq!(transaction.transition_ids().count(), 0);
     assert_eq!(transaction.clone().into_transitions().next(), None);
     assert_eq!(transaction.fee_transition(), None);
-    assert_eq!(*transaction.fee_amount()?, 1_396);
-    assert_eq!(*transaction.base_fee_amount()?, 1_389);
+    assert_eq!(*transaction.fee_amount()?, 2_701);
+    assert_eq!(*transaction.base_fee_amount()?, 2_694);
     assert_eq!(*transaction.priority_fee_amount()?, 7);
     assert_eq!(transaction.builtin().map(|signed| &signed.body), Some(&body));
     assert!(transaction.execution().is_none());

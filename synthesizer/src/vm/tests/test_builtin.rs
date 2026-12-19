@@ -29,7 +29,7 @@ use snarkvm_ledger_block::{BuiltinAction, BuiltinBody, SignedBuiltin, Transactio
 pub(super) const PRIORITY_FEE: u64 = 5;
 
 /// The compute spend of a `transfer_public` built-in at the built-in version.
-const TRANSFER_PUBLIC_SPEND: u64 = 1_305;
+pub(super) const TRANSFER_PUBLIC_SPEND: u64 = 1_305;
 
 /// Returns the first block height of the built-in version.
 pub(super) fn activation_height() -> u32 {
@@ -182,7 +182,7 @@ fn test_builtin_transfer_public_accepted() {
     let amount = 123_456_789;
     let transaction = transfer(&env, 1, recipient, amount, 1, rng);
     let fee = total_fee(&transaction);
-    assert_eq!(fee, 1_000 + 389 + PRIORITY_FEE);
+    assert_eq!(fee, 1_000 + 389 + TRANSFER_PUBLIC_SPEND + PRIORITY_FEE);
     let signer_before = env.public_balance(signer);
 
     let block = env.add_block(std::slice::from_ref(&transaction), rng);
@@ -636,8 +636,34 @@ fn test_builtin_compute_spend_matches_execution() {
     assert_eq!(builtin_spend, transfer_spend(&env));
     assert_eq!(builtin_spend, TRANSFER_PUBLIC_SPEND);
 
-    // The fee of the built-in does not include its compute spend.
-    assert_eq!(total_fee(&builtin), 1_000 + 389 + PRIORITY_FEE);
+    // The base fee of the built-in charges its compute spend, as the base fee of the execution does.
+    assert_eq!(total_fee(&builtin), 1_000 + 389 + builtin_spend + PRIORITY_FEE);
+}
+
+#[test]
+#[ignore = "slow"]
+fn test_builtin_base_fee_without_the_compute_charge_refused() {
+    let rng = &mut TestRng::default();
+    let env = env_before_activation(rng);
+    let signer = env.address(3);
+    let recipient = fresh_address(rng);
+    let spend = transfer_spend(&env);
+
+    // A base fee of the operation cost and the storage charge alone is refused at inclusion, and the block aborts it.
+    let mut storage_only = body(&env, signer, recipient, 1, 10, 1);
+    let size = u64::try_from(sign(storage_only.clone(), &env.keys[3], rng).to_bytes_le().unwrap().len()).unwrap();
+    storage_only.base_fee = 1_000 + size;
+    let storage_only = sign(storage_only, &env.keys[3], rng);
+    let error = env.vm.check_transaction(&storage_only, None, rng).unwrap_err().to_string();
+    assert!(error.contains("insufficient base fee"), "{error}");
+
+    // The minimum base fee adds the compute spend, and a built-in that pays it is accepted.
+    let full = sign(body(&env, signer, recipient, 1, 10, 2), &env.keys[3], rng);
+    assert_eq!(full.builtin().unwrap().body.base_fee, 1_000 + size + spend);
+    env.vm.check_transaction(&full, None, rng).unwrap();
+    let block = env.add_block(&[storage_only.clone(), full.clone()], rng);
+    assert_eq!(outcome(&block, &storage_only), "aborted");
+    assert_eq!(outcome(&block, &full), "accepted");
 }
 
 #[test]

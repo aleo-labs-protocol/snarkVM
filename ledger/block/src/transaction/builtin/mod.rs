@@ -31,6 +31,18 @@ const CALL_VERSION: u8 = 1;
 const INTENT_DOMAIN: &[u8] = b"aleo/builtin/intent/v1";
 /// The fixed part of the minimum base fee, in microcredits.
 const OPERATION_COST: u64 = 1_000;
+/// The compute charge of `bond_validator`, in microcredits. See `BuiltinAction::compute_charge`.
+const BOND_VALIDATOR_COMPUTE_CHARGE: u64 = 4_702;
+/// The compute charge of `bond_public`, in microcredits.
+const BOND_PUBLIC_COMPUTE_CHARGE: u64 = 4_102;
+/// The compute charge of `unbond_public`, in microcredits.
+const UNBOND_PUBLIC_COMPUTE_CHARGE: u64 = 9_397;
+/// The compute charge of `claim_unbond_public`, in microcredits.
+const CLAIM_UNBOND_PUBLIC_COMPUTE_CHARGE: u64 = 1_735;
+/// The compute charge of `set_validator_state`, in microcredits.
+const SET_VALIDATOR_STATE_COMPUTE_CHARGE: u64 = 714;
+/// The compute charge of `transfer_public`, in microcredits.
+const TRANSFER_PUBLIC_COMPUTE_CHARGE: u64 = 1_305;
 /// The kind byte of an Aleo account address. It precedes the signer and every address argument in
 /// the body, and it is the tag of the authorization.
 /// Kinds `1` and `2` are reserved for addresses that are not Aleo accounts.
@@ -118,6 +130,26 @@ impl<N: Network> BuiltinAction<N> {
         }
     }
 
+    /// Returns the compute charge in microcredits: what an execution of one transition of the
+    /// mirrored `credits.aleo` function pays in its base fee for the function's finalize scope. That
+    /// is the finalize cost of the scope, divided by `N::ARC_0005_COMPUTE_DISCOUNT`, and it equals
+    /// the compute spend of the action.
+    ///
+    /// The charges are those of every consensus version from `BUILTIN_CONSENSUS_VERSION` to the
+    /// latest. A consensus version that changes the finalize cost of one of these scopes must make
+    /// the charge depend on the consensus version, or the charge will differ from what an execution
+    /// pays.
+    pub fn compute_charge(&self) -> u64 {
+        match self {
+            Self::BondValidator { .. } => BOND_VALIDATOR_COMPUTE_CHARGE,
+            Self::BondPublic { .. } => BOND_PUBLIC_COMPUTE_CHARGE,
+            Self::UnbondPublic { .. } => UNBOND_PUBLIC_COMPUTE_CHARGE,
+            Self::ClaimUnbondPublic { .. } => CLAIM_UNBOND_PUBLIC_COMPUTE_CHARGE,
+            Self::SetValidatorState { .. } => SET_VALIDATOR_STATE_COMPUTE_CHARGE,
+            Self::TransferPublic { .. } => TRANSFER_PUBLIC_COMPUTE_CHARGE,
+        }
+    }
+
     /// Checks the arguments against `signer`, without ledger state. For a staking action, these
     /// are the assertions in the body of the `credits.aleo` function, which no proof enforces here.
     ///
@@ -173,8 +205,9 @@ impl<N: Network> BuiltinBody<N> {
         Ok(Self { base_fee: body.minimum_base_fee()?, ..body })
     }
 
-    /// Returns the minimum base fee for the complete transaction: `OPERATION_COST` plus the storage
-    /// charge of the wire encoding, under the execution storage schedule.
+    /// Returns the minimum base fee for the complete transaction: `OPERATION_COST`, plus the
+    /// storage charge of the wire encoding under the execution storage schedule, plus the compute
+    /// charge of the action (see [`BuiltinAction::compute_charge`]).
     pub fn minimum_base_fee(&self) -> Result<u64> {
         // The transaction header holds the version byte, the variant byte and a 32-byte transaction ID.
         let size = u64::try_from(34 + self.to_bytes_le()?.len() + LEGACY_AUTHORIZATION_SIZE)?;
@@ -184,7 +217,10 @@ impl<N: Network> BuiltinBody<N> {
             size.checked_mul(size).ok_or_else(|| anyhow!("Built-in storage charge overflow"))?
                 / N::EXECUTION_STORAGE_FEE_SCALING_FACTOR
         };
-        Ok(OPERATION_COST + storage_cost)
+        OPERATION_COST
+            .checked_add(storage_cost)
+            .and_then(|fee| fee.checked_add(self.action.compute_charge()))
+            .ok_or_else(|| anyhow!("Built-in minimum base fee overflow"))
     }
 
     /// Returns the checked sum of the base and priority fees in microcredits.

@@ -88,6 +88,8 @@ struct Case {
     kinds: Vec<usize>,
     /// The byte size of the complete transaction.
     size: usize,
+    /// The compute charge: the compute spend of the action.
+    compute: u64,
 }
 
 /// Returns one case for each built-in action whose arguments this crate encodes.
@@ -104,6 +106,7 @@ fn cases() -> Result<Vec<Case>> {
             json: vec![("withdrawal", json!(withdrawal)), ("amount", json!(amount)), ("commission", json!(15))],
             kinds: vec![0],
             size: 390,
+            compute: 4_702,
         },
         Case {
             action: BuiltinAction::BondPublic { validator, withdrawal, amount },
@@ -113,6 +116,7 @@ fn cases() -> Result<Vec<Case>> {
             json: vec![("validator", json!(validator)), ("withdrawal", json!(withdrawal)), ("amount", json!(amount))],
             kinds: vec![0, 33],
             size: 422,
+            compute: 4_102,
         },
         Case {
             action: BuiltinAction::UnbondPublic { staker, amount },
@@ -122,6 +126,7 @@ fn cases() -> Result<Vec<Case>> {
             json: vec![("staker", json!(staker)), ("amount", json!(amount))],
             kinds: vec![0],
             size: 389,
+            compute: 9_397,
         },
         Case {
             action: BuiltinAction::ClaimUnbondPublic { staker },
@@ -131,6 +136,7 @@ fn cases() -> Result<Vec<Case>> {
             json: vec![("staker", json!(staker))],
             kinds: vec![0],
             size: 381,
+            compute: 1_735,
         },
         Case {
             action: BuiltinAction::SetValidatorState { is_open: true },
@@ -140,6 +146,7 @@ fn cases() -> Result<Vec<Case>> {
             json: vec![("is_open", json!(true))],
             kinds: vec![],
             size: 349,
+            compute: 714,
         },
         Case {
             action: BuiltinAction::TransferPublic { recipient, amount },
@@ -149,6 +156,7 @@ fn cases() -> Result<Vec<Case>> {
             json: vec![("recipient", json!(recipient)), ("amount", json!(amount))],
             kinds: vec![0],
             size: 389,
+            compute: 1_305,
         },
     ])
 }
@@ -216,10 +224,10 @@ fn actions_round_trip() -> Result<()> {
         assert_eq!(body.to_bytes_le()?, unsigned, "{}", case.function);
         assert_eq!(BuiltinBody::from_bytes_le(&unsigned)?, body);
 
-        // The size and the minimum base fee.
+        // The size and the minimum base fee: the operation cost, the storage charge and the compute charge.
         assert_eq!(ENVELOPE_SIZE + unsigned.len(), case.size, "{}", case.function);
-        assert_eq!(body.minimum_base_fee()?, 1_000 + case.size as u64, "{}", case.function);
-        assert_eq!(body.base_fee, 1_000 + case.size as u64);
+        assert_eq!(body.minimum_base_fee()?, 1_000 + case.size as u64 + case.compute, "{}", case.function);
+        assert_eq!(body.base_fee, 1_000 + case.size as u64 + case.compute);
 
         // The signed call and the transaction.
         let signed = SignedBuiltin::sign_legacy(body.clone(), &key(SIGNER_KEY_SEED), &mut TestRng::from_seed(1))?;

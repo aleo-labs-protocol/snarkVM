@@ -242,6 +242,7 @@ pub fn transaction_compute_spend_in_microcredits<N: Network>(
 /// Returns the compute spend for a built-in action in microcredits.
 /// Like the compute spend of an execution, this limits the single-threaded compute of a transaction, a batch
 /// and a block. This does NOT represent the fee of a built-in transaction, which is `BuiltinBody::minimum_base_fee`.
+/// That fee includes `BuiltinAction::compute_charge`, which equals this spend.
 ///
 /// A built-in action performs the reads and writes of the finalize scope of the `credits.aleo` function it
 /// mirrors: a staking action runs that scope, and `transfer_public` writes what it writes. The spend is the
@@ -1572,6 +1573,7 @@ mod tests {
         network::{ConsensusVersion, MainnetV0, TestnetV0, prelude::consensus_config_value_by_version},
         types::Address,
     };
+    use snarkvm_ledger_block::{BUILTIN_CONSENSUS_VERSION, Transition};
     use snarkvm_synthesizer_program::Program;
     use snarkvm_synthesizer_snark::VerifyingKey;
     use std::sync::Arc;
@@ -1744,16 +1746,83 @@ finalize price:
         test_storage_cost_bounds::<TestnetV0>();
     }
 
-    /// The minimum base fee of a built-in transaction is `1_000` microcredits plus the execution storage cost of
-    /// its wire size.
+    /// Returns one built-in action of each kind, with random arguments.
+    fn sample_builtin_actions(rng: &mut TestRng) -> Vec<BuiltinAction<MainnetV0>> {
+        vec![
+            BuiltinAction::BondValidator {
+                withdrawal: Address::rand(rng),
+                amount: rng.random_range(1_000_000..u64::MAX),
+                commission: 5,
+            },
+            BuiltinAction::BondPublic {
+                validator: Address::rand(rng),
+                withdrawal: Address::rand(rng),
+                amount: rng.random_range(1_000_000..u64::MAX),
+            },
+            BuiltinAction::UnbondPublic { staker: Address::rand(rng), amount: rng.random() },
+            BuiltinAction::ClaimUnbondPublic { staker: Address::rand(rng) },
+            BuiltinAction::SetValidatorState { is_open: rng.random() },
+            BuiltinAction::TransferPublic { recipient: Address::rand(rng), amount: rng.random() },
+        ]
+    }
+
+    /// Returns every consensus version from the built-in version to the latest.
+    fn builtin_consensus_versions() -> Vec<ConsensusVersion> {
+        (BUILTIN_CONSENSUS_VERSION as u16..=ConsensusVersion::latest() as u16)
+            .map(|version| ConsensusVersion::from_bytes_le(&version.to_le_bytes()).unwrap())
+            .collect()
+    }
+
+    /// Returns the finalize cost that an execution of one transition of `credits.aleo/{function_name}` pays in
+    /// its base fee at `consensus_version`.
+    fn credits_execution_finalize_cost(
+        process: &Process<MainnetV0>,
+        function_name: &str,
+        consensus_version: ConsensusVersion,
+        rng: &mut TestRng,
+    ) -> u64 {
+        let function_name = Identifier::from_str(function_name).unwrap();
+        let transition = Transition::new(
+            ProgramID::credits(),
+            function_name,
+            vec![],
+            vec![],
+            rng.random(),
+            rng.random(),
+            rng.random(),
+        )
+        .unwrap();
+        let execution = Execution::from([transition].into_iter(), Field::<MainnetV0>::rand(rng).into(), None).unwrap();
+        let (_, (_, finalize_cost)) = execution_cost(process, &execution, consensus_version).unwrap();
+        finalize_cost
+    }
+
+    /// The minimum base fee of a built-in transaction is `1_000` microcredits, plus the execution storage cost of
+    /// its wire size, plus what an execution of one transition of the mirrored `credits.aleo` function pays for its
+    /// finalize scope. That last part is the compute spend of the built-in, at every consensus version from the
+    /// built-in version.
     #[test]
-    fn test_builtin_minimum_base_fee_matches_execution_storage_cost() {
+    fn test_builtin_minimum_base_fee_matches_execution_cost() {
         let rng = &mut TestRng::default();
-        for _ in 0..4 {
-            let transaction = snarkvm_ledger_test_helpers::sample_builtin_transaction(rng);
+        let process = Process::<MainnetV0>::load().unwrap();
+        let genesis = Field::<MainnetV0>::rand(rng).into();
+        let state_root = Field::<MainnetV0>::rand(rng).into();
+        for action in sample_builtin_actions(rng) {
+            let transaction =
+                snarkvm_ledger_test_helpers::sample_builtin_transaction_of(genesis, state_root, action, rng);
             let size = u64::try_from(transaction.to_bytes_le().unwrap().len()).unwrap();
-            let minimum_base_fee = transaction.builtin().unwrap().body.minimum_base_fee().unwrap();
-            assert_eq!(minimum_base_fee, 1_000 + execution_storage_cost::<MainnetV0>(size));
+            let body = &transaction.builtin().unwrap().body;
+            let function_name = body.function_name();
+            for consensus_version in builtin_consensus_versions() {
+                let finalize_cost = credits_execution_finalize_cost(&process, function_name, consensus_version, rng);
+                let spend = builtin_compute_spend_in_microcredits(&process, &body.action, consensus_version).unwrap();
+                assert_eq!(spend, finalize_cost, "{function_name} at {consensus_version}");
+                assert_eq!(
+                    body.minimum_base_fee().unwrap(),
+                    1_000 + execution_storage_cost::<MainnetV0>(size) + finalize_cost,
+                    "{function_name} at {consensus_version}"
+                );
+            }
         }
     }
 
