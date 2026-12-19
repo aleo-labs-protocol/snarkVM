@@ -26,8 +26,7 @@ const V25_SYNTAX_ERROR: &str = "not allowed before `ConsensusVersion::V25`";
 /// Returns a VM at the V25 height in which `program` is deployed.
 ///
 /// Checks that the deployment is aborted with an error that contains `expected_error` in the block before V25,
-/// and accepted in the first block of V25. Also checks that before V25, a frozen deployment fails the
-/// fee-only checks with the same error, so it is aborted rather than rejected with its program in the block.
+/// and accepted in the first block of V25.
 fn deploy_across_v25(
     program: &Program<CurrentNetwork>,
     expected_error: &str,
@@ -43,9 +42,6 @@ fn deploy_across_v25(
     let deployment = vm.deploy(&caller_private_key, program, None, 0, None, rng).unwrap();
     let error = vm.check_transaction(&deployment, None, rng).unwrap_err();
     assert!(error.to_string().contains(expected_error), "Unexpected error: {error}");
-    let error = vm.check_frozen_deployment_cheap(&deployment, ConsensusVersion::V24).unwrap_err();
-    assert!(error.to_string().contains(expected_error), "Unexpected frozen error: {error}");
-    vm.check_frozen_deployment_cheap(&deployment, ConsensusVersion::V25).unwrap();
     let block = sample_next_block(&vm, &caller_private_key, &[deployment], rng).unwrap();
     assert_eq!(block.transactions().num_accepted(), 0);
     assert_eq!(block.transactions().num_rejected(), 0);

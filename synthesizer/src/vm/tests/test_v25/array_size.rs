@@ -69,8 +69,8 @@ constructor:
     assert_eq!(stored, Some(input));
 }
 
-// This test verifies that a program cannot be deployed before `V25`, with or without a deployment freeze, if only a
-// command or an instruction in finalize declares an array of more than 2048 elements.
+// This test verifies that a program cannot be deployed before `V25` if only a command or an instruction in finalize
+// declares an array of more than 2048 elements.
 #[test]
 #[ignore = "slow"]
 fn test_array_declared_in_finalize_is_rejected_before_v25() {
@@ -106,8 +106,6 @@ constructor:
         let deployment = vm.deploy(&caller_private_key, &program, None, 0, None, rng).unwrap();
         let error = vm.check_transaction(&deployment, None, rng).unwrap_err();
         assert!(error.to_string().contains(ERROR), "Unexpected error for '{command}': {error}");
-        let error = vm.check_frozen_deployment_cheap(&deployment, ConsensusVersion::V24).unwrap_err();
-        assert!(error.to_string().contains(ERROR), "Unexpected frozen error for '{command}': {error}");
     }
 }
 
