@@ -207,13 +207,49 @@ mod tests {
             crate::transaction::test_helpers::sample_fee_public_transaction(rng),
         ] {
             let mut bytes = transaction.to_bytes_le()?;
-            let id: <CurrentNetwork as Network>::TransactionID = Field::<CurrentNetwork>::rand(rng).into();
+            let id = <CurrentNetwork as Network>::TransactionID::from_legacy_field(Field::rand(rng));
             bytes[2..34].copy_from_slice(&id.to_bytes_le()?);
 
             assert!(Transaction::<CurrentNetwork>::read_le(&bytes[..]).is_err());
             let candidate = Transaction::<CurrentNetwork>::read_le_unchecked(&bytes[..])?;
             assert_eq!(candidate.id(), id);
             assert_eq!(candidate.to_bytes_le()?, bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_digest_id_is_rejected() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        for transaction in [
+            crate::transaction::test_helpers::sample_deployment_transaction(2, Uniform::rand(rng), false, true, rng),
+            crate::transaction::test_helpers::sample_execution_transaction_with_fee(true, rng, 0),
+            crate::transaction::test_helpers::sample_fee_public_transaction(rng),
+        ] {
+            // Replace the 32-byte ID with a 65-byte digest ID.
+            let expected = transaction.to_bytes_le()?;
+            let id = <CurrentNetwork as Network>::TransactionID::from_digest([rng.random(); 64]);
+            let bytes = [&expected[..2], &id.to_bytes_le()?[..], &expected[34..]].concat();
+
+            // A checked read and an unchecked read both reject the ID.
+            assert!(Transaction::<CurrentNetwork>::read_le(&bytes[..]).is_err());
+            assert!(Transaction::<CurrentNetwork>::read_le_unchecked(&bytes[..]).is_err());
+
+            // A transaction that holds the ID writes these bytes, and has no inclusion root.
+            let candidate = match transaction.clone() {
+                Transaction::Deploy(_, deployment_id, owner, deployment, fee) => {
+                    Transaction::Deploy(id, deployment_id, owner, deployment, fee)
+                }
+                Transaction::Execute(_, execution_id, execution, fee) => {
+                    Transaction::Execute(id, execution_id, execution, fee)
+                }
+                Transaction::Fee(_, fee) => Transaction::Fee(id, fee),
+            };
+            assert_eq!(candidate.id(), id);
+            assert_eq!(candidate.to_bytes_le()?, bytes);
+            assert!(candidate.inclusion_root().is_err());
+            assert_eq!(transaction.inclusion_root()?, transaction.to_root()?);
         }
         Ok(())
     }
