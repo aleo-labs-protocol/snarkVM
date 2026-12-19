@@ -155,6 +155,11 @@ mod tests {
     /// ratified finalize operations, encoded as hex.
     const PINNED_FINALIZE_DIGEST_ROOT_HEX: &str = "1294e8eff3c348f30e63d92316c2b2e8625e9ac1c9d04d86b3cb04340a204b14d90ce1d34afb20b56ed0c62b6f1b9275531f00f8d82b89ed52eb82b5734498d8";
 
+    /// The number of bytes in the digest leaf of an accepted transaction: the variant, the index and the digest ID.
+    const ACCEPTED_LEAF_SIZE: usize = 1 + 4 + 64;
+    /// The number of bytes in the digest leaf of a rejected transaction, which also holds the rejected digest.
+    const REJECTED_LEAF_SIZE: usize = ACCEPTED_LEAF_SIZE + 64;
+
     /// Returns the leaf of the confirmed transaction in the digest Merkle tree for transactions, from the bytes of
     /// the transaction and of the rejected deployment or execution, without their proofs.
     fn expected_leaf(confirmed: &ConfirmedTransaction<CurrentNetwork>) -> Result<Vec<u8>> {
@@ -171,11 +176,17 @@ mod tests {
             ConfirmedTransaction::RejectedDeploy(..) => 2u8,
             ConfirmedTransaction::RejectedExecute(..) => 3u8,
         };
-        let rejected = match confirmed.to_rejected() {
-            Some(rejected) => rejected.to_bytes_le()?,
+        let rejected = match rejected_bytes(confirmed)? {
+            Some(bytes) => Blake2b512::hash(&bytes, b"AleoRejectedTx00").to_vec(),
             None => vec![],
         };
         Ok([&[variant][..], &confirmed.index().to_le_bytes()[..], &digest[..], &rejected[..]].concat())
+    }
+
+    /// Returns the bytes of the rejected deployment or execution of the confirmed transaction, without the proof of
+    /// the execution, if the confirmed transaction is rejected.
+    fn rejected_bytes(confirmed: &ConfirmedTransaction<CurrentNetwork>) -> Result<Option<Vec<u8>>> {
+        without_proofs(confirmed)?.to_rejected().map(ToBytes::to_bytes_le).transpose()
     }
 
     /// Returns the confirmed transaction with the contents of `confirmed`, without any proof.
@@ -347,19 +358,107 @@ mod tests {
         assert_eq!(transactions.len(), 4);
 
         let leaves = confirmed.iter().map(expected_leaf).collect::<Result<Vec<_>>>()?;
-        // The leaf of an accepted transaction is the variant, the index and the digest ID.
-        assert_eq!(leaves[0].len(), 1 + 4 + 64);
-        assert_eq!(leaves[1].len(), 1 + 4 + 64);
-        // The leaf of a rejected transaction also holds the rejected deployment or execution.
-        assert!(leaves[2].len() > 1 + 4 + 64);
-        assert!(leaves[3].len() > 1 + 4 + 64);
+        assert_eq!(leaves[0].len(), ACCEPTED_LEAF_SIZE);
+        assert_eq!(leaves[1].len(), ACCEPTED_LEAF_SIZE);
+        assert_eq!(leaves[2].len(), REJECTED_LEAF_SIZE);
+        assert_eq!(leaves[3].len(), REJECTED_LEAF_SIZE);
         for (confirmed, leaf) in confirmed.iter().zip_eq(&leaves) {
             assert_eq!(confirmed.to_digest_leaf()?, *leaf);
             assert_eq!(leaf[5..69], confirmed.transaction().to_digest_id_bytes()?);
         }
 
         let expected = Blake2bMerkleTree::<TRANSACTIONS_DEPTH>::root_of(b"AleoTxsRoot00000", &leaves)?;
-        assert_eq!(transactions.to_transactions_digest_root()?, expected);
+        let root = transactions.to_transactions_digest_root()?;
+        assert_eq!(root, expected);
+
+        // Print the inputs of each leaf: the preimage of the digest ID, and the bytes of the rejected deployment or
+        // execution, which are empty for an accepted transaction.
+        let count = u32::try_from(leaves.len())?.to_le_bytes();
+        crate::test_helpers::print_vector("synthetic.transactions_leaf.count", &count);
+        for (i, (confirmed, leaf)) in confirmed.iter().zip_eq(&leaves).enumerate() {
+            let mut preimage = Vec::new();
+            confirmed.transaction().write_digest_preimage(&mut preimage)?;
+            let rejected = rejected_bytes(confirmed)?.unwrap_or_default();
+            crate::test_helpers::print_vector(&format!("synthetic.transaction_preimage.{i}"), &preimage);
+            crate::test_helpers::print_vector(&format!("synthetic.rejected.{i}"), &rejected);
+            crate::test_helpers::print_vector(&format!("synthetic.transactions_leaf.{i}"), leaf);
+        }
+        crate::test_helpers::print_vector("synthetic.transactions_root", &root);
+        Ok(())
+    }
+
+    #[test]
+    fn test_digest_leaf_has_a_fixed_size() -> Result<()> {
+        let samples = crate::transactions::confirmed::test_helpers::sample_confirmed_transactions();
+        let (mut num_rejected_deploys, mut num_rejected_executes) = (0, 0);
+        for confirmed in &samples {
+            let leaf = confirmed.to_digest_leaf()?;
+            assert_eq!(leaf, expected_leaf(confirmed)?);
+            match rejected_bytes(confirmed)? {
+                // The leaf of a rejected transaction ends with the digest of the rejected deployment or execution.
+                Some(bytes) => {
+                    assert_eq!(leaf.len(), REJECTED_LEAF_SIZE);
+                    assert!(bytes.len() > 64);
+                    assert_eq!(leaf[ACCEPTED_LEAF_SIZE..], Blake2b512::hash(&bytes, b"AleoRejectedTx00"));
+                    match confirmed {
+                        ConfirmedTransaction::RejectedDeploy(..) => num_rejected_deploys += 1,
+                        _ => num_rejected_executes += 1,
+                    }
+                }
+                None => assert_eq!(leaf.len(), ACCEPTED_LEAF_SIZE),
+            }
+        }
+        assert!(num_rejected_deploys > 0 && num_rejected_executes > 0);
+        assert!(num_rejected_deploys + num_rejected_executes < samples.len());
+        Ok(())
+    }
+
+    #[test]
+    fn test_digest_leaf_binds_the_rejected_deployment_or_execution() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let confirmed = sample_each_kind(rng);
+        let (rejected_deploy, rejected_execute) = (&confirmed[2], &confirmed[3]);
+
+        // The same fee transaction at the same index, with another rejected deployment.
+        let ConfirmedTransaction::RejectedDeploy(index, fee_transaction, rejected, operations) = rejected_deploy else {
+            bail!("Expected a rejected deploy transaction");
+        };
+        let other_rejected =
+            crate::rejected::test_helpers::sample_rejected_deployment(2, Uniform::rand(rng), false, rng);
+        assert_ne!(*rejected, other_rejected);
+        let other_rejected_deploy =
+            ConfirmedTransaction::RejectedDeploy(*index, fee_transaction.clone(), other_rejected, operations.clone());
+
+        // The same fee transaction at the same index, with another rejected execution.
+        let ConfirmedTransaction::RejectedExecute(index, fee_transaction, rejected, operations) = rejected_execute
+        else {
+            bail!("Expected a rejected execute transaction");
+        };
+        let Rejected::Execution(execution) = rejected else { bail!("Expected a rejected execution") };
+        let other_rejected = Rejected::new_execution(Execution::from(
+            execution.transitions().cloned(),
+            Field::<CurrentNetwork>::rand(rng).into(),
+            execution.proof().cloned(),
+        )?);
+        assert_ne!(*rejected, other_rejected);
+        let other_rejected_execute =
+            ConfirmedTransaction::RejectedExecute(*index, fee_transaction.clone(), other_rejected, operations.clone());
+
+        for (confirmed, other) in
+            [(rejected_deploy, &other_rejected_deploy), (rejected_execute, &other_rejected_execute)]
+        {
+            let (leaf, other_leaf) = (confirmed.to_digest_leaf()?, other.to_digest_leaf()?);
+            assert_eq!(other_leaf, expected_leaf(other)?);
+            // The leaves differ in the digest of the rejected deployment or execution only.
+            assert_eq!(leaf[..ACCEPTED_LEAF_SIZE], other_leaf[..ACCEPTED_LEAF_SIZE]);
+            assert_ne!(leaf[ACCEPTED_LEAF_SIZE..], other_leaf[ACCEPTED_LEAF_SIZE..]);
+        }
+
+        // The leaf does not change with the proof of the rejected execution.
+        let proofless = without_proofs(rejected_execute)?;
+        assert_ne!(proofless.to_rejected(), rejected_execute.to_rejected());
+        assert_eq!(proofless.to_digest_leaf()?, rejected_execute.to_digest_leaf()?);
         Ok(())
     }
 

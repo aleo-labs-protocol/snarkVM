@@ -37,6 +37,8 @@ pub const TRANSACTION_ID_PERSONALIZATION: [u8; 16] = *b"AleoTransaction0";
 pub const BLOCK_HASH_PERSONALIZATION: [u8; 16] = *b"AleoBlockHash000";
 /// The BLAKE2b personalization of the digest Merkle tree for the transactions in a block.
 pub const TRANSACTIONS_ROOT_PERSONALIZATION: [u8; 16] = *b"AleoTxsRoot00000";
+/// The BLAKE2b personalization of the digest of the rejected deployment or execution of a rejected transaction.
+pub const REJECTED_DIGEST_PERSONALIZATION: [u8; 16] = *b"AleoRejectedTx00";
 /// The BLAKE2b personalization of the digest Merkle tree for the finalize IDs in a block.
 pub const FINALIZE_ROOT_PERSONALIZATION: [u8; 16] = *b"AleoFinalizeRt00";
 /// The BLAKE2b personalization of the digest Merkle tree for the finalize operations in a transaction.
@@ -329,6 +331,7 @@ mod tests {
             (TRANSACTION_ID_PERSONALIZATION, "AleoTransaction0"),
             (BLOCK_HASH_PERSONALIZATION, "AleoBlockHash000"),
             (TRANSACTIONS_ROOT_PERSONALIZATION, "AleoTxsRoot00000"),
+            (REJECTED_DIGEST_PERSONALIZATION, "AleoRejectedTx00"),
             (FINALIZE_ROOT_PERSONALIZATION, "AleoFinalizeRt00"),
             (FINALIZE_ID_PERSONALIZATION, "AleoFinOpsRoot00"),
             (RATIFICATIONS_ROOT_PERSONALIZATION, "AleoRatifyRoot00"),
