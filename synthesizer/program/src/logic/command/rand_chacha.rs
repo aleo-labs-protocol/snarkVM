@@ -15,8 +15,9 @@
 
 use crate::{FinalizeRegistersState, Opcode, Operand, StackTrait};
 use console::{
-    network::prelude::*,
-    program::{Literal, LiteralType, Plaintext, Register, Value},
+    algorithms::Blake2b512,
+    network::{RAND_CHACHA_PERSONALIZATION, prelude::*},
+    program::{Identifier, Literal, LiteralType, Plaintext, ProgramID, Register, Value},
     types::{Address, Boolean, Field, Group, I8, I16, I32, I64, I128, Scalar, U8, U16, U32, U64, U128},
 };
 
@@ -158,6 +159,42 @@ impl<N: Network> RandChaCha<N> {
 
         // Assign the value to the destination register.
         registers.store(stack, &self.destination, Value::Plaintext(Plaintext::from(output)))
+    }
+
+    /// Returns the digest seed of the ChaCha generator of the command: the first 32 bytes of the BLAKE2b-512
+    /// digest, under `RAND_CHACHA_PERSONALIZATION`, of the block seed, the transition ID, the program ID, the
+    /// function name, the nonce, the destination locator, the destination type ID, the number of operands as a
+    /// `u16`, and the value of each operand.
+    ///
+    /// Returns an error unless `operand_values` holds one value for each operand.
+    #[inline]
+    pub fn digest_seed(
+        &self,
+        block_seed: &[u8; 32],
+        transition_id: &N::TransitionID,
+        program_id: &ProgramID<N>,
+        function_name: &Identifier<N>,
+        nonce: u64,
+        operand_values: &[Value<N>],
+    ) -> Result<[u8; 32]> {
+        // Ensure there is one value for each operand.
+        ensure!(operand_values.len() == self.operands.len(), "'rand.chacha' requires one value for each operand");
+
+        let mut hasher = Blake2b512::new(&RAND_CHACHA_PERSONALIZATION);
+        block_seed.write_le(&mut hasher)?;
+        transition_id.write_le(&mut hasher)?;
+        program_id.write_le(&mut hasher)?;
+        function_name.write_le(&mut hasher)?;
+        nonce.write_le(&mut hasher)?;
+        self.destination.locator().write_le(&mut hasher)?;
+        self.destination_type.type_id().write_le(&mut hasher)?;
+        u16::try_from(operand_values.len())?.write_le(&mut hasher)?;
+        operand_values.iter().try_for_each(|value| value.write_le(&mut hasher))?;
+
+        // Take the first 32 bytes of the digest.
+        let mut chacha_seed = [0u8; 32];
+        chacha_seed.copy_from_slice(&hasher.finalize()[..32]);
+        Ok(chacha_seed)
     }
 }
 
@@ -316,6 +353,161 @@ mod tests {
     use console::{network::MainnetV0, program::Register};
 
     type CurrentNetwork = MainnetV0;
+    type TransitionID = <CurrentNetwork as Network>::TransitionID;
+
+    /// The values of the two operands of [`PINNED_DIGEST_SEED_OF_TWO_OPERANDS_HEX`].
+    const PINNED_OPERAND_VALUES: [&str; 2] = ["9876543210u64", "17field"];
+
+    /// The digest seed of [`pinned_inputs`] with no operands, encoded as hex.
+    const PINNED_DIGEST_SEED_OF_ZERO_OPERANDS_HEX: &str =
+        "158102d9d56a05efebcf3f8aeec385db300b3cc8a7c4c8f73cecf456f64df61c";
+    /// The digest seed of [`pinned_inputs`] with [`PINNED_OPERAND_VALUES`], encoded as hex.
+    const PINNED_DIGEST_SEED_OF_TWO_OPERANDS_HEX: &str =
+        "6ac198bbc2991512323b5cbb0f66357f1b95bf3a8a38d8017673e21b5ffb6cc1";
+
+    /// The inputs of a digest seed.
+    #[derive(Clone)]
+    struct Inputs {
+        block_seed: [u8; 32],
+        /// The transition ID, as the integer of its field element.
+        transition_id: u64,
+        program_id: &'static str,
+        function_name: &'static str,
+        nonce: u64,
+        locator: u64,
+        destination_type: LiteralType,
+        operand_values: Vec<&'static str>,
+    }
+
+    impl Inputs {
+        fn transition_id(&self) -> TransitionID {
+            TransitionID::from(Field::from_u64(self.transition_id))
+        }
+
+        fn program_id(&self) -> Result<ProgramID<CurrentNetwork>> {
+            ProgramID::from_str(self.program_id)
+        }
+
+        fn function_name(&self) -> Result<Identifier<CurrentNetwork>> {
+            Identifier::from_str(self.function_name)
+        }
+
+        fn operand_values(&self) -> Result<Vec<Value<CurrentNetwork>>> {
+            self.operand_values.iter().map(|value| Value::from_str(value)).collect()
+        }
+
+        /// Returns a command with one operand for each operand value.
+        fn command(&self) -> RandChaCha<CurrentNetwork> {
+            command(self.operand_values.len(), self.locator, self.destination_type)
+        }
+
+        /// Returns the digest seed of the inputs.
+        fn digest_seed(&self) -> Result<[u8; 32]> {
+            self.command().digest_seed(
+                &self.block_seed,
+                &self.transition_id(),
+                &self.program_id()?,
+                &self.function_name()?,
+                self.nonce,
+                &self.operand_values()?,
+            )
+        }
+
+        /// Returns the preimage of the digest seed of the inputs, from the bytes of each input.
+        fn preimage(&self) -> Result<Vec<u8>> {
+            let mut preimage = [
+                &self.block_seed[..],
+                &self.transition_id().to_bytes_le()?,
+                &self.program_id()?.to_bytes_le()?,
+                &self.function_name()?.to_bytes_le()?,
+                &self.nonce.to_le_bytes(),
+                &self.locator.to_le_bytes(),
+                &[self.destination_type.type_id()],
+                &u16::try_from(self.operand_values.len())?.to_le_bytes(),
+            ]
+            .concat();
+            for value in self.operand_values()? {
+                preimage.extend(value.to_bytes_le()?);
+            }
+            Ok(preimage)
+        }
+    }
+
+    /// Returns a command with the given number of operands, destination locator and destination type.
+    fn command(num_operands: usize, locator: u64, destination_type: LiteralType) -> RandChaCha<CurrentNetwork> {
+        let operands = (0..num_operands as u64).map(|i| Operand::Register(Register::Locator(i))).collect();
+        RandChaCha { operands, destination: Register::Locator(locator), destination_type }
+    }
+
+    /// Returns the block seed whose byte `i` is `start + 3 * i`, modulo 256.
+    fn block_seed_pattern(start: u8) -> [u8; 32] {
+        let mut block_seed = [0u8; 32];
+        let mut value = start;
+        for byte in block_seed.iter_mut() {
+            *byte = value;
+            value = value.wrapping_add(3);
+        }
+        block_seed
+    }
+
+    /// Returns the inputs of the pinned seeds, with the given operand values.
+    fn pinned_inputs(operand_values: &[&'static str]) -> Inputs {
+        Inputs {
+            block_seed: block_seed_pattern(100),
+            transition_id: 1234567890,
+            program_id: "lottery.aleo",
+            function_name: "draw",
+            nonce: 0x0123_4567_89ab_cdef,
+            locator: 3,
+            destination_type: LiteralType::U64,
+            operand_values: operand_values.to_vec(),
+        }
+    }
+
+    /// Returns the bytes of the values of [`PINNED_OPERAND_VALUES`]. Each one is the variant of a plaintext
+    /// value, the variant of a literal plaintext, the variant of the literal type and the bytes of the literal.
+    fn pinned_operand_value_bytes() -> [Vec<u8>; 2] {
+        let mut field = vec![0x00, 0x00, 0x02, 0x00, 0x11];
+        field.resize(4 + 32, 0x00);
+        [vec![0x00, 0x00, 0x0c, 0x00, 0xea, 0x16, 0xb0, 0x4c, 0x02, 0x00, 0x00, 0x00], field]
+    }
+
+    /// Returns the preimage of the digest seed of [`pinned_inputs`] with the given bytes of the number of
+    /// operands and of the operand values.
+    fn pinned_preimage(num_operands: [u8; 2], operand_value_bytes: &[Vec<u8>]) -> Vec<u8> {
+        let mut preimage = [
+            &block_seed_pattern(100)[..],
+            // The transition ID: the field element 1234567890.
+            &[0xd2, 0x02, 0x96, 0x49],
+            &[0x00; 28],
+            // The program ID: the name and the network, each after its length.
+            b"\x07lottery\x04aleo",
+            // The function name, after its length.
+            b"\x04draw",
+            // The nonce.
+            &[0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01],
+            // The destination locator.
+            &[0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            // The destination type ID.
+            &[0x0c],
+            &num_operands,
+        ]
+        .concat();
+        operand_value_bytes.iter().for_each(|bytes| preimage.extend(bytes));
+        preimage
+    }
+
+    /// Returns the given bytes, encoded as hex.
+    fn encode_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// Prints the given bytes under the given name, as the line `VECTOR <name> <hex>`.
+    ///
+    /// A check outside of these tests reads the lines, which `--nocapture` shows, to recompute the pinned values.
+    fn print_vector(name: &str, bytes: &[u8]) {
+        println!("VECTOR {name} {}", encode_hex(bytes));
+    }
 
     fn valid_destination_types() -> &'static [LiteralType] {
         &[
@@ -364,5 +556,135 @@ mod tests {
             assert_eq!(rand.destination, Register::Locator(2), "The second operand is incorrect");
             assert_eq!(rand.destination_type, *destination_type, "The destination type is incorrect");
         }
+    }
+
+    #[test]
+    fn test_pinned_digest_seed() -> Result<()> {
+        for (name, operand_values, pinned) in [
+            ("zero_operands", &[][..], PINNED_DIGEST_SEED_OF_ZERO_OPERANDS_HEX),
+            ("two_operands", &PINNED_OPERAND_VALUES[..], PINNED_DIGEST_SEED_OF_TWO_OPERANDS_HEX),
+        ] {
+            let inputs = pinned_inputs(operand_values);
+            let seed = inputs.digest_seed()?;
+            assert_eq!(encode_hex(&seed), pinned);
+
+            for (i, value) in inputs.operand_values()?.iter().enumerate() {
+                print_vector(&format!("rand_chacha_seed.{name}.operand_value.{i}"), &value.to_bytes_le()?);
+            }
+            print_vector(&format!("rand_chacha_seed.{name}"), &seed);
+        }
+        let inputs = pinned_inputs(&[]);
+        print_vector("rand_chacha_seed.transition_id", &inputs.transition_id().to_bytes_le()?);
+        print_vector("rand_chacha_seed.program_id", &inputs.program_id()?.to_bytes_le()?);
+        print_vector("rand_chacha_seed.function_name", &inputs.function_name()?.to_bytes_le()?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_digest_seed_matches_the_definition() -> Result<()> {
+        let operand_value_bytes = pinned_operand_value_bytes();
+        for (operand_values, num_operands, operand_value_bytes, size) in [
+            (&[][..], [0x00, 0x00], &[][..], 101),
+            (&PINNED_OPERAND_VALUES[..], [0x02, 0x00], &operand_value_bytes[..], 149),
+        ] {
+            let inputs = pinned_inputs(operand_values);
+            for (value, bytes) in inputs.operand_values()?.iter().zip_eq(operand_value_bytes) {
+                assert_eq!(&value.to_bytes_le()?, bytes);
+            }
+
+            let preimage = pinned_preimage(num_operands, operand_value_bytes);
+            assert_eq!(preimage.len(), size);
+            assert_eq!(preimage, inputs.preimage()?);
+
+            let digest = Blake2b512::hash(&preimage, b"AleoRandChaCha00");
+            assert_eq!(inputs.digest_seed()?, digest[..32]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_digest_seed_at_the_bounds() -> Result<()> {
+        let operand_values = [vec![], vec!["{ first: 1u8, second: [2field, 3field] }"], vec![
+            "[true, false]",
+            "{ program_id: credits.aleo, function_name: fee_public, arguments: [4u64, 5u64] }",
+        ]];
+        for destination_type in valid_destination_types() {
+            for (nonce, locator) in [(0, 0), (0, u64::MAX), (u64::MAX, 0), (u64::MAX, u64::MAX)] {
+                for (block_seed, transition_id) in [([0x00; 32], 0), ([0xff; 32], u64::MAX)] {
+                    for operand_values in &operand_values {
+                        let inputs = Inputs {
+                            block_seed,
+                            transition_id,
+                            nonce,
+                            locator,
+                            destination_type: *destination_type,
+                            operand_values: operand_values.clone(),
+                            ..pinned_inputs(&[])
+                        };
+                        let digest = Blake2b512::hash(&inputs.preimage()?, b"AleoRandChaCha00");
+                        assert_eq!(inputs.digest_seed()?, digest[..32]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_digest_seed_changes_with_each_input() -> Result<()> {
+        let base = pinned_inputs(&PINNED_OPERAND_VALUES);
+        let inputs = [
+            base.clone(),
+            Inputs { block_seed: block_seed_pattern(101), ..base.clone() },
+            Inputs { transition_id: base.transition_id + 1, ..base.clone() },
+            Inputs { program_id: "lottery2.aleo", ..base.clone() },
+            Inputs { function_name: "draw2", ..base.clone() },
+            Inputs { nonce: base.nonce + 1, ..base.clone() },
+            Inputs { locator: base.locator + 1, ..base.clone() },
+            // The nonce and the destination locator, swapped.
+            Inputs { nonce: base.locator, locator: base.nonce, ..base.clone() },
+            Inputs { destination_type: LiteralType::U32, ..base.clone() },
+            Inputs { operand_values: vec!["9876543211u64", "17field"], ..base.clone() },
+            Inputs { operand_values: vec!["9876543210u64", "18field"], ..base.clone() },
+            // The operand values, swapped.
+            Inputs { operand_values: vec!["17field", "9876543210u64"], ..base.clone() },
+            // Fewer operands.
+            Inputs { operand_values: vec!["9876543210u64"], ..base.clone() },
+            Inputs { operand_values: vec!["17field"], ..base.clone() },
+            Inputs { operand_values: vec![], ..base.clone() },
+            // A byte that moves between two adjacent operand values.
+            Inputs { operand_values: vec!["\"ab\"", "\"c\""], ..base.clone() },
+            Inputs { operand_values: vec!["\"a\"", "\"bc\""], ..base.clone() },
+            // An element that moves between two adjacent operand values.
+            Inputs { operand_values: vec!["[1u8, 2u8]", "[3u8]"], ..base.clone() },
+            Inputs { operand_values: vec!["[1u8]", "[2u8, 3u8]"], ..base.clone() },
+        ];
+        let seeds = inputs.iter().map(Inputs::digest_seed).collect::<Result<Vec<_>>>()?;
+        for (i, seed) in seeds.iter().enumerate() {
+            for other in &seeds[i + 1..] {
+                assert_ne!(seed, other);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_digest_seed_rejects_a_wrong_number_of_operand_values() -> Result<()> {
+        let inputs = pinned_inputs(&PINNED_OPERAND_VALUES);
+        let (transition_id, program_id, function_name) =
+            (inputs.transition_id(), inputs.program_id()?, inputs.function_name()?);
+        let operand_values = inputs.operand_values()?;
+        for (num_operands, num_values) in [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2), (2, 1), (2, 2)] {
+            let seed = command(num_operands, inputs.locator, inputs.destination_type).digest_seed(
+                &inputs.block_seed,
+                &transition_id,
+                &program_id,
+                &function_name,
+                inputs.nonce,
+                &operand_values[..num_values],
+            );
+            assert_eq!(seed.is_ok(), num_operands == num_values);
+        }
+        Ok(())
     }
 }
