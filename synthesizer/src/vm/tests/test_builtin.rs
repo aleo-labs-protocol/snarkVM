@@ -1,0 +1,723 @@
+// Copyright (c) 2019-2026 Provable Inc.
+// This file is part of the snarkVM library.
+
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at:
+
+// http://www.apache.org/licenses/LICENSE-2.0
+
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Built-in `transfer_public` transactions through the VM: the activation version, the checks at
+//! inclusion, the three finalize outcomes, the block spend limit, and the block checker's refusals.
+//! The staking built-ins are in `test_builtin_staking`.
+
+use super::{
+    test_deployment_freeze::{Env, outcome},
+    *,
+};
+use crate::vm::BUILTIN_CONSENSUS_VERSION;
+
+use snarkvm_ledger_block::{BuiltinAction, BuiltinBody, SignedBuiltin, Transactions};
+
+/// The priority fee of every built-in in these tests.
+pub(super) const PRIORITY_FEE: u64 = 5;
+
+/// The compute spend of a `transfer_public` built-in at the built-in version.
+const TRANSFER_PUBLIC_SPEND: u64 = 1_305;
+
+/// Returns the first block height of the built-in version.
+pub(super) fn activation_height() -> u32 {
+    CurrentNetwork::CONSENSUS_HEIGHT(BUILTIN_CONSENSUS_VERSION).unwrap()
+}
+
+/// Returns an env whose next block is the first of the built-in version.
+pub(super) fn env_before_activation(rng: &mut TestRng) -> Env {
+    let env = Env::new(rng);
+    env.advance_to(activation_height() - 1, rng);
+    env
+}
+
+/// Returns an unsigned `transfer_public` from `signer` for the env's next block, which expires
+/// `blocks_valid` blocks after that block.
+fn body(
+    env: &Env,
+    signer: Address<CurrentNetwork>,
+    recipient: Address<CurrentNetwork>,
+    amount: u64,
+    blocks_valid: u32,
+    salt: u8,
+) -> BuiltinBody<CurrentNetwork> {
+    action_body(env, signer, BuiltinAction::TransferPublic { recipient, amount }, blocks_valid, salt)
+}
+
+/// Returns an unsigned built-in of `action` from `signer` for the env's next block, at the minimum
+/// base fee, which expires `blocks_valid` blocks after that block.
+pub(super) fn action_body(
+    env: &Env,
+    signer: Address<CurrentNetwork>,
+    action: BuiltinAction<CurrentNetwork>,
+    blocks_valid: u32,
+    salt: u8,
+) -> BuiltinBody<CurrentNetwork> {
+    let block_store = env.vm.block_store();
+    BuiltinBody::new(
+        block_store.get_block_hash(0).unwrap().unwrap(),
+        block_store.current_state_root(),
+        env.height() + 1 + blocks_valid,
+        PRIORITY_FEE,
+        [salt; 32],
+        signer,
+        action,
+    )
+    .unwrap()
+}
+
+/// Signs `body` with `key` and wraps it in a transaction.
+pub(super) fn sign(
+    body: BuiltinBody<CurrentNetwork>,
+    key: &PrivateKey<CurrentNetwork>,
+    rng: &mut TestRng,
+) -> Transaction<CurrentNetwork> {
+    Transaction::from_builtin(SignedBuiltin::sign_legacy(body, key, rng).unwrap()).unwrap()
+}
+
+/// Returns a signed `transfer_public` of `amount` from validator `signer` to `recipient`, valid for
+/// ten blocks.
+fn transfer(
+    env: &Env,
+    signer: usize,
+    recipient: Address<CurrentNetwork>,
+    amount: u64,
+    salt: u8,
+    rng: &mut TestRng,
+) -> Transaction<CurrentNetwork> {
+    sign(body(env, env.address(signer), recipient, amount, 10, salt), &env.keys[signer], rng)
+}
+
+pub(super) fn total_fee(transaction: &Transaction<CurrentNetwork>) -> u64 {
+    *transaction.fee_amount().unwrap()
+}
+
+pub(super) fn fresh_address(rng: &mut TestRng) -> Address<CurrentNetwork> {
+    Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap()
+}
+
+/// Returns the finalize operations of the confirmed form of `transaction` in `block`.
+pub(super) fn confirmed_operations(
+    block: &Block<CurrentNetwork>,
+    transaction: &Transaction<CurrentNetwork>,
+) -> Vec<FinalizeOperation<CurrentNetwork>> {
+    block.transactions().get(&transaction.id()).unwrap().finalize_operations().clone()
+}
+
+/// Asserts that a block which lists the given confirmed transactions fails `check_speculate` and
+/// `add_next_block`, and leaves the tip unchanged.
+fn assert_block_refused(env: &Env, confirmed: Vec<ConfirmedTransaction<CurrentNetwork>>, rng: &mut TestRng) {
+    let height = env.height();
+    let state = env.next_state();
+    let (ratifications, _, _, operations) =
+        env.vm.speculate(state, CurrentNetwork::BLOCK_TIME as i64, None, vec![], &None.into(), [].iter(), rng).unwrap();
+    let transactions = Transactions::from(&confirmed);
+    let (block, state) = env.block_from_parts(ratifications, transactions, vec![], operations, rng);
+    assert!(
+        env.vm
+            .check_speculate(
+                state,
+                CurrentNetwork::BLOCK_TIME as i64,
+                block.ratifications(),
+                block.solutions(),
+                block.transactions(),
+                rng
+            )
+            .is_err()
+    );
+    assert!(env.vm.add_next_block(&block).is_err());
+    assert_eq!(env.height(), height);
+}
+
+#[test]
+fn test_builtin_version_is_test_height_28() {
+    assert_eq!(activation_height(), 28);
+}
+
+#[test]
+#[ignore = "slow"]
+fn test_builtin_refused_before_activation() {
+    let rng = &mut TestRng::default();
+    let env = Env::new(rng);
+    env.advance_to(activation_height() - 2, rng);
+    let recipient = fresh_address(rng);
+    let transaction = transfer(&env, 1, recipient, 1_000_000, 1, rng);
+
+    // The block builder refuses the transaction for the block before the activation.
+    let error = env.vm.check_transaction(&transaction, None, rng).unwrap_err().to_string();
+    assert!(error.contains("inactive"), "{error}");
+    // Speculation aborts it, and the block checker accepts the block that aborts it.
+    let block = env.add_block(std::slice::from_ref(&transaction), rng);
+    assert_eq!(block.height(), activation_height() - 1);
+    assert_eq!(outcome(&block, &transaction), "aborted");
+    assert_eq!(env.mapping("credits.aleo", "account", Plaintext::from(Literal::Address(recipient))), None);
+
+    // The same transaction, signed for the activation block, is accepted there.
+    let transaction = transfer(&env, 1, recipient, 1_000_000, 1, rng);
+    env.vm.check_transaction(&transaction, None, rng).unwrap();
+    let block = env.add_block(std::slice::from_ref(&transaction), rng);
+    assert_eq!(block.height(), activation_height());
+    assert_eq!(outcome(&block, &transaction), "accepted");
+}
+
+#[test]
+#[ignore = "slow"]
+fn test_builtin_transfer_public_accepted() {
+    let rng = &mut TestRng::default();
+    let env = env_before_activation(rng);
+    let signer = env.address(1);
+    let recipient = fresh_address(rng);
+    let amount = 123_456_789;
+    let transaction = transfer(&env, 1, recipient, amount, 1, rng);
+    let fee = total_fee(&transaction);
+    assert_eq!(fee, 1_000 + 389 + PRIORITY_FEE);
+    let signer_before = env.public_balance(signer);
+
+    let block = env.add_block(std::slice::from_ref(&transaction), rng);
+    assert_eq!(outcome(&block, &transaction), "accepted");
+    assert!(block.aborted_transaction_ids().is_empty());
+    let confirmed = block.transactions().get(&transaction.id()).unwrap();
+    assert!(matches!(confirmed, ConfirmedTransaction::AcceptedBuiltin(0, _, _)));
+    assert_eq!(confirmed.num_finalize(), 3);
+    assert_eq!(env.public_balance(signer), signer_before - amount - fee);
+    assert_eq!(env.public_balance(recipient), amount);
+
+    // The stores return the transaction, its confirmed form and its block.
+    let vm = &env.vm;
+    let id = transaction.id();
+    assert!(vm.block_store().contains_transaction_id(&id).unwrap());
+    assert_eq!(vm.block_store().get_transaction(&id).unwrap(), Some(transaction.clone()));
+    assert_eq!(vm.block_store().get_confirmed_transaction(&id).unwrap().as_ref(), Some(confirmed));
+    assert_eq!(vm.block_store().find_block_hash(&id).unwrap(), Some(block.hash()));
+    assert_eq!(vm.block_store().get_block(&block.hash()).unwrap(), Some(block.clone()));
+    assert_eq!(vm.transaction_store().get_transaction(&id).unwrap(), Some(transaction.clone()));
+    assert!(vm.finalize_store().get_rejected_reason(&id).unwrap().is_none());
+
+    // The transaction is in the ledger: a second inclusion is refused, then aborted.
+    let error = vm.check_transaction(&transaction, None, rng).unwrap_err().to_string();
+    assert!(error.contains("already exists"), "{error}");
+    let block = env.add_block(std::slice::from_ref(&transaction), rng);
+    assert_eq!(outcome(&block, &transaction), "aborted");
+    assert_eq!(env.public_balance(recipient), amount);
+
+    // A transfer to the signer debits the fee, then writes the debit and the credit of the amount.
+    let signer_before = env.public_balance(signer);
+    let transaction = transfer(&env, 1, signer, amount, 2, rng);
+    let block = env.add_block(std::slice::from_ref(&transaction), rng);
+    assert_eq!(outcome(&block, &transaction), "accepted");
+    assert_eq!(block.transactions().get(&transaction.id()).unwrap().num_finalize(), 3);
+    assert_eq!(env.public_balance(signer), signer_before - total_fee(&transaction));
+}
+
+#[test]
+#[ignore = "slow"]
+fn test_builtin_self_transfer_writes_as_transfer_public() {
+    let rng = &mut TestRng::default();
+    let env = env_before_activation(rng);
+    let signer = env.address(1);
+    let amount = 123_456_789;
+    let transaction = transfer(&env, 1, signer, amount, 1, rng);
+    let signer_before = env.public_balance(signer);
+
+    let block = env.add_block(std::slice::from_ref(&transaction), rng);
+    assert_eq!(outcome(&block, &transaction), "accepted");
+    let operations = confirmed_operations(&block, &transaction);
+    assert_eq!(operations.len(), 3);
+    assert_eq!(env.public_balance(signer), signer_before - total_fee(&transaction));
+
+    // After the fee debit, the built-in writes what `credits.aleo/transfer_public` from the signer to
+    // itself writes on the same balance: the same keys, with the same values, in the same order.
+    let inputs = [signer.to_string(), format!("{amount}u64")];
+    let execution = env.credits(&env.keys[1], "transfer_public", &inputs, rng);
+    let (_, executed, aborted) = speculate_with_spend_limit(&env, std::slice::from_ref(&execution), u64::MAX);
+    assert!(aborted.is_empty());
+    let executed = executed.iter().next().unwrap();
+    assert!(matches!(executed, ConfirmedTransaction::AcceptedExecute(..)));
+    assert_eq!(operations[1..], executed.finalize_operations()[..2]);
+
+    // The accepted and the rejected forms of the built-in list the same ID, and differ in the finalize root.
+    let accepted = ConfirmedTransaction::accepted_builtin(0, transaction.clone(), operations.clone()).unwrap();
+    let rejected = ConfirmedTransaction::rejected_builtin(0, transaction, operations[..1].to_vec()).unwrap();
+    let (accepted, rejected) = (Transactions::from(&[accepted]), Transactions::from(&[rejected]));
+    assert_eq!(accepted.to_transactions_root().unwrap(), rejected.to_transactions_root().unwrap());
+    assert_ne!(accepted.to_finalize_root(vec![]).unwrap(), rejected.to_finalize_root(vec![]).unwrap());
+}
+
+#[test]
+#[ignore = "slow"]
+fn test_builtin_duplicate_candidates_confirm_once() {
+    let rng = &mut TestRng::default();
+    let env = env_before_activation(rng);
+    let recipient = fresh_address(rng);
+    let transaction = transfer(&env, 2, recipient, 1_000, 1, rng);
+
+    // The second copy is neither confirmed nor listed as aborted: a block lists an ID once.
+    let block = env.add_block(&[transaction.clone(), transaction.clone()], rng);
+    assert_eq!(outcome(&block, &transaction), "accepted");
+    assert_eq!(block.transactions().len(), 1);
+    assert!(block.aborted_transaction_ids().is_empty());
+    assert_eq!(env.public_balance(recipient), 1_000);
+}
+
+#[test]
+#[ignore = "slow"]
+fn test_builtin_duplicate_variants_add_no_spend() {
+    let rng = &mut TestRng::default();
+    let env = env_before_activation(rng);
+    let recipient = fresh_address(rng);
+    let spend = transfer_spend(&env);
+    // The ID does not cover the signature, so each signature of one body is another transaction with the same ID.
+    let variant_body = body(&env, env.address(0), recipient, 1, 10, 0);
+    let variants: Vec<_> = (0..3).map(|_| sign(variant_body.clone(), &env.keys[0], rng)).collect();
+    let id = variants[0].id();
+    assert!(variants.iter().all(|variant| variant.id() == id));
+    assert_ne!(variants[0], variants[1]);
+    let honest: Vec<_> = (1..3).map(|signer| transfer(&env, signer, recipient, 1, 1, rng)).collect();
+    let candidates = [variants.clone(), honest.clone()].concat();
+    let limit = 3 * spend;
+
+    // Under a limit of three transfers, the variants after the first are aborted before their spend is
+    // counted, and the honest transfers are confirmed.
+    let (ratifications, confirmed, aborted) = speculate_with_spend_limit(&env, &candidates, limit);
+    let confirmed_ids: Vec<_> = confirmed.iter().map(|tx| tx.to_unconfirmed_transaction_id().unwrap()).collect();
+    assert_eq!(confirmed_ids, vec![id, honest[0].id(), honest[1].id()]);
+    assert!(confirmed.iter().all(ConfirmedTransaction::is_accepted));
+    assert_eq!(aborted.len(), 2);
+    for ((transaction, reason), variant) in aborted.iter().zip_eq(&variants[1..]) {
+        assert_eq!(transaction, variant);
+        assert_eq!(reason, "Duplicate built-in transaction ID");
+    }
+    check_with_spend_limit(&env, &ratifications, &confirmed, limit, rng).unwrap();
+
+    // The block builder, which aborts candidates before it verifies them, builds the same block. It lists
+    // the ID once, as confirmed.
+    let state = state_with_spend_limit(&env, limit);
+    let time_since_last_block = CurrentNetwork::BLOCK_TIME as i64;
+    let (ratifications, transactions, aborted_ids, operations) =
+        env.vm.speculate(state, time_since_last_block, None, vec![], &None.into(), candidates.iter(), rng).unwrap();
+    assert_eq!(transactions, confirmed);
+    assert!(aborted_ids.is_empty());
+    let (block, _) = env.block_from_parts(ratifications, transactions, aborted_ids, operations, rng);
+    check_with_spend_limit(&env, block.ratifications(), block.transactions(), limit, rng).unwrap();
+    env.vm.add_next_block(&block).unwrap();
+    assert_eq!(env.public_balance(recipient), 3);
+
+    // A variant of a built-in in the ledger is aborted, and adds no spend either.
+    let late = transfer(&env, 3, recipient, 1, 2, rng);
+    let (_, confirmed, aborted) = speculate_with_spend_limit(&env, &[variants[1].clone(), late.clone()], spend);
+    let confirmed_ids: Vec<_> = confirmed.iter().map(|tx| tx.to_unconfirmed_transaction_id().unwrap()).collect();
+    assert_eq!(confirmed_ids, vec![late.id()]);
+    assert_eq!(aborted, vec![(variants[1].clone(), "Duplicate built-in transaction ID".to_string())]);
+}
+
+#[test]
+#[ignore = "slow"]
+fn test_builtin_transfer_public_rejected_on_overdraft() {
+    let rng = &mut TestRng::default();
+    let env = env_before_activation(rng);
+    let signer = env.address(1);
+    let recipient = fresh_address(rng);
+    let signer_before = env.public_balance(signer);
+    let transaction = transfer(&env, 1, recipient, signer_before, 1, rng);
+    let fee = total_fee(&transaction);
+
+    // The fee leaves the signer short of the amount: the fee is taken, the transfer is not.
+    let block = env.add_block(std::slice::from_ref(&transaction), rng);
+    assert_eq!(outcome(&block, &transaction), "rejected");
+    let confirmed = block.transactions().get(&transaction.id()).unwrap();
+    assert!(matches!(confirmed, ConfirmedTransaction::RejectedBuiltin(0, _, _)));
+    assert_eq!(confirmed.num_finalize(), 1);
+    assert_eq!(confirmed.to_unconfirmed_transaction_id().unwrap(), transaction.id());
+    assert_eq!(confirmed.to_rejected_id().unwrap(), None);
+    assert_eq!(env.public_balance(signer), signer_before - fee);
+    assert_eq!(env.mapping("credits.aleo", "account", Plaintext::from(Literal::Address(recipient))), None);
+
+    // The rejection is recorded against `credits.aleo/transfer_public`.
+    let credits = ProgramID::credits();
+    let edition = env.vm.process().get_latest_edition_for_program(&credits);
+    assert_eq!(
+        env.vm.finalize_store().get_rejected_reason(&transaction.id()).unwrap(),
+        Some(RejectedReason::VM(Some((credits, edition)), Some(Identifier::from_str("transfer_public").unwrap())))
+    );
+    // The stores return the rejected transaction under its own ID.
+    assert_eq!(env.vm.block_store().get_transaction(&transaction.id()).unwrap(), Some(transaction.clone()));
+    assert_eq!(env.vm.block_store().get_confirmed_transaction(&transaction.id()).unwrap().as_ref(), Some(confirmed));
+    assert!(env.vm.block_store().contains_transaction_id(&transaction.id()).unwrap());
+
+    // A block that lists the rejected built-in as accepted is refused.
+    let operations = confirmed_operations(&block, &transaction);
+    let rejected_as_accepted = transfer(&env, 1, recipient, u64::MAX, 2, rng);
+    let fake_operations = [operations.clone(), operations.clone(), operations].concat();
+    assert_block_refused(
+        &env,
+        vec![ConfirmedTransaction::accepted_builtin(0, rejected_as_accepted, fake_operations).unwrap()],
+        rng,
+    );
+}
+
+#[test]
+#[ignore = "slow"]
+fn test_builtin_signer_balance_covers_the_fee() {
+    let rng = &mut TestRng::default();
+    let env = env_before_activation(rng);
+    let keys: Vec<_> = (0..3).map(|_| PrivateKey::<CurrentNetwork>::new(rng).unwrap()).collect();
+    let signers: Vec<_> = keys.iter().map(|key| Address::try_from(key).unwrap()).collect();
+    let recipient = fresh_address(rng);
+    let fee = total_fee(&sign(body(&env, signers[0], recipient, 1, 10, 0), &keys[0], rng));
+
+    // The first signer has no public balance, the second has one microcredit less than the fee, and the
+    // third has the fee.
+    let funding = [transfer(&env, 0, signers[1], fee - 1, 1, rng), transfer(&env, 0, signers[2], fee, 2, rng)];
+    let block = env.add_block(&funding, rng);
+    assert!(funding.iter().all(|transaction| outcome(&block, transaction) == "accepted"));
+    let transactions: Vec<_> = keys
+        .iter()
+        .zip_eq(&signers)
+        .map(|(key, signer)| sign(body(&env, *signer, recipient, 1, 10, 3), key, rng))
+        .collect();
+
+    // The checks at inclusion refuse the first two. They check the fee, and not the amount, so they accept the third.
+    let error = env.vm.check_transaction(&transactions[0], None, rng).unwrap_err().to_string();
+    assert!(error.contains("has no public balance"), "{error}");
+    let error = env.vm.check_transaction(&transactions[1], None, rng).unwrap_err().to_string();
+    assert!(error.contains("insufficient public balance"), "{error}");
+    env.vm.check_transaction(&transactions[2], None, rng).unwrap();
+
+    // The block aborts the first two. It rejects the third, which pays the fee and cannot cover the amount.
+    let block = env.add_block(&transactions, rng);
+    assert_eq!(outcome(&block, &transactions[0]), "aborted");
+    assert_eq!(outcome(&block, &transactions[1]), "aborted");
+    assert_eq!(outcome(&block, &transactions[2]), "rejected");
+    assert_eq!(env.mapping("credits.aleo", "account", Plaintext::from(Literal::Address(signers[0]))), None);
+    assert_eq!(env.public_balance(signers[1]), fee - 1);
+    assert_eq!(env.public_balance(signers[2]), 0);
+    assert_eq!(env.mapping("credits.aleo", "account", Plaintext::from(Literal::Address(recipient))), None);
+}
+
+#[test]
+#[ignore = "slow"]
+fn test_builtin_unpayable_fee_aborted() {
+    let rng = &mut TestRng::default();
+    let env = env_before_activation(rng);
+    let payer_key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+    let payer = Address::try_from(&payer_key).unwrap();
+    let recipient = fresh_address(rng);
+    let fee = total_fee(&sign(body(&env, payer, recipient, 1, 10, 0), &payer_key, rng));
+    let funding = transfer(&env, 0, payer, 2 * fee, 1, rng);
+    let block = env.add_block(std::slice::from_ref(&funding), rng);
+    assert_eq!(outcome(&block, &funding), "accepted");
+
+    // The confirmed balance of the payer covers either fee, so the checks at inclusion accept both built-ins.
+    // In the block, the first spends the balance, and the second cannot pay its fee: speculation aborts it.
+    let spends_all = sign(body(&env, payer, recipient, fee, 10, 2), &payer_key, rng);
+    let unpayable = sign(body(&env, payer, recipient, 1, 10, 3), &payer_key, rng);
+    let candidates = [spends_all.clone(), unpayable.clone()];
+    for transaction in &candidates {
+        env.vm.check_transaction(transaction, None, rng).unwrap();
+    }
+    let (_, confirmed, aborted) = speculate_with_spend_limit(&env, &candidates, u64::MAX);
+    assert_eq!(confirmed.len(), 1);
+    assert_eq!(aborted, vec![(unpayable.clone(), "Insufficient public balance for the built-in fee".to_string())]);
+    let block = env.add_block(&candidates, rng);
+    assert_eq!(outcome(&block, &spends_all), "accepted");
+    assert_eq!(outcome(&block, &unpayable), "aborted");
+    assert_eq!(env.public_balance(payer), 0);
+    assert_eq!(env.public_balance(recipient), fee);
+    assert!(env.vm.block_store().contains_transaction_id(&unpayable.id()).unwrap());
+    assert!(env.vm.block_store().get_transaction(&unpayable.id()).is_err());
+
+    // A block that lists an unpayable built-in as accepted or rejected is refused.
+    let funded = transfer(&env, 0, recipient, 1, 4, rng);
+    let funded_block = env.next_block(std::slice::from_ref(&funded), rng).0;
+    let operations = confirmed_operations(&funded_block, &funded);
+    assert_eq!(operations.len(), 3);
+    let unpayable = sign(body(&env, payer, recipient, 1, 10, 5), &payer_key, rng);
+    assert_block_refused(
+        &env,
+        vec![ConfirmedTransaction::accepted_builtin(0, unpayable.clone(), operations.clone()).unwrap()],
+        rng,
+    );
+    assert_block_refused(
+        &env,
+        vec![ConfirmedTransaction::rejected_builtin(0, unpayable, operations[..1].to_vec()).unwrap()],
+        rng,
+    );
+}
+
+#[test]
+#[ignore = "slow"]
+fn test_builtin_unpayable_fees_add_no_spend() {
+    let rng = &mut TestRng::default();
+    let env = env_before_activation(rng);
+    let payer_key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+    let payer = Address::try_from(&payer_key).unwrap();
+    let recipient = fresh_address(rng);
+    let spend = transfer_spend(&env);
+    let fee = total_fee(&sign(body(&env, payer, recipient, 1, 10, 0), &payer_key, rng));
+    // The payer can pay one fee and transfer one microcredit.
+    let funding = transfer(&env, 0, payer, fee + 1, 1, rng);
+    let block = env.add_block(std::slice::from_ref(&funding), rng);
+    assert_eq!(outcome(&block, &funding), "accepted");
+
+    // The confirmed balance of the payer covers one fee, so the checks at inclusion accept each built-in.
+    let builtins: Vec<_> =
+        (2..6).map(|salt| sign(body(&env, payer, recipient, 1, 10, salt), &payer_key, rng)).collect();
+    for transaction in &builtins {
+        env.vm.check_transaction(transaction, None, rng).unwrap();
+    }
+    let honest: Vec<_> = (1..4).map(|signer| transfer(&env, signer, recipient, 1, 6, rng)).collect();
+    let candidates = [builtins.clone(), honest.clone()].concat();
+    let limit = 4 * spend;
+
+    // Under a limit of the honest transfers and one built-in, the first built-in pays its fee. The others
+    // cannot pay theirs: they are aborted before their spend is counted, and the honest transfers are confirmed.
+    let (ratifications, confirmed, aborted) = speculate_with_spend_limit(&env, &candidates, limit);
+    let confirmed_ids: Vec<_> = confirmed.iter().map(|tx| tx.to_unconfirmed_transaction_id().unwrap()).collect();
+    let expected_ids: Vec<_> = [&builtins[0]].into_iter().chain(&honest).map(Transaction::id).collect();
+    assert_eq!(confirmed_ids, expected_ids);
+    assert!(confirmed.iter().all(ConfirmedTransaction::is_accepted));
+    assert_eq!(aborted.len(), builtins.len() - 1);
+    for ((transaction, reason), unpayable) in aborted.iter().zip_eq(&builtins[1..]) {
+        assert_eq!(transaction, unpayable);
+        assert_eq!(reason, "Insufficient public balance for the built-in fee");
+    }
+    check_with_spend_limit(&env, &ratifications, &confirmed, limit, rng).unwrap();
+
+    // The block builder builds the same block, and the checker accepts it.
+    let state = state_with_spend_limit(&env, limit);
+    let time_since_last_block = CurrentNetwork::BLOCK_TIME as i64;
+    let (ratifications, transactions, aborted_ids, operations) =
+        env.vm.speculate(state, time_since_last_block, None, vec![], &None.into(), candidates.iter(), rng).unwrap();
+    assert_eq!(transactions, confirmed);
+    assert_eq!(aborted_ids, builtins[1..].iter().map(Transaction::id).collect::<Vec<_>>());
+    let (block, _) = env.block_from_parts(ratifications, transactions, aborted_ids, operations, rng);
+    check_with_spend_limit(&env, block.ratifications(), block.transactions(), limit, rng).unwrap();
+    env.vm.add_next_block(&block).unwrap();
+    assert_eq!(env.public_balance(payer), 0);
+    assert_eq!(env.public_balance(recipient), 4);
+}
+
+#[test]
+#[ignore = "slow"]
+fn test_builtin_expiry_and_state_root() {
+    let rng = &mut TestRng::default();
+    let env = env_before_activation(rng);
+    let signer = env.address(3);
+    let recipient = fresh_address(rng);
+    let check = |transaction: &Transaction<CurrentNetwork>, rng: &mut TestRng| {
+        env.vm.check_transaction(transaction, None, rng).map_err(|error| error.to_string())
+    };
+
+    // A built-in expires at `expires_at`: the block at that height refuses it.
+    let expired = sign(body(&env, signer, recipient, 1, 0, 1), &env.keys[3], rng);
+    assert_eq!(expired.builtin().unwrap().body.expires_at, env.height() + 1);
+    assert!(check(&expired, rng).unwrap_err().contains("expired"));
+    let block = env.add_block(std::slice::from_ref(&expired), rng);
+    assert_eq!(outcome(&block, &expired), "aborted");
+
+    // An unknown state root is refused; the root of an earlier block is accepted.
+    let mut unknown_root = body(&env, signer, recipient, 1, 10, 2);
+    unknown_root.state_root = Field::<CurrentNetwork>::rand(rng).into();
+    let unknown_root = sign(unknown_root, &env.keys[3], rng);
+    assert!(check(&unknown_root, rng).unwrap_err().contains("state root"));
+    let block = env.add_block(std::slice::from_ref(&unknown_root), rng);
+    assert_eq!(outcome(&block, &unknown_root), "aborted");
+    let mut old_root = body(&env, signer, recipient, 1, 10, 3);
+    old_root.state_root = env.vm.block_store().get_state_root(0).unwrap().unwrap();
+    let old_root = sign(old_root, &env.keys[3], rng);
+    check(&old_root, rng).unwrap();
+
+    // Another genesis is refused.
+    let mut other_genesis = body(&env, signer, recipient, 1, 10, 4);
+    other_genesis.genesis = Field::<CurrentNetwork>::rand(rng).into();
+    let other_genesis = sign(other_genesis, &env.keys[3], rng);
+    assert!(check(&other_genesis, rng).unwrap_err().contains("genesis"));
+
+    // A base fee below the minimum is refused.
+    let mut low_fee = body(&env, signer, recipient, 1, 10, 5);
+    low_fee.base_fee -= 1;
+    let low_fee = sign(low_fee, &env.keys[3], rng);
+    assert!(check(&low_fee, rng).unwrap_err().contains("insufficient base fee"));
+    let block = env.add_block(&[low_fee.clone(), old_root.clone()], rng);
+    assert_eq!(outcome(&block, &low_fee), "aborted");
+    assert_eq!(outcome(&block, &old_root), "accepted");
+}
+
+/// Returns the compute spend of a `transfer_public` built-in in the env's next block.
+fn transfer_spend(env: &Env) -> u64 {
+    let action = BuiltinAction::TransferPublic { recipient: env.address(0), amount: 1 };
+    let consensus_version = CurrentNetwork::CONSENSUS_VERSION(env.height() + 1).unwrap();
+    builtin_compute_spend_in_microcredits(env.vm.process(), &action, consensus_version).unwrap()
+}
+
+/// Returns the finalize state of the env's next block with the given block spend limit.
+fn state_with_spend_limit(env: &Env, block_spend_limit: u64) -> FinalizeGlobalState {
+    let state = env.next_state();
+    FinalizeGlobalState::from(
+        state.block_round(),
+        state.block_height(),
+        state.block_timestamp(),
+        [0u8; 32],
+        Some(block_spend_limit),
+        None,
+    )
+}
+
+/// The ratifications, the confirmed transactions, and the aborted transactions with their reasons.
+type Speculation =
+    (Ratifications<CurrentNetwork>, Transactions<CurrentNetwork>, Vec<(Transaction<CurrentNetwork>, String)>);
+
+/// Speculates on `candidates` in the env's next block under the given block spend limit.
+pub(super) fn speculate_with_spend_limit(
+    env: &Env,
+    candidates: &[Transaction<CurrentNetwork>],
+    block_spend_limit: u64,
+) -> Speculation {
+    let (ratifications, confirmed, aborted, _) = env
+        .vm
+        .atomic_speculate(
+            state_with_spend_limit(env, block_spend_limit),
+            CurrentNetwork::BLOCK_TIME as i64,
+            None,
+            vec![],
+            None.into(),
+            candidates.to_vec(),
+            false,
+        )
+        .unwrap();
+    (ratifications, confirmed.into_iter().collect(), aborted)
+}
+
+/// Runs `check_speculate` on a block of the given parts under the given block spend limit.
+fn check_with_spend_limit(
+    env: &Env,
+    ratifications: &Ratifications<CurrentNetwork>,
+    transactions: &Transactions<CurrentNetwork>,
+    block_spend_limit: u64,
+    rng: &mut TestRng,
+) -> Result<Vec<FinalizeOperation<CurrentNetwork>>> {
+    env.vm.check_speculate(
+        state_with_spend_limit(env, block_spend_limit),
+        CurrentNetwork::BLOCK_TIME as i64,
+        ratifications,
+        &None.into(),
+        transactions,
+        rng,
+    )
+}
+
+#[test]
+#[ignore = "slow"]
+fn test_builtin_compute_spend_matches_execution() {
+    let rng = &mut TestRng::default();
+    let env = env_before_activation(rng);
+    let recipient = fresh_address(rng);
+    let consensus_version = CurrentNetwork::CONSENSUS_VERSION(env.height() + 1).unwrap();
+    let process = env.vm.process();
+
+    // The spend of the built-in is the spend of an execution of `credits.aleo/transfer_public`.
+    let execution = env.credits(&env.keys[1], "transfer_public", &[recipient.to_string(), "1u64".to_string()], rng);
+    let execution_spend = transaction_compute_spend_in_microcredits(process, &execution, consensus_version).unwrap();
+    let builtin = transfer(&env, 0, recipient, 1, 0, rng);
+    let builtin_spend = transaction_compute_spend_in_microcredits(process, &builtin, consensus_version).unwrap();
+    assert_eq!(builtin_spend, execution_spend);
+    assert_eq!(builtin_spend, transfer_spend(&env));
+    assert_eq!(builtin_spend, TRANSFER_PUBLIC_SPEND);
+
+    // The fee of the built-in does not include its compute spend.
+    assert_eq!(total_fee(&builtin), 1_000 + 389 + PRIORITY_FEE);
+}
+
+#[test]
+#[ignore = "slow"]
+fn test_builtin_block_spend_limit_with_executions() {
+    let rng = &mut TestRng::default();
+    let env = env_before_activation(rng);
+    let recipient = fresh_address(rng);
+    let spend = transfer_spend(&env);
+    let execute = |signer: usize, rng: &mut TestRng| {
+        env.credits(&env.keys[signer], "transfer_public", &[recipient.to_string(), "1u64".to_string()], rng)
+    };
+    let candidates = [
+        transfer(&env, 0, recipient, 1, 0, rng),
+        execute(1, rng),
+        transfer(&env, 2, recipient, 1, 1, rng),
+        transfer(&env, 3, recipient, 1, 2, rng),
+        execute(2, rng),
+    ];
+
+    // A limit of three transfers confirms the first three candidates and aborts the two that cross it.
+    let (ratifications, confirmed, aborted) = speculate_with_spend_limit(&env, &candidates, 3 * spend);
+    let confirmed_ids: Vec<_> = confirmed.iter().map(|tx| tx.to_unconfirmed_transaction_id().unwrap()).collect();
+    assert_eq!(confirmed_ids, candidates[..3].iter().map(Transaction::id).collect::<Vec<_>>());
+    assert!(confirmed.iter().all(ConfirmedTransaction::is_accepted));
+    assert_eq!(aborted.len(), 2);
+    for ((transaction, reason), candidate) in aborted.iter().zip_eq(&candidates[3..]) {
+        assert_eq!(transaction.id(), candidate.id());
+        assert_eq!(reason, &format!("Exceeds the block spend limit with compute_spend: '{spend}'"));
+    }
+
+    // One microcredit less aborts the third candidate, which is a built-in.
+    let (_, fewer, aborted) = speculate_with_spend_limit(&env, &candidates, 3 * spend - 1);
+    assert_eq!(fewer.len(), 2);
+    assert_eq!(
+        aborted.iter().map(|(tx, _)| tx.id()).collect::<Vec<_>>(),
+        candidates[2..].iter().map(Transaction::id).collect::<Vec<_>>()
+    );
+
+    // The checker accepts the builder's block under the same limit.
+    check_with_spend_limit(&env, &ratifications, &confirmed, 3 * spend, rng).unwrap();
+    // The checker refuses a block whose confirmed transactions cross the limit at a built-in.
+    assert!(check_with_spend_limit(&env, &ratifications, &confirmed, 3 * spend - 1, rng).is_err());
+
+    // The checker refuses a block whose confirmed built-ins alone cross the limit.
+    let builtins = [candidates[0].clone(), candidates[2].clone(), candidates[3].clone()];
+    let (ratifications, confirmed, aborted) = speculate_with_spend_limit(&env, &builtins, 3 * spend);
+    assert_eq!(confirmed.len(), 3);
+    assert!(aborted.is_empty());
+    check_with_spend_limit(&env, &ratifications, &confirmed, 3 * spend, rng).unwrap();
+    assert!(check_with_spend_limit(&env, &ratifications, &confirmed, 3 * spend - 1, rng).is_err());
+}
+
+#[test]
+#[ignore = "slow"]
+fn test_builtin_count_is_bounded_by_block_spend_only() {
+    /// The number of built-in candidates.
+    const NUM_BUILTINS: usize = 130;
+
+    let rng = &mut TestRng::default();
+    let env = env_before_activation(rng);
+    let recipient = fresh_address(rng);
+    let spend = transfer_spend(&env);
+    let transactions: Vec<_> = (0..NUM_BUILTINS)
+        .map(|salt| transfer(&env, salt % 4, recipient, 1, u8::try_from(salt).unwrap(), rng))
+        .collect();
+
+    // A limit of one transfer less than the candidates aborts only the last candidate.
+    let (_, confirmed, aborted) = speculate_with_spend_limit(&env, &transactions, (NUM_BUILTINS as u64 - 1) * spend);
+    assert_eq!(confirmed.len(), NUM_BUILTINS - 1);
+    assert_eq!(aborted.len(), 1);
+    assert_eq!(aborted[0].0.id(), transactions[NUM_BUILTINS - 1].id());
+    assert_eq!(aborted[0].1, format!("Exceeds the block spend limit with compute_spend: '{spend}'"));
+
+    // Without a block spend limit, the block confirms every candidate and passes `check_speculate`.
+    let block = env.add_block(&transactions, rng);
+    assert_eq!(block.transactions().len(), NUM_BUILTINS);
+    assert!(block.aborted_transaction_ids().is_empty());
+    for transaction in &transactions {
+        assert_eq!(outcome(&block, transaction), "accepted");
+    }
+    assert_eq!(env.public_balance(recipient), NUM_BUILTINS as u64);
+}

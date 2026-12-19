@@ -24,7 +24,7 @@ impl<N: Network> Transaction<N> {
         Ok(*self.to_tree()?.root())
     }
 
-    /// Returns the Merkle leaf for the given ID of a function or transition in the transaction.
+    /// Returns the Merkle leaf for the given ID of a function, transition or built-in intent in the transaction.
     pub fn to_leaf(&self, id: &Field<N>) -> Result<TransactionLeaf<N>> {
         match self {
             Self::Deploy(_, _, _, deployment, fee) => {
@@ -89,6 +89,12 @@ impl<N: Network> Transaction<N> {
                 // Error if the transition ID was not found.
                 bail!("Transition ID not found in fee transaction");
             }
+            Self::Builtin(_, signed) => {
+                // The only leaf of a built-in transaction holds its intent field.
+                let intent = signed.body.intent_field()?;
+                ensure!(*id == intent, "Built-in transaction has no transition; expected the intent field");
+                Ok(TransactionLeaf::new_builtin(intent))
+            }
         }
     }
 
@@ -111,6 +117,8 @@ impl<N: Network> Transaction<N> {
             }
             // Compute the fee tree.
             Transaction::Fee(_, fee) => Self::fee_tree(fee),
+            // Compute the built-in tree.
+            Transaction::Builtin(_, signed) => Self::builtin_tree(&signed.body),
         }
     }
 }
@@ -190,6 +198,14 @@ impl<N: Network> Transaction<N> {
         // Construct the transaction leaf.
         let leaf = TransactionLeaf::new_fee(0u16, **fee.transition_id()).to_bits_le();
         // Compute the execution tree.
+        N::merkle_tree_bhp::<TRANSACTION_DEPTH>(&[leaf])
+    }
+
+    /// Returns the Merkle tree for the given built-in body: one leaf holding its intent field.
+    pub fn builtin_tree(body: &BuiltinBody<N>) -> Result<TransactionTree<N>> {
+        // Construct the transaction leaf.
+        let leaf = TransactionLeaf::new_builtin(body.intent_field()?).to_bits_le();
+        // Compute the built-in tree.
         N::merkle_tree_bhp::<TRANSACTION_DEPTH>(&[leaf])
     }
 

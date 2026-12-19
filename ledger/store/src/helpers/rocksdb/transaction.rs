@@ -40,7 +40,7 @@ use console::{
     program::{Identifier, ProgramID, ProgramOwner},
     types::U8,
 };
-use snarkvm_ledger_block::FeeAuthorization;
+use snarkvm_ledger_block::{FeeAuthorization, Transaction};
 use snarkvm_synthesizer_program::Program;
 use snarkvm_synthesizer_snark::{Certificate, Proof, VerifyingKey};
 
@@ -49,6 +49,8 @@ use snarkvm_synthesizer_snark::{Certificate, Proof, VerifyingKey};
 pub struct TransactionDB<N: Network> {
     /// The mapping of `transaction ID` to `transaction type`.
     id_map: DataMap<N::TransactionID, TransactionType>,
+    /// The mapping of `transaction ID` to `built-in transaction`.
+    builtin_map: DataMap<N::TransactionID, Transaction<N>>,
     /// The deployment store.
     deployment_store: DeploymentStore<N, DeploymentDB<N>>,
     /// The execution store.
@@ -62,6 +64,7 @@ impl<N: Network> crate::sealed::Sealed for TransactionDB<N> {}
 #[rustfmt::skip]
 impl<N: Network> TransactionStorage<N> for TransactionDB<N> {
     type IDMap = DataMap<N::TransactionID, TransactionType>;
+    type BuiltinMap = DataMap<N::TransactionID, Transaction<N>>;
     type DeploymentStorage = DeploymentDB<N>;
     type ExecutionStorage = ExecutionDB<N>;
     type FeeStorage = FeeDB<N>;
@@ -76,12 +79,24 @@ impl<N: Network> TransactionStorage<N> for TransactionDB<N> {
         // Initialize the execution store.
         let execution_store = ExecutionStore::<N, ExecutionDB<N>>::open(fee_store.clone())?;
         // Return the transaction storage.
-        Ok(Self { id_map: rocksdb::RocksDB::open_map(N::ID, execution_store.storage_mode().clone(), MapID::Transaction(TransactionMap::ID))?, deployment_store, execution_store, fee_store })
+        let storage_mode = execution_store.storage_mode().clone();
+        Ok(Self {
+            id_map: rocksdb::RocksDB::open_map(N::ID, storage_mode.clone(), MapID::Transaction(TransactionMap::ID))?,
+            builtin_map: rocksdb::RocksDB::open_map(N::ID, storage_mode, MapID::Transaction(TransactionMap::Builtin))?,
+            deployment_store,
+            execution_store,
+            fee_store,
+        })
     }
 
     /// Returns the ID map.
     fn id_map(&self) -> &Self::IDMap {
         &self.id_map
+    }
+
+    /// Returns the built-in map.
+    fn builtin_map(&self) -> &Self::BuiltinMap {
+        &self.builtin_map
     }
 
     /// Returns the deployment store.

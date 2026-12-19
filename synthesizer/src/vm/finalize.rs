@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
+use super::{builtin::BuiltinOutcome, *};
 
 use snarkvm_ledger_committee::{MAX_DELEGATORS, MIN_DELEGATOR_STAKE, MIN_VALIDATOR_SELF_STAKE};
 use snarkvm_ledger_puzzle::SolutionID;
@@ -55,6 +55,8 @@ struct CandidateTransactionDetails<N: Network> {
     /// The combined density (variables and constraints) of the deployments in this block, excluding
     /// frozen deployments.
     block_combined_density: u64,
+    /// The IDs of the built-in transactions in this block. A built-in keeps its ID when it is confirmed.
+    builtin_ids: IndexSet<N::TransactionID>,
 }
 
 impl<N: Network> Default for CandidateTransactionDetails<N> {
@@ -72,6 +74,7 @@ impl<N: Network> Default for CandidateTransactionDetails<N> {
             deployment_payers: IndexSet::new(),
             deployments: IndexSet::new(),
             block_combined_density: 0,
+            builtin_ids: IndexSet::new(),
         }
     }
 }
@@ -111,6 +114,9 @@ impl<N: Network> CandidateTransactionDetails<N> {
         self.nonces.extend(transaction.nonces().copied());
         self.tpks.extend(transaction.transition_public_keys());
         self.tcms.extend(transaction.transition_commitments().copied());
+        if let Transaction::Builtin(id, _) = transaction {
+            self.builtin_ids.insert(*id);
+        }
     }
 }
 
@@ -191,11 +197,25 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let speculation_aborted_transaction_ids = speculation_aborted_transactions.iter().map(|(tx, e)| (tx.id(), e));
         let unordered_aborted_transaction_ids: IndexMap<N::TransactionID, &String> =
             verification_aborted_transaction_ids.chain(speculation_aborted_transaction_ids).collect();
+        let aborted_builtin_ids: HashSet<_> = verification_aborted_transactions
+            .iter()
+            .map(|(tx, _)| *tx)
+            .chain(speculation_aborted_transactions.iter().map(|(tx, _)| tx))
+            .filter(|tx| tx.is_builtin())
+            .map(Transaction::id)
+            .collect();
 
+        // A built-in transaction keeps its ID when it is confirmed, so a duplicate candidate of a
+        // confirmed built-in is dropped rather than listed as aborted: a block may not list an ID twice.
+        let mut listed_builtin_ids: HashSet<_> =
+            confirmed_transactions.iter().filter(|tx| tx.transaction().is_builtin()).map(|tx| tx.id()).collect();
         // Filter and order the aborted transaction ids according to candidate_transactions
         let aborted_transaction_ids: Vec<_> = candidate_transaction_ids
             .into_iter()
             .filter_map(|tx_id| {
+                if aborted_builtin_ids.contains(&tx_id) && !listed_builtin_ids.insert(tx_id) {
+                    return None;
+                }
                 unordered_aborted_transaction_ids.get(&tx_id).map(|error| {
                     warn!("Speculation safely aborted a transaction - {error} ({tx_id})");
                     tx_id
@@ -610,6 +630,18 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         continue 'outer;
                     }
                     ShouldAbortResult::Finalize(compute_spend) => {
+                        // Abort a built-in transaction whose signer cannot pay the fee from the speculative
+                        // balance, before its compute spend is counted. `finalize_builtin` reads the same balance.
+                        if let Transaction::Builtin(_, signed) = &transaction
+                            && self.builtin_balance_after_fee(signed).map_err(|e| e.to_string())?.is_none()
+                        {
+                            aborted.push((
+                                transaction.clone(),
+                                "Insufficient public balance for the built-in fee".to_string(),
+                            ));
+                            // Continue to the next transaction.
+                            continue 'outer;
+                        }
                         // If the consensus version is >= V16, ensure that the
                         // transaction is not exceeding block spend limits.
                         //
@@ -795,6 +827,24 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                                 }
                             }
                         }
+                    }
+                    Transaction::Builtin(_, signed) => {
+                        // Finalize the built-in transaction in a nested checkpoint.
+                        let confirmed =
+                            match self.finalize_builtin(&process, signed, state).map_err(|e| e.to_string())? {
+                                // The fee is checked above, before the compute spend is counted.
+                                // Note: This will abort the entire atomic batch.
+                                BuiltinOutcome::UnpayableFee => Err(anyhow!("Unpayable built-in fee in finalize")),
+                                BuiltinOutcome::Accepted(operations) => {
+                                    ConfirmedTransaction::accepted_builtin(counter, transaction.clone(), operations)
+                                }
+                                BuiltinOutcome::Rejected(fee_operation) => {
+                                    ConfirmedTransaction::rejected_builtin(counter, transaction.clone(), vec![
+                                        fee_operation,
+                                    ])
+                                }
+                            };
+                        confirmed.map_err(|e| e.to_string())
                     }
                     // There are no finalize operations here.
                     // Note: This will abort the entire atomic batch.
@@ -1119,6 +1169,28 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         }
                         Ok(())
                     }
+                    ConfirmedTransaction::AcceptedBuiltin(_, Transaction::Builtin(_, signed), finalize) => {
+                        match self.finalize_builtin(&process, signed, state).map_err(|e| e.to_string())? {
+                            // Ensure the finalize operations match the expected.
+                            BuiltinOutcome::Accepted(operations) if &operations == finalize => Ok(()),
+                            // Note: This will abort the entire atomic batch.
+                            _ => Err("Mismatch in outcome or finalize operations for an accepted built-in".to_string()),
+                        }
+                    }
+                    ConfirmedTransaction::RejectedBuiltin(_, Transaction::Builtin(id, signed), finalize) => {
+                        match self.finalize_builtin(&process, signed, state).map_err(|e| e.to_string())? {
+                            // Ensure the finalize operations match the expected.
+                            BuiltinOutcome::Rejected(operation) if std::slice::from_ref(&operation) == finalize => {
+                                let reason = self.builtin_rejection_reason(signed).map_err(|e| e.to_string())?;
+                                store
+                                    .insert_rejected_reason(**id, reason)
+                                    .map_err(|_| "Couldn't store the reason behind a rejected built-in".to_string())?;
+                                Ok(())
+                            }
+                            // Note: This will abort the entire atomic batch.
+                            _ => Err("Mismatch in outcome or finalize operations for a rejected built-in".to_string()),
+                        }
+                    }
                     // Note: This will abort the entire atomic batch.
                     _ => return Err("Invalid confirmed transaction type".to_string()),
                 };
@@ -1184,6 +1256,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// - The transaction is producing a duplicate transition commitment
     /// - The transaction is another deployment in the block from the same public fee payer.
     /// - The transaction contains a transition that has been deployed or upgraded in this block.
+    /// - The transaction is a built-in transaction before the built-in version.
+    /// - The transaction is a built-in transaction whose ID is already in this block or in the ledger.
     /// - The transaction surpasses the spend limits.
     ///
     /// - Note: If a transaction is a deployment for a program following its deployment or redeployment in this block,
@@ -1203,6 +1277,26 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // Ensure that the transaction is not a fee transaction.
         if let Transaction::Fee(..) = transaction {
             return ShouldAbortResult::Abort("Fee transactions are not allowed in speculate".to_string());
+        }
+
+        if let Transaction::Builtin(id, signed) = transaction {
+            // Before the version of its action, abort a built-in transaction. It adds no compute spend.
+            if consensus_version < signed.body.action.consensus_version() {
+                return ShouldAbortResult::Abort("Built-in transactions are inactive".to_string());
+            }
+            // Abort a built-in transaction whose body fails the checks that need no ledger state. For a staking
+            // action, these are the assertions in the body of its `credits.aleo` function, which finalize does
+            // not run.
+            if let Err(error) = signed.body.validate() {
+                return ShouldAbortResult::Abort(format!("Invalid built-in transaction - {error}"));
+            }
+            // Abort a built-in transaction whose ID is already in this block or in the ledger. It adds no compute
+            // spend. The ID of a built-in does not cover its signature, so one body may have many signed variants.
+            if candidate_transaction_details.builtin_ids.contains(id)
+                || self.block_store().contains_transaction_id(id).unwrap_or(true)
+            {
+                return ShouldAbortResult::Abort("Duplicate built-in transaction ID".to_string());
+            }
         }
 
         // Before the deployment freeze version, abort a transaction that uses the built-in freeze program,
@@ -1524,13 +1618,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         store: &FinalizeStore<N, C::FinalizeStorage>,
         execution: &Execution<N>,
     ) -> Result<(), IndexedFinalizeError<N, Command<N>>> {
-        // Construct the program ID.
-        let program_id = ProgramID::from_str("credits.aleo")?;
-        // Construct the committee mapping name.
-        let committee_mapping = Identifier::from_str("committee")?;
-        // Construct the bond_validator resource name.
-        let bond_validator = Identifier::from_str("bond_validator")?;
-
         // Check if the execution has any `bond_validator` transitions, and collect
         // the unique validator addresses if so.
         // Note: This does not dedup for existing and new validator addresses.
@@ -1549,7 +1636,26 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             })
             .collect();
 
-        // Check if we need to reject the execution if the number of new validators exceeds the maximum committee size.
+        self.ensure_committee_size_after_bonds(state, store, bond_validator_addresses)
+    }
+
+    /// Ensures that the `credits.aleo/bond_validator` calls of the given validators do not grow the
+    /// committee in the speculative state past the maximum committee size at the block height.
+    /// A validator that is already in the committee does not grow it.
+    pub(super) fn ensure_committee_size_after_bonds(
+        &self,
+        state: FinalizeGlobalState,
+        store: &FinalizeStore<N, C::FinalizeStorage>,
+        bond_validator_addresses: HashSet<Address<N>>,
+    ) -> Result<(), IndexedFinalizeError<N, Command<N>>> {
+        // Construct the program ID.
+        let program_id = ProgramID::from_str("credits.aleo")?;
+        // Construct the committee mapping name.
+        let committee_mapping = Identifier::from_str("committee")?;
+        // Construct the bond_validator resource name.
+        let bond_validator = Identifier::from_str("bond_validator")?;
+
+        // Refuse the calls if the number of new validators exceeds the maximum committee size.
         match bond_validator_addresses.is_empty() {
             false => {
                 // Retrieve the committee members from storage.

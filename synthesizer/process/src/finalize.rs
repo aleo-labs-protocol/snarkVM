@@ -363,6 +363,132 @@ impl<'a, N: Network> ProcessExclusiveGuard<'a, N> {
             result
         })
     }
+
+    /// Runs the finalize scope of `credits.aleo/{function_name}` on the given arguments, without a transition,
+    /// and returns its finalize operations. If the scope fails, the store is left as it was.
+    ///
+    /// The scope runs as it does for an execution whose root transition is `credits.aleo/{function_name}` with a
+    /// future of these arguments, so the operations are those of that transition on the same state.
+    /// This method does **not** check the assertions in the body of the function.
+    /// This method should **only** be called by `VM::finalize()`.
+    #[inline]
+    pub fn finalize_credits_function<P: FinalizeStorage<N>>(
+        &self,
+        state: FinalizeGlobalState,
+        store: &FinalizeStore<N, P>,
+        function_name: &Identifier<N>,
+        arguments: Vec<Value<N>>,
+    ) -> Result<Vec<FinalizeOperation<N>>, IndexedFinalizeError<N, Command<N>>> {
+        let timer = timing_span!("Program::finalize_credits_function").entered();
+
+        atomic_batch_scope!(store, IndexedFinalizeError::<N, Command<N>>, {
+            // Retrieve the stack.
+            let program_id = ProgramID::credits();
+            let stack = self.process.get_stack(program_id).into_indexed(
+                Some((program_id, self.get_latest_edition_for_program(&program_id))),
+                Some(*function_name),
+                None::<(usize, Command<N>)>,
+            )?;
+            // Run the finalize scope.
+            let result = finalize_function_scope(state, store, &stack, function_name, arguments);
+            timing_event!("Finalize scope of '{program_id}/{function_name}'");
+            drop(timer);
+            // Return the result.
+            result
+        })
+    }
+}
+
+/// Runs the finalize scope of the function `function_name` in `stack` on the given arguments, without a transition.
+///
+/// The registers hold neither a transition ID nor a nonce, as those of a view do. Only `rand.chacha` reads them,
+/// and it fails without them. A scope with an `await` command is refused before it runs: there is no transition
+/// whose futures it could await.
+fn finalize_function_scope<N: Network>(
+    state: FinalizeGlobalState,
+    store: &dyn FinalizeStoreTrait<N>,
+    stack: &Stack<N>,
+    function_name: &Identifier<N>,
+    arguments: Vec<Value<N>>,
+) -> Result<Vec<FinalizeOperation<N>>, IndexedFinalizeError<N, Command<N>>> {
+    // Retrieve the program ID, edition, and function name for error reporting.
+    let program_id = Some((*stack.program_id(), *stack.program_edition()));
+    let resource = Some(*function_name);
+
+    // Get the finalize logic.
+    let Some(finalize) = stack
+        .get_function_ref(function_name)
+        .into_indexed(program_id, resource, None::<(usize, Command<N>)>)?
+        .finalize_logic()
+    else {
+        indexed_finalize_bail!(
+            program_id,
+            resource,
+            "The function '{}/{function_name}' does not have an associated finalize scope",
+            stack.program_id()
+        )
+    };
+
+    // Ensure the scope awaits no future.
+    if let Some((index, command)) =
+        finalize.commands().iter().enumerate().find(|(_, command)| matches!(command, Command::Await(_)))
+    {
+        indexed_finalize_bail!(
+            program_id,
+            resource,
+            index,
+            command.clone(),
+            "Cannot `await` a Future without a transition"
+        )
+    }
+
+    // Ensure the number of arguments matches the number of inputs.
+    let (num_inputs, num_arguments) = (finalize.inputs().len(), arguments.len());
+    if num_inputs != num_arguments {
+        indexed_finalize_bail!(
+            program_id,
+            resource,
+            "The finalize scope expects {num_inputs} arguments, found {num_arguments}"
+        )
+    }
+
+    // Initialize the registers.
+    let finalize_types =
+        stack.get_finalize_types(function_name).into_indexed(program_id, resource, None::<(usize, Command<N>)>)?;
+    let mut registers = FinalizeRegisters::new(state, None, *function_name, finalize_types, None);
+
+    // Store the inputs. The registers check each argument against the type of its input.
+    for (input, argument) in finalize.inputs().iter().zip_eq(arguments) {
+        registers.store(stack, input.register(), argument).into_indexed(
+            program_id,
+            resource,
+            None::<(usize, Command<N>)>,
+        )?;
+    }
+
+    // Initialize a list for finalize operations.
+    let mut finalize_operations = Vec::new();
+    // Initialize a counter for the commands.
+    let mut counter = 0;
+
+    // Evaluate the commands.
+    while counter < finalize.commands().len() {
+        finalize_command_except_await(
+            program_id,
+            resource,
+            store,
+            stack,
+            &mut registers,
+            finalize.positions(),
+            &finalize.commands()[counter],
+            &mut counter,
+            &mut finalize_operations,
+            function_name,
+        )?;
+    }
+
+    // Return the finalize operations.
+    Ok(finalize_operations)
 }
 
 /// Finalizes the given fee transition.
@@ -943,7 +1069,11 @@ fn branch_to<N: Network, const VARIANT: u8>(
 mod tests {
     use super::*;
     use crate::tests::test_execute::{sample_fee, sample_finalize_state};
-    use console::prelude::TestRng;
+    use console::{
+        account::Address,
+        prelude::TestRng,
+        types::{Boolean, Field, U8, U64},
+    };
     use snarkvm_ledger_store::{
         BlockStore,
         StorageMode,
@@ -952,6 +1082,233 @@ mod tests {
 
     type CurrentNetwork = console::network::MainnetV0;
     type CurrentAleo = circuit::network::AleoV0;
+
+    /// The mappings of `credits.aleo` that the staking functions and `transfer_public` use.
+    const CREDITS_MAPPINGS: [&str; 7] =
+        ["committee", "delegated", "metadata", "bonded", "unbonding", "account", "withdraw"];
+
+    /// Returns a new finalize store that holds `CREDITS_MAPPINGS`, with the given public balances.
+    fn sample_credits_store(
+        balances: &[(Address<CurrentNetwork>, u64)],
+    ) -> FinalizeStore<CurrentNetwork, FinalizeMemory<CurrentNetwork>> {
+        let store = FinalizeStore::<_, FinalizeMemory<_>>::open(StorageMode::new_test(None)).unwrap();
+        for mapping in CREDITS_MAPPINGS {
+            store.initialize_mapping(ProgramID::credits(), Identifier::from_str(mapping).unwrap()).unwrap();
+        }
+        for (address, balance) in balances {
+            let account = Identifier::from_str("account").unwrap();
+            let key = Plaintext::from(Literal::Address(*address));
+            store.insert_key_value(ProgramID::credits(), account, key, u64_value(*balance)).unwrap();
+        }
+        store
+    }
+
+    /// Returns the committed contents of `CREDITS_MAPPINGS`.
+    fn credits_state(
+        store: &FinalizeStore<CurrentNetwork, FinalizeMemory<CurrentNetwork>>,
+    ) -> Vec<Vec<(Plaintext<CurrentNetwork>, Value<CurrentNetwork>)>> {
+        let mapping = |name: &str| {
+            store.get_mapping_confirmed(ProgramID::credits(), Identifier::from_str(name).unwrap()).unwrap()
+        };
+        CREDITS_MAPPINGS.iter().map(|name| mapping(name)).collect()
+    }
+
+    fn address_value(address: Address<CurrentNetwork>) -> Value<CurrentNetwork> {
+        Value::from(Literal::Address(address))
+    }
+
+    fn u64_value(value: u64) -> Value<CurrentNetwork> {
+        Value::from(Literal::U64(U64::new(value)))
+    }
+
+    /// For each staking function, `finalize_credits_function` on the arguments of the future returns the
+    /// finalize operations that `finalize_execution` returns for the transition, on the same state.
+    #[test]
+    fn test_finalize_credits_function_matches_finalize_execution() {
+        const VALIDATOR_STAKE: u64 = 10_000_000_000_000;
+        const DELEGATOR_STAKE: u64 = 10_000_000_000;
+        const UNBOND_HEIGHT: u32 = 100;
+
+        let rng = &mut TestRng::default();
+        let process = Process::<CurrentNetwork>::load().unwrap();
+
+        // Sample the accounts: a validator, a delegator, and a withdrawal address for each.
+        let keys: Vec<_> = (0..4).map(|_| PrivateKey::<CurrentNetwork>::new(rng).unwrap()).collect();
+        let addresses: Vec<_> = keys.iter().map(|key| Address::try_from(key).unwrap()).collect();
+        let (validator, validator_withdrawal, delegator, delegator_withdrawal) =
+            (addresses[0], addresses[1], addresses[2], addresses[3]);
+
+        // Two stores with the same state: one for the executions, one for the finalize scopes alone.
+        let balances = [(validator, VALIDATOR_STAKE + 7), (delegator, DELEGATOR_STAKE + 7)];
+        let (executed_store, direct_store) = (sample_credits_store(&balances), sample_credits_store(&balances));
+
+        // Runs `credits.aleo/{function}` from `signer` on `inputs` in a block at `height`, as an execution on one
+        // store and as the finalize scope alone on `arguments` on the other. Returns both results.
+        type Values<'a> = &'a [Value<CurrentNetwork>];
+        let run = |signer: usize, function: &str, inputs: Values, arguments: Values, height: u32, rng: &mut TestRng| {
+            let function_name = Identifier::from_str(function).unwrap();
+            let state = sample_finalize_state(height);
+            // Construct the execution without a proof, as `finalize_execution` assumes that it is valid.
+            let authorization = process
+                .authorize::<CurrentAleo, _>(&keys[signer], "credits.aleo", function_name, inputs.iter(), rng)
+                .unwrap();
+            let (_, trace) = process.execute::<CurrentAleo, _>(authorization, rng).unwrap();
+            let state_root = Field::<CurrentNetwork>::from_u64(0).into();
+            let execution = Execution::from(trace.transitions().iter().cloned(), state_root, None).unwrap();
+            // The arguments are those of the future of the transition.
+            let transition = execution.peek().unwrap();
+            let future = transition.outputs().last().and_then(|output| output.future()).unwrap();
+            let future_arguments: Vec<_> = future.arguments().iter().map(Value::from).collect();
+            assert_eq!(future_arguments, arguments, "The arguments of the future of '{function}'");
+
+            let executed = process.lock().finalize_execution(state, &executed_store, &execution, None);
+            let direct =
+                process.lock().finalize_credits_function(state, &direct_store, &function_name, arguments.to_vec());
+            (executed.map_err(|error| error.to_string()), direct.map_err(|error| error.to_string()))
+        };
+        // Asserts that both paths accept, with the same operations, and leave the same state.
+        let accept = |signer, function: &str, inputs: Values, arguments: Values, height, count, rng: &mut TestRng| {
+            let (executed, direct) = run(signer, function, inputs, arguments, height, rng);
+            let (executed, direct) = (executed.unwrap(), direct.unwrap());
+            assert_eq!(executed, direct, "The finalize operations of '{function}'");
+            assert_eq!(direct.len(), count, "The number of finalize operations of '{function}'");
+            assert_eq!(credits_state(&executed_store), credits_state(&direct_store));
+        };
+
+        // A new validator bonds, and joins the committee.
+        let (stake, commission) = (u64_value(VALIDATOR_STAKE), Value::from(Literal::U8(U8::new(5))));
+        accept(
+            0,
+            "bond_validator",
+            &[address_value(validator_withdrawal), stake.clone(), commission.clone()],
+            &[address_value(validator), address_value(validator_withdrawal), stake, commission],
+            1,
+            6,
+            rng,
+        );
+        // A new delegator bonds to the validator.
+        let stake = u64_value(DELEGATOR_STAKE);
+        accept(
+            2,
+            "bond_public",
+            &[address_value(validator), address_value(delegator_withdrawal), stake.clone()],
+            &[address_value(delegator), address_value(validator), address_value(delegator_withdrawal), stake.clone()],
+            2,
+            5,
+            rng,
+        );
+        // The validator closes to new stakers.
+        let closed = Value::from(Literal::Boolean(Boolean::new(false)));
+        let arguments = [address_value(validator), closed.clone()];
+        accept(0, "set_validator_state", std::slice::from_ref(&closed), &arguments, 3, 1, rng);
+        // The withdrawal address of the delegator unbonds the whole stake of the delegator.
+        accept(
+            3,
+            "unbond_public",
+            &[address_value(delegator), stake.clone()],
+            &[address_value(delegator_withdrawal), address_value(delegator), stake],
+            UNBOND_HEIGHT,
+            4,
+            rng,
+        );
+
+        // One block before the unbonding height, both paths refuse the claim and write nothing.
+        let state_before = credits_state(&direct_store);
+        let claim = [address_value(delegator)];
+        let (executed, direct) = run(0, "claim_unbond_public", &claim, &claim, UNBOND_HEIGHT + 359, rng);
+        assert!(executed.is_err() && direct.is_err());
+        assert_eq!(credits_state(&direct_store), state_before);
+        assert_eq!(credits_state(&executed_store), state_before);
+        // At the unbonding height, any account claims for the delegator.
+        accept(0, "claim_unbond_public", &claim, &claim, UNBOND_HEIGHT + 360, 3, rng);
+
+        // The stake is back in the public balance of the withdrawal address.
+        let account = Identifier::from_str("account").unwrap();
+        let key = Plaintext::from(Literal::Address(delegator_withdrawal));
+        let balance = direct_store.get_value_confirmed(ProgramID::credits(), account, &key).unwrap();
+        assert_eq!(balance, Some(u64_value(DELEGATOR_STAKE)));
+    }
+
+    #[test]
+    fn test_finalize_credits_function_refuses_and_rewinds() {
+        let rng = &mut TestRng::default();
+        let process = Process::<CurrentNetwork>::load().unwrap();
+        let state = sample_finalize_state(1);
+        let sender = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap();
+        let receiver = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap();
+        let store = sample_credits_store(&[(sender, 100), (receiver, u64::MAX - 10)]);
+        let state_before = credits_state(&store);
+
+        let run = |function: &str, arguments: Vec<Value<CurrentNetwork>>| {
+            let function_name = Identifier::from_str(function).unwrap();
+            let result = process.lock().finalize_credits_function(state, &store, &function_name, arguments);
+            result.map_err(|error| error.to_string())
+        };
+        let transfer = |amount: u64| vec![address_value(sender), address_value(receiver), u64_value(amount)];
+
+        // The scope debits the sender, then fails on the overflow of the receiver. The debit is rewound.
+        assert!(run("transfer_public", transfer(11)).is_err());
+        assert_eq!(credits_state(&store), state_before);
+        // The scope fails before it writes.
+        assert!(run("transfer_public", transfer(101)).is_err());
+        assert_eq!(credits_state(&store), state_before);
+
+        // A function that does not exist, and a function without a finalize scope.
+        assert!(run("transfer", transfer(1)).is_err());
+        let error = run("transfer_private", transfer(1)).unwrap_err();
+        assert!(error.contains("does not have an associated finalize scope"), "{error}");
+        // Too few arguments, too many arguments, and an argument of another type.
+        let error = run("transfer_public", vec![address_value(sender), address_value(receiver)]).unwrap_err();
+        assert!(error.contains("expects 3 arguments, found 2"), "{error}");
+        let error = run("transfer_public", [transfer(1), transfer(1)].concat()).unwrap_err();
+        assert!(error.contains("expects 3 arguments, found 6"), "{error}");
+        let wrong_type = vec![address_value(sender), u64_value(1), u64_value(1)];
+        assert!(run("transfer_public", wrong_type).is_err());
+        assert_eq!(credits_state(&store), state_before);
+
+        // The store still accepts a valid transfer, and commits it.
+        assert_eq!(run("transfer_public", transfer(10)).unwrap().len(), 2);
+        let account = Identifier::from_str("account").unwrap();
+        let balance = |address| {
+            store
+                .get_value_confirmed(ProgramID::credits(), account, &Plaintext::from(Literal::Address(address)))
+                .unwrap()
+        };
+        assert_eq!(balance(sender), Some(u64_value(90)));
+        assert_eq!(balance(receiver), Some(u64_value(u64::MAX)));
+    }
+
+    #[test]
+    fn test_finalize_function_scope_refuses_await() {
+        // Initialize a program whose finalize scope awaits the future of a call.
+        let program = Program::<CurrentNetwork>::from_str(
+            r"
+import credits.aleo;
+
+program wrapper.aleo;
+
+function wrap:
+    input r0 as address.public;
+    input r1 as u64.public;
+    call credits.aleo/transfer_public r0 r1 into r2;
+    async wrap r2 into r3;
+    output r3 as wrapper.aleo/wrap.future;
+
+finalize wrap:
+    input r0 as credits.aleo/transfer_public.future;
+    await r0;",
+        )
+        .unwrap();
+        let process = Process::<CurrentNetwork>::load().unwrap();
+        process.lock().add_program(&program).unwrap();
+        let stack = process.get_stack(program.id()).unwrap();
+        let store = sample_credits_store(&[]);
+
+        let function_name = Identifier::from_str("wrap").unwrap();
+        let result = finalize_function_scope(sample_finalize_state(1), &store, &stack, &function_name, vec![]);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("Cannot `await` a Future without a transition"), "{error}");
+    }
 
     #[test]
     fn test_finalize_deployment() {
