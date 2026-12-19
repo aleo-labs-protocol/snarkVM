@@ -145,6 +145,12 @@ impl<N: Network, const VARIANT: u8> SignatureVerify<N, VARIANT> {
         false
     }
 
+    /// Returns `true` if the instruction contains an array type with a size that exceeds the given maximum.
+    #[inline]
+    pub fn exceeds_max_array_size(&self, _max_array_size: u32) -> bool {
+        false
+    }
+
     /// Returns the number of raw bits of a message of the given type.
     /// Each struct member resolves in the program that declares its struct.
     pub fn message_size_in_bits<S: StackTrait<N>>(stack: &S, message_type: &PlaintextType<N>) -> Result<usize> {

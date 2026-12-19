@@ -155,6 +155,15 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 !deployment.program().contains_v25_syntax(),
                 "Invalid deployment transaction '{id}' - program uses syntax that is not allowed before `ConsensusVersion::V25`"
             );
+            // No build released before V25 decodes an array of more than this many elements, at any consensus
+            // version. `check_transaction` also applies the lower limits of earlier versions. A lower limit here
+            // could abort a deployment that an existing block lists as rejected.
+            let max_array_elements = consensus_config_value_by_version!(N, MAX_ARRAY_ELEMENTS, ConsensusVersion::V24)
+                .ok_or_else(|| anyhow!("Missing consensus config value: MAX_ARRAY_ELEMENTS"))?;
+            ensure!(
+                !deployment.program().exceeds_max_array_size(u32::try_from(max_array_elements)?),
+                "Invalid deployment transaction '{id}' - program contains an array that exceeds the maximum allowed size of {max_array_elements} elements",
+            );
         }
         Ok(())
     }

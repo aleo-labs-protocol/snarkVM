@@ -2046,11 +2046,16 @@ constructor:
             "input r0 as dynamic.record;\n    get.record.dynamic r0.data into r1 as [u8; 33u32];",
             "input r0 as field.public;\n    call.dynamic r0 r0 r0 with r0 (as [u8; 33u32].public);",
             "input r0 as field.public;\n    call.dynamic r0 r0 r0 into r1 (as [u8; 33u32].public);",
+            "input r0 as u8.public;\n    serialize.bits.raw r0 ([u8; 33u32]) into r1 ([boolean; 8u32]);",
+            "input r0 as u8.public;\n    deserialize.bits.raw r0 ([boolean; 8u32]) into r1 ([u8; 33u32]);",
+            "input r0 as u8.public;\n    hash.bhp256 r0 into r1 as [u8; 33u32];",
+            "input r0 as u8.public;\n    cast r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 into r1 as [u8; 2u32];",
         ]
         .map(|body| format!("program test.aleo;\nfunction foo:\n    {body}"));
 
         let commands = [
             "cast r0 into r1 as [u8; 33u32];",
+            "hash.bhp256 r0 into r1 as [u8; 33u32];",
             "hash.keccak256.native r0 into r1 as [boolean; 33u32];",
             "get.dynamic r0 r0 r0[r0] into r1 as [u8; 33u32];",
             "get.or_use.dynamic r0 r0 r0[r0] r0 into r1 as [u8; 33u32];",
