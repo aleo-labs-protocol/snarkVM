@@ -16,7 +16,7 @@
 #[macro_use]
 extern crate criterion;
 
-use snarkvm_console_algorithms::{ECDSAP521Sha512, ECDSASignature, Keccak256, Keccak384, Keccak512};
+use snarkvm_console_algorithms::{ECDSAP521Sha512, ECDSASignature, Keccak256, Keccak384, Keccak512, MLDSA65};
 use snarkvm_console_types::prelude::*;
 use snarkvm_utilities::{TestRng, Uniform};
 
@@ -105,11 +105,12 @@ criterion_group! {
     targets = ecdsa_keccak256, ecdsa_keccak384, ecdsa_keccak512
 }
 
-/// Compares secp256k1 verification of a 32-byte digest with P-521 verification of a 32-byte message under SHA-512.
-/// Both include parsing the compressed key and the signature, as the `ecdsa.verify.digest` and
-/// `ecdsa.verify.p521.sha512` opcodes do.
-fn ecdsa_p521_sha512(c: &mut Criterion) {
+/// Compares secp256k1 verification of a 32-byte digest with P-521 verification under SHA-512 and ML-DSA-65
+/// verification. Each includes parsing the key and the signature from bytes, as the `ecdsa.verify.digest`,
+/// `ecdsa.verify.p521.sha512` and `mldsa65.verify` opcodes do.
+fn signature_verify(c: &mut Criterion) {
     use k256::ecdsa::{Signature as K256Signature, signature::hazmat::PrehashVerifier};
+    use ml_dsa::{ExpandedSigningKey, MlDsa65, Seed};
     use p521::ecdsa::{Signature as P521Signature, SigningKey as P521SigningKey, signature::Signer};
 
     let rng = &mut TestRng::default();
@@ -133,12 +134,23 @@ fn ecdsa_p521_sha512(c: &mut Criterion) {
     c.bench_function("ECDSA P-521 SHA-512 verify - input size 32", |b| {
         b.iter(|| assert!(ECDSAP521Sha512::verify(&signature, &key, &message)))
     });
+
+    // ML-DSA-65 is also measured on a 3310-byte message, whose per-byte cost (99,300) is close to its base cost.
+    let signing_key = ExpandedSigningKey::<MlDsa65>::from_seed(&Seed::from([7u8; 32]));
+    let key = signing_key.verifying_key().encode();
+    for message_size in [32, 3310] {
+        let message: Vec<u8> = (0..message_size).map(|_| u8::rand(rng)).collect();
+        let signature = signing_key.sign_deterministic(&message, &[]).unwrap().encode();
+        c.bench_function(&format!("ML-DSA-65 verify - input size {message_size}"), |b| {
+            b.iter(|| assert!(MLDSA65::verify(&signature, &key, &message, &[])))
+        });
+    }
 }
 
 criterion_group! {
-    name = p521;
+    name = verify;
     config = Criterion::default().sample_size(200);
-    targets = ecdsa_p521_sha512
+    targets = signature_verify
 }
 
-criterion_main!(keccak, p521);
+criterion_main!(keccak, verify);

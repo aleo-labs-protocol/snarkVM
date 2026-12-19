@@ -387,7 +387,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 //   - V3 deployments (amendments) are not allowed.
                 //   - the deployment has exactly one verifying key per function (no record verifying keys)
                 // If the `CONSENSUS_VERSION` is less than `V25`, ensure that
-                //   - the program does not include V25 syntax (`ecdsa.verify.p521.sha512`)
+                //   - the program does not include V25 syntax (`ecdsa.verify.p521.sha512`, `mldsa65.verify` or `mldsa65.verify.ctx`)
                 if consensus_version < ConsensusVersion::V8 {
                     ensure!(
                         deployment.edition().is_zero(),

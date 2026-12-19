@@ -1057,6 +1057,18 @@ impl<N: Network> FinalizeTypes<N> {
                 ),
                 _ => bail!("Instruction '{instruction}' is not for opcode '{opcode}'."),
             },
+            Opcode::MLDSA(opcode) => {
+                // Ensure the instruction has one destination register.
+                ensure!(
+                    instruction.destinations().len() == 1,
+                    "Instruction '{instruction}' has multiple destinations."
+                );
+                // Ensure the instruction is the correct one.
+                ensure!(
+                    matches!(instruction, Instruction::MLDSA65Verify(..) | Instruction::MLDSA65VerifyCtx(..)),
+                    "Instruction '{instruction}' is not for opcode '{opcode}'."
+                );
+            }
             Opcode::Serialize(opcode) => RegisterTypes::check_serialize_opcode(opcode, instruction)?,
             Opcode::Sign(_) => {
                 // Ensure the instruction has one destination register.
