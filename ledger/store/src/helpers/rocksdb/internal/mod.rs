@@ -60,6 +60,9 @@ const ENV_BFT_COLUMN_FAMILY: &str = "PQ_ROCKSDB_BFT_COLUMN_FAMILY";
 const ENV_BFT_BLOB_MIN_SIZE: &str = "PQ_ROCKSDB_BFT_BLOB_MIN_SIZE";
 /// `ENV_BLOB_GC` for the BFT column family.
 const ENV_BFT_BLOB_GC: &str = "PQ_ROCKSDB_BFT_BLOB_GC";
+/// Sets RocksDB's `max_total_wal_size` in MiB: past it, RocksDB flushes the column families that keep the oldest
+/// write-ahead log file alive.
+const ENV_MAX_TOTAL_WAL_MIB: &str = "PQ_ROCKSDB_MAX_TOTAL_WAL_MIB";
 /// The name of the column family of the BFT maps.
 pub(super) const BFT_CF: &str = "bft";
 /// Sets the period, in seconds, of RocksDB's stats dump to its `LOG`, and logs a line of write counters
@@ -414,6 +417,9 @@ impl Database for RocksDB {
             } else {
                 options.increase_parallelism(2);
                 options.set_max_background_jobs(4);
+                if let Some(mib) = env_u64(ENV_MAX_TOTAL_WAL_MIB)? {
+                    options.set_max_total_wal_size(mib << 20);
+                }
                 options.create_if_missing(true);
                 options.set_max_open_files(i32::from(MAX_OPEN_FILES));
                 set_blob_options(&mut options, ENV_BLOB_MIN_SIZE, ENV_BLOB_GC)?;
@@ -441,6 +447,9 @@ impl Database for RocksDB {
                 if bft_cf {
                     let mut bft_options = options.clone();
                     set_blob_options(&mut bft_options, ENV_BFT_BLOB_MIN_SIZE, ENV_BFT_BLOB_GC)?;
+                    // BFT entries are deleted about 100 rounds after they are written. Compact a file once half of
+                    // any 128 entries in a row are deletions, so the deleted values do not stay on disk.
+                    bft_options.add_compact_on_deletion_collector_factory(128, 64, 0.5);
                     options.create_missing_column_families(true);
                     let families = [(rocksdb::DEFAULT_COLUMN_FAMILY_NAME, options.clone()), (BFT_CF, bft_options)]
                         .map(|(name, options)| rocksdb::ColumnFamilyDescriptor::new(name, options));

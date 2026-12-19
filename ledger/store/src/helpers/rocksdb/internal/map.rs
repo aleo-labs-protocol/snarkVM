@@ -900,6 +900,18 @@ impl<K: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> DataMap<K
         self.database.compact_prefix(self.prefix()?)
     }
 
+    /// Starts a flush of the column family that holds this map, without waiting for it. Deletions reach the
+    /// table files, and can free space in compaction, only once their memtable is flushed.
+    pub fn start_flush(&self) -> Result<()> {
+        let mut options = rocksdb::FlushOptions::default();
+        options.set_wait(false);
+        match self.cf() {
+            Some(cf) => self.database.flush_cf_opt(cf, &options)?,
+            None => self.database.flush_opt(&options)?,
+        }
+        Ok(())
+    }
+
     /// Returns the number of slices (see [`slice_bounds`]) a sliced compaction of this map runs,
     /// from the live SST files that overlap the map after flushing the database.
     pub(crate) fn compaction_slice_count(&self) -> Result<usize> {
