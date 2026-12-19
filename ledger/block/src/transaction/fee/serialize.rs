@@ -41,9 +41,11 @@ impl<N: Network> FeeAuthorization<N> {
     }
 
     /// Takes the authorization from the `proof`, or the `signature` and `tvk`, members of a human-readable value.
+    /// A `null` member is absent: JSON of a fee without a proof may carry `"proof": null`.
     fn take_from_value<'de, D: Deserializer<'de>>(value: &mut serde_json::Value) -> Result<Self, D::Error> {
-        let has_proof = value.get("proof").is_some();
-        let has_signature = value.get("signature").is_some();
+        let is_present = |key: &str| value.get(key).is_some_and(|member| !member.is_null());
+        let has_proof = is_present("proof");
+        let has_signature = is_present("signature");
         match (has_proof, has_signature) {
             (false, false) => Ok(Self::None),
             (true, false) => Ok(Self::Proof(DeserializeExt::take_from_value::<D>(value, "proof")?)),
@@ -244,6 +246,44 @@ mod tests {
         assert!(value.get("proof").is_some());
         assert!(value.get("signature").is_none());
         assert!(value.get("tvk").is_none());
+
+        Ok(())
+    }
+
+    /// A `null` proof or signature member reads as an absent member.
+    #[test]
+    fn test_serde_json_null_members() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let proof_fee = crate::transaction::fee::test_helpers::sample_fee_public_hardcoded(rng);
+        let signature_fee = crate::transaction::fee::test_helpers::sample_fee_public_signature_hardcoded(rng);
+        let unsigned_fee =
+            Fee::from(proof_fee.transition().clone(), proof_fee.global_state_root(), FeeAuthorization::None)?;
+
+        // Returns the JSON of `fee`, with its member `key` set to `member`.
+        let with = |fee: &Fee<CurrentNetwork>, key: &str, member: serde_json::Value| -> Result<String> {
+            let mut value: serde_json::Value = serde_json::from_str(&fee.to_string())?;
+            let Some(object) = value.as_object_mut() else { bail!("Expected a JSON object") };
+            object.insert(key.to_string(), member);
+            Ok(value.to_string())
+        };
+        let null = serde_json::Value::Null;
+
+        // An unsigned fee reads the same with its proof omitted or `null`, and with a `null` signature.
+        let unsigned_json = unsigned_fee.to_string();
+        assert!(serde_json::from_str::<serde_json::Value>(&unsigned_json)?.get("proof").is_none());
+        assert_eq!(Fee::from_str(&unsigned_json)?, unsigned_fee);
+        assert_eq!(Fee::from_str(&with(&unsigned_fee, "proof", null.clone())?)?, unsigned_fee);
+        assert_eq!(Fee::from_str(&with(&unsigned_fee, "signature", null.clone())?)?, unsigned_fee);
+
+        // A signed fee reads the same with a `null` proof, and a proof fee with a `null` signature.
+        assert_eq!(Fee::from_str(&with(&signature_fee, "proof", null.clone())?)?, signature_fee);
+        assert_eq!(Fee::from_str(&with(&proof_fee, "signature", null)?)?, proof_fee);
+
+        // A fee that carries both a proof and a signature is refused.
+        let Some(proof) = proof_fee.proof() else { bail!("Expected a proof") };
+        let both = with(&signature_fee, "proof", serde_json::to_value(proof)?)?;
+        assert!(Fee::<CurrentNetwork>::from_str(&both).is_err());
 
         Ok(())
     }
