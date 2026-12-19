@@ -116,6 +116,199 @@ impl<N: Network> Transactions<N> {
     }
 }
 
+/// The commitments inclusion tree packs the record commitments of a block into the shape of the transactions
+/// tree, so that the record inclusion circuit opens a commitment in it with a state path:
+/// - Each group of `2^TRANSITION_DEPTH` record leaves forms the transition tree of a pseudo transition, whose
+///   transition commitment is zero.
+/// - Each group of `2^TRANSACTION_DEPTH` pseudo transition IDs forms the transaction tree of a pseudo transaction,
+///   whose leaves are execution leaves.
+/// - The roots of the pseudo transactions are the leaves of a transactions tree.
+impl<N: Network> Transactions<N> {
+    /// The number of record leaves in the transition tree of a pseudo transition.
+    const COMMITMENTS_PER_TRANSITION: usize = usize::pow(2, TRANSITION_DEPTH as u32);
+    /// The maximum number of record leaves in the commitments inclusion tree.
+    pub const MAX_COMMITMENTS_INCLUSION_LEAVES: usize =
+        Self::COMMITMENTS_PER_TRANSITION * Self::TRANSITIONS_PER_TRANSACTION * usize::pow(2, TRANSACTIONS_DEPTH as u32);
+    /// The number of pseudo transition IDs in the transaction tree of a pseudo transaction.
+    const TRANSITIONS_PER_TRANSACTION: usize = usize::pow(2, TRANSACTION_DEPTH as u32);
+
+    /// Returns the transition commitment of a pseudo transition.
+    fn commitments_tcm() -> Field<N> {
+        Field::zero()
+    }
+
+    /// Returns the leaves of the commitments inclusion tree of the transactions: the transition leaf of each output
+    /// with a record commitment, in the order of the transactions, then of the transitions of each transaction
+    /// with the fee last, then of the outputs of each transition. A rejected transaction contributes the outputs
+    /// of its fee.
+    pub fn to_commitments_inclusion_leaves(&self) -> Result<Vec<TransitionLeaf<N>>> {
+        Self::commitments_inclusion_leaves(self.transitions().flat_map(Transition::outputs))
+    }
+
+    /// Returns the leaves of the commitments inclusion tree for the outputs with a record commitment among the
+    /// given outputs, in order. Each leaf is the transition leaf of its output, at the index of its position in
+    /// its group.
+    pub fn commitments_inclusion_leaves<'a>(
+        outputs: impl IntoIterator<Item = &'a Output<N>>,
+    ) -> Result<Vec<TransitionLeaf<N>>> {
+        outputs
+            .into_iter()
+            .filter(|output| output.commitment().is_some())
+            .enumerate()
+            .map(|(position, output)| {
+                Ok(output.to_transition_leaf(u8::try_from(position % Self::COMMITMENTS_PER_TRANSITION)?))
+            })
+            .collect()
+    }
+
+    /// Returns the commitments inclusion root of the transactions: the root of the commitments inclusion tree of
+    /// [`Self::to_commitments_inclusion_leaves`].
+    pub fn to_commitments_inclusion_root(&self) -> Result<Field<N>> {
+        Self::commitments_inclusion_root(&self.to_commitments_inclusion_leaves()?)
+    }
+
+    /// Returns the root of the commitments inclusion tree of the given leaves.
+    pub fn commitments_inclusion_root(leaves: &[TransitionLeaf<N>]) -> Result<Field<N>> {
+        let transition_ids = Self::commitments_transition_ids(leaves)?;
+        Ok(*Self::commitments_transactions_tree(&transition_ids)?.root())
+    }
+
+    /// Returns the state path to the root of `block_tree` for the record with the given commitment, in the
+    /// commitments inclusion tree of the transactions, under the given version 2 block header.
+    pub fn to_commitments_state_path(
+        &self,
+        commitment: &Field<N>,
+        header: &Header<N>,
+        previous_inclusion_hash: Field<N>,
+        block_tree: &BlockTree<N>,
+    ) -> Result<StatePath<N>> {
+        let leaves = self.to_commitments_inclusion_leaves()?;
+        Self::commitments_state_path(&leaves, commitment, header, previous_inclusion_hash, block_tree)
+    }
+
+    /// Returns the state path to the root of `block_tree` for the record with the given commitment, in the
+    /// commitments inclusion tree of the given leaves, under the given version 2 block header.
+    ///
+    /// The header's inclusion header tree holds the root of the commitments inclusion tree in leaf 1. The block's
+    /// leaf in `block_tree` is at the index of the block height, and is the BHP-1024 hash of
+    /// `previous_inclusion_hash` and the inclusion header root.
+    pub fn commitments_state_path(
+        leaves: &[TransitionLeaf<N>],
+        commitment: &Field<N>,
+        header: &Header<N>,
+        previous_inclusion_hash: Field<N>,
+        block_tree: &BlockTree<N>,
+    ) -> Result<StatePath<N>> {
+        // Ensure the block header is a version 2 header.
+        ensure!(header.version() == 2, "A version {} block header has no commitments inclusion tree", header.version());
+        // Find the position of the record leaf.
+        let Some(position) = leaves.iter().position(|leaf| leaf.id() == *commitment) else {
+            bail!("The commitment '{commitment}' is not in the commitments inclusion tree");
+        };
+        let transition_index = position / Self::COMMITMENTS_PER_TRANSITION;
+        let transaction_index = transition_index / Self::TRANSITIONS_PER_TRANSACTION;
+
+        // Construct the transition root, transition path and transition leaf.
+        let Some(transition_group) = leaves.chunks(Self::COMMITMENTS_PER_TRANSITION).nth(transition_index) else {
+            bail!("The commitments inclusion tree has no transition at index {transition_index}");
+        };
+        let transition_tree = Self::commitments_transition_tree(transition_group)?;
+        let transition_leaf = leaves[position];
+        let transition_path = transition_tree.prove(transition_leaf.index() as usize, &transition_leaf.to_bits_le())?;
+        let transition_root = *transition_tree.root();
+
+        // Construct the transaction ID, transaction path and transaction leaf.
+        let transition_ids = Self::commitments_transition_ids(leaves)?;
+        let Some(transaction_group) = transition_ids.chunks(Self::TRANSITIONS_PER_TRANSACTION).nth(transaction_index)
+        else {
+            bail!("The commitments inclusion tree has no transaction at index {transaction_index}");
+        };
+        let transaction_tree = Self::commitments_transaction_tree(transaction_group)?;
+        let transaction_leaf = TransactionLeaf::new_execution(
+            u16::try_from(transition_index % Self::TRANSITIONS_PER_TRANSACTION)?,
+            transition_ids[transition_index],
+        );
+        let transaction_path =
+            transaction_tree.prove(transaction_leaf.index() as usize, &transaction_leaf.to_bits_le())?;
+        let transaction_id = *transaction_tree.root();
+
+        // Construct the transactions path.
+        let transactions_tree = Self::commitments_transactions_tree(&transition_ids)?;
+        let transactions_path = transactions_tree.prove(transaction_index, &transaction_id.to_bits_le())?;
+        let transactions_inclusion_root = *transactions_tree.root();
+
+        // Construct the header root, header path and header leaf.
+        let header_root = header.to_inclusion_root(transactions_inclusion_root)?;
+        let header_path = header.to_inclusion_path(transactions_inclusion_root)?;
+        let header_leaf = header.to_inclusion_leaf(transactions_inclusion_root)?;
+
+        // Construct the block hash and block path.
+        let block_hash = Block::<N>::compute_inclusion_hash(previous_inclusion_hash, header_root)?;
+        let block_path = block_tree.prove(usize::try_from(header.height())?, &block_hash.to_bits_le())?;
+
+        Ok(StatePath::from(
+            (*block_tree.root()).into(),
+            block_path,
+            block_hash,
+            previous_inclusion_hash,
+            header_root,
+            header_path,
+            header_leaf,
+            transactions_path,
+            transaction_id,
+            transaction_path,
+            transaction_leaf,
+            transition_root,
+            Self::commitments_tcm(),
+            transition_path,
+            transition_leaf,
+        ))
+    }
+
+    /// Returns the ID of each pseudo transition of the commitments inclusion tree of the given leaves: the
+    /// BHP-512 hash of the root of the transition tree of its group of leaves, then `commitments_tcm`.
+    fn commitments_transition_ids(leaves: &[TransitionLeaf<N>]) -> Result<Vec<Field<N>>> {
+        // Ensure the number of leaves is within the allowed range.
+        ensure!(
+            leaves.len() <= Self::MAX_COMMITMENTS_INCLUSION_LEAVES,
+            "The commitments inclusion tree cannot exceed {} leaves, found {}",
+            Self::MAX_COMMITMENTS_INCLUSION_LEAVES,
+            leaves.len()
+        );
+        cfg_chunks!(leaves, Self::COMMITMENTS_PER_TRANSITION)
+            .map(|group| {
+                let transition_root = *Self::commitments_transition_tree(group)?.root();
+                N::hash_bhp512(&(transition_root, Self::commitments_tcm()).to_bits_le())
+            })
+            .collect()
+    }
+
+    /// Returns the transition tree of a pseudo transition, whose leaves are the given record leaves.
+    fn commitments_transition_tree(group: &[TransitionLeaf<N>]) -> Result<TransitionTree<N>> {
+        N::merkle_tree_bhp::<TRANSITION_DEPTH>(&group.iter().map(ToBits::to_bits_le).collect::<Vec<_>>())
+    }
+
+    /// Returns the transaction tree of a pseudo transaction, whose leaf at each index is the execution leaf of the
+    /// pseudo transition ID at that index.
+    fn commitments_transaction_tree(transition_ids: &[Field<N>]) -> Result<TransactionTree<N>> {
+        let leaves = transition_ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| Ok(TransactionLeaf::new_execution(u16::try_from(index)?, *id).to_bits_le()))
+            .collect::<Result<Vec<_>>>()?;
+        N::merkle_tree_bhp::<TRANSACTION_DEPTH>(&leaves)
+    }
+
+    /// Returns the transactions tree of the commitments inclusion tree, whose leaves are the roots of the
+    /// transaction trees of the pseudo transactions of the given pseudo transition IDs.
+    fn commitments_transactions_tree(transition_ids: &[Field<N>]) -> Result<TransactionsTree<N>> {
+        let leaves = cfg_chunks!(transition_ids, Self::TRANSITIONS_PER_TRANSACTION)
+            .map(|group| Ok(Self::commitments_transaction_tree(group)?.root().to_bits_le()))
+            .collect::<Result<Vec<_>>>()?;
+        N::merkle_tree_bhp::<TRANSACTIONS_DEPTH>(&leaves)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -740,6 +933,177 @@ mod tests {
 
         // The root is the root of the tree of the finalize operations.
         assert_eq!(roots[0], expected_finalize_digest_root(&transactions, &ratified, None)?);
+        Ok(())
+    }
+
+    /// The root of the commitments inclusion tree of `pinned_record_outputs`.
+    const PINNED_COMMITMENTS_INCLUSION_ROOT: &str =
+        "5583950781629683007249002997389698020523016524914392570940396128087280645624field";
+
+    /// The root of the commitments inclusion tree of the mainnet genesis block.
+    const PINNED_GENESIS_COMMITMENTS_INCLUSION_ROOT: &str =
+        "3354540825040947065091133143033639576981952700583366154748919164412067954124field";
+
+    /// Returns record outputs with the commitments 1, 2 and 3, then a record output with a dynamic ID and the
+    /// commitment 4.
+    fn pinned_record_outputs() -> Vec<Output<CurrentNetwork>> {
+        let field = Field::<CurrentNetwork>::from_u64;
+        vec![
+            Output::Record(field(1), field(11), None, None),
+            Output::Record(field(2), field(12), None, None),
+            Output::Record(field(3), field(13), None, None),
+            Output::RecordWithDynamicID(field(4), field(14), None, None, field(24)),
+        ]
+    }
+
+    #[test]
+    fn test_commitments_inclusion_capacity() {
+        // The tree holds 2^30 record leaves.
+        assert_eq!(Transactions::<CurrentNetwork>::MAX_COMMITMENTS_INCLUSION_LEAVES, 1 << 30);
+        // A block holds at most this many record outputs, which is below the capacity.
+        let max_records = Transactions::<CurrentNetwork>::MAX_TRANSACTIONS
+            * Transaction::<CurrentNetwork>::MAX_TRANSITIONS
+            * CurrentNetwork::MAX_OUTPUTS;
+        assert_eq!(max_records, (1 << 29) - (1 << 9));
+        assert!(max_records < Transactions::<CurrentNetwork>::MAX_COMMITMENTS_INCLUSION_LEAVES);
+    }
+
+    #[test]
+    fn test_commitments_inclusion_leaves_are_the_records_of_the_transactions() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let confirmed = crate::transactions::confirmed::test_helpers::sample_confirmed_transactions();
+        let lists = [
+            Transactions::from(&confirmed),
+            Transactions::from(&sample_each_kind(rng)),
+            crate::transactions::test_helpers::sample_block_transactions(rng),
+        ];
+        for transactions in lists {
+            let leaves = transactions.to_commitments_inclusion_leaves()?;
+            assert!(!leaves.is_empty());
+
+            // The leaves hold the commitments of the transactions, in order.
+            let commitments = transactions.commitments().copied().collect::<Vec<_>>();
+            assert_eq!(leaves.iter().map(TransitionLeaf::id).collect::<Vec<_>>(), commitments);
+            // Each leaf is the transition leaf of its record output, at its position in its group.
+            let outputs = transactions
+                .transitions()
+                .flat_map(Transition::outputs)
+                .filter(|output| output.commitment().is_some())
+                .collect::<Vec<_>>();
+            for (position, (leaf, output)) in leaves.iter().zip_eq(&outputs).enumerate() {
+                assert_eq!(*leaf, output.to_transition_leaf(u8::try_from(position % 32)?));
+                assert_eq!(leaf.variant(), 3);
+            }
+
+            // The leaves do not depend on the form of the transaction IDs.
+            let candidate = crate::transactions::test_helpers::with_digest_ids(&transactions);
+            assert_eq!(candidate.to_commitments_inclusion_leaves()?, leaves);
+            assert_eq!(candidate.to_commitments_inclusion_root()?, transactions.to_commitments_inclusion_root()?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_commitments_inclusion_leaves_of_a_rejected_transaction_are_the_records_of_its_fee() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let mut num_rejected_records = 0;
+        for confirmed in sample_each_kind(rng).into_iter().filter(|confirmed| !confirmed.is_accepted()) {
+            let transactions = Transactions::from(std::slice::from_ref(&confirmed));
+            let leaves = transactions.to_commitments_inclusion_leaves()?;
+            // The leaves hold the records of the fee.
+            let Transaction::Fee(_, fee) = confirmed.transaction() else { bail!("Expected a fee transaction") };
+            let fee_commitments = fee.transition().commitments().copied().collect::<Vec<_>>();
+            assert_eq!(leaves.iter().map(TransitionLeaf::id).collect::<Vec<_>>(), fee_commitments);
+            // The leaves do not hold the records of the rejected deployment or execution.
+            let Some(rejected) = confirmed.to_rejected() else { bail!("Expected a rejected transaction") };
+            if let Some(execution) = rejected.execution() {
+                for commitment in execution.transitions().flat_map(Transition::commitments) {
+                    assert!(!leaves.iter().any(|leaf| leaf.id() == *commitment));
+                    num_rejected_records += 1;
+                }
+            }
+        }
+        // The rejected execution holds a record.
+        assert!(num_rejected_records > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_commitments_inclusion_leaves_skip_other_outputs() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let (first, second) = (Field::<CurrentNetwork>::rand(rng), Field::rand(rng));
+        let outputs = [
+            Output::Public(Field::rand(rng), None),
+            Output::Record(first, Field::rand(rng), None, None),
+            Output::ExternalRecord(Field::rand(rng)),
+            Output::ExternalRecordWithDynamicID(Field::rand(rng), Field::rand(rng)),
+            Output::DynamicRecord(Field::rand(rng)),
+            Output::Record(second, Field::rand(rng), None, None),
+        ];
+        let leaves = Transactions::commitments_inclusion_leaves(&outputs)?;
+        assert_eq!(leaves, [TransitionLeaf::new(0, 3, first), TransitionLeaf::new(1, 3, second)]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_pinned_commitments_inclusion_root() -> Result<()> {
+        let outputs = pinned_record_outputs();
+        let leaves = Transactions::commitments_inclusion_leaves(&outputs)?;
+        // The record with a dynamic ID has a leaf of version 2.
+        assert_eq!(leaves.iter().map(TransitionLeaf::version).collect::<Vec<_>>(), [1, 1, 1, 2]);
+
+        let root = Transactions::commitments_inclusion_root(&leaves)?;
+        assert_eq!(root.to_string(), PINNED_COMMITMENTS_INCLUSION_ROOT);
+        assert_eq!(root, crate::transactions::test_helpers::expected_commitments_inclusion_root(&leaves)?);
+        // The root is deterministic.
+        assert_eq!(Transactions::commitments_inclusion_root(&leaves)?, root);
+
+        // Another order of the records gives another root.
+        let reversed = outputs.iter().rev().collect::<Vec<_>>();
+        let reversed_root =
+            Transactions::commitments_inclusion_root(&Transactions::commitments_inclusion_leaves(reversed)?)?;
+        assert_ne!(reversed_root, root);
+        // A record without its dynamic ID gives another root.
+        let mut static_outputs = outputs.clone();
+        static_outputs[3] = Output::Record(Field::from_u64(4), Field::from_u64(14), None, None);
+        let static_root =
+            Transactions::commitments_inclusion_root(&Transactions::commitments_inclusion_leaves(&static_outputs)?)?;
+        assert_ne!(static_root, root);
+        // Each prefix of the records gives another root.
+        for length in 0..leaves.len() {
+            assert_ne!(Transactions::commitments_inclusion_root(&leaves[..length])?, root);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_pinned_commitments_inclusion_root_of_the_mainnet_genesis_block() -> Result<()> {
+        let Some(genesis) = crate::test_helpers::shipped_genesis_block() else { return Ok(()) };
+        let root = genesis.transactions().to_commitments_inclusion_root()?;
+        assert_eq!(root.to_string(), PINNED_GENESIS_COMMITMENTS_INCLUSION_ROOT);
+        assert_eq!(genesis.commitments_inclusion_root()?, root);
+        assert_eq!(
+            root,
+            crate::transactions::test_helpers::expected_commitments_inclusion_root(
+                &genesis.transactions().to_commitments_inclusion_leaves()?
+            )?
+        );
+        // The root is not the transactions root.
+        assert_ne!(root, genesis.transactions().to_transactions_root()?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_commitments_inclusion_root_of_no_records_is_the_empty_transactions_root() -> Result<()> {
+        let empty = Transactions::<CurrentNetwork>::from(&[]);
+        assert!(empty.to_commitments_inclusion_leaves()?.is_empty());
+        let root = empty.to_commitments_inclusion_root()?;
+        assert_eq!(root, empty.to_transactions_root()?);
+        assert_eq!(root, *CurrentNetwork::merkle_tree_bhp::<TRANSACTIONS_DEPTH>(&[])?.root());
+        assert_eq!(Transactions::commitments_inclusion_root(&[])?, root);
         Ok(())
     }
 }
