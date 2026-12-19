@@ -555,6 +555,59 @@ fn test_builtin_expiry_and_state_root() {
     assert_eq!(outcome(&block, &old_root), "accepted");
 }
 
+#[test]
+#[ignore = "slow"]
+fn test_builtin_restrictions() {
+    let rng = &mut TestRng::default();
+    let mut env = env_before_activation(rng);
+    let (restricted, other) = (fresh_address(rng), fresh_address(rng));
+    // Restrict `credits.aleo/claim_unbond_public`, and `credits.aleo/transfer_public` to `restricted`.
+    let restrictions = format!(
+        r#"{{
+            "restrictions_id": "0field",
+            "programs": {{}},
+            "functions": {{ "credits.aleo/claim_unbond_public": {{ "RangeFrom": 0 }} }},
+            "arguments": {{ "credits.aleo/transfer_public": {{ "true/0": {{ "{restricted}": {{ "RangeFrom": 0 }} }} }} }}
+        }}"#
+    );
+    env.vm.restrictions = Restrictions::from_str(&restrictions).unwrap();
+    let claim_body = action_body(&env, env.address(1), BuiltinAction::ClaimUnbondPublic { staker: other }, 10, 1);
+    let claim = sign(claim_body, &env.keys[1], rng);
+    let to_restricted = transfer(&env, 1, restricted, 1, 2, rng);
+    let to_other = transfer(&env, 1, other, 1, 3, rng);
+
+    // The checks at inclusion refuse the restricted function and the restricted argument, and accept the
+    // transfer to another recipient. The block aborts the first two.
+    for transaction in [&claim, &to_restricted] {
+        let error = env.vm.check_transaction(transaction, None, rng).unwrap_err().to_string();
+        assert!(error.contains("restriction"), "{error}");
+    }
+    env.vm.check_transaction(&to_other, None, rng).unwrap();
+    // The argument restriction is on `transfer_public` alone.
+    let unbond = BuiltinAction::UnbondPublic { staker: restricted, amount: 1 };
+    env.vm
+        .check_transaction(&sign(action_body(&env, env.address(1), unbond, 10, 5), &env.keys[1], rng), None, rng)
+        .unwrap();
+    let block = env.add_block(&[claim.clone(), to_restricted.clone(), to_other.clone()], rng);
+    assert_eq!(outcome(&block, &claim), "aborted");
+    assert_eq!(outcome(&block, &to_restricted), "aborted");
+    assert_eq!(outcome(&block, &to_other), "accepted");
+    assert_eq!(env.mapping("credits.aleo", "account", Plaintext::from(Literal::Address(restricted))), None);
+
+    // A block built without the restrictions, which accepts a transfer to `restricted`, is refused.
+    let restrictions = std::mem::replace(&mut env.vm.restrictions, Restrictions::new_blank().unwrap());
+    let late = transfer(&env, 1, restricted, 1, 4, rng);
+    let (block, state) = env.next_block(std::slice::from_ref(&late), rng);
+    assert_eq!(outcome(&block, &late), "accepted");
+    env.vm.restrictions = restrictions;
+    let time_since_last_block = CurrentNetwork::BLOCK_TIME as i64;
+    let (ratifications, solutions, transactions) = (block.ratifications(), block.solutions(), block.transactions());
+    assert!(env.vm.check_speculate(state, time_since_last_block, ratifications, solutions, transactions, rng).is_err());
+    // `add_next_block` runs on the VM of the sequential thread, which keeps the restrictions it was built with, so
+    // this calls the check that it runs on the built-ins of a block.
+    assert!(env.vm.check_builtins_for_finalize(block.height(), transactions).is_err());
+}
+
 /// Returns the compute spend of a `transfer_public` built-in in the env's next block.
 fn transfer_spend(env: &Env) -> u64 {
     let action = BuiltinAction::TransferPublic { recipient: env.address(0), amount: 1 };

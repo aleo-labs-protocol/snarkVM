@@ -87,6 +87,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             Self::is_builtin_action_active_at(&body.action, height),
             "Built-in transactions are inactive at height {height}"
         );
+        // The restrictions list applies to the call that the action mirrors, as it applies to the transitions
+        // of an execution.
+        let (program_id, function_name) = (ProgramID::credits(), Identifier::from_str(body.function_name())?);
+        ensure!(
+            !self.restrictions.is_call_restricted(&program_id, &function_name, &builtin_inputs(&body.action), height),
+            "Built-in transaction calls '{program_id}/{function_name}' with a restriction at height {height}"
+        );
         ensure!(
             self.block_store().get_block_hash(0)? == Some(body.genesis),
             "Built-in transaction is for genesis block '{}'",
@@ -313,6 +320,28 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         };
         let credit_operation = store.update_key_value(program_id, account, recipient_key, amount_value(credit))?;
         Ok(Some(vec![debit_operation, credit_operation]))
+    }
+}
+
+/// Returns the inputs of the `credits.aleo` function that `action` mirrors, in order. The signer is the
+/// caller of the function, and no input.
+fn builtin_inputs<N: Network>(action: &BuiltinAction<N>) -> Vec<Literal<N>> {
+    let amount = |amount: &u64| Literal::U64(U64::new(*amount));
+    match action {
+        BuiltinAction::BondValidator { withdrawal, amount: microcredits, commission } => {
+            vec![Literal::Address(*withdrawal), amount(microcredits), Literal::U8(U8::new(*commission))]
+        }
+        BuiltinAction::BondPublic { validator, withdrawal, amount: microcredits } => {
+            vec![Literal::Address(*validator), Literal::Address(*withdrawal), amount(microcredits)]
+        }
+        BuiltinAction::UnbondPublic { staker, amount: microcredits } => {
+            vec![Literal::Address(*staker), amount(microcredits)]
+        }
+        BuiltinAction::ClaimUnbondPublic { staker } => vec![Literal::Address(*staker)],
+        BuiltinAction::SetValidatorState { is_open } => vec![Literal::Boolean(Boolean::new(*is_open))],
+        BuiltinAction::TransferPublic { recipient, amount: microcredits } => {
+            vec![Literal::Address(*recipient), amount(microcredits)]
+        }
     }
 }
 

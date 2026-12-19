@@ -235,55 +235,59 @@ impl<N: Network> Restrictions<N> {
 
     /// Returns `true` if the given `(program ID, function ID, argument)` triple is restricted from being executed.
     pub fn is_argument_restricted(&self, transition: &Transition<N>, block_height: u32) -> bool {
-        self.arguments.get(&Locator::new(*transition.program_id(), *transition.function_name())).is_some_and(
-            |entries| {
-                // Check if any argument is restricted and return `true` if one is found.
-                for (argument_locator, arguments) in entries {
-                    match argument_locator.is_input() {
-                        true => {
-                            if let Some(argument) = transition.inputs().get(argument_locator.index() as usize) {
-                                match argument {
-                                    Input::Constant(_, Some(plaintext)) | Input::Public(_, Some(plaintext)) => {
-                                        match plaintext {
-                                            Plaintext::Literal(literal, _) => {
-                                                if let Some(range) = arguments.get(literal)
-                                                    && range.contains(block_height)
-                                                {
-                                                    return true;
-                                                }
-                                            }
-                                            Plaintext::Struct(..) | Plaintext::Array(..) => continue,
-                                        }
-                                    }
-                                    _ => continue,
-                                }
-                            }
-                        }
-                        false => {
-                            if let Some(argument) = transition.outputs().get(argument_locator.index() as usize) {
-                                match argument {
-                                    Output::Constant(_, Some(plaintext)) | Output::Public(_, Some(plaintext)) => {
-                                        match plaintext {
-                                            Plaintext::Literal(literal, _) => {
-                                                if let Some(range) = arguments.get(literal)
-                                                    && range.contains(block_height)
-                                                {
-                                                    return true;
-                                                }
-                                            }
-                                            Plaintext::Struct(..) | Plaintext::Array(..) => continue,
-                                        }
-                                    }
-                                    _ => continue,
-                                }
-                            }
-                        }
-                    }
+        self.is_any_argument_restricted(transition.program_id(), transition.function_name(), block_height, |locator| {
+            match locator.is_input() {
+                true => match transition.inputs().get(locator.index() as usize)? {
+                    Input::Constant(_, Some(Plaintext::Literal(literal, _)))
+                    | Input::Public(_, Some(Plaintext::Literal(literal, _))) => Some(literal),
+                    _ => None,
+                },
+                false => match transition.outputs().get(locator.index() as usize)? {
+                    Output::Constant(_, Some(Plaintext::Literal(literal, _)))
+                    | Output::Public(_, Some(Plaintext::Literal(literal, _))) => Some(literal),
+                    _ => None,
+                },
+            }
+        })
+    }
+
+    /// Returns `true` if a call to the given function with the given inputs is restricted from being
+    /// executed: its program, the function, or an input argument. `inputs` holds the inputs of the
+    /// function in order, each a public literal. No output argument matches.
+    pub fn is_call_restricted(
+        &self,
+        program_id: &ProgramID<N>,
+        function_name: &Identifier<N>,
+        inputs: &[Literal<N>],
+        block_height: u32,
+    ) -> bool {
+        self.is_program_restricted(program_id, block_height)
+            || self.is_function_restricted(program_id, function_name, block_height)
+            || self.is_any_argument_restricted(program_id, function_name, block_height, |locator| {
+                match locator.is_input() {
+                    true => inputs.get(locator.index() as usize),
+                    false => None,
                 }
-                // Otherwise, return `false`.
-                false
-            },
-        )
+            })
+    }
+
+    /// Returns `true` if an argument of the given function is restricted at the block height. For each
+    /// restricted argument locator of the function, `argument` returns the literal at that locator, or
+    /// `None` if there is none.
+    fn is_any_argument_restricted<'a>(
+        &self,
+        program_id: &ProgramID<N>,
+        function_name: &Identifier<N>,
+        block_height: u32,
+        argument: impl Fn(&ArgumentLocator) -> Option<&'a Literal<N>>,
+    ) -> bool {
+        self.arguments.get(&Locator::new(*program_id, *function_name)).is_some_and(|entries| {
+            entries.iter().any(|(locator, arguments)| {
+                argument(locator)
+                    .and_then(|literal| arguments.get(literal))
+                    .is_some_and(|range| range.contains(block_height))
+            })
+        })
     }
 }
 
@@ -434,6 +438,57 @@ mod tests {
         assert!(restrictions.is_argument_restricted(&transition, 15));
         assert!(!restrictions.is_argument_restricted(&transition, 20));
         assert!(!restrictions.is_argument_restricted(&transition, 25));
+    }
+
+    #[test]
+    fn test_restrictions_call_restricted() {
+        let mut restrictions = Restrictions::<CurrentNetwork>::new_blank().unwrap();
+        let program_id = ProgramID::from_str("restricted.aleo").unwrap();
+        let (foo, bar, baz) = (
+            Identifier::from_str("foo").unwrap(),
+            Identifier::from_str("bar").unwrap(),
+            Identifier::from_str("baz").unwrap(),
+        );
+        let range = BlockRange::Range(10..20);
+        let (literal, other) = (Literal::I8(I8::new(42)), Literal::I8(I8::new(7)));
+        restrictions.functions.insert(Locator::new(program_id, foo), range.clone());
+        restrictions.arguments.insert(
+            Locator::new(program_id, bar),
+            indexmap!(
+                ArgumentLocator::new(true, 1) => indexmap!( literal.clone() => range.clone() ),
+                ArgumentLocator::new(false, 0) => indexmap!( other.clone() => range.clone() ),
+            ),
+        );
+
+        // A restricted function is restricted with any inputs, within the range.
+        assert!(!restrictions.is_call_restricted(&program_id, &foo, &[], 5));
+        assert!(restrictions.is_call_restricted(&program_id, &foo, &[], 10));
+        assert!(!restrictions.is_call_restricted(&program_id, &foo, &[], 20));
+        // A restricted input is restricted at its index, and only for its function.
+        assert!(restrictions.is_call_restricted(&program_id, &bar, &[other.clone(), literal.clone()], 15));
+        assert!(!restrictions.is_call_restricted(&program_id, &bar, &[other.clone(), literal.clone()], 25));
+        assert!(!restrictions.is_call_restricted(&program_id, &bar, &[literal.clone(), other.clone()], 15));
+        assert!(!restrictions.is_call_restricted(&program_id, &bar, std::slice::from_ref(&literal), 15));
+        assert!(!restrictions.is_call_restricted(&program_id, &baz, &[other.clone(), literal.clone()], 15));
+        // No output matches.
+        assert!(!restrictions.is_call_restricted(&program_id, &bar, std::slice::from_ref(&other), 15));
+        // A restricted program is restricted for every function.
+        restrictions.programs.insert(program_id, range);
+        assert!(restrictions.is_call_restricted(&program_id, &baz, &[], 15));
+        assert!(!restrictions.is_call_restricted(&program_id, &baz, &[], 20));
+
+        // The transition path reads the same input, and the output as well.
+        let rng = &mut TestRng::default();
+        let mut transition = |inputs: Vec<Literal<CurrentNetwork>>, output: Literal<CurrentNetwork>| {
+            let inputs = inputs.into_iter().map(|input| Input::Public(rng.random(), Some(input.into()))).collect();
+            let outputs = vec![Output::Public(rng.random(), Some(output.into()))];
+            Transition::new(program_id, bar, inputs, outputs, rng.random(), rng.random(), rng.random()).unwrap()
+        };
+        assert!(
+            restrictions.is_argument_restricted(&transition(vec![other.clone(), literal.clone()], literal.clone()), 15)
+        );
+        assert!(!restrictions.is_argument_restricted(&transition(vec![literal.clone()], literal.clone()), 15));
+        assert!(restrictions.is_argument_restricted(&transition(vec![literal.clone()], other), 15));
     }
 
     /// **Attention**: This method is used to auto-generate the restrictions lists for each network
