@@ -232,9 +232,11 @@ impl<N: Network> Transaction<N> {
     }
 
     /// Returns the root of the transaction tree, which is the transaction's node on a record's state path.
-    /// Returns an error if the transaction ID is a digest.
+    ///
+    /// A legacy transaction ID is this root, and this returns it without a check against the contents.
+    /// For a digest transaction ID, this computes the transaction tree, as [`Self::to_root`] does.
     pub fn inclusion_root(&self) -> Result<Field<N>> {
-        self.id().to_legacy_field()
+        self.id().to_legacy_field().or_else(|_| self.to_root())
     }
 
     /// Returns the transaction total fee.
@@ -590,6 +592,22 @@ pub mod test_helpers {
 
         // Construct an execution transaction.
         Transaction::from_execution(execution, Some(fee)).unwrap()
+    }
+
+    /// Returns the transaction with the contents of `transaction`, which holds its digest ID.
+    pub(crate) fn with_digest_id<N: Network>(transaction: &Transaction<N>) -> Transaction<N> {
+        // The digest ID hashes the bytes of the transaction, which a writer to memory writes, so `unwrap`
+        // does not panic.
+        let id = transaction.to_digest_id().unwrap();
+        match transaction.clone() {
+            Transaction::Deploy(_, deployment_id, owner, deployment, fee) => {
+                Transaction::Deploy(id, deployment_id, owner, deployment, fee)
+            }
+            Transaction::Execute(_, execution_id, execution, fee) => {
+                Transaction::Execute(id, execution_id, execution, fee)
+            }
+            Transaction::Fee(_, fee) => Transaction::Fee(id, fee),
+        }
     }
 
     /// Returns the fee transaction of `sample_fee_private_hardcoded`.

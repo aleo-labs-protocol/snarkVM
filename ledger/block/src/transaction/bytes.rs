@@ -277,7 +277,7 @@ mod tests {
             assert!(Transaction::<CurrentNetwork>::read_le(&bytes[..]).is_err());
             assert!(Transaction::<CurrentNetwork>::read_le_unchecked(&bytes[..]).is_err());
 
-            // A transaction that holds the ID writes these bytes, and has no inclusion root.
+            // A transaction that holds the ID writes these bytes, and has the inclusion root of its contents.
             let candidate = match transaction.clone() {
                 Transaction::Deploy(_, deployment_id, owner, deployment, fee) => {
                     Transaction::Deploy(id, deployment_id, owner, deployment, fee)
@@ -289,7 +289,7 @@ mod tests {
             };
             assert_eq!(candidate.id(), id);
             assert_eq!(candidate.to_bytes_le()?, bytes);
-            assert!(candidate.inclusion_root().is_err());
+            assert_eq!(candidate.inclusion_root()?, transaction.to_root()?);
             assert_eq!(transaction.inclusion_root()?, transaction.to_root()?);
         }
         Ok(())

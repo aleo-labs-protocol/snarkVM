@@ -144,7 +144,7 @@ impl<N: Network> Block<N> {
         // Compute the block hash.
         let candidate_hash = match previous_hash
             .to_legacy_field()
-            .and_then(|previous_hash| N::hash_bhp1024(&to_bits_le![previous_hash, header_root]))
+            .and_then(|previous_hash| Self::compute_inclusion_hash(previous_hash, header_root))
         {
             Ok(candidate_hash) => N::BlockHash::from_legacy_field(candidate_hash),
             Err(error) => bail!("Failed to compute the block hash for block {expected_height} - {error}"),

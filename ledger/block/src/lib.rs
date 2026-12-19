@@ -101,7 +101,7 @@ impl<N: Network> Block<N> {
         rng: &mut R,
     ) -> Result<Self> {
         // Compute the block hash.
-        let block_hash = N::hash_bhp1024(&to_bits_le![previous_hash.to_legacy_field()?, header.to_root()?])?;
+        let block_hash = Self::compute_inclusion_hash(previous_hash.to_legacy_field()?, header.to_root()?)?;
         // Construct the beacon authority.
         let authority = Authority::new_beacon(private_key, block_hash, rng)?;
         // Construct the block.
@@ -188,7 +188,7 @@ impl<N: Network> Block<N> {
         }
 
         // Compute the block hash.
-        let block_hash = N::hash_bhp1024(&to_bits_le![previous_hash.to_legacy_field()?, header.to_root()?])?;
+        let block_hash = Self::compute_inclusion_hash(previous_hash.to_legacy_field()?, header.to_root()?)?;
 
         // Verify the authority.
         match &authority {
@@ -272,6 +272,18 @@ impl<N: Network> Block<N> {
 }
 
 impl<N: Network> Block<N> {
+    /// Returns the inclusion hash of a block, which is the block's leaf in the block tree: the BHP-1024 hash of
+    /// the bits of the previous block's inclusion hash, then the bits of the block's inclusion header root.
+    ///
+    /// The field of a legacy block hash is the inclusion hash of its block, from the field of the legacy previous
+    /// block hash and `Header::to_root`.
+    pub fn compute_inclusion_hash(
+        previous_inclusion_hash: Field<N>,
+        inclusion_header_root: Field<N>,
+    ) -> Result<Field<N>> {
+        N::hash_bhp1024(&to_bits_le![previous_inclusion_hash, inclusion_header_root])
+    }
+
     /// Returns the digest hash of the block with the given previous block hash and version 2 block header: the
     /// BLAKE2b-512 digest, under `BLOCK_HASH_PERSONALIZATION`, of the network ID, then the bytes of the previous
     /// block hash, then the bytes of the block header.
@@ -876,7 +888,12 @@ pub mod test_helpers {
 mod tests {
     use super::*;
 
-    use console::network::MainnetV0;
+    use console::{
+        network::MainnetV0,
+        program::{BlockPath, HEADER_DEPTH, HeaderLeaf, HeaderPath, Plaintext, StatePath},
+    };
+    use snarkvm_synthesizer_process::InclusionAssignment;
+
     use indexmap::IndexMap;
     type CurrentNetwork = MainnetV0;
 
@@ -1255,5 +1272,676 @@ mod tests {
         let unique: std::collections::HashSet<_> = hashes.iter().map(|hash| hash.to_string()).collect();
         assert_eq!(unique.len(), hashes.len());
         Ok(())
+    }
+
+    type CurrentAleo = snarkvm_circuit::network::AleoV0;
+
+    /// The numbers of constants, public variables, private variables and constraints of a circuit.
+    type Counts = (u64, u64, u64, u64);
+
+    /// The size of the circuit of `StatePath::verify` in constant, public and private mode, which the tests of
+    /// that circuit pin.
+    const STATE_PATH_VERIFY_COUNTS: [Counts; 3] =
+        [(112709, 1, 2, 2), (29450, 453, 130867, 131522), (29450, 1, 131319, 131522)];
+
+    /// The numbers of public variables, private variables, constraints and nonzeros of an assignment.
+    type AssignmentCounts = (u64, u64, u64, (u64, u64, u64));
+
+    /// The size of the record inclusion circuit.
+    const INCLUSION_CIRCUIT_COUNTS: AssignmentCounts = (6, 134624, 134838, (290347, 173863, 241146));
+
+    /// A block of a test chain.
+    struct ChainBlock {
+        /// The header of the block.
+        header: Header<CurrentNetwork>,
+        /// The transactions of the block.
+        transactions: Transactions<CurrentNetwork>,
+        /// The inclusion hash of the previous block.
+        previous_inclusion_hash: Field<CurrentNetwork>,
+        /// The inclusion hash of the block.
+        inclusion_hash: Field<CurrentNetwork>,
+    }
+
+    /// A test chain: its blocks in the order of their heights, and the block tree of their inclusion hashes.
+    struct Chain {
+        blocks: Vec<ChainBlock>,
+        tree: console::program::BlockTree<CurrentNetwork>,
+    }
+
+    impl Chain {
+        /// Returns a chain without blocks.
+        fn new() -> Result<Self> {
+            Ok(Self { blocks: Vec::new(), tree: CurrentNetwork::merkle_tree_bhp(&[])? })
+        }
+
+        /// Returns the height of the next block.
+        fn next_height(&self) -> Result<u32> {
+            Ok(u32::try_from(self.blocks.len())?)
+        }
+
+        /// Returns the inclusion hash of the latest block, or zero for a chain without blocks.
+        fn latest_inclusion_hash(&self) -> Field<CurrentNetwork> {
+            self.blocks.last().map_or(Field::zero(), |block| block.inclusion_hash)
+        }
+
+        /// Returns the metadata of the next block, which is not a genesis block.
+        fn next_metadata(&self) -> Result<Metadata<CurrentNetwork>> {
+            let height = self.next_height()?;
+            Metadata::new(
+                CurrentNetwork::ID,
+                u64::from(height) * 2,
+                height,
+                0,
+                u128::from(height) * 1000,
+                CurrentNetwork::GENESIS_COINBASE_TARGET,
+                CurrentNetwork::GENESIS_PROOF_TARGET + 1,
+                CurrentNetwork::GENESIS_COINBASE_TARGET,
+                CurrentNetwork::GENESIS_TIMESTAMP + i64::from(height - 1) * 100,
+                CurrentNetwork::GENESIS_TIMESTAMP + i64::from(height) * 100,
+            )
+        }
+
+        /// Appends a block with the given header and transactions. Its leaf in the block tree is its inclusion hash.
+        fn push(&mut self, header: Header<CurrentNetwork>, transactions: Transactions<CurrentNetwork>) -> Result<()> {
+            let previous_inclusion_hash = self.latest_inclusion_hash();
+            let header_root = header.to_inclusion_root(transactions.to_transactions_root()?)?;
+            let inclusion_hash = Block::<CurrentNetwork>::compute_inclusion_hash(previous_inclusion_hash, header_root)?;
+            self.tree.append(&[inclusion_hash.to_bits_le()])?;
+            self.blocks.push(ChainBlock { header, transactions, previous_inclusion_hash, inclusion_hash });
+            Ok(())
+        }
+
+        /// Appends a block with a version 1 header and the given transactions.
+        fn push_legacy(&mut self, transactions: Transactions<CurrentNetwork>) -> Result<()> {
+            let header = Header::from(
+                (*self.tree.root()).into(),
+                transactions.to_transactions_root()?,
+                transactions.to_finalize_root(vec![])?,
+                Ratifications::<CurrentNetwork>::try_from(vec![])?.to_ratifications_root()?,
+                Field::zero(),
+                Field::zero(),
+                self.next_metadata()?,
+            )?;
+            self.push(header, transactions)
+        }
+
+        /// Appends a block with a version 2 header and the given transactions, which hold digest IDs.
+        fn push_digest(&mut self, transactions: Transactions<CurrentNetwork>) -> Result<()> {
+            let header = Header::from_digest_roots(
+                (*self.tree.root()).into(),
+                transactions.to_transactions_digest_root()?,
+                transactions.to_finalize_digest_root(&[])?,
+                Ratifications::<CurrentNetwork>::try_from(vec![])?.to_ratifications_digest_root()?,
+                Solutions::<CurrentNetwork>::from(None).to_solutions_digest_root()?,
+                [0u8; 64],
+                [0u8; 32],
+                self.next_metadata()?,
+            )?;
+            self.push(header, transactions)
+        }
+
+        /// Returns the block tree of the blocks below `height`, then a block with the given inclusion hash.
+        fn tree_with(
+            &self,
+            height: u32,
+            inclusion_hash: Field<CurrentNetwork>,
+        ) -> Result<console::program::BlockTree<CurrentNetwork>> {
+            let mut leaves: Vec<_> =
+                self.blocks[..height as usize].iter().map(|block| block.inclusion_hash.to_bits_le()).collect();
+            leaves.push(inclusion_hash.to_bits_le());
+            CurrentNetwork::merkle_tree_bhp(&leaves)
+        }
+
+        /// Returns the state path to the root of the block tree, for the record with the given commitment in the
+        /// block at the given height.
+        fn state_path(&self, height: u32, commitment: &Field<CurrentNetwork>) -> Result<StatePath<CurrentNetwork>> {
+            let block = &self.blocks[height as usize];
+            let Some(transaction) = block.transactions.find_transaction_for_commitment(commitment) else {
+                bail!("The transaction for commitment '{commitment}' is not in block {height}");
+            };
+            let Some(transition) = block.transactions.find_transition_for_commitment(commitment) else {
+                bail!("The transition for commitment '{commitment}' is not in block {height}");
+            };
+
+            // Construct the block path.
+            let block_path = self.tree.prove(height as usize, &block.inclusion_hash.to_bits_le())?;
+
+            // Construct the header root, header path and header leaf.
+            let transactions_inclusion_root = block.transactions.to_transactions_root()?;
+            let header_root = block.header.to_inclusion_root(transactions_inclusion_root)?;
+            let header_leaf = block.header.to_inclusion_leaf(transactions_inclusion_root)?;
+            let header_path = block.header.to_inclusion_path(transactions_inclusion_root)?;
+
+            // Construct the transactions path, transaction path and transaction leaf.
+            let transactions_path = block.transactions.to_path(transaction.id())?;
+            let transaction_leaf = transaction.to_leaf(transition.id())?;
+            let transaction_path = transaction.to_path(&transaction_leaf)?;
+
+            // Construct the transition root, transition path and transition leaf.
+            let transition_root = transition.to_root()?;
+            let transition_leaf = transition.to_leaf(commitment, false)?;
+            let transition_path = transition.to_path(&transition_leaf)?;
+
+            Ok(StatePath::from(
+                (*self.tree.root()).into(),
+                block_path,
+                block.inclusion_hash,
+                block.previous_inclusion_hash,
+                header_root,
+                header_path,
+                header_leaf,
+                transactions_path,
+                transaction.inclusion_root()?,
+                transaction_path,
+                transaction_leaf,
+                transition_root,
+                *transition.tcm(),
+                transition_path,
+                transition_leaf,
+            ))
+        }
+    }
+
+    /// Returns the chain of the given genesis block, then a block with a version 1 header and no transactions,
+    /// then a block with a version 2 header and the given transactions.
+    fn sample_chain(genesis: &Block<CurrentNetwork>, transactions: &Transactions<CurrentNetwork>) -> Result<Chain> {
+        let mut chain = Chain::new()?;
+        chain.push(*genesis.header(), genesis.transactions().clone())?;
+        chain.push_legacy(Transactions::from(&[]))?;
+        chain.push_digest(crate::transactions::test_helpers::with_digest_ids(transactions))?;
+        assert_eq!(chain.blocks.iter().map(|block| block.header.version()).collect::<Vec<_>>(), [1, 1, 2]);
+        Ok(chain)
+    }
+
+    /// Returns the commitment of the first record in the transactions.
+    fn first_commitment(transactions: &Transactions<CurrentNetwork>) -> Result<Field<CurrentNetwork>> {
+        match transactions.commitments().next() {
+            Some(commitment) => Ok(*commitment),
+            None => bail!("The transactions hold no record"),
+        }
+    }
+
+    /// Returns the state path with the values of `state_path` from the transactions path down, and with the
+    /// given values above the transactions path.
+    fn with_upper_values(
+        state_path: &StatePath<CurrentNetwork>,
+        global_state_root: Field<CurrentNetwork>,
+        block_path: BlockPath<CurrentNetwork>,
+        block_hash: Field<CurrentNetwork>,
+        previous_block_hash: Field<CurrentNetwork>,
+        header_root: Field<CurrentNetwork>,
+        header_path: HeaderPath<CurrentNetwork>,
+        header_leaf: HeaderLeaf<CurrentNetwork>,
+    ) -> StatePath<CurrentNetwork> {
+        StatePath::from(
+            global_state_root.into(),
+            block_path,
+            block_hash,
+            previous_block_hash,
+            header_root,
+            header_path,
+            header_leaf,
+            state_path.transactions_path().clone(),
+            *state_path.transaction_id(),
+            state_path.transaction_path().clone(),
+            *state_path.transaction_leaf(),
+            *state_path.transition_root(),
+            *state_path.tcm(),
+            state_path.transition_path().clone(),
+            *state_path.transition_leaf(),
+        )
+    }
+
+    /// Runs the circuit of `StatePath::verify` on the state path in the given mode. Returns the value that the
+    /// circuit returns, and the size of the circuit.
+    fn verify_in_circuit(
+        mode: snarkvm_circuit::Mode,
+        state_path: &StatePath<CurrentNetwork>,
+        is_global: bool,
+        local_state_root: Field<CurrentNetwork>,
+    ) -> (bool, Counts) {
+        use snarkvm_circuit::{Eject, Environment, Inject};
+
+        let result = CurrentAleo::scope("StatePath::verify", || {
+            let is_global = snarkvm_circuit::Boolean::<CurrentAleo>::new(mode, is_global);
+            let local_state_root = snarkvm_circuit::Field::<CurrentAleo>::new(mode, local_state_root);
+            let state_path = snarkvm_circuit::StatePath::<CurrentAleo>::new(mode, state_path.clone());
+            let is_valid = state_path.verify(&is_global, &local_state_root);
+            assert!(CurrentAleo::is_satisfied_in_scope());
+            let counts = (
+                CurrentAleo::num_constants_in_scope(),
+                CurrentAleo::num_public_in_scope(),
+                CurrentAleo::num_private_in_scope(),
+                CurrentAleo::num_constraints_in_scope(),
+            );
+            (is_valid.eject_value(), counts)
+        });
+        CurrentAleo::reset();
+        result
+    }
+
+    /// Synthesizes the record inclusion circuit for a global state path and a record with the commitment of the
+    /// state path. Returns whether the assignment satisfies every constraint, and the size of the circuit.
+    fn synthesize_inclusion_circuit(
+        state_path: &StatePath<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Result<(bool, AssignmentCounts)> {
+        let commitment = state_path.transition_leaf().id();
+        let gamma = Group::rand(rng);
+        let serial_number =
+            Record::<CurrentNetwork, Plaintext<CurrentNetwork>>::serial_number_from_gamma(&gamma, commitment)?;
+        // The height of the block of the record is the index of its leaf in the block tree.
+        let height = u32::try_from(*state_path.block_path().leaf_index())?;
+        let upgrade_block_height = CurrentNetwork::INCLUSION_UPGRADE_HEIGHT()?;
+        let assignment = InclusionAssignment::new(
+            state_path.clone(),
+            commitment,
+            gamma,
+            serial_number,
+            height >= upgrade_block_height,
+            upgrade_block_height,
+            Field::zero(),
+            true,
+        )
+        .to_circuit_assignment::<CurrentAleo>()?;
+
+        let is_satisfied = assignment.constraints().iter().all(|constraint| {
+            let (a, b, c) = constraint.to_terms();
+            a.value() * b.value() == c.value()
+        });
+        let counts = (
+            assignment.num_public(),
+            assignment.num_private(),
+            assignment.num_constraints(),
+            assignment.num_nonzeros(),
+        );
+        Ok((is_satisfied, counts))
+    }
+
+    /// Checks that `Block::compute_inclusion_hash` gives the hash of the block from the previous block hash and
+    /// the header root.
+    fn check_legacy_inclusion_hash<N: Network>(block: &Block<N>) -> Result<()> {
+        let previous_hash = block.previous_hash().to_legacy_field()?;
+        let header_root = block.header().to_root()?;
+        let inclusion_hash = Block::<N>::compute_inclusion_hash(previous_hash, header_root)?;
+        assert_eq!(N::BlockHash::from_legacy_field(inclusion_hash), block.hash());
+        assert_eq!(inclusion_hash, block.inclusion_hash()?);
+
+        // The hash is the BHP-1024 hash of the bits of the previous hash, then the bits of the header root.
+        let preimage = [previous_hash.to_bits_le(), header_root.to_bits_le()].concat();
+        assert_eq!(inclusion_hash, N::hash_bhp1024(&preimage)?);
+        // The order of the two values matters.
+        assert_ne!(inclusion_hash, Block::<N>::compute_inclusion_hash(header_root, previous_hash)?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_inclusion_hash_of_a_legacy_block_is_its_block_hash() -> Result<()> {
+        use console::network::TestnetV0;
+
+        let rng = &mut TestRng::default();
+
+        check_legacy_inclusion_hash(&test_helpers::sample_genesis_block(rng))?;
+        // `dev-network` lowers the consensus heights and the genesis targets together, and rejects the blocks.
+        if CurrentNetwork::CONSENSUS_VERSION_HEIGHTS() == &CurrentNetwork::_CONSENSUS_VERSION_HEIGHTS {
+            check_legacy_inclusion_hash(&Block::<CurrentNetwork>::read_le(CurrentNetwork::genesis_bytes())?)?;
+            check_legacy_inclusion_hash(&Block::<TestnetV0>::read_le(TestnetV0::genesis_bytes())?)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_state_path_of_the_mainnet_genesis_block_is_pinned() -> Result<()> {
+        let Some(genesis) = test_helpers::shipped_genesis_block() else { return Ok(()) };
+        let commitment = first_commitment(genesis.transactions())?;
+
+        // The chain of the genesis block gives the state path that the block store gives.
+        let mut chain = Chain::new()?;
+        chain.push(*genesis.header(), genesis.transactions().clone())?;
+        let state_path = chain.state_path(0, &commitment)?;
+        state_path.verify(true, Field::zero())?;
+        let pinned = [
+            state_path.header_leaf().to_string(),
+            state_path.header_root().to_string(),
+            BlockHash::from_legacy_field(state_path.previous_block_hash()).to_string(),
+            BlockHash::from_legacy_field(state_path.block_hash()).to_string(),
+            state_path.global_state_root().to_string(),
+        ];
+        let expected = [
+            r#"{"index":1,"id":"4035423126578141205530950321011047260434062165156342052517186048435222015114field"}"#,
+            "2227386594187512237581951525019978123088085426471246430815004990606438230585field",
+            "ab1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq5g436j",
+            "ab19dklwl9vp63zu3hwg57wyhvmqf92fx5g8x0t6dr72py8r87pxupqfne5t9",
+            "sr18tykp3znsstgwlj2j4nxhzftued7xwalrn7fse2srhfm7g2gmups7h8hrn",
+        ];
+        assert_eq!(pinned.iter().map(String::as_str).collect::<Vec<_>>(), expected);
+        Ok(())
+    }
+
+    /// Checks the state path of each record in a block with a version 2 header that holds the given
+    /// transactions, after the given genesis block and a block with a version 1 header.
+    /// Returns the state path of the first record.
+    fn check_state_paths_of_a_version_2_block(
+        genesis: &Block<CurrentNetwork>,
+        transactions: &Transactions<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Result<StatePath<CurrentNetwork>> {
+        use snarkvm_circuit::Mode;
+
+        let chain = sample_chain(genesis, transactions)?;
+        // The inclusion hash of a block with a version 1 header is its block hash.
+        assert_eq!(chain.blocks[0].inclusion_hash, genesis.inclusion_hash()?);
+        let block = &chain.blocks[2];
+        // The header holds digest roots, and each transaction holds a digest ID.
+        assert!(block.header.to_root().is_err());
+        assert!(block.header.transactions_root().to_legacy_field().is_err());
+        assert!(block.transactions.transaction_ids().all(|id| id.to_legacy_field().is_err()));
+        let commitments = block.transactions.commitments().copied().collect::<Vec<_>>();
+        assert!(!commitments.is_empty());
+
+        // The circuit has a burn-in round, which allocates more constants.
+        let legacy_commitment = first_commitment(genesis.transactions())?;
+        let legacy_path = chain.state_path(0, &legacy_commitment)?;
+        legacy_path.verify(true, Field::zero())?;
+        verify_in_circuit(Mode::Private, &legacy_path, true, Field::zero());
+
+        // The size of the circuits for a record in the block with the version 1 header.
+        let legacy_counts = [Mode::Constant, Mode::Public, Mode::Private].map(|mode| {
+            let (is_valid, counts) = verify_in_circuit(mode, &legacy_path, true, Field::zero());
+            assert!(is_valid);
+            counts
+        });
+        assert_eq!(legacy_counts, STATE_PATH_VERIFY_COUNTS);
+        let (is_satisfied, legacy_inclusion_counts) = synthesize_inclusion_circuit(&legacy_path, rng)?;
+        assert!(is_satisfied);
+        assert_eq!(legacy_inclusion_counts, INCLUSION_CIRCUIT_COUNTS);
+
+        for (i, commitment) in commitments.iter().enumerate() {
+            let state_path = chain.state_path(2, commitment)?;
+            assert_eq!(state_path.transition_leaf().id(), *commitment);
+            assert_eq!(*state_path.block_path().leaf_index(), 2);
+            assert_eq!(*state_path.header_path().leaf_index(), 1);
+            assert_eq!(state_path.block_hash(), block.inclusion_hash);
+            assert_eq!(state_path.previous_block_hash(), chain.blocks[1].inclusion_hash);
+            assert_eq!(*state_path.global_state_root(), *chain.tree.root());
+            // The transaction's node is the root of its transaction tree, which is its legacy ID.
+            let local_state_root = *state_path.transaction_id();
+            assert!(transactions.transaction_ids().any(|id| id.to_legacy_field().ok() == Some(local_state_root)));
+
+            // The console verifier accepts the state path to the global state root, and to the local state root.
+            state_path.verify(true, Field::zero())?;
+            state_path.verify(false, local_state_root)?;
+            assert!(state_path.verify(false, Field::zero()).is_err());
+
+            // The state path survives its byte form and its string form.
+            assert_eq!(StatePath::read_le(&state_path.to_bytes_le()?[..])?, state_path);
+            assert_eq!(StatePath::from_str(&state_path.to_string())?, state_path);
+
+            // The circuits are costly, so they run for the first record only.
+            if i > 0 {
+                continue;
+            }
+
+            // The circuit of `StatePath::verify` accepts the state path, and has the size that it has for a
+            // record in a block with a version 1 header.
+            let counts = [Mode::Constant, Mode::Public, Mode::Private].map(|mode| {
+                let (is_valid, counts) = verify_in_circuit(mode, &state_path, true, Field::zero());
+                assert!(is_valid, "{mode}");
+                counts
+            });
+            assert_eq!(counts, legacy_counts);
+            let (is_valid, local_counts) = verify_in_circuit(Mode::Private, &state_path, false, local_state_root);
+            assert!(is_valid);
+            assert_eq!(local_counts, legacy_counts[2]);
+            let (is_valid, _) = verify_in_circuit(Mode::Private, &state_path, false, Field::zero());
+            assert!(!is_valid);
+
+            // The state path satisfies the record inclusion circuit, which has the same size.
+            let (is_satisfied, inclusion_counts) = synthesize_inclusion_circuit(&state_path, rng)?;
+            assert!(is_satisfied);
+            assert_eq!(inclusion_counts, legacy_inclusion_counts);
+        }
+        chain.state_path(2, &commitments[0])
+    }
+
+    #[test]
+    fn test_state_path_of_a_version_2_block() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let genesis = test_helpers::sample_genesis_block(rng);
+        check_state_paths_of_a_version_2_block(&genesis, genesis.transactions(), rng)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_state_path_of_a_version_2_block_with_the_mainnet_genesis_transactions() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let Some(genesis) = test_helpers::shipped_genesis_block() else { return Ok(()) };
+        assert_eq!(genesis.commitments().count(), 4);
+        let state_path = check_state_paths_of_a_version_2_block(&genesis, genesis.transactions(), rng)?;
+
+        // The values of the state path above the transactions path are pinned. The header leaf holds the
+        // transactions root of the genesis block, which holds the same transactions.
+        let pinned = [
+            state_path.header_leaf().to_string(),
+            state_path.header_root().to_string(),
+            state_path.previous_block_hash().to_string(),
+            state_path.block_hash().to_string(),
+            state_path.global_state_root().to_string(),
+        ];
+        let expected = [
+            r#"{"index":1,"id":"4035423126578141205530950321011047260434062165156342052517186048435222015114field"}"#,
+            "7394034974915778129330002172054898305204405848747248081741295853285519150883field",
+            "5169548741990012669692479895058284219793223836276595647209416393550002339765field",
+            "5400600093323122182265130157404332086066280612379894519224581160581398474477field",
+            "sr1d5z0r0vhlsvgfp5csm3h5znep6eqmq4rlldhctkwek74enryuv9s7e9te8",
+        ];
+        assert_eq!(pinned.iter().map(String::as_str).collect::<Vec<_>>(), expected);
+        Ok(())
+    }
+
+    /// Checks that the console verifier rejects the state path with an error that contains `message`, that the
+    /// circuit of `StatePath::verify` returns `false` for it, and that it does not satisfy the record inclusion
+    /// circuit.
+    fn check_rejected(state_path: &StatePath<CurrentNetwork>, message: &str, rng: &mut TestRng) -> Result<()> {
+        let error = state_path.verify(true, Field::zero()).unwrap_err().to_string();
+        assert!(error.contains(message), "{error}");
+
+        let (is_valid, counts) = verify_in_circuit(snarkvm_circuit::Mode::Private, state_path, true, Field::zero());
+        assert!(!is_valid, "{message}");
+        assert_eq!(counts, STATE_PATH_VERIFY_COUNTS[2]);
+
+        let (is_satisfied, counts) = synthesize_inclusion_circuit(state_path, rng)?;
+        assert!(!is_satisfied, "{message}");
+        assert_eq!(counts, INCLUSION_CIRCUIT_COUNTS);
+        Ok(())
+    }
+
+    #[test]
+    fn test_state_path_of_a_version_2_block_rejects_other_values() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let genesis = test_helpers::sample_genesis_block(rng);
+        let chain = sample_chain(&genesis, genesis.transactions())?;
+        let block = &chain.blocks[2];
+        let commitment = first_commitment(&block.transactions)?;
+        let state_path = chain.state_path(2, &commitment)?;
+        let transactions_inclusion_root = block.transactions.to_transactions_root()?;
+        assert_eq!(state_path.header_leaf().id(), transactions_inclusion_root);
+
+        // The circuit has a burn-in round, which allocates more constants.
+        verify_in_circuit(snarkvm_circuit::Mode::Private, &state_path, true, Field::zero());
+        // The control is accepted.
+        state_path.verify(true, Field::zero())?;
+        let (is_valid, counts) = verify_in_circuit(snarkvm_circuit::Mode::Private, &state_path, true, Field::zero());
+        assert!(is_valid);
+        assert_eq!(counts, STATE_PATH_VERIFY_COUNTS[2]);
+        assert!(synthesize_inclusion_circuit(&state_path, rng)?.0);
+
+        // Returns the state path of the record for a block with the given header root, header path and header
+        // leaf, whose inclusion hash is in the block tree at the height of the block.
+        let with_header_values = |header_root, header_path, header_leaf| {
+            let inclusion_hash =
+                Block::<CurrentNetwork>::compute_inclusion_hash(block.previous_inclusion_hash, header_root)?;
+            let tree = chain.tree_with(2, inclusion_hash)?;
+            Ok::<_, Error>(with_upper_values(
+                &state_path,
+                *tree.root(),
+                tree.prove(2, &inclusion_hash.to_bits_le())?,
+                inclusion_hash,
+                block.previous_inclusion_hash,
+                header_root,
+                header_path,
+                header_leaf,
+            ))
+        };
+        // The values of the control give the control.
+        let control =
+            with_header_values(*state_path.header_root(), state_path.header_path().clone(), *state_path.header_leaf())?;
+        assert_eq!(control, state_path);
+
+        // The leaf at index 1 holds the digest transactions root, truncated to a field.
+        let digest = block.header.transactions_root().to_digest()?;
+        assert_eq!(digest, block.transactions.to_transactions_digest_root()?);
+        let truncated = Field::<CurrentNetwork>::from_bits_le(
+            &digest.to_bits_le()[..Field::<CurrentNetwork>::size_in_data_bits()],
+        )?;
+        let candidate = with_header_values(
+            block.header.to_inclusion_root(truncated)?,
+            block.header.to_inclusion_path(truncated)?,
+            block.header.to_inclusion_leaf(truncated)?,
+        )?;
+        assert_eq!(candidate.header_leaf(), &HeaderLeaf::new(1, truncated));
+        check_rejected(&candidate, "Transaction '", rng)?;
+
+        // The transactions inclusion root is in the leaf at index 2.
+        let zero = Field::<CurrentNetwork>::zero();
+        let metadata_hash = block.header.metadata().to_hash()?;
+        let leaf_ids = [
+            *block.header.previous_state_root(),
+            zero,
+            transactions_inclusion_root,
+            zero,
+            zero,
+            zero,
+            zero,
+            metadata_hash,
+        ];
+        let mut leaves = Vec::with_capacity(leaf_ids.len());
+        for (index, id) in leaf_ids.into_iter().enumerate() {
+            leaves.push(HeaderLeaf::<CurrentNetwork>::new(u8::try_from(index)?, id).to_bits_le());
+        }
+        let header_tree = CurrentNetwork::merkle_tree_bhp::<HEADER_DEPTH>(&leaves)?;
+        let header_leaf = HeaderLeaf::new(2, transactions_inclusion_root);
+        let candidate =
+            with_header_values(*header_tree.root(), header_tree.prove(2, &header_leaf.to_bits_le())?, header_leaf)?;
+        check_rejected(&candidate, "Header leaf index must be 1", rng)?;
+
+        // Returns the state path of the control with the given block path and previous block hash.
+        let with_block_values = |block_path, previous_block_hash| {
+            with_upper_values(
+                &state_path,
+                *state_path.global_state_root(),
+                block_path,
+                state_path.block_hash(),
+                previous_block_hash,
+                *state_path.header_root(),
+                state_path.header_path().clone(),
+                *state_path.header_leaf(),
+            )
+        };
+
+        // The previous inclusion hash is another hash: the inclusion hash of the block two heights below, the
+        // inclusion hash of the block itself, and zero.
+        for previous_block_hash in [chain.blocks[0].inclusion_hash, block.inclusion_hash, zero] {
+            let candidate = with_block_values(state_path.block_path().clone(), previous_block_hash);
+            check_rejected(&candidate, "Double-check the previous block hash and block header root", rng)?;
+        }
+
+        // The leaf in the block tree is at another height.
+        for height in [1u64, 3] {
+            let block_path = BlockPath::try_from((U64::new(height), state_path.block_path().siblings().to_vec()))?;
+            let candidate = with_block_values(block_path, state_path.previous_block_hash());
+            check_rejected(&candidate, "(a block hash) does not belong to", rng)?;
+        }
+        // The block path is the path of the block one height below.
+        let block_path = chain.tree.prove(1, &chain.blocks[1].inclusion_hash.to_bits_le())?;
+        let candidate = with_block_values(block_path, state_path.previous_block_hash());
+        check_rejected(&candidate, "(a block hash) does not belong to", rng)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_state_paths_across_two_version_2_blocks() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let genesis = test_helpers::sample_genesis_block(rng);
+        let mut chain = sample_chain(&genesis, genesis.transactions())?;
+        let commitment = first_commitment(&chain.blocks[2].transactions)?;
+        let state_root = *chain.tree.root();
+        let state_path = chain.state_path(2, &commitment)?;
+
+        // Append a second block with a version 2 header, which holds another transaction.
+        let confirmed = crate::transactions::confirmed::test_helpers::sample_accepted_execute(0, true, rng);
+        let transactions = crate::transactions::test_helpers::with_digest_ids(&Transactions::from(&[confirmed]));
+        chain.push_digest(transactions)?;
+        assert_eq!(chain.blocks.iter().map(|block| block.header.version()).collect::<Vec<_>>(), [1, 1, 2, 2]);
+        let (first, second) = (&chain.blocks[2], &chain.blocks[3]);
+
+        // The inclusion hashes chain from the hash of the block with the version 1 header.
+        assert_eq!(first.previous_inclusion_hash, chain.blocks[1].inclusion_hash);
+        assert_eq!(second.previous_inclusion_hash, first.inclusion_hash);
+        for block in [first, second] {
+            let header_root = block.header.to_inclusion_root(block.transactions.to_transactions_root()?)?;
+            let preimage = [block.previous_inclusion_hash.to_bits_le(), header_root.to_bits_le()].concat();
+            assert_eq!(block.inclusion_hash, CurrentNetwork::hash_bhp1024(&preimage)?);
+        }
+        // The second header holds the root of the block tree that ends in the first block.
+        assert_eq!(*second.header.previous_state_root(), state_root);
+        assert_ne!(*chain.tree.root(), state_root);
+
+        // The digest hashes chain apart from the inclusion hashes.
+        let legacy_hash = BlockHash::from_legacy_field(first.previous_inclusion_hash);
+        let first_hash = Block::<CurrentNetwork>::compute_digest_hash(legacy_hash, &first.header)?;
+        let second_hash = Block::<CurrentNetwork>::compute_digest_hash(first_hash, &second.header)?;
+        assert!(first_hash.to_legacy_field().is_err() && second_hash.to_legacy_field().is_err());
+
+        // The circuit has a burn-in round, which allocates more constants.
+        verify_in_circuit(snarkvm_circuit::Mode::Private, &state_path, true, Field::zero());
+
+        // The state path to the root after the first block stays valid, and is not a path to the latest root.
+        state_path.verify(true, Field::zero())?;
+        assert_eq!(*state_path.global_state_root(), state_root);
+
+        // A record in each block has a state path to the latest root.
+        let other_commitment = first_commitment(&second.transactions)?;
+        for (height, commitment) in [(2, commitment), (3, other_commitment)] {
+            let state_path = chain.state_path(height, &commitment)?;
+            assert_eq!(*state_path.global_state_root(), *chain.tree.root());
+            assert_eq!(*state_path.block_path().leaf_index(), u64::from(height));
+            state_path.verify(true, Field::zero())?;
+            state_path.verify(false, *state_path.transaction_id())?;
+
+            let (is_valid, counts) =
+                verify_in_circuit(snarkvm_circuit::Mode::Private, &state_path, true, Field::zero());
+            assert!(is_valid);
+            assert_eq!(counts, STATE_PATH_VERIFY_COUNTS[2]);
+            assert!(synthesize_inclusion_circuit(&state_path, rng)?.0);
+        }
+
+        // The state path of the record in the first block does not verify with the hashes of the second block.
+        let state_path = chain.state_path(2, &commitment)?;
+        let candidate = with_upper_values(
+            &state_path,
+            *chain.tree.root(),
+            chain.tree.prove(3, &second.inclusion_hash.to_bits_le())?,
+            second.inclusion_hash,
+            second.previous_inclusion_hash,
+            *state_path.header_root(),
+            state_path.header_path().clone(),
+            *state_path.header_leaf(),
+        );
+        check_rejected(&candidate, "Double-check the previous block hash and block header root", rng)
     }
 }

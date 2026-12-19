@@ -361,4 +361,122 @@ mod tests {
         }
         Ok(())
     }
+
+    /// Returns the root of the transaction tree, from the leaf of each function or transition in the transaction.
+    fn expected_root<N: Network>(transaction: &Transaction<N>) -> Result<Field<N>> {
+        let fee_leaf =
+            |index: usize, fee: &Fee<N>| Ok::<_, Error>(TransactionLeaf::new_fee(u16::try_from(index)?, **fee.id()));
+        let mut leaves = Vec::new();
+        match transaction {
+            Transaction::Deploy(_, _, _, deployment, fee) => {
+                let header = match deployment.version()? {
+                    DeploymentVersion::V1 => deployment.program().id().to_bits_le(),
+                    version => to_bits_le![version as u8, N::hash_sha3_256(&to_bits_le!(deployment.to_bytes_le()?))?],
+                };
+                for (index, function) in deployment.program().functions().values().enumerate() {
+                    let id = N::hash_bhp1024(&to_bits_le![header, function.to_bytes_le()?])?;
+                    leaves.push(TransactionLeaf::new_deployment(u16::try_from(index)?, id));
+                }
+                leaves.push(fee_leaf(leaves.len(), fee)?);
+            }
+            Transaction::Execute(_, _, execution, fee) => {
+                for (index, transition) in execution.transitions().enumerate() {
+                    leaves.push(TransactionLeaf::new_execution(u16::try_from(index)?, **transition.id()));
+                }
+                if let Some(fee) = fee {
+                    leaves.push(fee_leaf(leaves.len(), fee)?);
+                }
+            }
+            Transaction::Fee(_, fee) => leaves.push(fee_leaf(0, fee)?),
+        }
+        let leaves = leaves.iter().map(ToBits::to_bits_le).collect::<Vec<_>>();
+        Ok(*N::merkle_tree_bhp::<TRANSACTION_DEPTH>(&leaves)?.root())
+    }
+
+    /// Checks that the inclusion root of the transaction is the root of the transaction tree of its contents,
+    /// when the transaction holds its legacy ID and when it holds its digest ID.
+    fn check_inclusion_root<N: Network>(transaction: &Transaction<N>) -> Result<()> {
+        let root = expected_root(transaction)?;
+        assert_eq!(transaction.to_root()?, root);
+
+        // The transaction holds a legacy ID, which is the root.
+        assert_eq!(transaction.id().to_legacy_field()?, root);
+        assert_eq!(transaction.inclusion_root()?, root);
+
+        // The transaction with a digest ID has the same root.
+        let candidate = crate::transaction::test_helpers::with_digest_id(transaction);
+        assert_eq!(candidate.id(), transaction.to_digest_id()?);
+        assert!(candidate.id().to_legacy_field().is_err());
+        assert_eq!(candidate.to_root()?, root);
+        assert_eq!(candidate.inclusion_root()?, root);
+        Ok(())
+    }
+
+    #[test]
+    fn test_inclusion_root_is_the_root_of_the_transaction_tree() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let transactions = [
+            crate::transaction::test_helpers::sample_deployment_transaction(1, Uniform::rand(rng), false, true, rng),
+            crate::transaction::test_helpers::sample_deployment_transaction(1, Uniform::rand(rng), false, false, rng),
+            crate::transaction::test_helpers::sample_deployment_transaction(2, Uniform::rand(rng), false, true, rng),
+            crate::transaction::test_helpers::sample_deployment_transaction(2, Uniform::rand(rng), true, false, rng),
+            crate::transaction::test_helpers::sample_deployment_transaction(3, Uniform::rand(rng), false, false, rng),
+            crate::transaction::test_helpers::sample_execution_transaction_with_fee(true, rng, 0),
+            crate::transaction::test_helpers::sample_execution_transaction_with_fee(false, rng, 0),
+            crate::test_helpers::sample_genesis_block_and_transaction(rng).1,
+            crate::transaction::test_helpers::sample_private_fee_transaction(rng),
+            crate::transaction::test_helpers::sample_fee_public_transaction(rng),
+        ];
+        // The samples hold each kind of transaction, and an execution without a fee.
+        assert_eq!(transactions.iter().filter(|transaction| transaction.is_deploy()).count(), 5);
+        assert_eq!(transactions.iter().filter(|transaction| transaction.is_fee()).count(), 2);
+        assert!(matches!(transactions[7], Transaction::Execute(_, _, _, None)));
+
+        for transaction in &transactions {
+            check_inclusion_root(transaction)?;
+        }
+        Ok(())
+    }
+
+    /// Checks the inclusion root of each transaction in the shipped genesis block of `N`. Under `dev-network`,
+    /// whose genesis targets reject the block, it checks nothing.
+    fn check_shipped_genesis_inclusion_roots<N: Network>() -> Result<()> {
+        // `dev-network` lowers the consensus heights and the genesis targets together.
+        if N::CONSENSUS_VERSION_HEIGHTS() != &N::_CONSENSUS_VERSION_HEIGHTS {
+            return Ok(());
+        }
+        let block = crate::Block::<N>::read_le(N::genesis_bytes())?;
+        assert_eq!(block.transactions().len(), 4);
+        for confirmed in block.transactions().iter() {
+            check_inclusion_root(confirmed.transaction())?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_inclusion_roots_of_the_mainnet_genesis_block() -> Result<()> {
+        check_shipped_genesis_inclusion_roots::<console::network::MainnetV0>()
+    }
+
+    #[test]
+    fn test_inclusion_roots_of_the_testnet_genesis_block() -> Result<()> {
+        check_shipped_genesis_inclusion_roots::<console::network::TestnetV0>()
+    }
+
+    #[test]
+    fn test_inclusion_root_trusts_a_legacy_id() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        // A legacy ID that is not the root of the transaction tree is the inclusion root.
+        let transaction = crate::transaction::test_helpers::sample_fee_public_transaction(rng);
+        let Transaction::Fee(_, fee) = &transaction else { bail!("Expected a fee transaction") };
+        let field = Field::<CurrentNetwork>::rand(rng);
+        let id = <CurrentNetwork as Network>::TransactionID::from_legacy_field(field);
+        let candidate = Transaction::Fee(id, fee.clone());
+        assert_eq!(candidate.inclusion_root()?, field);
+        assert_ne!(candidate.to_root()?, field);
+        assert_eq!(candidate.to_root()?, transaction.inclusion_root()?);
+        Ok(())
+    }
 }

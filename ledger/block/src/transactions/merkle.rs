@@ -343,6 +343,46 @@ mod tests {
     }
 
     #[test]
+    fn test_transactions_tree_does_not_depend_on_the_form_of_the_ids() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let lists = [
+            Transactions::from(&[]),
+            crate::transactions::test_helpers::sample_block_transactions(rng),
+            Transactions::from(&sample_each_kind(rng)),
+        ];
+        for transactions in lists {
+            let candidate = crate::transactions::test_helpers::with_digest_ids(&transactions);
+            assert_eq!(candidate.len(), transactions.len());
+
+            // The leaves are the roots of the transaction trees.
+            let leaves = transactions
+                .iter()
+                .map(|confirmed| confirmed.transaction().to_root().map(|root| root.to_bits_le()))
+                .collect::<Result<Vec<_>>>()?;
+            let root = *CurrentNetwork::merkle_tree_bhp::<TRANSACTIONS_DEPTH>(&leaves)?.root();
+            assert_eq!(transactions.to_transactions_root()?, root);
+            assert_eq!(candidate.to_transactions_root()?, root);
+
+            for (legacy, digest) in transactions.iter().zip_eq(candidate.iter()) {
+                // The transaction with a digest ID has the leaf and the path of the transaction with a legacy ID.
+                assert!(legacy.id().to_legacy_field().is_ok());
+                assert!(digest.id().to_legacy_field().is_err());
+                let leaf = legacy.inclusion_root()?;
+                assert_eq!(digest.inclusion_root()?, leaf);
+                let path = transactions.to_path(legacy.id())?;
+                assert_eq!(candidate.to_path(digest.id())?, path);
+                assert!(CurrentNetwork::verify_merkle_path_bhp(&path, &root, &leaf.to_bits_le()));
+
+                // An ID of the other form is not in the transactions.
+                assert!(transactions.to_path(digest.id()).is_err());
+                assert!(candidate.to_path(legacy.id()).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_digest_tree_depths() {
         assert_eq!(TRANSACTIONS_DEPTH, 20);
         assert_eq!(FINALIZE_OPERATIONS_DEPTH, 20);
