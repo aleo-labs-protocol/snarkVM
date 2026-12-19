@@ -13,17 +13,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Tests on the maximum number of array elements.
+mod array_size;
 // Tests on the `ecdsa.verify.p521.sha512` opcode.
 mod ecdsa_p521_sha512;
 
 use super::*;
 
+/// The error of a deployment before V25 that uses an opcode that V25 introduces.
+const V25_SYNTAX_ERROR: &str = "not allowed before `ConsensusVersion::V25`";
+
 /// Returns a VM at the V25 height in which `program` is deployed.
 ///
-/// Checks that the deployment is aborted in the first block of V25, and accepted in the next block. Speculation
-/// aborts it in that block too, frozen or not, so a block that lists it as rejected, with its program, does not
-/// match speculation.
-fn deploy_across_v25(program: &Program<CurrentNetwork>, rng: &mut TestRng) -> VM<CurrentNetwork, LedgerType> {
+/// Checks that the deployment is aborted with an error that contains `expected_error` in the first block of V25,
+/// and accepted in the next block. Speculation aborts it in that block too, frozen or not, so a block that lists
+/// it as rejected, with its program, does not match speculation.
+fn deploy_across_v25(
+    program: &Program<CurrentNetwork>,
+    expected_error: &str,
+    rng: &mut TestRng,
+) -> VM<CurrentNetwork, LedgerType> {
     let caller_private_key = sample_genesis_private_key();
 
     // Initialize the VM at one less than the V25 height.
@@ -33,7 +42,7 @@ fn deploy_across_v25(program: &Program<CurrentNetwork>, rng: &mut TestRng) -> VM
     // The deployment is aborted while the tip is before V25.
     let deployment = vm.deploy(&caller_private_key, program, None, 0, None, rng).unwrap();
     let error = vm.check_transaction(&deployment, None, rng).unwrap_err();
-    assert!(error.to_string().contains("not allowed before `ConsensusVersion::V25`"), "Unexpected error: {error}");
+    assert!(error.to_string().contains(expected_error), "Unexpected error: {error}");
     // Speculation without `check_transaction`, as `check_speculate` runs it, aborts it too.
     let previous_hash = vm.block_store().get_block_hash(v25_height - 1).unwrap().unwrap();
     let previous_block = vm.block_store().get_block(&previous_hash).unwrap().unwrap();
@@ -53,7 +62,7 @@ fn deploy_across_v25(program: &Program<CurrentNetwork>, rng: &mut TestRng) -> VM
             .unwrap();
         assert!(confirmed.is_empty(), "deployments_frozen: {deployments_frozen}");
         assert_eq!(aborted.len(), 1, "deployments_frozen: {deployments_frozen}");
-        assert!(aborted[0].1.contains("not allowed before `ConsensusVersion::V25`"), "{}", aborted[0].1);
+        assert!(aborted[0].1.contains(expected_error), "{}", aborted[0].1);
     }
     let block = sample_next_block(&vm, &caller_private_key, &[deployment], rng).unwrap();
     assert_eq!(block.transactions().num_accepted(), 0);

@@ -673,18 +673,7 @@ impl<N: Network> Instruction<N> {
 
     /// Returns `true` if the instruction contains an array type with a size that exceeds the given maximum.
     pub fn exceeds_max_array_size(&self, max_array_size: u32) -> bool {
-        // Only cast and serialize instructions may contain an explicit reference to an array.
-        // Calls may produce them, but they don't explicitly reference the type.
-        match self {
-            Self::Cast(instruction) => instruction.cast_type().exceeds_max_array_size(max_array_size),
-            Self::SerializeBits(instruction) => instruction.destination_type().exceeds_max_array_size(max_array_size),
-            Self::SerializeBitsRaw(instruction) => {
-                instruction.destination_type().exceeds_max_array_size(max_array_size)
-            }
-            Self::DeserializeBits(instruction) => instruction.operand_type().exceeds_max_array_size(max_array_size),
-            Self::DeserializeBitsRaw(instruction) => instruction.operand_type().exceeds_max_array_size(max_array_size),
-            _ => false,
-        }
+        instruction!(self, |instruction| instruction.exceeds_max_array_size(max_array_size))
     }
 }
 

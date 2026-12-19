@@ -147,6 +147,12 @@ impl<N: Network> CallDynamic<N> {
         self.operand_types.iter().any(|t| t.contains_external_struct())
             || self.destination_types.iter().any(|t| t.contains_external_struct())
     }
+
+    /// Returns `true` if the instruction contains an array type with a size that exceeds the given maximum.
+    #[inline]
+    pub fn exceeds_max_array_size(&self, max_array_size: u32) -> bool {
+        self.operand_types.iter().chain(&self.destination_types).any(|t| t.exceeds_max_array_size(max_array_size))
+    }
 }
 
 impl<N: Network> CallDynamic<N> {

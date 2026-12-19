@@ -158,10 +158,22 @@ impl<N: Network> GetRecordDynamic<N> {
         vec![self.destination.clone()]
     }
 
+    /// Returns the destination register type.
+    #[inline]
+    pub const fn destination_type(&self) -> &PlaintextType<N> {
+        &self.plaintext_type
+    }
+
     /// Returns whether this instruction refers to an external struct.
     #[inline]
     pub fn contains_external_struct(&self) -> bool {
         self.plaintext_type.contains_external_struct()
+    }
+
+    /// Returns `true` if the instruction contains an array type with a size that exceeds the given maximum.
+    #[inline]
+    pub fn exceeds_max_array_size(&self, max_array_size: u32) -> bool {
+        self.plaintext_type.exceeds_max_array_size(max_array_size)
     }
 }
 

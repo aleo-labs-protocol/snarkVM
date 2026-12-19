@@ -2031,6 +2031,74 @@ constructor:
     }
 
     #[test]
+    fn test_exceeds_max_array_size() -> Result<()> {
+        // Each place that a program can declare an array type, with an array of 33 elements.
+        let functions = [
+            "input r0 as [u8; 33u32].public;",
+            "input r0 as [[u8; 33u32]; 2u32].public;",
+            "input r0 as [[u8; 2u32]; 33u32].public;",
+            "input r0 as u8.public;\n    output r0 as [u8; 33u32].public;",
+            "input r0 as u8.public;\n    cast r0 into r1 as [u8; 33u32];",
+            "input r0 as u8.public;\n    serialize.bits.raw r0 (u8) into r1 ([boolean; 33u32]);",
+            "input r0 as u8.public;\n    deserialize.bits.raw r0 ([boolean; 33u32]) into r1 (u8);",
+            "input r0 as u8.public;\n    hash.keccak256.native r0 into r1 as [boolean; 33u32];",
+            "input r0 as u8.public;\n    hash.sha3_512.native.raw r0 into r1 as [boolean; 33u32];",
+            "input r0 as dynamic.record;\n    get.record.dynamic r0.data into r1 as [u8; 33u32];",
+            "input r0 as field.public;\n    call.dynamic r0 r0 r0 with r0 (as [u8; 33u32].public);",
+            "input r0 as field.public;\n    call.dynamic r0 r0 r0 into r1 (as [u8; 33u32].public);",
+            "input r0 as u8.public;\n    serialize.bits.raw r0 ([u8; 33u32]) into r1 ([boolean; 8u32]);",
+            "input r0 as u8.public;\n    deserialize.bits.raw r0 ([boolean; 8u32]) into r1 ([u8; 33u32]);",
+            "input r0 as u8.public;\n    hash.bhp256 r0 into r1 as [u8; 33u32];",
+            "input r0 as u8.public;\n    cast r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 into r1 as [u8; 2u32];",
+        ]
+        .map(|body| format!("program test.aleo;\nfunction foo:\n    {body}"));
+
+        let commands = [
+            "cast r0 into r1 as [u8; 33u32];",
+            "hash.bhp256 r0 into r1 as [u8; 33u32];",
+            "hash.keccak256.native r0 into r1 as [boolean; 33u32];",
+            "get.dynamic r0 r0 r0[r0] into r1 as [u8; 33u32];",
+            "get.or_use.dynamic r0 r0 r0[r0] r0 into r1 as [u8; 33u32];",
+        ];
+        let finalizes = commands.map(|command| {
+            format!(
+                r"program test.aleo;
+function foo:
+    input r0 as field.public;
+    async foo r0 into r1;
+    output r1 as test.aleo/foo.future;
+finalize foo:
+    input r0 as field.public;
+    {command}"
+            )
+        });
+        let constructors = commands.map(|command| {
+            format!("program test.aleo;\nfunction foo:\nconstructor:\n    cast 0field into r0 as field;\n    {command}")
+        });
+        let views = commands.map(|command| {
+            format!(
+                "program test.aleo;\nfunction foo:\nview bar:\n    input r0 as field.public;\n    {command}\n    output r0 as field.public;"
+            )
+        });
+
+        let declarations = [
+            "struct data:\n    bytes as [u8; 33u32];",
+            "record data:\n    owner as address.private;\n    bytes as [u8; 33u32].private;",
+            "mapping data:\n    key as [u8; 33u32].public;\n    value as u8.public;",
+            "mapping data:\n    key as u8.public;\n    value as [u8; 33u32].public;",
+            "closure bar:\n    input r0 as [u8; 33u32];\n    is.eq r0 r0 into r1;",
+        ]
+        .map(|declaration| format!("program test.aleo;\n{declaration}\nfunction foo:"));
+
+        for program in functions.iter().chain(&finalizes).chain(&constructors).chain(&views).chain(&declarations) {
+            let parsed = Program::<CurrentNetwork>::from_str(program)?;
+            assert!(parsed.exceeds_max_array_size(32), "{program}");
+            assert!(!parsed.exceeds_max_array_size(33), "{program}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_contains_v25_syntax() -> Result<()> {
         // Each V25 opcode, in each scope that can hold an instruction.
         for opcode in ["ecdsa.verify.p521.sha512"] {
