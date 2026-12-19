@@ -109,7 +109,7 @@ impl<N: Network> Header<N> {
     /// the `HeaderLeaf` of that index.
     ///
     /// For a version 2 header, leaf 0 holds the previous state root, leaf 1 holds `transactions_inclusion_root`,
-    /// leaves 2 to 6 hold zero, and leaf 7 holds the metadata hash. `transactions_inclusion_root` is the root of
+    /// and leaves 2 to 7 hold zero. `transactions_inclusion_root` is the root of
     /// the BHP Merkle tree of the inclusion roots of the transactions in the block, which
     /// `Transactions::to_transactions_root` returns.
     ///
@@ -167,7 +167,7 @@ impl<N: Network> Header<N> {
                 Field::zero(),
                 Field::zero(),
                 Field::zero(),
-                self.metadata.to_hash()?,
+                Field::zero(),
             ]),
         }
     }
@@ -278,7 +278,7 @@ mod tests {
     ///
     /// [`pinned_v2_header`]: crate::header::test_helpers::pinned_v2_header
     const PINNED_V2_INCLUSION_HEADER_ROOT: &str =
-        "8405920953465218856499684057280991587901376333187059819819940509664463325701field";
+        "1079549636841460213705611059476225366904698587197867536211642575377318999022field";
 
     /// Returns the root of the BHP Merkle tree for the block header whose leaf at each index holds the ID at
     /// that index.
@@ -353,15 +353,12 @@ mod tests {
         for header in [pinned_v2_header(), sample_block_header_v2(rng), sample_block_header_v2(rng)] {
             assert_eq!(header.version(), 2);
             let previous_state_root = *header.previous_state_root();
-            let metadata_hash = header.metadata().to_hash()?;
 
             let mut roots = Vec::new();
             for transactions_inclusion_root in [zero, Field::one(), Field::rand(rng), Field::rand(rng)] {
-                // The tree holds the previous state root, the transactions inclusion root, five zeros, and the
-                // metadata hash.
+                // The tree holds the previous state root, the transactions inclusion root, and six zeros.
                 let root = header.to_inclusion_root(transactions_inclusion_root)?;
-                let leaf_ids =
-                    [previous_state_root, transactions_inclusion_root, zero, zero, zero, zero, zero, metadata_hash];
+                let leaf_ids = [previous_state_root, transactions_inclusion_root, zero, zero, zero, zero, zero, zero];
                 assert_eq!(root, expected_root(leaf_ids)?);
                 assert_eq!(*header.to_inclusion_tree(transactions_inclusion_root)?.root(), root);
 
@@ -382,7 +379,7 @@ mod tests {
                 assert!(!roots[i + 1..].contains(root), "root {i} is not unique");
             }
 
-            // The root binds the previous state root and the metadata.
+            // The root binds the previous state root.
             let transactions_inclusion_root = Field::rand(rng);
             let root = header.to_inclusion_root(transactions_inclusion_root)?;
             let HeaderRoots::V2 {
@@ -414,6 +411,8 @@ mod tests {
             let metadata = *header.metadata();
             assert_eq!(with(previous_state_root, metadata, roots, commitments_root)?, root);
             assert_ne!(with(previous_state_root + Field::one(), metadata, roots, commitments_root)?, root);
+
+            // The root does not depend on the metadata, the digest roots or the commitments root.
             let other_metadata = Metadata::new(
                 metadata.network(),
                 metadata.round() + 1,
@@ -426,9 +425,7 @@ mod tests {
                 metadata.last_coinbase_timestamp(),
                 metadata.timestamp(),
             )?;
-            assert_ne!(with(previous_state_root, other_metadata, roots, commitments_root)?, root);
-
-            // The root does not depend on the digest roots or on the commitments root.
+            assert_eq!(with(previous_state_root, other_metadata, roots, commitments_root)?, root);
             for i in 0..roots.len() {
                 let mut other_roots = roots;
                 other_roots[i][0] ^= 1;
