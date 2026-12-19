@@ -20,9 +20,9 @@ use super::*;
 
 /// Returns a VM at the V25 height in which `program` is deployed.
 ///
-/// Checks that the deployment is aborted in the block before V25, and accepted in the first block of V25.
-/// Also checks that before V25, a frozen deployment fails the fee-only checks too, so it is aborted
-/// rather than rejected with its program in the block.
+/// Checks that the deployment is aborted in the first block of V25, and accepted in the next block. Speculation
+/// aborts it in that block too, frozen or not, so a block that lists it as rejected, with its program, does not
+/// match speculation.
 fn deploy_across_v25(program: &Program<CurrentNetwork>, rng: &mut TestRng) -> VM<CurrentNetwork, LedgerType> {
     let caller_private_key = sample_genesis_private_key();
 
@@ -30,13 +30,31 @@ fn deploy_across_v25(program: &Program<CurrentNetwork>, rng: &mut TestRng) -> VM
     let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap();
     let vm = sample_vm_at_height(v25_height - 1, rng);
 
-    // The deployment is aborted before V25.
+    // The deployment is aborted while the tip is before V25.
     let deployment = vm.deploy(&caller_private_key, program, None, 0, None, rng).unwrap();
     let error = vm.check_transaction(&deployment, None, rng).unwrap_err();
     assert!(error.to_string().contains("not allowed before `ConsensusVersion::V25`"), "Unexpected error: {error}");
-    let error = vm.check_frozen_deployment_cheap(&deployment, ConsensusVersion::V24).unwrap_err();
-    assert!(error.to_string().contains("not allowed before `ConsensusVersion::V25`"), "Unexpected error: {error}");
-    vm.check_frozen_deployment_cheap(&deployment, ConsensusVersion::V25).unwrap();
+    // Speculation without `check_transaction`, as `check_speculate` runs it, aborts it too.
+    let previous_hash = vm.block_store().get_block_hash(v25_height - 1).unwrap().unwrap();
+    let previous_block = vm.block_store().get_block(&previous_hash).unwrap().unwrap();
+    let timestamp = previous_block.timestamp().saturating_add(CurrentNetwork::BLOCK_TIME as i64);
+    let state = FinalizeGlobalState::from(v25_height as u64, v25_height, Some(timestamp), [0u8; 32], None, None);
+    for deployments_frozen in [false, true] {
+        let (_, confirmed, aborted, _) = vm
+            .atomic_speculate(
+                state,
+                CurrentNetwork::BLOCK_TIME as i64,
+                None,
+                vec![],
+                None.into(),
+                vec![deployment.clone()],
+                deployments_frozen,
+            )
+            .unwrap();
+        assert!(confirmed.is_empty(), "deployments_frozen: {deployments_frozen}");
+        assert_eq!(aborted.len(), 1, "deployments_frozen: {deployments_frozen}");
+        assert!(aborted[0].1.contains("not allowed before `ConsensusVersion::V25`"), "{}", aborted[0].1);
+    }
     let block = sample_next_block(&vm, &caller_private_key, &[deployment], rng).unwrap();
     assert_eq!(block.transactions().num_accepted(), 0);
     assert_eq!(block.transactions().num_rejected(), 0);
