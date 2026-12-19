@@ -27,11 +27,12 @@ mod merkle;
 mod serialize;
 mod string;
 
-use crate::{Transaction, Transition};
+use crate::{Block, Header, Output, Transaction, Transition};
 use console::{
     collections::blake2b_merkle_tree::Blake2bMerkleTree,
     network::{FINALIZE_ROOT_PERSONALIZATION, TRANSACTIONS_ROOT_PERSONALIZATION, prelude::*},
     program::{
+        BlockTree,
         Ciphertext,
         FINALIZE_ID_DEPTH,
         FINALIZE_OPERATIONS_DEPTH,
@@ -39,9 +40,16 @@ use console::{
         ProgramID,
         ProgramOwner,
         Record,
+        StatePath,
+        TRANSACTION_DEPTH,
         TRANSACTIONS_DEPTH,
+        TRANSITION_DEPTH,
+        TransactionLeaf,
+        TransactionTree,
         TransactionsPath,
         TransactionsTree,
+        TransitionLeaf,
+        TransitionTree,
     },
     types::{Field, Group, U64},
 };
@@ -402,6 +410,32 @@ pub mod test_helpers {
                 }
             })
             .collect()
+    }
+
+    /// Returns the root of the commitments inclusion tree of the given leaves, from the leaf hashes of transition
+    /// leaves, the IDs of transitions and the leaf hashes of execution leaves.
+    pub(crate) fn expected_commitments_inclusion_root(
+        leaves: &[TransitionLeaf<CurrentNetwork>],
+    ) -> Result<Field<CurrentNetwork>> {
+        let mut transition_ids = Vec::new();
+        for group in leaves.chunks(32) {
+            let mut bits = Vec::with_capacity(group.len());
+            for (index, leaf) in group.iter().enumerate() {
+                bits.push(TransitionLeaf::from(leaf.version(), u8::try_from(index)?, 3, leaf.id())?.to_bits_le());
+            }
+            let transition_root = *CurrentNetwork::merkle_tree_bhp::<TRANSITION_DEPTH>(&bits)?.root();
+            transition_ids
+                .push(CurrentNetwork::hash_bhp512(&to_bits_le![transition_root, Field::<CurrentNetwork>::zero()])?);
+        }
+        let mut transaction_ids = Vec::new();
+        for group in transition_ids.chunks(32) {
+            let mut bits = Vec::with_capacity(group.len());
+            for (index, id) in group.iter().enumerate() {
+                bits.push(TransactionLeaf::new_execution(u16::try_from(index)?, *id).to_bits_le());
+            }
+            transaction_ids.push(CurrentNetwork::merkle_tree_bhp::<TRANSACTION_DEPTH>(&bits)?.root().to_bits_le());
+        }
+        Ok(*CurrentNetwork::merkle_tree_bhp::<TRANSACTIONS_DEPTH>(&transaction_ids)?.root())
     }
 }
 
