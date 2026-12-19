@@ -51,8 +51,8 @@ fn byte_array(bytes: &[u8]) -> Value<CurrentNetwork> {
     Value::Plaintext(Plaintext::Array(elements, Default::default()))
 }
 
-// A program that uses `mldsa65.verify` is rejected before V25 and accepted from V25. Its finalize scope stores `true`
-// for a NIST ACVP signature and `false` once a bit of the message is flipped.
+// A deployment of a program that uses `mldsa65.verify` is aborted before V25 and accepted from V25. Its finalize scope
+// stores `true` for a NIST ACVP signature and `false` once a bit of the message is flipped.
 #[test]
 #[ignore = "slow"]
 fn test_mldsa65_verify_across_v25() -> Result<()> {
