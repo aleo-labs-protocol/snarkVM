@@ -19,11 +19,52 @@ mod string;
 
 use crate::{Input, Output, Transition};
 use console::{
+    account::Signature,
     network::prelude::*,
     program::{Argument, Literal, Plaintext},
     types::{Address, Field, U64},
 };
 use snarkvm_synthesizer_snark::Proof;
+
+/// The authorization of a fee transition.
+#[derive(Clone, PartialEq, Eq)]
+pub enum FeeAuthorization<N: Network> {
+    /// No authorization.
+    None,
+    /// A Varuna proof of the fee transition.
+    Proof(Box<Proof<N>>),
+    /// The account signature of the request that produced the fee transition, and the transition view key `tvk` of
+    /// that request. Only a `fee_public` transition takes this kind.
+    Signature(Box<(Signature<N>, Field<N>)>),
+}
+
+impl<N: Network> FeeAuthorization<N> {
+    /// Initializes a signature authorization from the request signature and the transition view key `tvk`.
+    pub fn new_signature(signature: Signature<N>, tvk: Field<N>) -> Self {
+        Self::Signature(Box::new((signature, tvk)))
+    }
+
+    /// Returns the proof, if the authorization is a proof.
+    pub fn proof(&self) -> Option<&Proof<N>> {
+        match self {
+            Self::Proof(proof) => Some(proof),
+            _ => None,
+        }
+    }
+
+    /// Returns the signature and the transition view key, if the authorization is a signature.
+    pub fn signature(&self) -> Option<(&Signature<N>, &Field<N>)> {
+        match self {
+            Self::Signature(signature) => Some((&signature.0, &signature.1)),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if the authorization is a signature.
+    pub const fn is_signature(&self) -> bool {
+        matches!(self, Self::Signature(..))
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Fee<N: Network> {
@@ -31,27 +72,34 @@ pub struct Fee<N: Network> {
     transition: Transition<N>,
     /// The global state root.
     global_state_root: N::StateRoot,
-    /// The proof.
-    proof: Option<Proof<N>>,
+    /// The authorization.
+    authorization: FeeAuthorization<N>,
 }
 
 impl<N: Network> Fee<N> {
-    /// Initializes a new `Fee` instance with the given transition, global state root, and proof.
-    pub fn from(transition: Transition<N>, global_state_root: N::StateRoot, proof: Option<Proof<N>>) -> Result<Self> {
+    /// Initializes a new `Fee` instance with the given transition, global state root, and authorization.
+    pub fn from(
+        transition: Transition<N>,
+        global_state_root: N::StateRoot,
+        authorization: FeeAuthorization<N>,
+    ) -> Result<Self> {
         // Ensure the transition is correct for a fee function.
-        match transition.is_fee_private() || transition.is_fee_public() {
-            true => Ok(Self::from_unchecked(transition, global_state_root, proof)),
-            false => bail!("Invalid fee transition locator"),
-        }
+        ensure!(transition.is_fee_private() || transition.is_fee_public(), "Invalid fee transition locator");
+        // A `fee_private` transition spends a record, which only a proof authorizes.
+        ensure!(
+            !(transition.is_fee_private() && authorization.is_signature()),
+            "A 'fee_private' transition cannot be authorized by a signature"
+        );
+        Ok(Self::from_unchecked(transition, global_state_root, authorization))
     }
 
-    /// Initializes a new `Fee` instance with the given transition, global state root, and proof.
+    /// Initializes a new `Fee` instance with the given transition, global state root, and authorization.
     pub const fn from_unchecked(
         transition: Transition<N>,
         global_state_root: N::StateRoot,
-        proof: Option<Proof<N>>,
+        authorization: FeeAuthorization<N>,
     ) -> Self {
-        Self { transition, global_state_root, proof }
+        Self { transition, global_state_root, authorization }
     }
 }
 
@@ -184,9 +232,19 @@ impl<N: Network> Fee<N> {
         self.global_state_root
     }
 
-    /// Returns the proof.
-    pub const fn proof(&self) -> Option<&Proof<N>> {
-        self.proof.as_ref()
+    /// Returns the authorization.
+    pub const fn authorization(&self) -> &FeeAuthorization<N> {
+        &self.authorization
+    }
+
+    /// Returns the proof, if the fee is authorized by a proof.
+    pub fn proof(&self) -> Option<&Proof<N>> {
+        self.authorization.proof()
+    }
+
+    /// Returns the signature and the transition view key, if the fee is authorized by a signature.
+    pub fn signature(&self) -> Option<(&Signature<N>, &Field<N>)> {
+        self.authorization.signature()
     }
 }
 
@@ -302,6 +360,40 @@ pub mod test_helpers {
         deployment_or_execution_id: Field<CurrentNetwork>,
         rng: &mut TestRng,
     ) -> Fee<CurrentNetwork> {
+        sample_fee_public_pair(deployment_or_execution_id, rng).0
+    }
+
+    /// Returns a public fee authorized by a signature for a fixed ID.
+    ///
+    /// Every call returns the same fee. It does not depend on `_rng`, and `_rng` is not advanced.
+    pub fn sample_fee_public_signature_hardcoded(_rng: &mut TestRng) -> Fee<CurrentNetwork> {
+        static INSTANCE: OnceLock<Fee<CurrentNetwork>> = OnceLock::new();
+        INSTANCE
+            .get_or_init(|| {
+                let key = crate::test_helpers::genesis_fixture_key();
+                crate::test_helpers::sample_fixture("fee-public-signature", &key, |rng| {
+                    // Sample a deployment or execution ID.
+                    let deployment_or_execution_id = Field::rand(rng);
+                    // Sample a fee.
+                    sample_fee_public_signature(deployment_or_execution_id, rng)
+                })
+            })
+            .clone()
+    }
+
+    /// Samples a random public fee authorized by a signature.
+    pub fn sample_fee_public_signature(
+        deployment_or_execution_id: Field<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Fee<CurrentNetwork> {
+        sample_fee_public_pair(deployment_or_execution_id, rng).1
+    }
+
+    /// Samples a public fee authorized by a proof and the same fee authorized by a signature, over one transition.
+    pub fn sample_fee_public_pair(
+        deployment_or_execution_id: Field<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> (Fee<CurrentNetwork>, Fee<CurrentNetwork>) {
         // Sample the genesis block and private key.
         let (block, _, private_key) = crate::test_helpers::sample_genesis_block_and_components(rng);
         // Set the base fee amount.
@@ -321,6 +413,8 @@ pub mod test_helpers {
                 rng,
             )
             .unwrap();
+        // Retrieve the signed request.
+        let request = authorization.peek_next().unwrap();
         // Construct the fee trace.
         let (_, mut trace) = process.execute::<CurrentAleo, _>(authorization, rng).unwrap();
 
@@ -333,10 +427,87 @@ pub mod test_helpers {
         // Prepare the assignments.
         trace.prepare(&Query::from(block_store)).unwrap();
         // Compute the proof and construct the fee.
-        let fee = trace.prove_fee::<CurrentAleo, _>(VarunaVersion::V1, rng).unwrap();
+        let proof_fee = trace.prove_fee::<CurrentAleo, _>(VarunaVersion::V1, rng).unwrap();
+        // Sign the fee.
+        let signature_fee = trace.sign_fee(&request).unwrap();
 
-        // Convert the fee.
+        // Convert the fees.
         // Note: This is a testing-only hack to adhere to Rust's dependency cycle rules.
-        Fee::from_str(&fee.to_string()).unwrap()
+        (Fee::from_str(&proof_fee.to_string()).unwrap(), Fee::from_str(&signature_fee.to_string()).unwrap())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Transaction;
+
+    type CurrentNetwork = console::network::MainnetV0;
+
+    /// Every kind that carries data is boxed, so the signature kind does not enlarge `Fee` or `Transaction`: the
+    /// authorization is a tag and a pointer, and is no larger than the optional proof alone.
+    #[test]
+    fn check_fee_authorization_size() {
+        use std::mem::size_of;
+
+        assert_eq!(size_of::<FeeAuthorization<CurrentNetwork>>(), 16);
+        assert!(size_of::<FeeAuthorization<CurrentNetwork>>() <= size_of::<Option<Proof<CurrentNetwork>>>());
+        // A `Fee` holds nothing of the signature inline.
+        assert!(
+            size_of::<Fee<CurrentNetwork>>()
+                < size_of::<Transition<CurrentNetwork>>()
+                    + size_of::<<CurrentNetwork as Network>::StateRoot>()
+                    + size_of::<(Signature<CurrentNetwork>, Field<CurrentNetwork>)>()
+        );
+    }
+
+    /// A proof fee and a signature fee over one transition give the same transaction ID, because the transaction
+    /// ID covers transition IDs only.
+    #[test]
+    fn test_transaction_id_is_independent_of_authorization() {
+        let rng = &mut TestRng::default();
+
+        let (proof_fee, signature_fee) = test_helpers::sample_fee_public_pair(Field::rand(rng), rng);
+        assert_eq!(proof_fee.transition(), signature_fee.transition());
+        assert_ne!(proof_fee, signature_fee);
+        assert!(proof_fee.proof().is_some() && proof_fee.signature().is_none());
+        assert!(signature_fee.signature().is_some() && signature_fee.proof().is_none());
+
+        // The fee transactions.
+        let proof_transaction = Transaction::from_fee(proof_fee.clone()).unwrap();
+        let signature_transaction = Transaction::from_fee(signature_fee.clone()).unwrap();
+        assert_eq!(proof_transaction.id(), signature_transaction.id());
+
+        // The execution transactions.
+        let execution = crate::transaction::test_helpers::sample_execution(rng, 0);
+        let proof_transaction = Transaction::from_execution(execution.clone(), Some(proof_fee)).unwrap();
+        let signature_transaction = Transaction::from_execution(execution, Some(signature_fee)).unwrap();
+        assert_eq!(proof_transaction.id(), signature_transaction.id());
+    }
+
+    /// `Fee::from` refuses the signature kind for `fee_private`.
+    #[test]
+    fn test_from_refuses_signature_for_fee_private() {
+        let rng = &mut TestRng::default();
+
+        let private_fee = test_helpers::sample_fee_private_hardcoded(rng);
+        let signature_fee = test_helpers::sample_fee_public_signature_hardcoded(rng);
+
+        let result = Fee::<CurrentNetwork>::from(
+            private_fee.transition().clone(),
+            private_fee.global_state_root(),
+            signature_fee.authorization().clone(),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "A 'fee_private' transition cannot be authorized by a signature");
+
+        // The proof kind and no authorization are accepted for both functions.
+        for transition in [private_fee.transition(), signature_fee.transition()] {
+            assert!(Fee::from(transition.clone(), Default::default(), private_fee.authorization().clone()).is_ok());
+            assert!(Fee::from(transition.clone(), Default::default(), FeeAuthorization::None).is_ok());
+        }
+        assert!(
+            Fee::from(signature_fee.transition().clone(), Default::default(), signature_fee.authorization().clone())
+                .is_ok()
+        );
     }
 }

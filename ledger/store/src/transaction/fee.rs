@@ -20,8 +20,7 @@ use crate::{
     helpers::{Map, MapRead},
 };
 use console::network::prelude::*;
-use snarkvm_ledger_block::Fee;
-use snarkvm_synthesizer_snark::Proof;
+use snarkvm_ledger_block::{Fee, FeeAuthorization};
 use snarkvm_utilities::StorageMode;
 
 use anyhow::Result;
@@ -31,8 +30,8 @@ use core::marker::PhantomData;
 ///
 /// This trait is sealed. Only snarkVM implements it.
 pub trait FeeStorage<N: Network>: crate::sealed::Sealed + Clone + Send + Sync {
-    /// The mapping of `transaction ID` to `(fee transition ID, global state root, proof)`.
-    type FeeMap: for<'a> Map<'a, N::TransactionID, (N::TransitionID, N::StateRoot, Option<Proof<N>>)>;
+    /// The mapping of `transaction ID` to `(fee transition ID, global state root, authorization)`.
+    type FeeMap: for<'a> Map<'a, N::TransactionID, (N::TransitionID, N::StateRoot, FeeAuthorization<N>)>;
     /// The mapping of `fee transition ID` to `transaction ID`.
     type ReverseFeeMap: for<'a> Map<'a, N::TransitionID, N::TransactionID>;
 
@@ -108,7 +107,7 @@ pub trait FeeStorage<N: Network>: crate::sealed::Sealed + Clone + Send + Sync {
         atomic_batch_scope!(self, {
             // Store the fee.
             self.fee_map()
-                .insert(transaction_id, (*fee.transition_id(), fee.global_state_root(), fee.proof().cloned()))?;
+                .insert(transaction_id, (*fee.transition_id(), fee.global_state_root(), fee.authorization().clone()))?;
             self.reverse_fee_map().insert(*fee.transition_id(), transaction_id)?;
 
             // Store the fee transition.
@@ -148,14 +147,14 @@ pub trait FeeStorage<N: Network>: crate::sealed::Sealed + Clone + Send + Sync {
     /// Returns the fee for the given `transaction ID`.
     fn get_fee(&self, transaction_id: &N::TransactionID) -> Result<Option<Fee<N>>> {
         // Retrieve the fee transition ID.
-        let Some((fee_transition_id, global_state_root, proof)) =
+        let Some((fee_transition_id, global_state_root, authorization)) =
             self.fee_map().get_confirmed(transaction_id)?.map(|x| x.into_owned())
         else {
             return Ok(None);
         };
         // Retrieve the fee transition.
         match self.transition_store().get_transition(&fee_transition_id)? {
-            Some(transition) => Ok(Some(Fee::from_unchecked(transition, global_state_root, proof))),
+            Some(transition) => Ok(Some(Fee::from_unchecked(transition, global_state_root, authorization))),
             None => bail!("Failed to locate the fee transition for transaction '{transaction_id}'"),
         }
     }
@@ -271,7 +270,8 @@ mod tests {
         // Sample the fee transactions.
         let transaction_0 = snarkvm_ledger_test_helpers::sample_fee_private_transaction(rng);
         let transaction_1 = snarkvm_ledger_test_helpers::sample_fee_public_transaction(rng);
-        let transactions = vec![transaction_0, transaction_1];
+        let transaction_2 = snarkvm_ledger_test_helpers::sample_fee_public_signature_transaction(rng);
+        let transactions = vec![transaction_0, transaction_1, transaction_2];
 
         for transaction in transactions {
             let (transaction_id, fee) = match transaction {
@@ -312,7 +312,8 @@ mod tests {
         // Sample the fee transactions.
         let transaction_0 = snarkvm_ledger_test_helpers::sample_fee_private_transaction(rng);
         let transaction_1 = snarkvm_ledger_test_helpers::sample_fee_public_transaction(rng);
-        let transactions = vec![transaction_0, transaction_1];
+        let transaction_2 = snarkvm_ledger_test_helpers::sample_fee_public_signature_transaction(rng);
+        let transactions = vec![transaction_0, transaction_1, transaction_2];
 
         for transaction in transactions {
             let (transaction_id, fee) = match transaction {
