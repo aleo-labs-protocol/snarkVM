@@ -212,7 +212,7 @@ impl<N: Network> Block<N> {
         }
 
         // Ensure that coinbase accumulator matches the solutions.
-        if header.solutions_root() != solutions.to_solutions_root()? {
+        if header.solutions_root() != HeaderRoot::Legacy(solutions.to_solutions_root()?) {
             bail!("The solutions root in the block does not correspond to the solutions");
         }
 
@@ -221,7 +221,7 @@ impl<N: Network> Block<N> {
             Authority::Beacon(_) => Field::<N>::zero(),
             Authority::Quorum(subdag) => subdag.to_subdag_root()?,
         };
-        if header.subdag_root() != subdag_root {
+        if header.subdag_root() != HeaderRoot::Legacy(subdag_root) {
             bail!("The subdag root in the block does not correspond to the authority");
         }
 
@@ -329,22 +329,22 @@ impl<N: Network> Block<N> {
     }
 
     /// Returns the transactions root in the block header.
-    pub const fn transactions_root(&self) -> Field<N> {
+    pub const fn transactions_root(&self) -> HeaderRoot<N> {
         self.header.transactions_root()
     }
 
     /// Returns the finalize root in the block header.
-    pub const fn finalize_root(&self) -> Field<N> {
+    pub const fn finalize_root(&self) -> HeaderRoot<N> {
         self.header.finalize_root()
     }
 
     /// Returns the ratifications root in the block header.
-    pub const fn ratifications_root(&self) -> Field<N> {
+    pub const fn ratifications_root(&self) -> HeaderRoot<N> {
         self.header.ratifications_root()
     }
 
     /// Returns the solutions root in the block header.
-    pub const fn solutions_root(&self) -> Field<N> {
+    pub const fn solutions_root(&self) -> HeaderRoot<N> {
         self.header.solutions_root()
     }
 
