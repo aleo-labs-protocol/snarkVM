@@ -187,8 +187,12 @@ impl<N: Network> ConfirmedTransaction<N> {
     /// Returns the leaf of the confirmed transaction in the digest Merkle tree for transactions.
     ///
     /// The leaf is the variant and the index as `ToBytes::write_le` writes them, then the 64 bytes of the digest ID
-    /// of the transaction, and then, for a rejected transaction, the bytes that `ToBytes::write_le` writes for the
-    /// rejected deployment or execution, with the proof of the execution written as absent.
+    /// of the transaction, and then, for a rejected transaction, the 64 bytes of the rejected digest. The leaf of
+    /// an accepted transaction is 69 bytes, and the leaf of a rejected transaction is 133 bytes.
+    ///
+    /// The rejected digest is the BLAKE2b-512 digest, under `REJECTED_DIGEST_PERSONALIZATION`, of the bytes that
+    /// `ToBytes::write_le` writes for the rejected deployment or execution, with the proof of the execution
+    /// written as absent.
     /// The leaf does not hold the finalize operations.
     pub(crate) fn to_digest_leaf(&self) -> Result<Vec<u8>> {
         let (variant, index, transaction, rejected) = match self {
@@ -200,16 +204,18 @@ impl<N: Network> ConfirmedTransaction<N> {
         // Compute the digest ID of the transaction.
         let digest = transaction.to_digest_id_bytes()?;
 
-        let mut leaf = Vec::with_capacity(1 + 4 + digest.len());
+        let mut leaf = Vec::with_capacity(1 + 4 + digest.len() + if rejected.is_some() { 64 } else { 0 });
         // Write the variant.
         variant.write_le(&mut leaf)?;
         // Write the index.
         index.write_le(&mut leaf)?;
         // Write the digest ID.
         leaf.extend_from_slice(&digest);
-        // Write the rejected deployment or execution.
+        // Write the digest of the rejected deployment or execution.
         if let Some(rejected) = rejected {
-            rejected.write_le_internal(&mut leaf, false)?;
+            let mut hasher = Blake2b512::new(&REJECTED_DIGEST_PERSONALIZATION);
+            rejected.write_le_internal(&mut hasher, false)?;
+            leaf.extend_from_slice(&hasher.finalize());
         }
         Ok(leaf)
     }

@@ -19,8 +19,9 @@ mod string;
 
 use crate::{Transaction, rejected::Rejected};
 use console::{
+    algorithms::Blake2b512,
     collections::blake2b_merkle_tree::Blake2bMerkleTree,
-    network::{FINALIZE_ID_PERSONALIZATION, prelude::*},
+    network::{FINALIZE_ID_PERSONALIZATION, REJECTED_DIGEST_PERSONALIZATION, prelude::*},
     program::FINALIZE_ID_DEPTH,
     types::Field,
 };
