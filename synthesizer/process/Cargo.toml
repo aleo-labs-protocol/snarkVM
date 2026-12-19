@@ -113,6 +113,9 @@ workspace = true
 [dev-dependencies.k256]
 workspace = true
 
+[dev-dependencies.p521]
+workspace = true
+
 [dev-dependencies.snarkvm-ledger-committee]
 workspace = true
 

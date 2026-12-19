@@ -468,6 +468,11 @@ version = "0.2"
 [workspace.dependencies.nom]
 version = "7.1"
 
+[workspace.dependencies.p521]
+version = "=0.14.1"
+features = [ "ecdsa" ]
+default-features = false
+
 [workspace.dependencies.parking_lot]
 version = "0.12"
 
