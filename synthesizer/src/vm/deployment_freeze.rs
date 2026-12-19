@@ -67,9 +67,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         program.mappings().values().map(|mapping| store.initialize_mapping(*program.id(), *mapping.name())).collect()
     }
 
-    /// Performs the cheap checks on a frozen deployment. They scan its program's instructions, but
-    /// never build its stack, and they read its circuits and verifying keys only for their recorded
-    /// sizes. On failure, the deployment is aborted.
+    /// Performs the cheap checks on a frozen deployment, none of which touch its program,
+    /// circuits or verifying keys beyond their recorded sizes. On failure, the deployment is aborted.
     ///
     /// This runs from `should_abort_transaction`, so the block builder (in `prepare_for_speculate`
     /// and in `atomic_speculate`) and the block checker (in `atomic_speculate`) run the same checks.
@@ -90,28 +89,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             deployment.version()? != DeploymentVersion::V1,
             "Frozen deployment '{id}' must be deployment version 2 or later"
         );
-
-        // Syntax: the program uses no instruction and no array size that the block's consensus
-        // version does not allow yet. A rejected deployment stores its program in the block, and a
-        // node on a build that predates such an instruction or array size cannot decode that block.
-        // Each syntax gate in `check_transaction` for a version after
-        // `DEPLOYMENT_FREEZE_CONSENSUS_VERSION` must be repeated here.
-        if consensus_version < ConsensusVersion::V25 {
-            ensure!(
-                !deployment.program().contains_v25_syntax(),
-                "Frozen deployment '{id}' uses syntax that is not allowed before `ConsensusVersion::V25`"
-            );
-        }
-        if let Some((latest_version_threshold, _)) = N::MAX_ARRAY_ELEMENTS.last()
-            && consensus_version < *latest_version_threshold
-        {
-            let max_array_elements = consensus_config_value_by_version!(N, MAX_ARRAY_ELEMENTS, consensus_version)
-                .ok_or_else(|| anyhow!("Missing consensus config value: MAX_ARRAY_ELEMENTS"))?;
-            ensure!(
-                !deployment.program().exceeds_max_array_size(u32::try_from(max_array_elements)?),
-                "Frozen deployment '{id}' - program contains an array that exceeds the maximum allowed size of {max_array_elements} elements",
-            );
-        }
 
         // The fee names this deployment. The fee proof itself is checked separately.
         ensure!(

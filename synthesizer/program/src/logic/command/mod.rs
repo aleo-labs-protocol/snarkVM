@@ -294,7 +294,18 @@ impl<N: Network> Command<N> {
             Command::Instruction(instruction) => instruction.exceeds_max_array_size(max_array_size),
             Command::GetDynamic(command) => command.destination_type().exceeds_max_array_size(max_array_size),
             Command::GetOrUseDynamic(command) => command.destination_type().exceeds_max_array_size(max_array_size),
-            _ => false,
+            // These commands declare no array type.
+            Command::Await(_)
+            | Command::Contains(_)
+            | Command::ContainsDynamic(_)
+            | Command::Get(_)
+            | Command::GetOrUse(_)
+            | Command::RandChaCha(_)
+            | Command::Remove(_)
+            | Command::Set(_)
+            | Command::BranchEq(_)
+            | Command::BranchNeq(_)
+            | Command::Position(_) => false,
         }
     }
 }

@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
 use crate::{
     FinalizeRegistersState,
     FinalizeStoreTrait,
@@ -187,6 +189,30 @@ impl<N: Network, const VARIANT: u8> SignatureVerify<N, VARIANT> {
     #[inline]
     pub fn contains_external_struct(&self) -> bool {
         false
+    }
+
+    /// Returns `true` if the instruction contains an array type with a size that exceeds the given maximum.
+    #[inline]
+    pub fn exceeds_max_array_size(&self, _max_array_size: u32) -> bool {
+        false
+    }
+
+    /// Returns the number of raw bits of a message of the given type.
+    /// Each struct member resolves in the program that declares its struct.
+    pub fn message_size_in_bits<S: StackTrait<N>>(stack: &S, message_type: &PlaintextType<N>) -> Result<usize> {
+        // The context is the external stack that declares the struct being sized, or `None` for `stack`.
+        message_type.size_in_bits_raw_with_context(
+            &None,
+            &|context: &Option<Arc<S>>| *context.as_deref().unwrap_or(stack).program_id(),
+            &|context: &Option<Arc<S>>, name: &Identifier<N>| {
+                context.as_deref().unwrap_or(stack).program().get_struct(name).cloned()
+            },
+            &|context: &Option<Arc<S>>, locator: &Locator<N>| {
+                let external = context.as_deref().unwrap_or(stack).get_external_stack(locator.program_id())?;
+                let definition = external.program().get_struct(locator.resource())?.clone();
+                Ok((Some(external), definition))
+            },
+        )
     }
 }
 
@@ -383,13 +409,7 @@ impl<N: Network, const VARIANT: u8> SignatureVerify<N, VARIANT> {
                 input_types[2]
             )
         };
-        // A helper to get a struct declaration.
-        let get_struct = |identifier: &Identifier<N>| stack.program().get_struct(identifier).cloned();
-        // A helper to get an external struct declaration.
-        let get_external_struct = |locator: &Locator<N>| {
-            stack.get_external_stack(locator.program_id())?.program().get_struct(locator.resource()).cloned()
-        };
-        let size_in_bits = message_type.size_in_bits_raw(&get_struct, &get_external_struct)?;
+        let size_in_bits = Self::message_size_in_bits(stack, message_type)?;
         ensure!(
             size_in_bits % 8 == 0,
             "Instruction '{}' expects the message to be a multiple of 8 bits, found {size_in_bits} bits",

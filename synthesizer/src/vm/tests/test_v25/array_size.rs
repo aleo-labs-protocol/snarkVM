@@ -69,8 +69,8 @@ constructor:
     assert_eq!(stored, Some(input));
 }
 
-// This test verifies that a program cannot be deployed before `V25`, with or without a deployment freeze, if only a
-// command or an instruction in finalize declares an array of more than 2048 elements.
+// This test verifies that a program cannot be deployed before `V25` if only a command or an instruction in finalize
+// declares an array of more than 2048 elements.
 #[test]
 #[ignore = "slow"]
 fn test_array_declared_in_finalize_is_rejected_before_v25() {
@@ -106,8 +106,6 @@ constructor:
         let deployment = vm.deploy(&caller_private_key, &program, None, 0, None, rng).unwrap();
         let error = vm.check_transaction(&deployment, None, rng).unwrap_err();
         assert!(error.to_string().contains(ERROR), "Unexpected error for '{command}': {error}");
-        let error = vm.check_frozen_deployment_cheap(&deployment, ConsensusVersion::V24).unwrap_err();
-        assert!(error.to_string().contains(ERROR), "Unexpected frozen error for '{command}': {error}");
     }
 }
 
@@ -118,4 +116,79 @@ fn test_array_of_8193_elements_is_rejected() {
         |length: u32| format!("program array_size.aleo;\nfunction foo:\n    input r0 as [u8; {length}u32].public;");
     assert!(Program::<CurrentNetwork>::from_str(&program(8192)).is_ok());
     assert!(Program::<CurrentNetwork>::from_str(&program(8193)).is_err());
+}
+
+// This test verifies that before `V25`, speculation aborts a deployment that declares an array of more than 2048
+// elements where only `Stack::new` would otherwise see it, frozen or not. Each program fails `Stack::new` for
+// another reason, so it is deployed with the verifying keys of a valid program.
+#[test]
+#[ignore = "slow"]
+fn test_array_unseen_by_stack_is_aborted_before_v25() {
+    let rng = &mut TestRng::default();
+    let caller_private_key = sample_genesis_private_key();
+    let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap();
+    let vm = sample_vm_at_height(v25_height - 1, rng);
+
+    let program = |body: &str| {
+        Program::<CurrentNetwork>::from_str(&format!(
+            r"
+program array_size_unseen.aleo;
+
+function foo:
+    input r0 as u8.public;
+    {body}
+
+constructor:
+    assert.eq true true;
+"
+        ))
+        .unwrap()
+    };
+    let valid = vm.deploy(&caller_private_key, &program("add r0 r0 into r1;"), None, 0, None, rng).unwrap();
+    let valid = valid.deployment().unwrap();
+
+    let previous_hash = vm.block_store().get_block_hash(v25_height - 1).unwrap().unwrap();
+    let previous_block = vm.block_store().get_block(&previous_hash).unwrap().unwrap();
+    let timestamp = previous_block.timestamp().saturating_add(CurrentNetwork::BLOCK_TIME as i64);
+    let state = FinalizeGlobalState::from(v25_height as u64, v25_height, Some(timestamp), [0u8; 32], None, None);
+
+    let cast_operands = vec!["r0"; 2049].join(" ");
+    for body in [
+        "serialize.bits.raw r0 ([u8; 2049u32]) into r1 ([boolean; 8u32]);".to_string(),
+        "deserialize.bits.raw r0 ([boolean; 8u32]) into r1 ([u8; 2049u32]);".to_string(),
+        "hash.bhp256 r0 into r1 as [u8; 2049u32];".to_string(),
+        format!("cast {cast_operands} into r1 as [u8; 2u32];"),
+    ] {
+        let program = program(&body);
+        let deployment = Deployment::new(
+            0,
+            program.clone(),
+            valid.verifying_keys().clone(),
+            valid.program_checksum().map(|_| program.to_checksum()),
+            valid.program_owner(),
+        )
+        .unwrap();
+        let deployment_id = deployment.to_deployment_id().unwrap();
+        let owner = ProgramOwner::new(&caller_private_key, deployment_id, rng).unwrap();
+        let authorization = vm.authorize_fee_public(&caller_private_key, 1_000_000, 0, deployment_id, rng).unwrap();
+        let fee = vm.execute_fee_authorization(authorization, None, rng).unwrap();
+        let transaction = Transaction::from_deployment(owner, deployment, fee).unwrap();
+
+        for deployments_frozen in [false, true] {
+            let (_, confirmed, aborted, _) = vm
+                .atomic_speculate(
+                    state,
+                    CurrentNetwork::BLOCK_TIME as i64,
+                    None,
+                    vec![],
+                    None.into(),
+                    vec![transaction.clone()],
+                    deployments_frozen,
+                )
+                .unwrap();
+            assert!(confirmed.is_empty(), "'{body}', deployments_frozen: {deployments_frozen}");
+            assert_eq!(aborted.len(), 1, "'{body}', deployments_frozen: {deployments_frozen}");
+            assert!(aborted[0].1.contains(ERROR), "'{body}': {}", aborted[0].1);
+        }
+    }
 }
