@@ -216,20 +216,6 @@ impl<N: Network, const VARIANT: u8> SignatureVerify<N, VARIANT> {
     }
 }
 
-/// Returns the number of leaves of `plaintext`, read along its first elements.
-/// For an array of `u8`s, flat or nested, this is its number of bytes.
-fn num_leaves<N: Network>(mut plaintext: &Plaintext<N>) -> usize {
-    let mut num_leaves = 1usize;
-    while let Plaintext::Array(elements, _) = plaintext {
-        num_leaves = num_leaves.saturating_mul(elements.len());
-        match elements.first() {
-            Some(first) => plaintext = first,
-            None => break,
-        }
-    }
-    num_leaves
-}
-
 /// Returns the bytes of `plaintext`, if it has the exact type `expected`, a flat array of `u8`s.
 fn bytes_of_type<N: Network>(plaintext: &Plaintext<N>, expected: &PlaintextType<N>) -> Option<Vec<u8>> {
     let (Plaintext::Array(elements, _), PlaintextType::Array(array_type)) = (plaintext, expected) else {
@@ -257,7 +243,7 @@ fn message_bytes<N: Network>(opcode: Opcode, plaintext: &Plaintext<N>) -> Result
     }
 
     // The raw bits of an array of `u8`s are the bits of its elements in order, so read the elements directly.
-    let mut bytes = Vec::with_capacity(num_leaves(plaintext));
+    let mut bytes = Vec::new();
     if append_u8_leaves(plaintext, &mut bytes).is_some() {
         return Ok(bytes);
     }
@@ -585,6 +571,20 @@ mod tests {
         evaluate_signature_verification(variant, &operands[..variant.num_operands()])
     }
 
+    /// Returns the number of leaves of `plaintext`, read along its first elements.
+    /// For an array of `u8`s, flat or nested, this is its number of bytes.
+    fn num_leaves<N: Network>(mut plaintext: &Plaintext<N>) -> usize {
+        let mut num_leaves = 1usize;
+        while let Plaintext::Array(elements, _) = plaintext {
+            num_leaves = num_leaves.saturating_mul(elements.len());
+            match elements.first() {
+                Some(first) => plaintext = first,
+                None => break,
+            }
+        }
+        num_leaves
+    }
+
     #[test]
     fn test_parse_display_and_bytes() -> Result<()> {
         for (variant, opcode) in VARIANTS {
@@ -666,6 +666,27 @@ mod tests {
         assert!(evaluate_signature_verification(variant, &[&signature, &public_key, &message]).is_err());
         let operands = [&signature, &public_key, &message, &message];
         assert!(evaluate_signature_verification(SignatureVerifyVariant::MLDSA65, &operands).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_evaluate_uneven_arrays() -> Result<()> {
+        // 16 levels of 16 elements, where only the first element of each level is an array.
+        let uneven = (0..16).fold(Plaintext::from(Literal::U8(U8::new(0))), |first, _| {
+            let mut elements = vec![first];
+            elements.extend(std::iter::repeat_n(Plaintext::from(Literal::U8(U8::new(0))), 15));
+            Plaintext::Array(elements, Default::default())
+        });
+        let uneven = Value::Plaintext(uneven);
+        let message = Value::Plaintext(byte_array(b"message"));
+        for (variant, _) in VARIANTS {
+            let signature = Value::Plaintext(filled(&variant.signature_type()?, 0));
+            let public_key = Value::Plaintext(filled(&variant.public_key_type()?, 0));
+            assert!(evaluate(variant, &uneven, &public_key, &message).is_err());
+            assert!(evaluate(variant, &signature, &uneven, &message).is_err());
+            // The raw bits of the message are those of its 241 `u8`s, and the signature does not parse.
+            assert!(!evaluate(variant, &signature, &public_key, &uneven)?);
+        }
         Ok(())
     }
 
