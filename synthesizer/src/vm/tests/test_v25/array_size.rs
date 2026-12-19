@@ -15,7 +15,11 @@
 
 use super::*;
 
+use console::program::{Ciphertext, Entry, Future};
+use snarkvm_ledger_block::{Input, Output, Transition};
+
 const ERROR: &str = "program contains an array that exceeds the maximum allowed size of 2048 elements";
+const EXECUTION_ERROR: &str = "carries an array that exceeds the maximum allowed size of 2048 elements";
 
 // This test verifies that:
 // - a program with an array of 8192 elements cannot be deployed before `V25`, and can be deployed at `V25`.
@@ -189,6 +193,138 @@ constructor:
             assert!(confirmed.is_empty(), "'{body}', deployments_frozen: {deployments_frozen}");
             assert_eq!(aborted.len(), 1, "'{body}', deployments_frozen: {deployments_frozen}");
             assert!(aborted[0].1.contains(ERROR), "'{body}': {}", aborted[0].1);
+        }
+    }
+}
+
+// This test verifies that before `V25`, speculation aborts an execution that carries an array of more than 2048
+// elements, frozen or not: in a public input, in a future argument, in a future nested in a future argument, or in
+// a public record entry. The array replaces a value of the proven execution. A value is not part of the transition
+// ID, so the fee stays valid.
+#[test]
+#[ignore = "slow"]
+fn test_execution_array_is_aborted_before_v25() {
+    let rng = &mut TestRng::default();
+    let caller_private_key = sample_genesis_private_key();
+    let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap();
+    let vm = sample_vm_at_height(v25_height - 2, rng);
+
+    let program = Program::from_str(
+        r"
+program array_execution.aleo;
+
+record token:
+    owner as address.private;
+    data as [u8; 4u32].public;
+
+function run:
+    input r0 as [u8; 4u32].public;
+    cast self.caller r0 into r1 as token.record;
+    async run r0 into r2;
+    output r1 as token.record;
+    output r2 as array_execution.aleo/run.future;
+
+finalize run:
+    input r0 as [u8; 4u32].public;
+    assert.eq true true;
+
+constructor:
+    assert.eq true true;
+",
+    )
+    .unwrap();
+    let deployment = vm.deploy(&caller_private_key, &program, None, 0, None, rng).unwrap();
+    let block = sample_next_block(&vm, &caller_private_key, &[deployment], rng).unwrap();
+    assert_eq!(block.transactions().num_accepted(), 1);
+    vm.add_next_block(&block).unwrap();
+    assert_eq!(vm.block_store().current_block_height(), v25_height - 1);
+
+    let input = Value::from_str("[0u8, 1u8, 2u8, 3u8]").unwrap();
+    let transaction = vm
+        .execute(&caller_private_key, ("array_execution.aleo", "run"), [input].into_iter(), None, 0, None, rng)
+        .unwrap();
+    let execution = transaction.execution().unwrap();
+    let transition = execution.peek().unwrap();
+    let with_values = |inputs: Vec<Input<CurrentNetwork>>, outputs: Vec<Output<CurrentNetwork>>| {
+        let transition = Transition::new(
+            *transition.program_id(),
+            *transition.function_name(),
+            inputs,
+            outputs,
+            *transition.tpk(),
+            *transition.tcm(),
+            *transition.scm(),
+        )
+        .unwrap();
+        let execution =
+            Execution::from([transition].into_iter(), execution.global_state_root(), execution.proof().cloned())
+                .unwrap();
+        Transaction::from_execution(execution, transaction.fee_transition()).unwrap()
+    };
+
+    let array = Plaintext::Array(vec![Plaintext::from(Literal::U8(U8::new(0))); 2049], Default::default());
+    let future = |arguments| Future::new(*transition.program_id(), *transition.function_name(), arguments);
+    let Input::Public(input_hash, _) = &transition.inputs()[0] else { panic!("Expected a public input") };
+    let Output::Record(commitment, checksum, Some(record), sender) = &transition.outputs()[0] else {
+        panic!("Expected a record output")
+    };
+    let Output::Future(future_hash, _) = &transition.outputs()[1] else { panic!("Expected a future output") };
+    let record = Record::<CurrentNetwork, Ciphertext<CurrentNetwork>>::from_ciphertext(
+        record.owner().clone(),
+        [(Identifier::from_str("data").unwrap(), Entry::Public(array.clone()))].into_iter().collect(),
+        *record.nonce(),
+        *record.version(),
+    )
+    .unwrap();
+    let outputs_with_future =
+        |future| vec![transition.outputs()[0].clone(), Output::Future(*future_hash, Some(future))];
+
+    for (case, transaction) in [
+        (
+            "public input",
+            with_values(vec![Input::Public(*input_hash, Some(array.clone()))], transition.outputs().to_vec()),
+        ),
+        (
+            "future argument",
+            with_values(
+                transition.inputs().to_vec(),
+                outputs_with_future(future(vec![Argument::Plaintext(array.clone())])),
+            ),
+        ),
+        (
+            "nested future argument",
+            with_values(
+                transition.inputs().to_vec(),
+                outputs_with_future(future(vec![Argument::Future(future(vec![Argument::Plaintext(array.clone())]))])),
+            ),
+        ),
+        (
+            "public record entry",
+            with_values(transition.inputs().to_vec(), vec![
+                Output::Record(*commitment, *checksum, Some(record), *sender),
+                transition.outputs()[1].clone(),
+            ]),
+        ),
+    ] {
+        let previous_hash = vm.block_store().get_block_hash(v25_height - 1).unwrap().unwrap();
+        let previous_block = vm.block_store().get_block(&previous_hash).unwrap().unwrap();
+        let timestamp = previous_block.timestamp().saturating_add(CurrentNetwork::BLOCK_TIME as i64);
+        let state = FinalizeGlobalState::from(v25_height as u64, v25_height, Some(timestamp), [0u8; 32], None, None);
+        for deployments_frozen in [false, true] {
+            let (_, confirmed, aborted, _) = vm
+                .atomic_speculate(
+                    state,
+                    CurrentNetwork::BLOCK_TIME as i64,
+                    None,
+                    vec![],
+                    None.into(),
+                    vec![transaction.clone()],
+                    deployments_frozen,
+                )
+                .unwrap();
+            assert!(confirmed.is_empty(), "{case}, deployments_frozen: {deployments_frozen}");
+            assert_eq!(aborted.len(), 1, "{case}, deployments_frozen: {deployments_frozen}");
+            assert!(aborted[0].1.contains(EXECUTION_ERROR), "{case}: {}", aborted[0].1);
         }
     }
 }
