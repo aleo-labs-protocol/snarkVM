@@ -138,6 +138,27 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         Ok(())
     }
 
+    /// Ensures that a deployment uses no syntax that the given consensus version does not allow yet.
+    ///
+    /// A block stores the program of a rejected deployment, and a node on a build that predates the syntax
+    /// cannot decode that block. So `should_abort_transaction` runs this for every deployment, including one
+    /// that is frozen or that a block lists as rejected without `check_transaction`. A gate for syntax that
+    /// released builds cannot decode belongs here, not only in `check_transaction`.
+    pub(super) fn ensure_deployment_syntax_is_active(
+        transaction: &Transaction<N>,
+        consensus_version: ConsensusVersion,
+    ) -> Result<()> {
+        if let Transaction::Deploy(id, _, _, deployment, _) = transaction
+            && consensus_version < ConsensusVersion::V25
+        {
+            ensure!(
+                !deployment.program().contains_v25_syntax(),
+                "Invalid deployment transaction '{id}' - program uses syntax that is not allowed before `ConsensusVersion::V25`"
+            );
+        }
+        Ok(())
+    }
+
     /// Verifies the transaction in the VM. On failure, returns an error.
     #[inline]
     pub fn check_transaction<R: CryptoRng + Rng>(
@@ -418,12 +439,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         "Invalid deployment transaction '{id}' - program uses syntax that is not allowed before `ConsensusVersion::V16`"
                     );
                 }
-                if consensus_version < ConsensusVersion::V25 {
-                    ensure!(
-                        !deployment.program().contains_v25_syntax(),
-                        "Invalid deployment transaction '{id}' - program uses syntax that is not allowed before `ConsensusVersion::V25`"
-                    );
-                }
+                Self::ensure_deployment_syntax_is_active(transaction, consensus_version)?;
 
                 // Checks required for current and future consensus versions (>= V9).
                 //

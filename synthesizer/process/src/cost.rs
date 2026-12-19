@@ -815,8 +815,9 @@ fn cost_in_size<'a, N: Network>(
     Ok(base_cost.saturating_add(byte_multiplier.saturating_mul(size_of_operands)))
 }
 
-/// Returns the cost of a `SignatureVerify` instruction: the variant's base cost, plus a per-byte cost on the message.
-/// The signature and the public key have fixed sizes, so they are covered by the base cost.
+/// Returns the cost of a `SignatureVerify` instruction: the variant's base cost, plus a per-byte cost on the bytes
+/// of the message's raw bits, which are what the instruction hashes. The signature and the public key have fixed
+/// sizes, so they are covered by the base cost.
 fn signature_verify_cost<N: Network, const VARIANT: u8>(
     stack: &Stack<N>,
     finalize_types: &FinalizeTypes<N>,
@@ -826,7 +827,12 @@ fn signature_verify_cost<N: Network, const VARIANT: u8>(
         SignatureVerifyVariant::P521Sha512 => ECDSA_VERIFY_P521_SHA512_BASE_COST,
     };
     let message = verify.operands().get(2).ok_or_else(|| anyhow!("Instruction '{verify}' is missing its message"))?;
-    cost_in_size(stack, finalize_types, [message], HASH_PER_BYTE_COST, base_cost)
+    let FinalizeType::Plaintext(message_type) = finalize_types.get_type_from_operand(stack, message)? else {
+        bail!("Instruction '{verify}' expects a plaintext message");
+    };
+    // Type checking ensures that the raw bits are whole bytes.
+    let message_bytes = u64::try_from(SignatureVerify::<N, VARIANT>::message_size_in_bits(stack, &message_type)? / 8)?;
+    Ok(base_cost.saturating_add(HASH_PER_BYTE_COST.saturating_mul(message_bytes)))
 }
 
 /// Returns the the cost of a command in a finalize scope.
@@ -1745,8 +1751,25 @@ finalize price:
         for (opcode, signature_type, public_key_type, base_cost) in
             [("ecdsa.verify.p521.sha512", "[u8; 132u32]", "[u8; 67u32]", ECDSA_VERIFY_P521_SHA512_BASE_COST)]
         {
+            // `outer` holds a struct that only the imported program declares.
+            let shapes = Program::<MainnetV0>::from_str(
+                r"
+program shapes.aleo;
+
+struct inner:
+    byte as u8;
+
+struct outer:
+    item as inner;
+
+function identity:
+    input r0 as outer.public;
+    output r0 as outer.public;
+",
+            )?;
             let program = Program::<MainnetV0>::from_str(&format!(
                 r"
+import shapes.aleo;
 program verify.aleo;
 
 function verify:
@@ -1754,25 +1777,32 @@ function verify:
     input r1 as {public_key_type}.public;
     input r2 as [u8; 6u32].public;
     input r3 as [[u16; 2u32]; 2u32].public;
-    async verify r0 r1 r2 r3 into r4;
-    output r4 as verify.aleo/verify.future;
+    input r4 as [boolean; 8u32].public;
+    input r5 as shapes.aleo/outer.public;
+    async verify r0 r1 r2 r3 r4 r5 into r6;
+    output r6 as verify.aleo/verify.future;
 
 finalize verify:
     input r0 as {signature_type}.public;
     input r1 as {public_key_type}.public;
     input r2 as [u8; 6u32].public;
     input r3 as [[u16; 2u32]; 2u32].public;
-    {opcode} r0 r1 r2 into r4;
-    {opcode} r0 r1 r3 into r5;
+    input r4 as [boolean; 8u32].public;
+    input r5 as shapes.aleo/outer.public;
+    {opcode} r0 r1 r2 into r6;
+    {opcode} r0 r1 r3 into r7;
+    {opcode} r0 r1 r4 into r8;
+    {opcode} r0 r1 r5 into r9;
 "
             ))?;
             let process = Process::<MainnetV0>::load()?;
+            process.lock().add_program(&shapes)?;
             let stack = Stack::new(&process, &program)?;
             let function_name = Identifier::from_str("verify")?;
             let finalize = stack.get_function_ref(&function_name)?.finalize_logic().unwrap();
             let finalize_types = stack.get_finalize_types(&function_name)?;
-            // Only the message is priced by its size: 6 bytes, then 8 bytes.
-            for (command, message_bytes) in finalize.commands().iter().zip_eq([6, 8]) {
+            // Only the message is priced, by the bytes of its raw bits.
+            for (command, message_bytes) in finalize.commands().iter().zip_eq([6, 8, 1, 1]) {
                 let cost = cost_per_command(
                     &stack,
                     &finalize_types,
