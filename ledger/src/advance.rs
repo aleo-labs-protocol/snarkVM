@@ -240,6 +240,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         }
         // Update the VM.
         self.vm.add_next_block(block).with_context(|| "Failed to add block to VM")?;
+        // Copy the block before the caches change, to keep the time from the cache updates to the swap below short.
+        let next_block = Arc::new(block.clone());
 
         // Update the cached committee from storage.
         if let Ok(current_committee) = self.vm.finalize_store().committee_store().current_committee() {
@@ -278,7 +280,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         // Update the current block and its epoch hash last, so that a getter never sees the new block
         // with the caches of the previous one.
         // The write lock is held only for the swap, not for the drop of the previous block.
-        let next_block = LatestBlock { block: Arc::new(block.clone()), epoch_hash: next_epoch_hash };
+        let next_block = LatestBlock { block: next_block, epoch_hash: next_epoch_hash };
         let previous_block = std::mem::replace(&mut *self.current_block.write(), next_block);
         drop(previous_block);
 
