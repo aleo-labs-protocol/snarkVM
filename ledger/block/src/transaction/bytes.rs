@@ -99,6 +99,11 @@ impl<N: Network> FromBytes for Transaction<N> {
                 let signed = SignedBuiltin::read_unverified(&mut reader)?;
                 // Initialize the transaction. The signature is verified in both modes, because the
                 // transaction ID does not cover it.
+                //
+                // Hazard: `from_builtin` runs `BuiltinBody::validate` on every read, with no block height,
+                // including reads of stored blocks. So its rules, such as the minimum bond, the commission
+                // limit and `N::MAX_FEE`, are part of the stored format. A rule may be loosened, but a
+                // tightened rule would stop stored blocks from decoding.
                 let transaction = Self::from_builtin(signed).map_err(|e| error(e.to_string()))?;
                 // Return the ID and the transaction.
                 (id, transaction)

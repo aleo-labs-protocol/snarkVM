@@ -157,6 +157,9 @@ impl<N: Network> ConfirmedTransaction<N> {
     }
 
     /// Returns the range of finalize operations an accepted built-in action produces, fee debit included.
+    ///
+    /// Hazard: every read of a confirmed transaction checks this range, including reads of stored
+    /// blocks. A range may be widened, but a narrowed range would stop stored blocks from decoding.
     fn accepted_builtin_operation_count(transaction: &Transaction<N>) -> Result<std::ops::RangeInclusive<usize>> {
         let Transaction::Builtin(_, signed) = transaction else {
             bail!("Transaction '{}' is not a built-in transaction", transaction.id())
