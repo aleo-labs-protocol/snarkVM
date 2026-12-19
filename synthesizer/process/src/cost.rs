@@ -25,7 +25,7 @@ use console::{
 };
 use indexmap::IndexMap;
 use snarkvm_algorithms::snark::varuna::VarunaVersion;
-use snarkvm_ledger_block::{BuiltinAction, Deployment, Execution, Transaction};
+use snarkvm_ledger_block::{BuiltinAction, Deployment, Execution, ProofSwitchVote, Transaction};
 use snarkvm_synthesizer_program::{CallDynamic, CastType, Command, GetRecordDynamic, Instruction, Operand};
 use snarkvm_synthesizer_snark::proof_size;
 
@@ -243,15 +243,52 @@ pub fn transaction_compute_spend_in_microcredits<N: Network>(
 /// Like the compute spend of an execution, this limits the single-threaded compute of a transaction, a batch
 /// and a block. This does NOT represent the fee of a built-in transaction, which is `BuiltinBody::minimum_base_fee`.
 ///
-/// A built-in action performs the reads and writes of the finalize scope of the `credits.aleo` function it
+/// A staking or transfer action performs the reads and writes of the finalize scope of the `credits.aleo` function it
 /// mirrors: a staking action runs that scope, and `transfer_public` writes what it writes. The spend is the
 /// finalize cost of that scope, so it equals the compute spend of an execution of one transition of that function
 /// at the same consensus version.
+///
+/// A `protocol_vote` action has no finalize scope, so its spend is the cost that `cost_per_command` assigns to
+/// the commands of an equivalent scope, divided by `N::ARC_0005_COMPUTE_DISCOUNT` like an execution's:
+///
+/// ```text
+/// spend     = (fixed + entries * per_entry) / ARC_0005_COMPUTE_DISCOUNT
+/// per_entry = sign.verify + 2 * get(address)
+/// fixed     = 2 * get(u8) + set(u8, 2 * u32) + set(u8, u64)
+///
+/// sign.verify = HASH_PSD_BASE_COST + HASH_PSD_PER_BYTE_COST * (message + signature + address)
+/// get(key)    = MAPPING_BASE_COST_V2 + MAPPING_PER_BYTE_COST * key
+/// set(key, v) = SET_BASE_COST + SET_PER_BYTE_COST * (key + v)
+/// ```
+///
+/// The operands are sizes in bytes, and `message` is the size of the fields that the entries sign. Each entry
+/// is priced as one signature verification and the reads of its `credits.aleo/committee` and `delegated`
+/// values. The fixed part is the reads of the switch nonce and state, and the writes of both.
 pub fn builtin_compute_spend_in_microcredits<N: Network>(
     process: &Process<N>,
     action: &BuiltinAction<N>,
     consensus_version: ConsensusVersion,
 ) -> Result<u64> {
+    if let BuiltinAction::ProtocolVote(vote) = action {
+        let size = |literal_type: LiteralType| literal_type.size_in_bytes::<N>() as u64;
+        let (address, key) = (size(LiteralType::Address), size(LiteralType::U8));
+        let get = |key: u64| MAPPING_BASE_COST_V2.saturating_add(MAPPING_PER_BYTE_COST.saturating_mul(key));
+        let set = |bytes: u64| SET_BASE_COST.saturating_add(SET_PER_BYTE_COST.saturating_mul(bytes));
+
+        let message = (ProofSwitchVote::NUM_FIELDS as u64).saturating_mul(size(LiteralType::Field));
+        let signed_bytes = message.saturating_add(size(LiteralType::Signature)).saturating_add(address);
+        let sign_verify = HASH_PSD_BASE_COST.saturating_add(HASH_PSD_PER_BYTE_COST.saturating_mul(signed_bytes));
+        let per_entry = sign_verify.saturating_add(get(address).saturating_mul(2));
+
+        let window = size(LiteralType::U32).saturating_mul(2);
+        let fixed = get(key)
+            .saturating_mul(2)
+            .saturating_add(set(key.saturating_add(window)))
+            .saturating_add(set(key.saturating_add(size(LiteralType::U64))));
+
+        let cost = fixed.saturating_add(per_entry.saturating_mul(vote.entries.len() as u64));
+        return Ok(cost / N::ARC_0005_COMPUTE_DISCOUNT);
+    }
     let stack = process.get_stack(ProgramID::<N>::credits())?;
     let function_name = Identifier::from_str(action.function_name())?;
     // Built-in transactions exist from `ConsensusVersion::V25`, so the execution cost is `execution_cost_v3`.
@@ -1569,9 +1606,11 @@ mod tests {
     use circuit::{Aleo, AleoTestnetV0, AleoV0};
 
     use console::{
+        account::PrivateKey,
         network::{ConsensusVersion, MainnetV0, TestnetV0, prelude::consensus_config_value_by_version},
-        types::Address,
+        types::{Address, Field},
     };
+    use snarkvm_ledger_block::{MAX_PROTOCOL_VOTE_ENTRIES, ProofSystem, ProtocolVote};
     use snarkvm_synthesizer_program::Program;
     use snarkvm_synthesizer_snark::VerifyingKey;
     use std::sync::Arc;
@@ -1745,16 +1784,36 @@ finalize price:
     }
 
     /// The minimum base fee of a built-in transaction is `1_000` microcredits plus the execution storage cost of
-    /// its wire size.
+    /// its wire size, on both sides of the storage penalty threshold.
     #[test]
     fn test_builtin_minimum_base_fee_matches_execution_storage_cost() {
         let rng = &mut TestRng::default();
-        for _ in 0..4 {
-            let transaction = snarkvm_ledger_test_helpers::sample_builtin_transaction(rng);
+        let key = PrivateKey::<MainnetV0>::new(rng).unwrap();
+        let entry = (Address::try_from(&key).unwrap(), key.sign(&[Field::one()], rng).unwrap());
+        let vote = ProofSwitchVote {
+            network_id: MainnetV0::ID,
+            system: ProofSystem::Varuna,
+            action: ProofSwitchVote::ACTION_DISABLE,
+            nonce: 0,
+            expires: 10,
+        };
+        let mut transactions: Vec<_> =
+            (0..4).map(|_| snarkvm_ledger_test_helpers::sample_builtin_transaction(rng)).collect();
+        for count in [0, 1, MAX_PROTOCOL_VOTE_ENTRIES] {
+            let action = BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(vote, vec![entry; count]).unwrap()));
+            let (genesis, state_root) = (Field::<MainnetV0>::rand(rng).into(), Field::<MainnetV0>::rand(rng).into());
+            transactions
+                .push(snarkvm_ledger_test_helpers::sample_builtin_transaction_of(genesis, state_root, action, rng));
+        }
+        let mut sizes = Vec::with_capacity(transactions.len());
+        for transaction in transactions {
             let size = u64::try_from(transaction.to_bytes_le().unwrap().len()).unwrap();
             let minimum_base_fee = transaction.builtin().unwrap().body.minimum_base_fee().unwrap();
             assert_eq!(minimum_base_fee, 1_000 + execution_storage_cost::<MainnetV0>(size));
+            sizes.push(size);
         }
+        // The largest vote is past the threshold, so the quadratic branch is covered.
+        assert!(sizes.iter().any(|size| *size > MainnetV0::EXECUTION_STORAGE_PENALTY_THRESHOLD));
     }
 
     #[test]

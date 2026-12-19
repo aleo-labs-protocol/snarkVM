@@ -38,5 +38,8 @@ mod test_deployment_freeze;
 mod test_builtin;
 mod test_builtin_staking;
 
+// Tests for the proof switch, enforced from `PROOF_SWITCH_CONSENSUS_VERSION`.
+mod test_proof_switch;
+
 use super::*;
 use crate::vm::test_helpers::*;

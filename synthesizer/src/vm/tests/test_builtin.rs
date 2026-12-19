@@ -594,7 +594,7 @@ pub(super) fn speculate_with_spend_limit(
             vec![],
             None.into(),
             candidates.to_vec(),
-            false,
+            BlockControls::default(),
         )
         .unwrap();
     (ratifications, confirmed.into_iter().collect(), aborted)

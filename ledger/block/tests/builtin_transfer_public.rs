@@ -337,7 +337,8 @@ fn bad_frames_are_rejected() -> Result<()> {
     // The network.
     reject(&mutate(OFFSET_NETWORK, CurrentNetwork::ID as u8 + 1), "another network");
     // The reserved function tags, and the tags of the staking functions, whose arguments have other layouts.
-    for tag in (0..=10).chain([12, 13, 255]) {
+    // Tag 12 is `protocol_vote`, whose arguments have another layout too.
+    for tag in (0..=10).chain([13, 255]) {
         reject(&mutate(OFFSET_FUNCTION_TAG, tag), &format!("function tag {tag}"));
     }
     // The reserved address kinds, signer kinds and authorization tags.

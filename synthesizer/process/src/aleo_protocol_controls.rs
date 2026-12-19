@@ -42,6 +42,15 @@
 //! a transaction that executes it or a deployment that imports it, and its mappings do not exist
 //! until the VM initializes them in the first block of that version. So until then a node behaves as
 //! one without the program.
+//!
+//! The same mappings hold one more control per [`ProofSystem`]: its proof switch (ARC-0053), under
+//! the key [`ProofSystem::control_key`]. Validators sign a [`ProofSwitchVote`] that names a system
+//! offline; anyone submits the signatures in a `protocol_vote` built-in transaction, which the VM
+//! tallies natively against the committee, with no proof. `varuna` is the only system, under key
+//! `1u8`. From [`PROOF_SWITCH_CONSENSUS_VERSION`], consensus reads `freeze[1u8]` and, while
+//! `start <= H < end`, rejects every execution with a signed fee in a block at height `H`, charging
+//! its fee and never verifying it, and freezes every deployment. The program's `submit_votes`
+//! touches only key `0u8`; the Leo source is unchanged.
 
 use console::{
     account::{Address, PrivateKey, Signature},
@@ -63,16 +72,24 @@ use crate::{Process, Stack};
 /// constant and the version table in `console/network/src/consensus_heights.rs`.
 pub const DEPLOYMENT_FREEZE_CONSENSUS_VERSION: ConsensusVersion = ConsensusVersion::V24;
 
-/// The program ID of the protocol controls program, which holds the deployment freeze.
+pub use snarkvm_ledger_block::PROOF_SWITCH_CONSENSUS_VERSION;
+
+/// The program ID of the protocol controls program, which holds the deployment freeze and the proof switch.
 pub const PROTOCOL_CONTROLS_PROGRAM_ID: &str = "aleo_protocol_controls.aleo";
 pub use console::network::PROTOCOL_CONTROLS_PROGRAM_SOURCE;
 /// The name of the program's only function.
 pub const SUBMIT_VOTES_FUNCTION: &str = "submit_votes";
 
-/// The mapping that holds the freeze window. This is the only value consensus reads.
+/// The mapping that holds a freeze window per control. These are the only values consensus reads.
 pub const FREEZE_MAPPING: &str = "freeze";
-/// The mapping that holds the vote nonce. It increases by one each time a vote passes.
+/// The mapping that holds a vote nonce per control. A nonce increases by one each time a vote on
+/// its control passes.
 pub const NONCE_MAPPING: &str = "nonce";
+/// The key of the deployment freeze in `freeze` and `nonce`. The switch of a proof system is under
+/// [`ProofSystem::control_key`].
+pub const DEPLOYMENT_FREEZE_KEY: u8 = 0;
+
+pub use snarkvm_ledger_block::{MAX_PROTOCOL_VOTE_ENTRIES, ProofSwitchVote, ProofSystem, ProtocolVote};
 
 /// The number of blocks between a freeze passing and it taking effect.
 ///
@@ -313,7 +330,13 @@ pub fn is_deployment_freeze_enforced<N: Network>(block_height: u32) -> bool {
     N::CONSENSUS_VERSION(block_height).is_ok_and(|version| version >= DEPLOYMENT_FREEZE_CONSENSUS_VERSION)
 }
 
-/// The value of `aleo_protocol_controls.aleo/freeze[0u8]`.
+/// Returns `true` if the proof switch is enforced at the given block height.
+pub fn is_proof_switch_enforced<N: Network>(block_height: u32) -> bool {
+    N::CONSENSUS_VERSION(block_height).is_ok_and(|version| version >= PROOF_SWITCH_CONSENSUS_VERSION)
+}
+
+/// The value of `aleo_protocol_controls.aleo/freeze[key]`: the deployment freeze under
+/// [`DEPLOYMENT_FREEZE_KEY`], the switch of a proof system under [`ProofSystem::control_key`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FreezeWindow {
     /// The first frozen height.
@@ -326,15 +349,20 @@ impl FreezeWindow {
     /// Parses the freeze window from the mapping value.
     pub fn from_value<N: Network>(value: &Value<N>) -> Result<Self> {
         let Value::Plaintext(Plaintext::Struct(members, _)) = value else {
-            bail!("The deployment freeze value is not a struct: {value}");
+            bail!("The freeze window value is not a struct: {value}");
         };
         let get = |name: &str| -> Result<u32> {
             match members.get(&Identifier::from_str(name)?) {
                 Some(Plaintext::Literal(Literal::U32(value), _)) => Ok(**value),
-                _ => bail!("The deployment freeze value has no u32 member '{name}'"),
+                _ => bail!("The freeze window value has no u32 member '{name}'"),
             }
         };
         Ok(Self { start: get("start")?, end: get("end")? })
+    }
+
+    /// Returns the window as the program's `freeze_window` struct value.
+    pub fn to_value<N: Network>(&self) -> Result<Value<N>> {
+        Value::from_str(&format!("{{ start: {}u32, end: {}u32 }}", self.start, self.end))
     }
 
     /// Returns `true` if deployments are frozen in the block at the given height.
@@ -372,10 +400,38 @@ pub fn read_deployment_freeze<N: Network, P: FinalizeStorage<N>>(
     if !is_deployment_freeze_enforced::<N>(block_height) {
         return Ok(None);
     }
+    read_freeze_window(store, DEPLOYMENT_FREEZE_KEY)
+}
+
+/// Reads the committed switch window of `system` that applies to the block at `block_height`.
+///
+/// Returns `None` if the proof switch is not enforced at that height or no vote on the system has
+/// passed. Like [`read_deployment_freeze`], the read uses committed finalize state.
+pub fn read_proof_switch<N: Network, P: FinalizeStorage<N>>(
+    store: &FinalizeStore<N, P>,
+    block_height: u32,
+    system: ProofSystem,
+) -> Result<Option<FreezeWindow>> {
+    // Before the proof switch version, no proof system is disabled.
+    if !is_proof_switch_enforced::<N>(block_height) {
+        return Ok(None);
+    }
+    read_freeze_window(store, system.control_key())
+}
+
+/// Returns the mapping key of a control: [`DEPLOYMENT_FREEZE_KEY`] for the deployment freeze,
+/// [`ProofSystem::control_key`] for the switch of a proof system.
+pub fn control_key<N: Network>(key: u8) -> Plaintext<N> {
+    Plaintext::from(Literal::U8(console::types::U8::new(key)))
+}
+
+/// Reads the committed `freeze[key]`.
+fn read_freeze_window<N: Network, P: FinalizeStorage<N>>(
+    store: &FinalizeStore<N, P>,
+    key: u8,
+) -> Result<Option<FreezeWindow>> {
     let program_id = protocol_controls_program_id::<N>();
-    // Read the committed freeze value.
-    let key = Plaintext::from(Literal::U8(console::types::U8::new(0)));
-    match store.get_value_confirmed(program_id, Identifier::from_str(FREEZE_MAPPING)?, &key)? {
+    match store.get_value_confirmed(program_id, Identifier::from_str(FREEZE_MAPPING)?, &control_key(key))? {
         Some(value) => Ok(Some(FreezeWindow::from_value(&value)?)),
         None => Ok(None),
     }
@@ -777,6 +833,43 @@ function check:
         assert_eq!(inputs[1].to_string(), "7u32");
         assert_eq!(inputs[2].to_string(), format!("{mask}u64"));
         assert_eq!(FreezeVote::from_value(&inputs[4]).unwrap(), FreezeVote::parse::<CurrentNetwork>(&literal).unwrap());
+    }
+
+    /// The proof switch vote has a tag and a member set that differ from the freeze vote's, so a
+    /// signature over one never parses as the other.
+    #[test]
+    fn test_proof_switch_vote_is_not_a_freeze_vote() {
+        let vote = ProofSwitchVote {
+            network_id: 0,
+            system: ProofSystem::Varuna,
+            action: ProofSwitchVote::ACTION_DISABLE,
+            nonce: 0,
+            expires: 10,
+        };
+        assert!(FreezeVote::parse::<CurrentNetwork>(&vote.literal()).is_err());
+        let freeze = FreezeVote { network_id: 0, action: ACTION_FREEZE, duration: 100, nonce: 0, expires: 10 };
+        assert!(ProofSwitchVote::parse::<CurrentNetwork>(&freeze.literal()).is_err());
+        assert_ne!(ProofSwitchVote::MEMBERS[0], FreezeVote::MEMBERS[0]);
+        assert_eq!(ProofSwitchVote::ACTION_DISABLE, ACTION_FREEZE);
+        assert_eq!(ProofSwitchVote::ACTION_ENABLE, ACTION_THAW);
+        assert_eq!(MAX_PROTOCOL_VOTE_ENTRIES, COMMITTEE_LIST_LENGTH);
+        // No proof system has the key of the deployment freeze.
+        for system in ProofSystem::ALL {
+            assert_ne!(system.control_key(), DEPLOYMENT_FREEZE_KEY, "{system}");
+        }
+        assert_eq!(control_key::<CurrentNetwork>(ProofSystem::Varuna.control_key()).to_string(), "1u8");
+    }
+
+    #[test]
+    fn test_freeze_window_value_round_trip() {
+        for window in [FreezeWindow { start: 31, end: u32::MAX }, FreezeWindow { start: 0, end: 0 }] {
+            let value = window.to_value::<CurrentNetwork>().unwrap();
+            assert_eq!(FreezeWindow::from_value(&value).unwrap(), window);
+        }
+        // The members are the program's `freeze_window` members, in order.
+        let value = FreezeWindow { start: 1, end: 2 }.to_value::<CurrentNetwork>().unwrap();
+        let Value::Plaintext(Plaintext::Struct(members, _)) = value else { panic!("not a struct") };
+        assert_eq!(members.keys().map(ToString::to_string).collect::<Vec<_>>(), ["start", "end"]);
     }
 
     #[test]
