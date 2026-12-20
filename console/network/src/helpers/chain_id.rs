@@ -55,6 +55,12 @@ pub const BATCH_DIGEST_PERSONALIZATION: [u8; 16] = *b"AleoBatchDigest0";
 pub const FINALIZE_SEED_PERSONALIZATION: [u8; 16] = *b"AleoFinalizeSeed";
 /// The BLAKE2b personalization of the digest seed of a `rand.chacha` command.
 pub const RAND_CHACHA_PERSONALIZATION: [u8; 16] = *b"AleoRandChaCha00";
+/// The BLAKE2b personalization of the digest ID of a mapping in a finalize operation.
+pub const MAPPING_ID_PERSONALIZATION: [u8; 16] = *b"AleoMappingID000";
+/// The BLAKE2b personalization of the digest ID of a mapping key in a finalize operation.
+pub const KEY_ID_PERSONALIZATION: [u8; 16] = *b"AleoKeyID0000000";
+/// The BLAKE2b personalization of the digest ID of a mapping value in a finalize operation.
+pub const VALUE_ID_PERSONALIZATION: [u8; 16] = *b"AleoValueID00000";
 
 /// An ID that is either a field element or a 64-byte digest, with a bech32m string form.
 ///
@@ -344,6 +350,9 @@ mod tests {
             (BATCH_DIGEST_PERSONALIZATION, "AleoBatchDigest0"),
             (FINALIZE_SEED_PERSONALIZATION, "AleoFinalizeSeed"),
             (RAND_CHACHA_PERSONALIZATION, "AleoRandChaCha00"),
+            (MAPPING_ID_PERSONALIZATION, "AleoMappingID000"),
+            (KEY_ID_PERSONALIZATION, "AleoKeyID0000000"),
+            (VALUE_ID_PERSONALIZATION, "AleoValueID00000"),
         ];
         for (i, (personalization, expected)) in personalizations.iter().enumerate() {
             assert_eq!(personalization, expected.as_bytes());
