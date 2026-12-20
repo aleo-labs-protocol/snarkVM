@@ -120,7 +120,11 @@ impl<N: Network> Transactions<N> {
 mod tests {
     use super::*;
     use crate::{Execution, Fee};
-    use console::{algorithms::Blake2b512, network::MainnetV0};
+    use console::{
+        algorithms::Blake2b512,
+        network::MainnetV0,
+        program::{Plaintext, ProgramID, Value},
+    };
 
     type CurrentNetwork = MainnetV0;
 
@@ -154,6 +158,13 @@ mod tests {
     /// The digest finalize root of `sample_finalize_transactions` with `sample_finalize_operations(100, 2)` as the
     /// ratified finalize operations, encoded as hex.
     const PINNED_FINALIZE_DIGEST_ROOT_HEX: &str = "1294e8eff3c348f30e63d92316c2b2e8625e9ac1c9d04d86b3cb04340a204b14d90ce1d34afb20b56ed0c62b6f1b9275531f00f8d82b89ed52eb82b5734498d8";
+
+    /// The digest finalize ID of `sample_digest_finalize_operations`, encoded as hex.
+    const PINNED_DIGEST_OPERATIONS_FINALIZE_DIGEST_ID_HEX: &str = "86c2558becf4558313617b96a066319cf2a9071f96d3c4a98613f9d7fe623970a8d48be4b12375d0a1224ff7fd5e6d39455331cff320d1f95ccdd78577725dff";
+
+    /// The digest finalize root of a block without transactions, with `sample_digest_finalize_operations` as the
+    /// ratified finalize operations, encoded as hex.
+    const PINNED_DIGEST_OPERATIONS_FINALIZE_DIGEST_ROOT_HEX: &str = "e865603717e3b99711433a975cc7896b4cf31f45998a948fde40ea6e45ccf9736b3b49e07f1bf9571fc40daf124b49eaa08080d5881e3b484cbd4bbbb7caa047";
 
     /// The number of bytes in the digest leaf of an accepted transaction: the variant, the index and the digest ID.
     const ACCEPTED_LEAF_SIZE: usize = 1 + 4 + 64;
@@ -294,6 +305,45 @@ mod tests {
                 _ => FinalizeOperation::RemoveMapping(id(i)),
             })
             .collect()
+    }
+
+    /// Returns the digest mapping ID, then the digest key ID and the digest value ID of the first key and of
+    /// the second key, of `sample_digest_finalize_operations`.
+    ///
+    /// The mapping is `tickets` of `lottery.aleo`. The first key is `9876543210u64` and its value is `17field`.
+    /// The second key is `{ a: 1u8, b: 17field }` and its value is the same struct.
+    fn sample_digest_ids() -> Result<[[u8; 64]; 5]> {
+        type Operation = FinalizeOperation<CurrentNetwork>;
+
+        let program_id = ProgramID::from_str("lottery.aleo")?;
+        let mapping_name = Identifier::from_str("tickets")?;
+        let key_id = |key: &str| Operation::digest_key_id(&program_id, &mapping_name, &Plaintext::from_str(key)?);
+        let value_id = |key_id: &[u8; 64], value: &str| Operation::digest_value_id(key_id, &Value::from_str(value)?);
+
+        let mapping_id = Operation::digest_mapping_id(&program_id, &mapping_name)?;
+        let first_key_id = key_id("9876543210u64")?;
+        let second_key_id = key_id("{ a: 1u8, b: 17field }")?;
+        Ok([
+            mapping_id,
+            first_key_id,
+            value_id(&first_key_id, "17field")?,
+            second_key_id,
+            value_id(&second_key_id, "{ a: 1u8, b: 17field }")?,
+        ])
+    }
+
+    /// Returns one digest finalize operation of each variant, in the order of the variants, with the IDs of
+    /// `sample_digest_ids`. The insert and the remove are at the first key, and the update is at the second key.
+    fn sample_digest_finalize_operations() -> Result<Vec<FinalizeOperation<CurrentNetwork>>> {
+        let [mapping_id, first_key_id, first_value_id, second_key_id, second_value_id] = sample_digest_ids()?;
+        Ok(vec![
+            FinalizeOperation::InitializeMappingDigest(mapping_id),
+            FinalizeOperation::InsertKeyValueDigest(mapping_id, first_key_id, first_value_id),
+            FinalizeOperation::UpdateKeyValueDigest(mapping_id, second_key_id, second_value_id),
+            FinalizeOperation::RemoveKeyValueDigest(mapping_id, first_key_id),
+            FinalizeOperation::ReplaceMappingDigest(mapping_id),
+            FinalizeOperation::RemoveMappingDigest(mapping_id),
+        ])
     }
 
     /// Returns the transactions of the block, with 0, 1, 3 and 7 finalize operations in place of their own.
@@ -646,6 +696,76 @@ mod tests {
                 Blake2bMerkleTree::<FINALIZE_ID_DEPTH>::root_of(b"AleoFinOpsRoot00", &leaves)?
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_pinned_finalize_digest_id_of_digest_operations() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let [mapping_id, first_key_id, first_value_id, second_key_id, second_value_id] = sample_digest_ids()?;
+        let operations = sample_digest_finalize_operations()?;
+
+        // The leaf of a digest finalize operation is its variant, then each of its IDs.
+        let leaves = [
+            [&[6u8][..], &mapping_id].concat(),
+            [&[7u8][..], &mapping_id, &first_key_id, &first_value_id].concat(),
+            [&[8u8][..], &mapping_id, &second_key_id, &second_value_id].concat(),
+            [&[9u8][..], &mapping_id, &first_key_id].concat(),
+            [&[10u8][..], &mapping_id].concat(),
+            [&[11u8][..], &mapping_id].concat(),
+        ];
+        for ((operation, leaf), size) in operations.iter().zip_eq(&leaves).zip_eq([65, 193, 193, 129, 65, 65]) {
+            assert_eq!(&operation.to_bytes_le()?, leaf);
+            assert_eq!(leaf.len(), size);
+        }
+
+        // Check the digest finalize ID.
+        let finalize_id = ConfirmedTransaction::finalize_digest_id(&operations)?;
+        assert_eq!(crate::test_helpers::encode_hex(&finalize_id), PINNED_DIGEST_OPERATIONS_FINALIZE_DIGEST_ID_HEX);
+        assert_eq!(finalize_id, Blake2bMerkleTree::<FINALIZE_ID_DEPTH>::root_of(b"AleoFinOpsRoot00", &leaves)?);
+
+        // A transaction with the digest finalize operations has this digest finalize ID.
+        for confirmed in sample_each_kind(rng) {
+            assert_eq!(with_finalize_operations(&confirmed, operations.clone()).to_finalize_digest_id()?, finalize_id);
+        }
+
+        // Check the digest finalize root.
+        let finalize_root = Transactions::<CurrentNetwork>::from(&[]).to_finalize_digest_root(&operations)?;
+        assert_eq!(crate::test_helpers::encode_hex(&finalize_root), PINNED_DIGEST_OPERATIONS_FINALIZE_DIGEST_ROOT_HEX);
+        assert_eq!(
+            finalize_root,
+            Blake2bMerkleTree::<FINALIZE_OPERATIONS_DEPTH>::root_of(b"AleoFinalizeRt00", &[finalize_id])?
+        );
+
+        crate::test_helpers::print_vector("digest_operations.finalize_id", &finalize_id);
+        crate::test_helpers::print_vector("digest_operations.finalize_root", &finalize_root);
+        Ok(())
+    }
+
+    #[test]
+    fn test_finalize_digest_id_binds_each_digest_id() -> Result<()> {
+        let operations = sample_digest_finalize_operations()?;
+        let finalize_id = ConfirmedTransaction::<CurrentNetwork>::finalize_digest_id(&operations)?;
+
+        // Change one byte of the operation at each index, at the first and at the last byte of each ID.
+        for (i, operation) in operations.iter().enumerate() {
+            let bytes = operation.to_bytes_le()?;
+            for index in (1..bytes.len()).filter(|index| matches!(index % 64, 0 | 1)) {
+                let mut bytes = bytes.clone();
+                bytes[index] ^= 1;
+                let mut operations = operations.clone();
+                operations[i] = FinalizeOperation::read_le_any_form(&bytes[..])?;
+                assert_ne!(finalize_id, ConfirmedTransaction::<CurrentNetwork>::finalize_digest_id(&operations)?);
+            }
+        }
+
+        // A digest operation and its legacy mirror have different leaves.
+        let legacy = sample_finalize_operations(0, 6);
+        for (legacy, digest) in legacy.iter().zip_eq(&operations) {
+            assert_eq!(legacy.to_bytes_le()?[0] + 6, digest.to_bytes_le()?[0]);
+        }
+        assert_ne!(finalize_id, ConfirmedTransaction::<CurrentNetwork>::finalize_digest_id(&legacy)?);
         Ok(())
     }
 

@@ -25,7 +25,49 @@ use console::{
     types::Field,
 };
 
+/// The digits of lowercase hex.
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+/// Returns the lowercase hex string of the given bytes.
+fn to_hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        hex.push(HEX_DIGITS[(byte >> 4) as usize] as char);
+        hex.push(HEX_DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    hex
+}
+
+/// Returns the bytes that the given string encodes, if it is `2 * SIZE` characters of lowercase hex.
+fn from_hex<const SIZE: usize>(hex: &str) -> Option<[u8; SIZE]> {
+    let hex = hex.as_bytes();
+    if hex.len() != 2 * SIZE {
+        return None;
+    }
+    let digit = |character: u8| match character {
+        b'0'..=b'9' => Some(character - b'0'),
+        b'a'..=b'f' => Some(character - b'a' + 10),
+        _ => None,
+    };
+    let mut bytes = [0u8; SIZE];
+    for (byte, pair) in bytes.iter_mut().zip_eq(hex.chunks_exact(2)) {
+        *byte = (digit(pair[0])? << 4) | digit(pair[1])?;
+    }
+    Some(bytes)
+}
+
 /// Enum to represent the allowed set of Merkle tree operations.
+///
+/// An operation has a legacy form, whose IDs are field elements, and a digest form, whose IDs are 64-byte
+/// digests. The six digest variants mirror the six legacy variants. The variant of the byte form of a legacy
+/// operation is 0 to 5. The variant of the byte form of a digest operation is 6 to 11, in the same order. The
+/// JSON-string of a digest operation holds each ID as lowercase hex.
+///
+/// `FromBytes`, `FromBits`, `FromStr` and `Deserialize` read a legacy operation only. They reject a digest
+/// operation, because they read data from peers, and a node that accepts a digest operation there disagrees
+/// with a node that rejects it. [`FinalizeOperation::read_le_any_form`] and
+/// [`FinalizeOperation::from_str_any_form`] read both forms. `ToBytes`, `ToBits`, `Display` and `Serialize`
+/// write both forms.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum FinalizeOperation<N: Network> {
     /// Appends a mapping to the program tree, as (`mapping ID`).
@@ -43,6 +85,21 @@ pub enum FinalizeOperation<N: Network> {
     ReplaceMapping(Field<N>),
     /// Removes a mapping from the program tree, as (`mapping ID`).
     RemoveMapping(Field<N>),
+    /// Appends a mapping to the program tree, as (`digest mapping ID`).
+    InitializeMappingDigest([u8; 64]),
+    /// Inserts a key-value leaf into the mapping tree,
+    /// as (`digest mapping ID`, `digest key ID`, `digest value ID`).
+    InsertKeyValueDigest([u8; 64], [u8; 64], [u8; 64]),
+    /// Updates the key-value leaf in the mapping tree,
+    /// as (`digest mapping ID`, `digest key ID`, `digest value ID`).
+    UpdateKeyValueDigest([u8; 64], [u8; 64], [u8; 64]),
+    /// Removes the key-value leaf in the mapping tree,
+    /// as (`digest mapping ID`, `digest key ID`).
+    RemoveKeyValueDigest([u8; 64], [u8; 64]),
+    /// Replaces a mapping from the program tree, as (`digest mapping ID`).
+    ReplaceMappingDigest([u8; 64]),
+    /// Removes a mapping from the program tree, as (`digest mapping ID`).
+    RemoveMappingDigest([u8; 64]),
 }
 
 impl<N: Network> FinalizeOperation<N> {
@@ -114,6 +171,70 @@ pub(crate) mod test_helpers {
     /// Samples a random `RemoveMapping`.
     pub(crate) fn sample_remove_mapping(rng: &mut TestRng) -> FinalizeOperation<CurrentNetwork> {
         FinalizeOperation::RemoveMapping(Uniform::rand(rng))
+    }
+
+    /// Samples a random digest ID.
+    fn sample_digest_id(rng: &mut TestRng) -> [u8; 64] {
+        core::array::from_fn(|_| Uniform::rand(rng))
+    }
+
+    /// Returns the digest ID whose byte `i` is `start + 3 * i`, modulo 256.
+    pub(crate) fn digest_id_pattern(start: u8) -> [u8; 64] {
+        let mut digest_id = [0u8; 64];
+        let mut value = start;
+        for byte in digest_id.iter_mut() {
+            *byte = value;
+            value = value.wrapping_add(3);
+        }
+        digest_id
+    }
+
+    /// Returns the digest finalize operation of each variant, in the order of the variants, with the given
+    /// mapping ID, key ID and value ID.
+    pub(crate) fn digest_finalize_operations(
+        mapping_id: [u8; 64],
+        key_id: [u8; 64],
+        value_id: [u8; 64],
+    ) -> [FinalizeOperation<CurrentNetwork>; 6] {
+        [
+            FinalizeOperation::InitializeMappingDigest(mapping_id),
+            FinalizeOperation::InsertKeyValueDigest(mapping_id, key_id, value_id),
+            FinalizeOperation::UpdateKeyValueDigest(mapping_id, key_id, value_id),
+            FinalizeOperation::RemoveKeyValueDigest(mapping_id, key_id),
+            FinalizeOperation::ReplaceMappingDigest(mapping_id),
+            FinalizeOperation::RemoveMappingDigest(mapping_id),
+        ]
+    }
+
+    /// Returns the legacy finalize operation of each variant, in the order of the variants, with the given
+    /// mapping ID, key ID and value ID.
+    pub(crate) fn legacy_finalize_operations(
+        mapping_id: Field<CurrentNetwork>,
+        key_id: Field<CurrentNetwork>,
+        value_id: Field<CurrentNetwork>,
+    ) -> [FinalizeOperation<CurrentNetwork>; 6] {
+        [
+            FinalizeOperation::InitializeMapping(mapping_id),
+            FinalizeOperation::InsertKeyValue(mapping_id, key_id, value_id),
+            FinalizeOperation::UpdateKeyValue(mapping_id, key_id, value_id),
+            FinalizeOperation::RemoveKeyValue(mapping_id, key_id),
+            FinalizeOperation::ReplaceMapping(mapping_id),
+            FinalizeOperation::RemoveMapping(mapping_id),
+        ]
+    }
+
+    /// The number of IDs in the finalize operation of each variant, in the order of the variants.
+    pub(crate) const NUM_IDS: [usize; 6] = [1, 3, 3, 2, 1, 1];
+
+    /// Samples a list of random digest `FinalizeOperation`, with each variant twice, in the order of the variants.
+    pub(crate) fn sample_digest_finalize_operations() -> Vec<FinalizeOperation<CurrentNetwork>> {
+        let rng = &mut TestRng::default();
+
+        (0..2)
+            .flat_map(|_| {
+                digest_finalize_operations(sample_digest_id(rng), sample_digest_id(rng), sample_digest_id(rng))
+            })
+            .collect()
     }
 
     /// Samples a list of random `FinalizeOperation`.
