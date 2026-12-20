@@ -64,10 +64,15 @@ impl<N: Network> ConfirmedTransaction<N> {
         // Count the number of `InitializeMapping` and `*KeyValue` finalize operations.
         let (num_initialize_mappings, num_key_values) =
             finalize_operations.iter().try_fold((0, 0), |(init, key_value), operation| match operation {
-                FinalizeOperation::InitializeMapping(..) => Ok((init + 1, key_value)),
+                FinalizeOperation::InitializeMapping(..) | FinalizeOperation::InitializeMappingDigest(..) => {
+                    Ok((init + 1, key_value))
+                }
                 FinalizeOperation::InsertKeyValue(..) // At the time of writing, `InsertKeyValue` is only used in tests. However, it is added for completeness, as it is a valid operation.
+                | FinalizeOperation::InsertKeyValueDigest(..)
                 | FinalizeOperation::RemoveKeyValue(..)
-                | FinalizeOperation::UpdateKeyValue(..) => Ok((init, key_value + 1)),
+                | FinalizeOperation::RemoveKeyValueDigest(..)
+                | FinalizeOperation::UpdateKeyValue(..)
+                | FinalizeOperation::UpdateKeyValueDigest(..) => Ok((init, key_value + 1)),
                 op => {
                     bail!("Transaction '{}' (deploy) contains an invalid finalize operation ({op})", transaction.id())
                 }
@@ -125,11 +130,17 @@ impl<N: Network> ConfirmedTransaction<N> {
             // Ensure the finalize operation is an insert or update key-value operation.
             match operation {
                 FinalizeOperation::InsertKeyValue(..)
+                | FinalizeOperation::InsertKeyValueDigest(..)
                 | FinalizeOperation::UpdateKeyValue(..)
-                | FinalizeOperation::RemoveKeyValue(..) => (),
+                | FinalizeOperation::UpdateKeyValueDigest(..)
+                | FinalizeOperation::RemoveKeyValue(..)
+                | FinalizeOperation::RemoveKeyValueDigest(..) => (),
                 FinalizeOperation::InitializeMapping(..)
+                | FinalizeOperation::InitializeMappingDigest(..)
                 | FinalizeOperation::ReplaceMapping(..)
-                | FinalizeOperation::RemoveMapping(..) => {
+                | FinalizeOperation::ReplaceMappingDigest(..)
+                | FinalizeOperation::RemoveMapping(..)
+                | FinalizeOperation::RemoveMappingDigest(..) => {
                     bail!("Transaction '{}' (execute) contains an invalid finalize operation type", transaction.id())
                 }
             }
@@ -155,11 +166,17 @@ impl<N: Network> ConfirmedTransaction<N> {
             // Ensure the finalize operation is an insert or update key-value operation.
             match operation {
                 FinalizeOperation::InsertKeyValue(..)
+                | FinalizeOperation::InsertKeyValueDigest(..)
                 | FinalizeOperation::UpdateKeyValue(..)
-                | FinalizeOperation::RemoveKeyValue(..) => (),
+                | FinalizeOperation::UpdateKeyValueDigest(..)
+                | FinalizeOperation::RemoveKeyValue(..)
+                | FinalizeOperation::RemoveKeyValueDigest(..) => (),
                 FinalizeOperation::InitializeMapping(..)
+                | FinalizeOperation::InitializeMappingDigest(..)
                 | FinalizeOperation::ReplaceMapping(..)
-                | FinalizeOperation::RemoveMapping(..) => {
+                | FinalizeOperation::ReplaceMappingDigest(..)
+                | FinalizeOperation::RemoveMapping(..)
+                | FinalizeOperation::RemoveMappingDigest(..) => {
                     bail!("Transaction '{}' (fee) contains an invalid finalize operation type", transaction.id())
                 }
             }
@@ -191,11 +208,17 @@ impl<N: Network> ConfirmedTransaction<N> {
             // Ensure the finalize operation is an insert or update key-value operation.
             match operation {
                 FinalizeOperation::InsertKeyValue(..)
+                | FinalizeOperation::InsertKeyValueDigest(..)
                 | FinalizeOperation::UpdateKeyValue(..)
-                | FinalizeOperation::RemoveKeyValue(..) => (),
+                | FinalizeOperation::UpdateKeyValueDigest(..)
+                | FinalizeOperation::RemoveKeyValue(..)
+                | FinalizeOperation::RemoveKeyValueDigest(..) => (),
                 FinalizeOperation::InitializeMapping(..)
+                | FinalizeOperation::InitializeMappingDigest(..)
                 | FinalizeOperation::ReplaceMapping(..)
-                | FinalizeOperation::RemoveMapping(..) => {
+                | FinalizeOperation::ReplaceMappingDigest(..)
+                | FinalizeOperation::RemoveMapping(..)
+                | FinalizeOperation::RemoveMappingDigest(..) => {
                     bail!("Transaction '{}' (fee) contains an invalid finalize operation type", transaction.id())
                 }
             }
@@ -561,6 +584,86 @@ mod test {
         let finalize_operations = vec![FinalizeOperation::RemoveMapping(Uniform::rand(rng))];
         let confirmed = ConfirmedTransaction::accepted_execute(index, tx, finalize_operations);
         assert!(confirmed.is_err());
+    }
+
+    #[test]
+    fn test_digest_finalize_operations_are_classified_as_legacy_finalize_operations() {
+        let rng = &mut TestRng::default();
+
+        let field = |rng: &mut TestRng| -> Field<CurrentNetwork> { Uniform::rand(rng) };
+        let digest = |rng: &mut TestRng| -> [u8; 64] { core::array::from_fn(|_| Uniform::rand(rng)) };
+        // The legacy and the digest finalize operation of each variant.
+        let mirrors = [
+            (FinalizeOperation::InitializeMapping(field(rng)), FinalizeOperation::InitializeMappingDigest(digest(rng))),
+            (
+                FinalizeOperation::InsertKeyValue(field(rng), field(rng), field(rng)),
+                FinalizeOperation::InsertKeyValueDigest(digest(rng), digest(rng), digest(rng)),
+            ),
+            (
+                FinalizeOperation::UpdateKeyValue(field(rng), field(rng), field(rng)),
+                FinalizeOperation::UpdateKeyValueDigest(digest(rng), digest(rng), digest(rng)),
+            ),
+            (
+                FinalizeOperation::RemoveKeyValue(field(rng), field(rng)),
+                FinalizeOperation::RemoveKeyValueDigest(digest(rng), digest(rng)),
+            ),
+            (FinalizeOperation::ReplaceMapping(field(rng)), FinalizeOperation::ReplaceMappingDigest(digest(rng))),
+            (FinalizeOperation::RemoveMapping(field(rng)), FinalizeOperation::RemoveMappingDigest(digest(rng))),
+        ];
+        let is_key_value = [false, true, true, true, false, false];
+
+        let execute = crate::transaction::test_helpers::sample_execution_transaction_with_fee(true, rng, 0);
+        let fee = crate::transaction::test_helpers::sample_fee_public_transaction(rng);
+        let rejected_deployment = crate::rejected::test_helpers::sample_rejected_deployment(2, 0, false, rng);
+        let rejected_execution = crate::rejected::test_helpers::sample_rejected_execution(rng);
+
+        // An execute transaction and a fee transaction hold key-value operations only.
+        for ((legacy, digest), is_key_value) in mirrors.into_iter().zip_eq(is_key_value) {
+            for operation in [legacy, digest] {
+                let operations = vec![operation];
+                assert_eq!(
+                    ConfirmedTransaction::accepted_execute(0, execute.clone(), operations.clone()).is_ok(),
+                    is_key_value
+                );
+                assert_eq!(
+                    ConfirmedTransaction::rejected_deploy(
+                        0,
+                        fee.clone(),
+                        rejected_deployment.clone(),
+                        operations.clone()
+                    )
+                    .is_ok(),
+                    is_key_value
+                );
+                assert_eq!(
+                    ConfirmedTransaction::rejected_execute(0, fee.clone(), rejected_execution.clone(), operations)
+                        .is_ok(),
+                    is_key_value
+                );
+            }
+        }
+
+        // A deploy transaction with a public fee holds `InitializeMapping` operations and key-value operations.
+        let deploy = crate::transaction::test_helpers::sample_deployment_transaction(2, 0, false, false, rng);
+        let accepts = |operations: &[FinalizeOperation<CurrentNetwork>]| {
+            ConfirmedTransaction::accepted_deploy(0, deploy.clone(), operations.to_vec()).is_ok()
+        };
+        let mut num_accepted = 0;
+        for (legacy_first, digest_first) in mirrors {
+            for (legacy_second, digest_second) in mirrors {
+                let accepted = accepts(&[legacy_first, legacy_second]);
+                assert_eq!(accepts(&[digest_first, digest_second]), accepted);
+                assert_eq!(accepts(&[legacy_first, digest_second]), accepted);
+                assert_eq!(accepts(&[digest_first, legacy_second]), accepted);
+                num_accepted += usize::from(accepted);
+            }
+            assert_eq!(accepts(&[digest_first]), accepts(&[legacy_first]));
+        }
+        // The six orders of `InitializeMapping` with a key-value operation.
+        assert_eq!(num_accepted, 6);
+        assert!(accepts(&[mirrors[0].1, mirrors[2].1]));
+        assert!(!accepts(&[mirrors[0].1, mirrors[4].1]));
+        assert!(!accepts(&[mirrors[0].1, mirrors[5].1]));
     }
 
     #[test]
