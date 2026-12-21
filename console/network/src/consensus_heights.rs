@@ -99,6 +99,7 @@ pub enum ConsensusVersion {
     V23 = 23,
     /// V24: Activates the deployment freeze: while `aleo_protocol_controls.aleo/freeze[0u8]` is in force,
     ///      every deployment is rejected with its fee charged, without being verified.
+    ///      Requires named record arguments in static calls to match the declared program ID and record name.
     V24 = 24,
 }
 
