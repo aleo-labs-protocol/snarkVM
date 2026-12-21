@@ -13,41 +13,97 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The record commitments tree's maps: what a block writes to them and removes from them, and the
-//! startup pass that rebuilds the tree from them and builds them for blocks stored without them.
+//! The record commitments tree: its maps, what a block writes to them and removes from them, and the steps
+//! that build them for the blocks a store holds without them.
 //!
 //! The leaves are the record commitments of every block, in the order of `Block::commitments`, block
 //! by block from genesis. The maps hold every block up to the watermark, and are trusted only with one:
-//! - the leaf map, `leaf index -> commitment`, from which the tree is rebuilt at startup, and the reverse
-//!   leaf map, `commitment -> leaf index`, from which a commitment's path is found;
+//! - the leaf map, `leaf index -> commitment`, from which the tree is rebuilt, and the reverse leaf map,
+//!   `commitment -> leaf index`, from which a commitment's path is found;
 //! - the count map, `height -> number of leaves after the block`, for every height;
 //! - the root map, `height -> root after the block`, and the reverse root map, `root -> first height
 //!   after which it is the root`, for the heights from the anchor height on. A root in the reverse map
 //!   is an anchor.
 //!
 //! A commitment that occurs more than once maps to its first leaf in the reverse leaf map. The entry is
-//! then the same whether inserts or the startup pass wrote it, and stays when a block that holds a later
-//! leaf of the commitment is removed. The VM and block verification reject a repeated commitment, but the
-//! store does not check for one.
+//! then the same whether inserts or the steps wrote it, and stays when a block that holds a later leaf of
+//! the commitment is removed. The VM and block verification reject a repeated commitment, but the store
+//! does not check for one.
+//!
+//! # States
+//!
+//! A `BlockStore` holds the record commitments tree in one of two states, in `Trees::commitments`:
+//!
+//! ```text
+//!   open: the maps reach the latest block,        open: the maps end below the latest block, are
+//!   and the tree rebuilt from them matches        being cleared, or do not match the blocks
+//!                     |                                            |
+//!                     v                                            v
+//!               +-----------+   advance_commitments_tree:   +-----------+
+//!               |   ready   | <---------------------------- |  behind   |
+//!               +-----------+   the maps reach the latest   +-----------+
+//!                 insert,       block, and the size check      insert, remove,
+//!                 remove        passes                         advance_commitments_tree
+//! ```
+//!
+//! - *Behind* (`None`): the maps end at the watermark, below the latest block, or hold the leftovers of
+//!   a clear and no watermark. There is no tree in memory, and every read of the tree or its maps fails.
+//!   An insert writes nothing to the maps. A removal of a block at or below the watermark rolls the maps
+//!   and the watermark back in the block's batch; a removal above it changes nothing in the maps.
+//! - *Ready* (`Some`): the maps reach the latest block, and the tree in memory matches them. An insert
+//!   appends the block to the tree and writes its entries and the watermark in the block's batch; a
+//!   removal removes them in the same way.
+//!
+//! The open reads the watermark and the ends of the maps, but no block. It enters *ready* if the
+//! watermark is at the latest block, matches it and the anchor height, and the tree rebuilt from the
+//! leaf map matches its stored root; a store without blocks or entries is *ready* too. Otherwise it
+//! enters *behind*. If the watermark does not match, or the tree fails to rebuild, the open first
+//! removes the watermark, so that the steps clear the maps and build them again. A secondary instance
+//! writes nothing, and its steps fail: it is *ready* only if it opens over maps that reach the latest block.
+//!
+//! Only [`BlockStore::advance_commitments_tree`] moves the tree from *behind* to *ready*, and nothing
+//! moves it back while the store is open. Each call is one step: it clears a chunk of leftover entries,
+//! rebuilds its own tree from the leaf map, or reads a chunk of blocks after the watermark and writes
+//! their entries and the new watermark. When the maps reach the latest block, it checks the leaf count
+//! against the record commitments in the store, and installs its tree.
+//!
+//! # Locks
+//!
+//! - `BlockStore::trees` guards the block tree, the state, and `Trees::removal_epoch`. An insert and a
+//!   removal hold its write lock across the block's batch. A step holds it to write a chunk and to
+//!   install its tree, and checks first that no removal ran since it read: a removal between the reading
+//!   and the writing of a step makes the step write nothing.
+//! - `BlockStore::prepared_roots` guards a block stored by `insert_deferring_block_tree` and not yet
+//!   committed. A step installs its tree only while no such block waits, because that block was stored
+//!   without entries in the maps.
+//! - `BlockStore::commitments_step` lets one step run at a time; a second caller waits. It holds the
+//!   tree the steps build, from one step to the next.
+//!
+//! A step takes them in the order `commitments_step`, `prepared_roots`, `trees`, as an insert and a removal
+//! take the last two. It writes outside the store's atomic batch, with
+//! [`BlockStorage::write_commitments_outside_batch`]: the VM keeps a block's batch open or paused across
+//! calls that hold none of these locks, and a batch opened from the step's thread then would join that
+//! block's batch, or be discarded with it.
 
 use super::*;
 
-use std::{collections::HashSet, ops::RangeInclusive, time::Instant};
+use std::{collections::HashSet, time::Instant};
 use tracing::warn;
 
-/// The number of heights the startup pass reads and writes in one batch. Unit tests use a small chunk,
-/// so several chunks fit in a short chain.
-pub(super) const COMMITMENTS_BACKFILL_CHUNK_HEIGHTS: u32 = if cfg!(test) { 16 } else { 10_000 };
-
-/// The number of leaves read from the leaf map per append when the tree is rebuilt at startup.
+/// The number of leaves read from the leaf map per append when a tree is rebuilt from it.
 const COMMITMENTS_LOAD_CHUNK_LEAVES: u64 = 1 << 18;
 
-/// The number of leaves the open reads per append. Unit tests use a small chunk, so several chunks fit in
-/// a short chain.
+/// The number of leaves the open and the steps read per append. Unit tests use a small chunk, so several
+/// chunks fit in a short chain.
 const COMMITMENTS_OPEN_LOAD_CHUNK_LEAVES: u64 = if cfg!(test) { 8 } else { COMMITMENTS_LOAD_CHUNK_LEAVES };
 
-/// The number of entries one batch removes when the maps are cleared.
-const COMMITMENTS_CLEAR_CHUNK: usize = 100_000;
+/// The number of entries one step removes from the maps while they are cleared. Unit tests use a small
+/// chunk, so a clear takes several steps.
+const COMMITMENTS_CLEAR_CHUNK: usize = if cfg!(test) { 7 } else { 100_000 };
+
+/// The error of a read of the record commitments tree or its maps while the tree is behind.
+pub(super) const COMMITMENTS_TREE_BEHIND: &str =
+    "The record commitments tree is still being built: its maps do not reach the latest block yet";
 
 /// Returns the first height whose record commitments root is an anchor, or `None` if no root is an anchor.
 ///
@@ -68,6 +124,17 @@ pub struct CommitmentsTreeUpdate<N: Network> {
     /// Whether the block is the first after which `anchor` is the root. Only then does the reverse
     /// root map point the root at the block.
     pub first_height_of_anchor: bool,
+}
+
+/// How far [`BlockStore::advance_commitments_tree`] has built the record commitments tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommitmentsTreeProgress {
+    /// `true` if the tree is ready: its maps reach the latest block, and the tree in memory matches them.
+    pub ready: bool,
+    /// The height of the latest block the maps hold, or `None` if they hold none.
+    pub watermark_height: Option<u32>,
+    /// The height of the latest block in the store, or `None` if it holds none.
+    pub tip_height: Option<u32>,
 }
 
 /// Entries of the record commitments tree's maps and its watermark, which
@@ -111,6 +178,16 @@ pub(super) struct CommitmentsWatermark<N: Network> {
     pub(super) leaves: u64,
 }
 
+impl<N: Network> CommitmentsWatermark<N> {
+    /// Returns the stored form of the watermark.
+    fn to_bytes(self) -> Result<Vec<u8>> {
+        let mut bytes = self.height.to_bytes_le()?;
+        self.block_hash.write_le(&mut bytes)?;
+        self.leaves.write_le(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
 /// Returns the committed watermark, or `None` if the maps hold no block.
 pub(super) fn get_commitments_watermark<N: Network, B: BlockStorage<N>>(
     storage: &B,
@@ -133,14 +210,17 @@ fn set_commitments_watermark<N: Network, B: BlockStorage<N>>(
     watermark: Option<CommitmentsWatermark<N>>,
 ) -> Result<()> {
     match watermark {
-        Some(CommitmentsWatermark { height, block_hash, leaves }) => {
-            let mut bytes = height.to_bytes_le()?;
-            block_hash.write_le(&mut bytes)?;
-            leaves.write_le(&mut bytes)?;
-            storage.block_metadata_map().insert(BlockMetadataKey::CommitmentsTree, bytes)
+        Some(watermark) => {
+            storage.block_metadata_map().insert(BlockMetadataKey::CommitmentsTree, watermark.to_bytes()?)
         }
         None => storage.block_metadata_map().remove(&BlockMetadataKey::CommitmentsTree),
     }
+}
+
+/// Removes the watermark, so that the maps are not trusted and the steps clear them. Writes outside the
+/// atomic batch.
+fn remove_commitments_watermark<N: Network, B: BlockStorage<N>>(storage: &B) -> Result<()> {
+    storage.write_commitments_outside_batch(CommitmentsMapsWrite { watermark: Some(None), ..Default::default() })
 }
 
 /// Returns the leaves `block` adds to the record commitments tree.
@@ -198,14 +278,18 @@ pub(super) fn insert_block_commitments<N: Network, B: BlockStorage<N>>(
 }
 
 /// Removes the entries of the block at `height`, which must be the highest block the maps hold, and moves
-/// the watermark to the block below. Does nothing if the maps do not hold the block. Call it in the batch
-/// that removes the block.
+/// the watermark to the block below, if the maps hold the block: if its height is at or below the
+/// committed watermark. Does nothing otherwise, and nothing without a watermark: the maps then hold the
+/// leftovers of a clear. Call it in the batch that removes the block, once per block, from the highest.
 ///
 /// The reverse root map entry goes only if it points at `height`: a block without record commitments
 /// repeats the root of the block below, whose entry stays.
 pub(super) fn remove_block_commitments<N: Network, B: BlockStorage<N>>(storage: &B, height: u32) -> Result<()> {
-    let Some(leaves_after) = storage.commitment_count_map().get_confirmed(&height)?.map(|count| *count) else {
+    if get_commitments_watermark::<N, B>(storage)?.is_none_or(|watermark| height > watermark.height) {
         return Ok(());
+    }
+    let Some(leaves_after) = storage.commitment_count_map().get_confirmed(&height)?.map(|count| *count) else {
+        bail!("Failed to remove block {height}: the record commitments tree has no leaf count for it");
     };
     let (watermark, leaves_before) = match height.checked_sub(1) {
         Some(below) => {
@@ -279,82 +363,51 @@ pub(super) fn find_commitment_leaf_index<N: Network, B: BlockStorage<N>>(
     Ok(storage.reverse_commitment_leaf_map().get_confirmed(commitment)?.map(|index| u64::from(*index)))
 }
 
-/// The record commitments tree a block store opens with.
-pub(super) struct OpenedCommitmentsTree<N: Network> {
-    /// The tree.
-    pub(super) tree: CommitmentsTree<N>,
-    /// `false` if the tree lacks blocks the store holds.
-    pub(super) complete: bool,
-}
-
-/// Returns the record commitments tree of a store whose latest block is at `latest_height`.
+/// Returns the record commitments tree of a store whose latest block is at `latest_height`, or `None` if
+/// the tree is behind. Reads no block, only the watermark, the ends of the maps and the leaf map.
 ///
-/// The tree is rebuilt from the leaf map up to the watermark. If the maps hold entries without a
-/// watermark, as an interrupted clear leaves them, the clear is finished. If the watermark does not
-/// match the blocks, or the rebuilt tree does not match its stored root, the maps are cleared and
-/// rebuilt. If the maps lack blocks, they are built for them, in resumable chunks, and the leaves are
-/// then checked against the number of record commitments in the store. A store that is not `writable`
-/// does none of this, and gets the tree its maps hold, if they hold one.
+/// If the watermark does not match the blocks or the anchor height, or the tree rebuilt from the leaf map
+/// does not match its stored root, a `writable` store removes the watermark, so that the steps clear the
+/// maps and build them again.
 pub(super) fn open_commitments_tree<N: Network, B: BlockStorage<N>>(
     storage: &B,
     latest_height: Option<u32>,
     anchor_height: Option<u32>,
     writable: bool,
-) -> Result<OpenedCommitmentsTree<N>> {
-    let empty = || -> Result<CommitmentsTree<N>> { N::merkle_tree_bhp(&[]) };
-    let mut watermark = get_commitments_watermark(storage)?;
-    if watermark.is_none() && commitments_maps_hold_entries(storage) {
-        if !writable {
-            return Ok(OpenedCommitmentsTree { tree: empty()?, complete: false });
+) -> Result<Option<CommitmentsTree<N>>> {
+    let Some(watermark) = get_commitments_watermark(storage)? else {
+        // Without a watermark, the maps are empty or hold the leftovers of a clear.
+        if commitments_maps_hold_entries(storage) {
+            warn!("The record commitments tree's maps hold entries without a watermark; the steps finish their clear");
+            return Ok(None);
         }
-        warn!("The record commitments tree's maps hold entries without a watermark; finishing their clear");
-        clear_commitments_maps(storage)?;
-    }
+        return match latest_height {
+            Some(_) => Ok(None),
+            None => Ok(Some(N::merkle_tree_bhp(&[])?)),
+        };
+    };
     // A watermark that does not match the blocks cannot be trusted: its maps may hold other blocks.
-    if let Some(found) = watermark
-        && !(watermark_matches_blocks(storage, &found, latest_height)?
-            && root_map_matches_anchor_height(storage, &found, anchor_height)?)
+    if !(watermark_matches_blocks(storage, &watermark, latest_height)?
+        && root_map_matches_anchor_height(storage, &watermark, anchor_height)?)
     {
-        if !writable {
-            return Ok(OpenedCommitmentsTree { tree: empty()?, complete: false });
+        if writable {
+            warn!("The record commitments tree's maps do not match the blocks or the anchor height; rebuilding them");
+            remove_commitments_watermark(storage)?;
         }
-        warn!("The record commitments tree's maps do not match the blocks or the anchor height; rebuilding them");
-        clear_commitments_maps(storage)?;
-        watermark = None;
+        return Ok(None);
     }
-    let mut tree = match watermark {
-        Some(found) => match load_commitments_tree(storage, &found, COMMITMENTS_OPEN_LOAD_CHUNK_LEAVES) {
-            Ok(tree) => tree,
-            Err(error) if writable => {
-                warn!("Failed to load the record commitments tree ({error}); rebuilding its maps");
-                clear_commitments_maps(storage)?;
-                watermark = None;
-                empty()?
-            }
-            Err(error) => return Err(error),
-        },
-        None => empty()?,
-    };
-
-    let Some(latest_height) = latest_height else {
-        return Ok(OpenedCommitmentsTree { tree, complete: true });
-    };
-    let next_height = watermark.map_or(0, |found| found.height + 1);
-    if next_height > latest_height {
-        return Ok(OpenedCommitmentsTree { tree, complete: true });
+    if Some(watermark.height) != latest_height {
+        return Ok(None);
     }
-    if !writable {
-        return Ok(OpenedCommitmentsTree { tree, complete: false });
+    match load_commitments_tree(storage, &watermark, COMMITMENTS_OPEN_LOAD_CHUNK_LEAVES) {
+        Ok(tree) => Ok(Some(tree)),
+        Err(error) if writable => {
+            warn!("Failed to load the record commitments tree ({error}); rebuilding its maps");
+            remove_commitments_watermark(storage)?;
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
-    backfill_commitments_tree(
-        storage,
-        &mut tree,
-        next_height..=latest_height,
-        anchor_height,
-        COMMITMENTS_BACKFILL_CHUNK_HEIGHTS,
-    )?;
-    check_commitments_tree_size(storage, &tree)?;
-    Ok(OpenedCommitmentsTree { tree, complete: true })
 }
 
 /// Returns `true` if the block at the watermark's height is the watermark's block, holding its leaves.
@@ -436,36 +489,8 @@ fn load_commitments_tree<N: Network, B: BlockStorage<N>>(
     Ok(tree)
 }
 
-/// Removes the watermark, then every entry of the maps. An interrupted run leaves entries without a
-/// watermark, which the next open does not trust: it finishes the clear.
-fn clear_commitments_maps<N: Network, B: BlockStorage<N>>(storage: &B) -> Result<()> {
-    // The watermark goes first, in a batch of its own. Entries an interrupted run leaves under a watermark
-    // could pass the open's checks, which read only some of them.
-    atomic_batch_scope!(storage, { set_commitments_watermark::<N, B>(storage, None) })?;
-    macro_rules! clear {
-        ($map:expr) => {{
-            let keys = $map.keys_confirmed().map(|key| key.into_owned()).collect::<Vec<_>>();
-            for chunk in keys.chunks(COMMITMENTS_CLEAR_CHUNK) {
-                atomic_batch_scope!(storage, {
-                    for key in chunk {
-                        $map.remove(key)?;
-                    }
-                    Ok(())
-                })?;
-            }
-        }};
-    }
-    // The reverse root map first: a root in it is an anchor.
-    clear!(storage.reverse_commitments_root_map());
-    clear!(storage.commitments_root_map());
-    clear!(storage.commitment_count_map());
-    clear!(storage.reverse_commitment_leaf_map());
-    clear!(storage.commitment_leaf_map());
-    Ok(())
-}
-
 /// Returns `true` if any of the maps holds an entry. Without a watermark, only an interrupted clear
-/// leaves one: every batch that writes an entry also writes the watermark.
+/// leaves one: every write of an entry also writes the watermark.
 fn commitments_maps_hold_entries<N: Network, B: BlockStorage<N>>(storage: &B) -> bool {
     storage.commitment_leaf_map().keys_confirmed().next().is_some()
         || storage.commitment_count_map().keys_confirmed().next().is_some()
@@ -474,119 +499,395 @@ fn commitments_maps_hold_entries<N: Network, B: BlockStorage<N>>(storage: &B) ->
         || storage.reverse_commitment_leaf_map().keys_confirmed().next().is_some()
 }
 
-/// Builds the maps for the blocks at `heights`, which follow the blocks `tree` holds, and appends their
-/// leaves to `tree`. Each chunk of `chunk_heights` heights is one batch that also advances the watermark,
-/// so an interrupted run resumes after the last chunk it wrote.
-///
-/// Below `anchor_height`, the leaves of a whole chunk are appended at once. From it on, each block's are
-/// appended alone, to get the root after it.
-pub(super) fn backfill_commitments_tree<N: Network, B: BlockStorage<N>>(
-    storage: &B,
-    tree: &mut CommitmentsTree<N>,
-    heights: RangeInclusive<u32>,
-    anchor_height: Option<u32>,
-    chunk_heights: u32,
-) -> Result<()> {
-    let (start, end) = heights.into_inner();
-    if start > end {
-        return Ok(());
+/// Removes up to [`COMMITMENTS_CLEAR_CHUNK`] entries of the maps, which hold no watermark, in one write
+/// outside the atomic batch: the reverse root map's first, as a root in it is an anchor, then the root
+/// map's, the counts, the leaf indexes and the leaves.
+fn clear_commitments_maps_chunk<N: Network, B: BlockStorage<N>>(storage: &B) -> Result<()> {
+    let mut left = COMMITMENTS_CLEAR_CHUNK;
+    macro_rules! take {
+        ($map:expr) => {{
+            let keys = $map.keys_confirmed().take(left).map(|key| (key.into_owned(), None)).collect::<Vec<_>>();
+            left -= keys.len();
+            keys
+        }};
     }
-    ensure!(chunk_heights > 0, "The chunk of the record commitments tree's startup pass is empty");
-    let total = u64::from(end - start) + 1;
-    info!("Building the record commitments tree for {total} blocks from block {start}");
-    let timer = Instant::now();
-    let report_every = (total / 100).max(u64::from(COMMITMENTS_BACKFILL_CHUNK_HEIGHTS));
-    let mut next_report = report_every;
+    let first_heights = take!(storage.reverse_commitments_root_map());
+    let roots = take!(storage.commitments_root_map());
+    let counts = take!(storage.commitment_count_map());
+    let leaf_indexes = take!(storage.reverse_commitment_leaf_map());
+    let leaves =
+        storage.commitment_leaf_map().keys_confirmed().take(left).map(|key| (key.into_owned(), None)).collect();
+    storage.write_commitments_outside_batch(CommitmentsMapsWrite {
+        leaves,
+        leaf_indexes,
+        counts,
+        roots,
+        first_heights,
+        watermark: None,
+    })
+}
 
-    let mut chunk_start = start;
-    loop {
-        let chunk_end = end.min(chunk_start.saturating_add(chunk_heights - 1));
-        let blocks = cfg_into_iter!(chunk_start..=chunk_end)
-            .map(|height| read_block_commitments(storage, height))
-            .collect::<Result<Vec<_>>>()?;
+/// The tree the steps build while the record commitments tree is behind: the tree over the leaves up to
+/// `watermark`, held from one step to the next.
+pub(super) struct BuildingTree<N: Network> {
+    /// The tree.
+    tree: CommitmentsTree<N>,
+    /// The watermark of the maps the tree matches, or `None` for maps that hold no block.
+    watermark: Option<CommitmentsWatermark<N>>,
+}
 
-        // Append the leaves, and record the count and, for an anchor, the root after each block.
+/// What the reading half of a step read: the blocks after `watermark`, from `start` up to at most the
+/// latest block when the step began. No block if the maps reached it.
+pub(super) struct CommitmentsChunk<N: Network> {
+    /// The watermark the step began from.
+    watermark: Option<CommitmentsWatermark<N>>,
+    /// `Trees::removal_epoch` when the step began.
+    removal_epoch: u64,
+    /// The height of the first block read.
+    start: u32,
+    /// The hash and the record commitments of each block read, in height order.
+    blocks: Vec<(N::BlockHash, Vec<Field<N>>)>,
+    /// Whether each record commitment of `blocks`, in order, has a leaf index from a block below.
+    indexed_before: Vec<bool>,
+}
+
+/// The outcome of the reading half of a step.
+pub(super) enum CommitmentsStep<N: Network> {
+    /// The step is done.
+    Done(CommitmentsTreeProgress),
+    /// The step read a chunk, for its writing half.
+    Read(CommitmentsChunk<N>),
+}
+
+/// Returns the height of the latest block in the trees, or `None` if they hold none.
+fn tip_height<N: Network>(trees: &Trees<N>) -> Result<Option<u32>> {
+    Ok(u32::try_from(trees.block.number_of_leaves())?.checked_sub(1))
+}
+
+impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
+    /// Does one bounded step of building the record commitments tree, and returns how far it is. A caller
+    /// calls it until the tree is ready; see the `commitments_tree` module for the states.
+    ///
+    /// While the tree is behind, a step does one of these, in this order of need:
+    /// - removes up to a chunk of the leftover entries of a clear;
+    /// - rebuilds its own tree from the leaf map, after the open and after a change it cannot follow;
+    /// - reads up to `max_heights` blocks after the watermark, in parallel, and writes their entries and the
+    ///   new watermark in one write.
+    ///
+    /// When the maps reach the latest block, the step checks the number of leaves against the number of
+    /// record commitments in the store and, if no block waits to be committed, makes the tree ready. Blocks
+    /// may be inserted and removed meanwhile: a step after which a removal ran writes nothing.
+    ///
+    /// One step runs at a time: a second caller waits for the first. Fails on a secondary instance while
+    /// the tree is behind, as it cannot write. If the size check fails, the step removes the watermark, so
+    /// that the following steps clear the maps, build them again, and check them again.
+    pub fn advance_commitments_tree(&self, max_heights: u32) -> Result<CommitmentsTreeProgress> {
+        let mut building = self.commitments_step.lock();
+        match self.read_commitments_chunk(&mut building, max_heights)? {
+            CommitmentsStep::Done(progress) => Ok(progress),
+            CommitmentsStep::Read(chunk) => self.write_commitments_chunk(&mut building, chunk),
+        }
+    }
+
+    /// Returns how far the record commitments tree is.
+    fn commitments_progress(&self) -> Result<CommitmentsTreeProgress> {
+        let trees = self.trees.read();
+        Ok(CommitmentsTreeProgress {
+            ready: trees.commitments.is_some(),
+            watermark_height: get_commitments_watermark(&self.storage)?.map(|watermark| watermark.height),
+            tip_height: tip_height(&trees)?,
+        })
+    }
+
+    /// The reading half of a step: everything but the writing of a chunk and the switch to ready. Holds
+    /// no lock but `commitments_step` while it reads blocks.
+    pub(super) fn read_commitments_chunk(
+        &self,
+        building: &mut Option<BuildingTree<N>>,
+        max_heights: u32,
+    ) -> Result<CommitmentsStep<N>> {
+        ensure!(max_heights > 0, "A step of the record commitments tree must read at least one block");
+        let (tip, removal_epoch) = {
+            let trees = self.trees.read();
+            if trees.commitments.is_some() {
+                *building = None;
+                drop(trees);
+                return Ok(CommitmentsStep::Done(self.commitments_progress()?));
+            }
+            (tip_height(&trees)?, trees.removal_epoch)
+        };
+        ensure!(
+            aleo_secondary_ledger_dir(N::ID, self.storage.storage_mode()).is_none(),
+            "A secondary instance cannot build the record commitments tree: {COMMITMENTS_TREE_BEHIND}"
+        );
+        let watermark = get_commitments_watermark(&self.storage)?;
+
+        // Finish a clear before anything else.
+        if watermark.is_none() && commitments_maps_hold_entries(&self.storage) {
+            *building = None;
+            clear_commitments_maps_chunk(&self.storage)?;
+            return Ok(CommitmentsStep::Done(self.commitments_progress()?));
+        }
+
+        // Bring the step's tree to the watermark.
+        if !self.align_building_tree(building, watermark)? {
+            return Ok(CommitmentsStep::Done(self.commitments_progress()?));
+        }
+
+        // Read the blocks after the watermark, up to the latest block when the step began.
+        let start = watermark.map_or(0, |watermark| watermark.height + 1);
+        let blocks = match tip.filter(|tip| start <= *tip) {
+            Some(tip) => {
+                let end = tip.min(start.saturating_add(max_heights - 1));
+                cfg_into_iter!(start..=end)
+                    .map(|height| read_block_commitments(&self.storage, height))
+                    .collect::<Result<Vec<_>>>()
+            }
+            None => Ok(Vec::new()),
+        };
+        let read = blocks.and_then(|blocks| {
+            let commitments = blocks.iter().flat_map(|(_, commitments)| commitments).collect::<Vec<_>>();
+            let indexed_before = cfg_iter!(commitments)
+                .map(|commitment| self.storage.reverse_commitment_leaf_map().contains_key_confirmed(*commitment))
+                .collect::<Result<Vec<_>>>()?;
+            Ok((blocks, indexed_before))
+        });
+        match read {
+            Ok((blocks, indexed_before)) => {
+                Ok(CommitmentsStep::Read(CommitmentsChunk { watermark, removal_epoch, start, blocks, indexed_before }))
+            }
+            // A removal may have taken blocks away while the step read them.
+            Err(_) if self.trees.read().removal_epoch != removal_epoch => {
+                Ok(CommitmentsStep::Done(self.commitments_progress()?))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Brings the step's tree to `watermark`: keeps it, rolls it back after a removal, or rebuilds it from
+    /// the leaf map. Returns `false` if the tree fails to rebuild: the watermark is then removed, so that
+    /// the next steps clear the maps.
+    ///
+    /// Between two steps, only removals change the maps, and only from the top, so a tree ahead of the
+    /// watermark is rolled back to it.
+    fn align_building_tree(
+        &self,
+        building: &mut Option<BuildingTree<N>>,
+        watermark: Option<CommitmentsWatermark<N>>,
+    ) -> Result<bool> {
+        if let Some(built) = building.as_mut()
+            && built.watermark != watermark
+        {
+            let built_leaves = u64::try_from(built.tree.number_of_leaves())?;
+            let rolled_back = match (built.watermark, watermark) {
+                // The tree rejects removing zero leaves.
+                (Some(above), Some(watermark))
+                    if watermark.height < above.height && watermark.leaves == built_leaves =>
+                {
+                    true
+                }
+                (Some(above), Some(watermark))
+                    if watermark.height < above.height && 0 < watermark.leaves && watermark.leaves < built_leaves =>
+                {
+                    built.tree.remove_last_n(usize::try_from(built_leaves - watermark.leaves)?).is_ok()
+                }
+                (Some(_), Some(_)) => false,
+                (Some(_), None) => {
+                    built.tree = N::merkle_tree_bhp(&[])?;
+                    true
+                }
+                (None, _) => false,
+            };
+            match rolled_back {
+                true => built.watermark = watermark,
+                false => *building = None,
+            }
+        }
+        if building.is_none() {
+            let tree = match &watermark {
+                Some(watermark) => load_commitments_tree(&self.storage, watermark, COMMITMENTS_OPEN_LOAD_CHUNK_LEAVES),
+                None => N::merkle_tree_bhp(&[]),
+            };
+            match tree {
+                Ok(tree) => *building = Some(BuildingTree { tree, watermark }),
+                Err(error) => {
+                    warn!("Failed to load the record commitments tree ({error}); rebuilding its maps");
+                    remove_commitments_watermark(&self.storage)?;
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// The writing half of a step: appends the chunk's leaves to the step's tree, and writes the chunk's
+    /// entries and the new watermark in one write, if no removal ran since the step began. Then, if the
+    /// maps reach the latest block, checks their size and makes the tree ready.
+    pub(super) fn write_commitments_chunk(
+        &self,
+        building: &mut Option<BuildingTree<N>>,
+        chunk: CommitmentsChunk<N>,
+    ) -> Result<CommitmentsTreeProgress> {
+        let Some(built) = building.as_mut() else { bail!("The record commitments tree's step has no tree") };
+        ensure!(built.watermark == chunk.watermark, "The record commitments tree's step read from another watermark");
+        if let Some((top_hash, _)) = chunk.blocks.last() {
+            let leaves_before = u64::try_from(built.tree.number_of_leaves())?;
+            let (write, watermark) = match self.chunk_write(&mut built.tree, &chunk, *top_hash) {
+                Ok(written) => written,
+                Err(error) => {
+                    *building = None;
+                    return Err(error);
+                }
+            };
+            let appended = built.tree.number_of_leaves().saturating_sub(usize::try_from(leaves_before)?);
+            match self.write_chunk_if_unchanged(&chunk, write, &watermark) {
+                Ok(true) => built.watermark = Some(watermark),
+                Ok(false) => {
+                    // A removal ran since the step began. The tree goes back to the watermark it began from.
+                    // The tree rejects removing zero leaves.
+                    if appended > 0 && built.tree.remove_last_n(appended).is_err() {
+                        *building = None;
+                    }
+                    return self.commitments_progress();
+                }
+                Err(error) => {
+                    *building = None;
+                    return Err(error);
+                }
+            }
+        }
+        self.finish_commitments_tree(building)
+    }
+
+    /// Writes `write`, the entries of `chunk` and the new `watermark`, if no removal ran since the step began.
+    /// Returns whether it wrote. Holds the trees' write lock, which keeps removals out, until the write
+    /// returns.
+    fn write_chunk_if_unchanged(
+        &self,
+        chunk: &CommitmentsChunk<N>,
+        write: CommitmentsMapsWrite<N>,
+        watermark: &CommitmentsWatermark<N>,
+    ) -> Result<bool> {
+        let trees = self.trees.write();
+        let unchanged = trees.removal_epoch == chunk.removal_epoch
+            && get_commitments_watermark(&self.storage)? == chunk.watermark
+            && self.storage.get_block_hash(watermark.height)? == Some(watermark.block_hash);
+        if unchanged {
+            self.storage.write_commitments_outside_batch(write)?;
+        }
+        Ok(unchanged)
+    }
+
+    /// Appends the leaves of `chunk` to `tree`, and returns the entries and the watermark to write for it.
+    /// The block at the top of the chunk has the hash `top_hash`.
+    ///
+    /// Below the anchor height, the leaves of the whole chunk are appended at once. From it on, each block's
+    /// are appended alone, to get the root after it.
+    fn chunk_write(
+        &self,
+        tree: &mut CommitmentsTree<N>,
+        chunk: &CommitmentsChunk<N>,
+        top_hash: N::BlockHash,
+    ) -> Result<(CommitmentsMapsWrite<N>, CommitmentsWatermark<N>)> {
         let leaves_before = u64::try_from(tree.number_of_leaves())?;
+        let mut write = CommitmentsMapsWrite::default();
         let mut leaves = leaves_before;
         let mut pending = Vec::new();
-        let mut entries = Vec::with_capacity(blocks.len());
-        for (height, (_, commitments)) in (chunk_start..=chunk_end).zip_eq(&blocks) {
+        for (height, (_, commitments)) in (chunk.start..).zip(&chunk.blocks) {
             leaves += u64::try_from(commitments.len())?;
             pending.extend(commitments.iter().map(|commitment| commitment.to_bits_le()));
-            let anchor = match anchor_height {
-                Some(anchor_height) if height >= anchor_height => {
-                    tree.append(&pending)?;
-                    pending.clear();
-                    Some((*tree.root(), !commitments.is_empty() || height == anchor_height))
+            write.counts.push((height, Some(leaves)));
+            if let Some(anchor_height) = self.commitments_anchor_height
+                && height >= anchor_height
+            {
+                tree.append(&pending)?;
+                pending.clear();
+                write.roots.push((height, Some(*tree.root())));
+                // A block without record commitments repeats the root of the block below, unless it is the
+                // first anchor.
+                if !commitments.is_empty() || height == anchor_height {
+                    write.first_heights.push((*tree.root(), Some(height)));
                 }
-                _ => None,
-            };
-            entries.push((height, leaves, anchor));
+            }
         }
         tree.append(&pending)?;
         drop(pending);
 
-        let Some((block_hash, _)) = blocks.last() else {
-            bail!("The startup pass read no block from {chunk_start} to {chunk_end}");
-        };
-        let watermark = CommitmentsWatermark { height: chunk_end, block_hash: *block_hash, leaves };
-        let commitments = blocks.iter().flat_map(|(_, commitments)| commitments).collect::<Vec<_>>();
-        // Whether an earlier chunk gave each commitment a leaf index.
-        let indexed_before = cfg_iter!(commitments)
-            .map(|commitment| storage.reverse_commitment_leaf_map().contains_key_confirmed(*commitment))
-            .collect::<Result<Vec<_>>>()?;
-        atomic_batch_scope!(storage, {
-            let mut indexed = HashSet::with_capacity(commitments.len());
-            for ((index, commitment), indexed_before) in (leaves_before..).zip(&commitments).zip_eq(&indexed_before) {
-                let key = leaf_key(index)?;
-                storage.commitment_leaf_map().insert(key, **commitment)?;
-                if !indexed_before && indexed.insert(*commitment) {
-                    storage.reverse_commitment_leaf_map().insert(**commitment, key)?;
-                }
+        let commitments = chunk.blocks.iter().flat_map(|(_, commitments)| commitments);
+        let mut indexed = HashSet::with_capacity(chunk.indexed_before.len());
+        write.leaves.reserve(chunk.indexed_before.len());
+        for ((index, commitment), indexed_before) in (leaves_before..).zip(commitments).zip_eq(&chunk.indexed_before) {
+            let key = leaf_key(index)?;
+            write.leaves.push((key, Some(*commitment)));
+            if !indexed_before && indexed.insert(*commitment) {
+                write.leaf_indexes.push((*commitment, Some(key)));
             }
-            for (height, leaves, anchor) in &entries {
-                write_height(storage, *height, *leaves, *anchor)?;
-            }
-            set_commitments_watermark(storage, Some(watermark))
-        })?;
-
-        let done = u64::from(chunk_end - start) + 1;
-        if done >= next_report && done < total {
-            let rate = done as f64 / timer.elapsed().as_secs_f64().max(f64::EPSILON);
-            let percent = 100.0 * done as f64 / total as f64;
-            let remaining = (total - done) as f64 / rate;
-            info!("Read {done} of {total} blocks ({percent:.0}%), {rate:.0} blocks/s, about {remaining:.0} s left");
-            next_report = done + report_every;
         }
-        if chunk_end == end {
-            break;
-        }
-        chunk_start = chunk_end + 1;
+        let height = chunk.start + u32::try_from(chunk.blocks.len() - 1)?;
+        let watermark = CommitmentsWatermark { height, block_hash: top_hash, leaves };
+        write.watermark = Some(Some(watermark.to_bytes()?));
+        Ok((write, watermark))
     }
-    info!(
-        "Built the record commitments tree of {} leaves up to block {end} in {:.1} s",
-        tree.number_of_leaves(),
-        timer.elapsed().as_secs_f64()
-    );
-    Ok(())
+
+    /// Makes the step's tree the store's, if the maps reach the latest block, the size check passes, and no
+    /// block waits to be committed. The size check counts the record commitments in the store outside the
+    /// locks, and counts only if no block was inserted or removed meanwhile.
+    fn finish_commitments_tree(&self, building: &mut Option<BuildingTree<N>>) -> Result<CommitmentsTreeProgress> {
+        let Some(built) = building.as_ref() else { bail!("The record commitments tree's step has no tree") };
+        let (tip, removal_epoch) = {
+            let trees = self.trees.read();
+            (tip_height(&trees)?, trees.removal_epoch)
+        };
+        if built.watermark.map(|watermark| watermark.height) != tip {
+            return self.commitments_progress();
+        }
+        let num_commitments = self.storage.transition_store().num_commitments();
+        {
+            let prepared = self.prepared_roots.lock();
+            let mut trees = self.trees.write();
+            if prepared.is_some() || trees.removal_epoch != removal_epoch || tip_height(&trees)? != tip {
+                drop(trees);
+                drop(prepared);
+                return self.commitments_progress();
+            }
+            if let Err(error) = check_commitments_tree_size(&self.storage, &built.tree, num_commitments) {
+                *building = None;
+                return Err(error);
+            }
+            // `building` holds a tree here.
+            let Some(built) = building.take() else { bail!("The record commitments tree's step has no tree") };
+            info!(
+                "The record commitments tree is ready: {} leaves up to block {}",
+                built.tree.number_of_leaves(),
+                tip.map_or_else(|| "none".to_string(), |tip| tip.to_string())
+            );
+            trees.commitments = Some(built.tree);
+        }
+        self.commitments_progress()
+    }
 }
 
-/// Checks that the tree has one leaf per record commitment in the store. On a mismatch, clears the maps,
-/// so that the next start builds them again and fails again, instead of using them.
+/// Checks that the tree has one leaf per record commitment in the store, `num_commitments`. On a mismatch,
+/// removes the watermark, so that the next steps clear the maps, build them again and fail again, instead
+/// of using them.
 ///
 /// The check assumes that no record commitment occurs twice in the chain: the tree has a leaf per record
 /// output, and the transition store a record per distinct commitment. The VM and block verification reject
-/// a repeated commitment, but the store accepts one. Only the startup pass runs this check, so a repeat in
-/// the stored history stops a node that builds the maps at startup, and not one that synced the blocks.
-fn check_commitments_tree_size<N: Network, B: BlockStorage<N>>(storage: &B, tree: &CommitmentsTree<N>) -> Result<()> {
+/// a repeated commitment, but the store accepts one. Only the steps run this check, so a repeat in the
+/// stored history stops the steps of a node that builds the maps with them, and not a node that synced the
+/// blocks.
+fn check_commitments_tree_size<N: Network, B: BlockStorage<N>>(
+    storage: &B,
+    tree: &CommitmentsTree<N>,
+    num_commitments: usize,
+) -> Result<()> {
     let leaves = tree.number_of_leaves();
-    let num_commitments = storage.transition_store().num_commitments();
     if leaves == num_commitments {
         return Ok(());
     }
     // The reverse leaf map has an entry per distinct commitment of the leaves.
     let distinct = storage.reverse_commitment_leaf_map().len_confirmed();
-    clear_commitments_maps(storage)?;
+    remove_commitments_watermark(storage)?;
     let mut findings = Vec::with_capacity(2);
     if leaves != distinct {
         findings.push(format!(
@@ -603,10 +904,10 @@ fn check_commitments_tree_size<N: Network, B: BlockStorage<N>>(storage: &B, tree
         );
     }
     bail!(
-        "The record commitments tree's startup pass appended {leaves} leaves, one per record output of the \
-         stored blocks, with {distinct} distinct commitments, but the transition store holds {num_commitments} \
-         record commitments, one per distinct commitment. {} The maps were cleared, so the next start builds \
-         and checks them again. Resync the store.",
+        "The record commitments tree's steps appended {leaves} leaves, one per record output of the stored \
+         blocks, with {distinct} distinct commitments, but the transition store holds {num_commitments} record \
+         commitments, one per distinct commitment. {} The watermark was removed, so the next steps clear the \
+         maps, and build and check them again. Resync the store.",
         findings.join(" ")
     )
 }
@@ -661,11 +962,9 @@ mod tests {
         &[],
     ];
 
-    /// The state of a store's record commitments tree and its maps, in key order.
+    /// A store's record commitments maps and their watermark, in key order.
     #[derive(Debug, PartialEq, Eq)]
-    struct Snapshot {
-        root: Field<CurrentNetwork>,
-        leaves: usize,
+    struct Maps {
         leaf_map: Vec<(u32, Field<CurrentNetwork>)>,
         reverse_leaf_map: Vec<(Field<CurrentNetwork>, u32)>,
         count_map: Vec<(u32, u64)>,
@@ -674,13 +973,8 @@ mod tests {
         watermark: Option<CommitmentsWatermark<CurrentNetwork>>,
     }
 
-    fn snapshot<B: BlockStorage<CurrentNetwork>>(store: &BlockStore<CurrentNetwork, B>) -> Snapshot {
-        let storage = &store.storage;
-        let trees = store.trees.read();
-        assert!(trees.commitments_complete);
-        Snapshot {
-            root: *trees.commitments.root(),
-            leaves: trees.commitments.number_of_leaves(),
+    fn maps<B: BlockStorage<CurrentNetwork>>(storage: &B) -> Maps {
+        Maps {
             leaf_map: storage.commitment_leaf_map().iter_confirmed().map(|(k, v)| (*k, *v)).sorted().collect(),
             reverse_leaf_map: storage
                 .reverse_commitment_leaf_map()
@@ -698,6 +992,23 @@ mod tests {
                 .collect(),
             watermark: get_commitments_watermark(storage).unwrap(),
         }
+    }
+
+    /// The state of a ready store's record commitments tree and its maps.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Snapshot {
+        root: Field<CurrentNetwork>,
+        leaves: usize,
+        maps: Maps,
+    }
+
+    fn snapshot<B: BlockStorage<CurrentNetwork>>(store: &BlockStore<CurrentNetwork, B>) -> Snapshot {
+        let (root, leaves) = {
+            let trees = store.trees.read();
+            let tree = trees.commitments.as_ref().expect("The record commitments tree must be ready");
+            (*tree.root(), tree.number_of_leaves())
+        };
+        Snapshot { root, leaves, maps: maps(&store.storage) }
     }
 
     /// Returns a transition of a mock program with the given outputs.
@@ -805,6 +1116,36 @@ mod tests {
         BlockStore::from_storage(BlockDB::open(storage_mode.clone())?, None, anchor_height)
     }
 
+    /// The number of heights a step reads in the tests, unless a test says otherwise.
+    const STEP_HEIGHTS: u32 = 16;
+
+    /// Runs steps of `max_heights` heights until the record commitments tree is ready, and returns the number
+    /// of steps.
+    fn catch_up<B: BlockStorage<CurrentNetwork>>(
+        store: &BlockStore<CurrentNetwork, B>,
+        max_heights: u32,
+    ) -> Result<usize> {
+        for steps in 1..=10_000 {
+            if store.advance_commitments_tree(max_heights)?.ready {
+                return Ok(steps);
+            }
+        }
+        panic!("The record commitments tree is not ready after 10,000 steps");
+    }
+
+    /// Returns `true` if the record commitments tree of `store` is ready.
+    fn is_ready<B: BlockStorage<CurrentNetwork>>(store: &BlockStore<CurrentNetwork, B>) -> bool {
+        store.trees.read().commitments.is_some()
+    }
+
+    /// Removes the watermark and every entry of the maps, as a finished clear leaves them.
+    fn clear_commitments_maps<B: BlockStorage<CurrentNetwork>>(storage: &B) {
+        remove_commitments_watermark::<CurrentNetwork, B>(storage).unwrap();
+        while commitments_maps_hold_entries::<CurrentNetwork, B>(storage) {
+            clear_commitments_maps_chunk::<CurrentNetwork, B>(storage).unwrap();
+        }
+    }
+
     /// Returns `true` if storage `B` holds a paused batch until it is written. In-memory storage writes it
     /// at once: its `pause_atomic_writes` does nothing.
     fn defers_paused_writes<B: BlockStorage<CurrentNetwork>>() -> bool {
@@ -845,9 +1186,10 @@ mod tests {
         let state = snapshot(store);
         {
             let trees = store.trees.read();
-            assert_eq!((trees.commitments.tree(), trees.commitments.root()), (expected.tree(), expected.root()));
+            let tree = trees.commitments.as_ref().unwrap();
+            assert_eq!((tree.tree(), tree.root()), (expected.tree(), expected.root()));
         }
-        assert_eq!(state.leaf_map, (0..).zip(leaves.iter().copied()).collect::<Vec<_>>());
+        assert_eq!(state.maps.leaf_map, (0..).zip(leaves.iter().copied()).collect::<Vec<_>>());
         // Each commitment points at its first leaf.
         let mut reverse_leaf_map = Vec::new();
         for (index, leaf) in (0..).zip(&leaves) {
@@ -855,7 +1197,7 @@ mod tests {
                 reverse_leaf_map.push((*leaf, index));
             }
         }
-        assert_eq!(state.reverse_leaf_map, reverse_leaf_map.into_iter().sorted().collect::<Vec<_>>());
+        assert_eq!(state.maps.reverse_leaf_map, reverse_leaf_map.into_iter().sorted().collect::<Vec<_>>());
 
         // The count and, for an anchor, the root after each block, by building the tree block by block.
         let mut tree: Tree = CurrentNetwork::merkle_tree_bhp(&[]).unwrap();
@@ -873,15 +1215,15 @@ mod tests {
                 }
             }
         }
-        assert_eq!(state.count_map, count_map.into_iter().sorted().collect::<Vec<_>>());
-        assert_eq!(state.root_map, root_map.into_iter().sorted().collect::<Vec<_>>());
-        assert_eq!(state.reverse_root_map, reverse_root_map.into_iter().sorted().collect::<Vec<_>>());
+        assert_eq!(state.maps.count_map, count_map.into_iter().sorted().collect::<Vec<_>>());
+        assert_eq!(state.maps.root_map, root_map.into_iter().sorted().collect::<Vec<_>>());
+        assert_eq!(state.maps.reverse_root_map, reverse_root_map.into_iter().sorted().collect::<Vec<_>>());
         let watermark = blocks.last().map(|block| CommitmentsWatermark {
             height: block.height(),
             block_hash: block.hash(),
             leaves: u64::try_from(leaves.len()).unwrap(),
         });
-        assert_eq!(state.watermark, watermark);
+        assert_eq!(state.maps.watermark, watermark);
     }
 
     /// Inserts the chain block by block, then removes blocks in steps down to nothing. After every step,
@@ -962,7 +1304,7 @@ mod tests {
         }
         assert_tree_holds(&store, &blocks, None);
         let state = snapshot(&store);
-        assert!(state.root_map.is_empty() && state.reverse_root_map.is_empty());
+        assert!(state.maps.root_map.is_empty() && state.maps.reverse_root_map.is_empty());
         assert!(!store.contains_commitments_root(&state.root).unwrap());
         let error = store.get_commitment_paths(&leaves_of(&blocks)[..1]).unwrap_err().to_string();
         assert!(error.contains("not an anchor"), "{error}");
@@ -1028,11 +1370,14 @@ mod tests {
         store.pause_atomic_writes().unwrap();
         store.insert_deferring_block_tree(&blocks[20]).unwrap();
         let foreign = Field::<CurrentNetwork>::rand(rng).to_bits_le();
-        store.trees.write().commitments.append(&[foreign]).unwrap();
+        store.trees.write().commitments.as_mut().unwrap().append(&[foreign]).unwrap();
         let tampered = store.trees.read().clone();
         assert!(store.commit_paused_writes_and_publish_block_tree(&blocks[20]).is_err());
         assert_eq!(store.trees.read().block.tree(), tampered.block.tree());
-        assert_eq!(store.trees.read().commitments.tree(), tampered.commitments.tree());
+        assert_eq!(
+            store.trees.read().commitments.as_ref().unwrap().tree(),
+            tampered.commitments.as_ref().unwrap().tree()
+        );
         let stored = store.storage.get_block_hash(20).unwrap().is_some();
         assert_eq!(stored, !defers_paused_writes::<B>());
         assert_eq!(store.storage.commitment_count_map().contains_key_confirmed(&20).unwrap(), stored);
@@ -1085,7 +1430,8 @@ mod tests {
         assert_tree_holds(&store, &blocks[..=20], Some(ANCHOR_HEIGHT));
     }
 
-    /// Ensures reopening a RocksDB store reloads the same tree from its leaf map.
+    /// Ensures reopening a RocksDB store whose maps reach the latest block reloads the same tree from its leaf
+    /// map, and that a store with a missing leaf opens behind and is rebuilt by the steps.
     #[cfg(feature = "rocks")]
     #[test]
     fn test_reopen_reloads_the_commitments_tree() {
@@ -1097,16 +1443,19 @@ mod tests {
             insert(&store, block, true);
         }
         let before = snapshot(&store);
-        let tree = store.trees.read().commitments.clone();
+        let tree = store.trees.read().commitments.clone().unwrap();
         drop(store);
 
         let store = open_rocks(&storage_mode, Some(ANCHOR_HEIGHT)).unwrap();
+        assert!(is_ready(&store));
         assert_eq!(snapshot(&store), before);
-        assert_eq!(store.trees.read().commitments.tree(), tree.tree());
-        // A missing leaf makes the open rebuild the maps from the blocks.
+        assert_eq!(store.trees.read().commitments.as_ref().unwrap().tree(), tree.tree());
+        // A missing leaf makes the open leave the tree behind, and the steps rebuild the maps from the blocks.
         store.storage.commitment_leaf_map().remove(&3).unwrap();
         drop(store);
         let store = open_rocks(&storage_mode, Some(ANCHOR_HEIGHT)).unwrap();
+        assert!(!is_ready(&store));
+        catch_up(&store, STEP_HEIGHTS).unwrap();
         assert_eq!(snapshot(&store), before);
     }
 
@@ -1118,10 +1467,28 @@ mod tests {
         atomic_batch_scope!(storage, { set_commitments_watermark(storage, watermark) }).unwrap();
     }
 
-    /// Builds the chain live, then checks that the startup pass rebuilds the same maps and tree: from
-    /// nothing, after an interrupted run, after a failed chunk, with other chunk sizes, and after a
-    /// watermark that does not match the blocks. `reopen` opens a new store over the same storage.
-    fn check_backfill<B: BlockStorage<CurrentNetwork>>(
+    /// Returns `store`'s watermark height.
+    fn watermark_height<B: BlockStorage<CurrentNetwork>>(store: &BlockStore<CurrentNetwork, B>) -> Option<u32> {
+        get_commitments_watermark::<CurrentNetwork, B>(&store.storage).unwrap().map(|watermark| watermark.height)
+    }
+
+    /// Runs steps of at most `max_heights` heights until the watermark reaches `height`, without passing it.
+    fn build_up_to<B: BlockStorage<CurrentNetwork>>(
+        store: &BlockStore<CurrentNetwork, B>,
+        max_heights: u32,
+        height: u32,
+    ) {
+        while watermark_height(store).is_none_or(|watermark| watermark < height) {
+            let next = watermark_height(store).map_or(0, |watermark| watermark + 1);
+            store.advance_commitments_tree(max_heights.min(height + 1 - next)).unwrap();
+        }
+        assert_eq!(watermark_height(store), Some(height));
+    }
+
+    /// Builds the chain live, then checks that the steps rebuild the same maps and tree: from nothing, after
+    /// an interrupted run, after a failed chunk, with other chunk sizes, and after a watermark that does not
+    /// match the blocks. `reopen` opens a new store over the same storage.
+    fn check_steps_rebuild<B: BlockStorage<CurrentNetwork>>(
         store: BlockStore<CurrentNetwork, B>,
         reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
     ) {
@@ -1134,28 +1501,24 @@ mod tests {
         let expected = snapshot(&store);
         let num_leaves = u64::try_from(expected.leaves).unwrap();
 
-        // A store written without the maps, as by an earlier version, builds them at open.
-        clear_commitments_maps(&store.storage).unwrap();
+        // A store written without the maps, as by an earlier version, opens behind, and the steps build them.
+        clear_commitments_maps(&store.storage);
         assert!(get_commitments_watermark::<CurrentNetwork, _>(&store.storage).unwrap().is_none());
         assert_eq!(store.storage.commitment_leaf_map().len_confirmed(), 0);
         let store = reopen(store).unwrap();
+        assert!(!is_ready(&store));
+        catch_up(&store, STEP_HEIGHTS).unwrap();
         assert_eq!(snapshot(&store), expected);
 
         // An interrupted run resumes from its watermark.
         for (chunk_heights, interrupted_at) in [(1, 0), (7, 13), (16, 15), (5, tip - 1)] {
-            clear_commitments_maps(&store.storage).unwrap();
-            let mut tree: Tree = CurrentNetwork::merkle_tree_bhp(&[]).unwrap();
-            backfill_commitments_tree(
-                &store.storage,
-                &mut tree,
-                0..=interrupted_at,
-                Some(ANCHOR_HEIGHT),
-                chunk_heights,
-            )
-            .unwrap();
-            let watermark = get_commitments_watermark::<CurrentNetwork, _>(&store.storage).unwrap().unwrap();
-            assert_eq!(watermark.height, interrupted_at);
-            let store_reopened = reopen(store.clone()).unwrap();
+            clear_commitments_maps(&store.storage);
+            let interrupted = reopen(store.clone()).unwrap();
+            build_up_to(&interrupted, chunk_heights, interrupted_at);
+            assert!(!is_ready(&interrupted));
+            let store_reopened = reopen(interrupted).unwrap();
+            assert!(!is_ready(&store_reopened));
+            catch_up(&store_reopened, STEP_HEIGHTS).unwrap();
             assert_eq!(
                 snapshot(&store_reopened),
                 expected,
@@ -1165,32 +1528,32 @@ mod tests {
 
         // Other chunk sizes give the same maps.
         for chunk_heights in [1, 2, 7, 10_000] {
-            clear_commitments_maps(&store.storage).unwrap();
-            let mut tree: Tree = CurrentNetwork::merkle_tree_bhp(&[]).unwrap();
-            backfill_commitments_tree(&store.storage, &mut tree, 0..=tip, Some(ANCHOR_HEIGHT), chunk_heights).unwrap();
-            assert_eq!(*tree.root(), expected.root);
-            assert_eq!(snapshot(&reopen(store.clone()).unwrap()), expected, "chunks of {chunk_heights}");
+            clear_commitments_maps(&store.storage);
+            let store = reopen(store.clone()).unwrap();
+            catch_up(&store, chunk_heights).unwrap();
+            assert_eq!(snapshot(&store), expected, "chunks of {chunk_heights}");
         }
 
-        // A chunk that fails to read leaves the watermark after the last chunk written, and the next open
-        // resumes from it. (The open itself reads the latest blocks into its cache, so the failure is
-        // injected into a direct run.)
-        clear_commitments_maps(&store.storage).unwrap();
+        // A chunk that fails to read leaves the watermark after the last chunk written, and the next steps
+        // resume from it.
+        clear_commitments_maps(&store.storage);
+        let failing = reopen(store.clone()).unwrap();
         let failing_height = 9;
         let block_hash = blocks[failing_height].hash();
         let transaction_ids =
             store.storage.transactions_map().get_confirmed(&block_hash).unwrap().unwrap().into_owned();
         store.storage.transactions_map().remove(&block_hash).unwrap();
-        let mut tree: Tree = CurrentNetwork::merkle_tree_bhp(&[]).unwrap();
-        let error = backfill_commitments_tree(&store.storage, &mut tree, 0..=tip, Some(ANCHOR_HEIGHT), 4).unwrap_err();
+        let error = catch_up(&failing, 4).unwrap_err();
         assert!(error.to_string().contains("Missing transactions for block 9"), "{error}");
-        let watermark = get_commitments_watermark::<CurrentNetwork, _>(&store.storage).unwrap().unwrap();
-        assert_eq!(watermark.height, 7);
+        assert_eq!(watermark_height(&failing), Some(7));
         store.storage.transactions_map().insert(block_hash, transaction_ids).unwrap();
-        let store = reopen(store).unwrap();
+        catch_up(&failing, 4).unwrap();
+        assert_eq!(snapshot(&failing), expected);
+        let store = reopen(failing).unwrap();
         assert_eq!(snapshot(&store), expected);
 
-        // A watermark that does not match the blocks makes the open rebuild the maps.
+        // A watermark that does not match the blocks makes the open leave the tree behind, and the steps
+        // rebuild the maps.
         let mismatches = [
             CommitmentsWatermark { height: tip + 3, block_hash: blocks[3].hash(), leaves: num_leaves },
             CommitmentsWatermark { height: tip, block_hash: blocks[3].hash(), leaves: num_leaves },
@@ -1200,7 +1563,10 @@ mod tests {
             set_watermark(&store.storage, Some(watermark));
             // A stale anchor the rebuild must remove.
             store.storage.reverse_commitments_root_map().insert(Field::from_u32(7), 1).unwrap();
-            assert_eq!(snapshot(&reopen(store.clone()).unwrap()), expected);
+            let store = reopen(store.clone()).unwrap();
+            assert!(!is_ready(&store));
+            catch_up(&store, STEP_HEIGHTS).unwrap();
+            assert_eq!(snapshot(&store), expected);
         }
         // A store without blocks drops the maps of a stale watermark.
         let store = reopen(store).unwrap();
@@ -1210,12 +1576,14 @@ mod tests {
             Some(CommitmentsWatermark { height: 0, block_hash: blocks[0].hash(), leaves: 3 }),
         );
         let store = reopen(store).unwrap();
-        assert_eq!(snapshot(&store).watermark, None);
+        assert!(!is_ready(&store));
+        catch_up(&store, STEP_HEIGHTS).unwrap();
+        assert_eq!(snapshot(&store).maps.watermark, None);
         assert_tree_holds(&store, &[], Some(ANCHOR_HEIGHT));
     }
 
-    /// Ensures a store opened with another anchor height than its maps were written with rebuilds them
-    /// with its own: later, earlier, from none, to none, and at the watermark.
+    /// Ensures a store opened with another anchor height than its maps were written with opens behind, and
+    /// its steps rebuild the maps with its own: later, earlier, from none, to none, and at the watermark.
     #[test]
     fn test_commitments_maps_follow_the_anchor_height() {
         let rng = &mut TestRng::default();
@@ -1229,6 +1597,7 @@ mod tests {
             [Some(ANCHOR_HEIGHT), Some(15), Some(3), Some(0), Some(tip), Some(tip + 1), None, Some(tip)]
         {
             let store = BlockStore::from_storage(store.storage.clone(), None, anchor_height).unwrap();
+            catch_up(&store, STEP_HEIGHTS).unwrap();
             assert_tree_holds(&store, &blocks, anchor_height);
         }
     }
@@ -1286,45 +1655,48 @@ mod tests {
                 }
                 interrupt_clear(&store.storage, stop);
                 let store = BlockStore::from_storage(store.storage.clone(), None, reopened_with).unwrap();
+                assert!(!is_ready(&store), "{context}");
+                catch_up(&store, STEP_HEIGHTS).unwrap();
                 assert_eq!(snapshot(&store), expected, "{context}");
                 // The next block registers the same anchors as in the clean store.
                 store.insert(&next).unwrap();
                 assert_eq!(snapshot(&store), expected_after_next, "{context}");
                 // No root below a later anchor height is left.
                 let store = BlockStore::from_storage(store.storage.clone(), None, Some(tip + 5)).unwrap();
-                assert!(snapshot(&store).root_map.is_empty(), "{context}");
+                catch_up(&store, STEP_HEIGHTS).unwrap();
+                assert!(snapshot(&store).maps.root_map.is_empty(), "{context}");
                 assert_eq!(store.get_commitments_root(12).unwrap(), None, "{context}");
             }
         }
     }
 
-    /// Ensures the startup pass builds the same maps as live inserts, with in-memory storage.
+    /// Ensures the steps build the same maps as live inserts, with in-memory storage.
     #[test]
-    fn test_commitments_tree_backfill() {
-        check_backfill(open_memory(Some(ANCHOR_HEIGHT)), |store| {
+    fn test_steps_rebuild_the_commitments_maps() {
+        check_steps_rebuild(open_memory(Some(ANCHOR_HEIGHT)), |store| {
             BlockStore::from_storage(store.storage.clone(), None, Some(ANCHOR_HEIGHT))
         });
     }
 
-    /// Ensures the startup pass builds the same maps as live inserts, with RocksDB storage, reopened.
+    /// Ensures the steps build the same maps as live inserts, with RocksDB storage, reopened.
     #[cfg(feature = "rocks")]
     #[test]
-    fn test_commitments_tree_backfill_rocksdb() {
+    fn test_steps_rebuild_the_commitments_maps_rocksdb() {
         let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir().unwrap())));
         let reopen = |store: BlockStore<CurrentNetwork, BlockDB<CurrentNetwork>>| {
             drop(store);
             open_rocks(&storage_mode, Some(ANCHOR_HEIGHT))
         };
-        check_backfill(open_rocks(&storage_mode, Some(ANCHOR_HEIGHT)).unwrap(), reopen);
+        check_steps_rebuild(open_rocks(&storage_mode, Some(ANCHOR_HEIGHT)).unwrap(), reopen);
     }
 
-    /// Times the startup pass over a RocksDB chain of `CTREE_BENCH_BLOCKS` blocks with 3 record
-    /// commitments each, and the open's reload of the tree it builds, both with the chunks production
-    /// uses. Does nothing without the variable. Run it with `--release --ignored --nocapture`.
+    /// Times the steps over a RocksDB chain of `CTREE_BENCH_BLOCKS` blocks with 3 record commitments each,
+    /// in chunks of 10,000 heights, and the open's reload of the tree they build with the chunk of leaves
+    /// production uses. Does nothing without the variable. Run it with `--release --ignored --nocapture`.
     #[cfg(feature = "rocks")]
     #[test]
     #[ignore = "a timing, not a check"]
-    fn time_commitments_tree_backfill() {
+    fn time_commitments_tree_steps() {
         let Ok(num_blocks) = std::env::var("CTREE_BENCH_BLOCKS") else {
             return;
         };
@@ -1341,19 +1713,19 @@ mod tests {
             previous = block;
         }
         println!("Inserted {num_blocks} blocks in {:.1} s", timer.elapsed().as_secs_f64());
-        let expected = *store.trees.read().commitments.root();
+        let expected = store.current_commitments_root().unwrap();
 
-        clear_commitments_maps(&store.storage).unwrap();
+        clear_commitments_maps(&store.storage);
+        drop(store);
+        let store = open_rocks(&storage_mode, Some(num_blocks / 2)).unwrap();
         let timer = Instant::now();
-        let mut tree: Tree = CurrentNetwork::merkle_tree_bhp(&[]).unwrap();
-        backfill_commitments_tree(&store.storage, &mut tree, 0..=num_blocks - 1, Some(num_blocks / 2), 10_000).unwrap();
-        check_commitments_tree_size(&store.storage, &tree).unwrap();
+        let steps = catch_up(&store, 10_000).unwrap();
         println!(
-            "Startup pass over {num_blocks} blocks, {} leaves: {:.2} s",
-            tree.number_of_leaves(),
+            "{steps} steps over {num_blocks} blocks, {} leaves: {:.2} s",
+            snapshot(&store).leaves,
             timer.elapsed().as_secs_f64()
         );
-        assert_eq!(*tree.root(), expected);
+        assert_eq!(store.current_commitments_root().unwrap(), expected);
 
         // The open reloads the tree with a small chunk of leaves in unit tests, so this reloads it directly.
         drop(store);
@@ -1428,8 +1800,8 @@ mod tests {
     }
 
     /// Ensures a record commitment that occurs more than once keeps the leaf index of its first leaf, whether
-    /// the maps were written by inserts or by the startup pass, and after the blocks with its later leaves
-    /// are removed.
+    /// the maps were written by inserts or by the steps, and after the blocks with its later leaves are
+    /// removed.
     #[test]
     fn test_repeated_commitment_keeps_its_first_leaf_index() {
         let rng = &mut TestRng::default();
@@ -1444,13 +1816,22 @@ mod tests {
         assert_eq!(*paths[0].leaf_index(), first);
         assert!(CurrentNetwork::verify_merkle_path_bhp(&paths[0], &root, &repeated.to_bits_le()));
 
-        // The startup pass writes the same maps, with the repeats in one chunk and across chunks.
-        let live = snapshot(&store);
+        // The steps write the same maps, with the repeats in one chunk and across chunks. The size check then
+        // fails on the repeat and removes the watermark, so the maps match but for it.
+        let live = snapshot(&store).maps;
         for chunk_heights in [1, 2, 4] {
-            clear_commitments_maps(&store.storage).unwrap();
-            let mut tree: Tree = CurrentNetwork::merkle_tree_bhp(&[]).unwrap();
-            backfill_commitments_tree(&store.storage, &mut tree, 0..=3, Some(0), chunk_heights).unwrap();
-            assert_eq!(snapshot(&store), live, "chunks of {chunk_heights}");
+            clear_commitments_maps(&store.storage);
+            let steps = BlockStore::from_storage(store.storage.clone(), None, Some(0)).unwrap();
+            let error = catch_up(&steps, chunk_heights).unwrap_err();
+            assert!(error.to_string().contains("repeat the commitment of an earlier leaf"), "{error}");
+            let built = maps(&store.storage);
+            assert_eq!(built.watermark, None);
+            assert_eq!(Maps { watermark: live.watermark, ..built }, live, "chunks of {chunk_heights}");
+        }
+        // The removals below run on a store whose maps inserts wrote.
+        let store = open_memory(Some(0));
+        for block in &blocks {
+            store.insert(block).unwrap();
         }
 
         // The transition store cannot remove the first block afterwards: the removal of the third removed
@@ -1461,9 +1842,9 @@ mod tests {
         }
     }
 
-    /// Ensures the startup pass's size check fails on a chain in which a record commitment occurs more than
-    /// once, says what it compared and found, and leaves no maps, so that the next start builds them again
-    /// and fails the same way.
+    /// Ensures the steps' size check fails on a chain in which a record commitment occurs more than once,
+    /// says what it compared and found, and removes the watermark, so that the next steps clear the maps,
+    /// build them again and fail the same way.
     #[test]
     fn test_size_check_reports_a_repeated_commitment() {
         let rng = &mut TestRng::default();
@@ -1474,12 +1855,11 @@ mod tests {
         }
         let leaves = leaves_of(&blocks).len();
         // A store written without the maps, as by an earlier version.
-        clear_commitments_maps(&store.storage).unwrap();
+        clear_commitments_maps(&store.storage);
+        let store = BlockStore::from_storage(store.storage.clone(), None, Some(0)).unwrap();
         for _ in 0..2 {
-            let Err(error) = BlockStore::from_storage(store.storage.clone(), None, Some(0)) else {
-                panic!("The open must fail the size check");
-            };
-            let error = error.to_string();
+            let error = catch_up(&store, STEP_HEIGHTS).unwrap_err().to_string();
+            assert!(!is_ready(&store));
             for expected in [
                 format!("appended {leaves} leaves"),
                 format!("{} distinct commitments", leaves - 2),
@@ -1492,6 +1872,11 @@ mod tests {
             assert!(!error.contains("disagree"), "{error}");
             let storage = &store.storage;
             assert!(get_commitments_watermark::<CurrentNetwork, _>(storage).unwrap().is_none());
+            // The next steps clear the maps before they build them again.
+            while commitments_maps_hold_entries::<CurrentNetwork, _>(storage) {
+                let progress = store.advance_commitments_tree(STEP_HEIGHTS).unwrap();
+                assert_eq!(progress.watermark_height, None);
+            }
             assert_eq!(storage.commitment_leaf_map().len_confirmed(), 0);
             assert_eq!(storage.commitment_count_map().len_confirmed(), 0);
             assert_eq!(storage.commitments_root_map().len_confirmed(), 0);
@@ -1534,9 +1919,10 @@ mod tests {
         }
     }
 
-    /// Ensures a secondary RocksDB instance opened while its primary has not finished the maps rejects every
-    /// read of the record commitments tree, every insert and every removal, instead of answering from the
-    /// maps it has. The maps are cleared, built up to a block below the tip, or cleared partway.
+    /// Ensures a secondary RocksDB instance opened while its primary has not finished the maps opens behind,
+    /// and rejects every read of the record commitments tree and every step, instead of answering from the
+    /// maps it has. The maps are cleared, built up to a block below the tip, or cleared partway. Inserts and
+    /// removals fail too, as a secondary instance writes nothing.
     ///
     /// Only one non-test database can be open per process, so each instance runs in its own.
     #[cfg(feature = "rocks")]
@@ -1562,11 +1948,11 @@ mod tests {
                 }
                 let storage = &store.storage;
                 match env::var(STATE).unwrap().as_str() {
-                    "cleared" => clear_commitments_maps(storage).unwrap(),
+                    "cleared" => clear_commitments_maps(storage),
                     "built partway" => {
-                        clear_commitments_maps(storage).unwrap();
-                        let mut tree: Tree = CurrentNetwork::merkle_tree_bhp(&[]).unwrap();
-                        backfill_commitments_tree(storage, &mut tree, 0..=tip - 4, Some(ANCHOR_HEIGHT), 4).unwrap();
+                        clear_commitments_maps(storage);
+                        let steps = BlockStore::from_storage(storage.clone(), None, Some(ANCHOR_HEIGHT)).unwrap();
+                        build_up_to(&steps, 4, tip - 4);
                     }
                     _ => interrupt_clear(storage, 1),
                 }
@@ -1579,6 +1965,7 @@ mod tests {
             let leaf = leaves_of(&blocks)[0];
             let root = Field::rand(rng);
             let next = sample_block(&blocks[tip as usize], &[1], rng);
+            assert!(!is_ready(&store));
             let errors = [
                 store.current_commitments_root().err(),
                 store.contains_commitments_root(&root).err(),
@@ -1588,15 +1975,17 @@ mod tests {
                 store.find_commitment_leaf_index(&leaf).err(),
                 store.get_commitment_paths(&[leaf]).err(),
                 store.commitments_root_after(tip + 1, next.transactions()).err(),
-                store.insert(&next).err(),
-                store.insert_deferring_block_tree(&next).err(),
-                store.remove_last_n(1).err(),
+                store.advance_commitments_tree(STEP_HEIGHTS).err(),
             ];
             for (call, error) in errors.into_iter().enumerate() {
                 let Some(error) = error else { panic!("Call {call} succeeded") };
-                assert!(error.to_string().contains("incomplete"), "call {call}: {error}");
+                assert!(error.to_string().contains(COMMITMENTS_TREE_BEHIND), "call {call}: {error}");
             }
+            assert!(store.insert(&next).is_err());
+            assert!(store.insert_deferring_block_tree(&next).is_err());
+            assert!(store.remove_last_n(1).is_err());
             assert_eq!(store.current_block_height(), tip);
+            assert!(!is_ready(&store));
             return;
         }
 
