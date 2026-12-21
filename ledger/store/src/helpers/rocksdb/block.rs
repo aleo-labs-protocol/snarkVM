@@ -19,7 +19,7 @@ use crate::{
     ConfirmedTxType,
     TransactionStore,
     TransitionStore,
-    block::{BLOCK_TREE_CACHE_PREFIX, block_tree_cache_path},
+    block::{BLOCK_TREE_CACHE_PREFIX, CommitmentsMapsWrite, block_tree_cache_path},
     helpers::{
         rocksdb::{
             BlockMap,
@@ -271,6 +271,18 @@ impl<N: Network> BlockStorage<N> for BlockDB<N> {
 
     fn put_compaction_state(&self, key: BlockMetadataKey, value: Vec<u8>) -> Result<()> {
         self.block_metadata_map.put_outside_batch(&key, &value)
+    }
+
+    fn write_commitments_outside_batch(&self, write: CommitmentsMapsWrite<N>) -> Result<()> {
+        let mut batch = rocksdb::WriteBatch::default();
+        self.commitment_leaf_map.add_to_write_batch(&mut batch, write.leaves)?;
+        self.reverse_commitment_leaf_map.add_to_write_batch(&mut batch, write.leaf_indexes)?;
+        self.commitment_count_map.add_to_write_batch(&mut batch, write.counts)?;
+        self.commitments_root_map.add_to_write_batch(&mut batch, write.roots)?;
+        self.reverse_commitments_root_map.add_to_write_batch(&mut batch, write.first_heights)?;
+        self.block_metadata_map
+            .add_to_write_batch(&mut batch, write.watermark.map(|value| (BlockMetadataKey::CommitmentsTree, value)))?;
+        self.commitment_leaf_map.write_outside_batch(batch)
     }
 
     fn background_error_count(&self) -> u64 {

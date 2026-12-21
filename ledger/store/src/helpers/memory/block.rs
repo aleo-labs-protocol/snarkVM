@@ -19,6 +19,7 @@ use crate::{
     ConfirmedTxType,
     TransactionStore,
     TransitionStore,
+    block::CommitmentsMapsWrite,
     helpers::{
         memory::{MemoryMap, TransactionMemory, TransitionMemory},
         traits::MapRead,
@@ -269,6 +270,16 @@ impl<N: Network> BlockStorage<N> for BlockMemory<N> {
     /// Keeps only the certificate rows whose value `retain` accepts.
     fn retain_certificate_indexes(&self, retain: impl Fn(&(u32, u64)) -> bool + Sync) -> Result<(usize, usize)> {
         self.certificate_map.retain_all(retain)
+    }
+
+    fn write_commitments_outside_batch(&self, write: CommitmentsMapsWrite<N>) -> Result<()> {
+        // The leaves go before their indexes, the counts and the roots, and the watermark last, as in a batch.
+        self.commitment_leaf_map.write_outside_batch(write.leaves)?;
+        self.reverse_commitment_leaf_map.write_outside_batch(write.leaf_indexes)?;
+        self.commitment_count_map.write_outside_batch(write.counts)?;
+        self.commitments_root_map.write_outside_batch(write.roots)?;
+        self.reverse_commitments_root_map.write_outside_batch(write.first_heights)?;
+        self.block_metadata_map.write_outside_batch(write.watermark.map(|value| (BlockMetadataKey::CommitmentsTree, value)))
     }
 
     /// Returns the transaction store.

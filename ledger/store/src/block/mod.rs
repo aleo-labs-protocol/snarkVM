@@ -21,6 +21,7 @@ use authority_compaction::CompactionState;
 mod cache;
 use cache::BlockCache;
 mod commitments_tree;
+pub(crate) use commitments_tree::CommitmentsMapsWrite;
 pub use commitments_tree::{CommitmentsTreeUpdate, commitments_anchor_height};
 use commitments_tree::{
     OpenedCommitmentsTree,
@@ -565,6 +566,11 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
     fn put_compaction_state(&self, _key: BlockMetadataKey, _value: Vec<u8>) -> Result<()> {
         Ok(())
     }
+
+    /// Writes `write` to the record commitments tree's maps and its watermark now, as one write, outside
+    /// any atomic batch: a batch in progress or paused neither holds the write back nor discards it.
+    #[doc(hidden)]
+    fn write_commitments_outside_batch(&self, write: CommitmentsMapsWrite<N>) -> Result<()>;
 
     /// Returns the number of background jobs of the storage engine that have failed since it opened.
     fn background_error_count(&self) -> u64 {

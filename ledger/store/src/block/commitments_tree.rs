@@ -70,6 +70,37 @@ pub struct CommitmentsTreeUpdate<N: Network> {
     pub first_height_of_anchor: bool,
 }
 
+/// Entries of the record commitments tree's maps and its watermark, which
+/// [`BlockStorage::write_commitments_outside_batch`] writes at once. Each entry writes its value, or
+/// removes its key if the value is `None`.
+pub struct CommitmentsMapsWrite<N: Network> {
+    /// The leaf map's entries.
+    pub(crate) leaves: Vec<(u32, Option<Field<N>>)>,
+    /// The reverse leaf map's entries.
+    pub(crate) leaf_indexes: Vec<(Field<N>, Option<u32>)>,
+    /// The count map's entries.
+    pub(crate) counts: Vec<(u32, Option<u64>)>,
+    /// The root map's entries.
+    pub(crate) roots: Vec<(u32, Option<Field<N>>)>,
+    /// The reverse root map's entries.
+    pub(crate) first_heights: Vec<(Field<N>, Option<u32>)>,
+    /// The watermark's bytes, `Some(None)` to remove it, or `None` to leave it.
+    pub(crate) watermark: Option<Option<Vec<u8>>>,
+}
+
+impl<N: Network> Default for CommitmentsMapsWrite<N> {
+    fn default() -> Self {
+        Self {
+            leaves: Vec::new(),
+            leaf_indexes: Vec::new(),
+            counts: Vec::new(),
+            roots: Vec::new(),
+            first_heights: Vec::new(),
+            watermark: None,
+        }
+    }
+}
+
 /// How far the maps reach: they hold every block up to `height`, whose hash is `block_hash`, and
 /// `leaves` leaves. Stored under [`BlockMetadataKey::CommitmentsTree`] as the little-endian `height`, the
 /// byte form of `block_hash`, and the little-endian `leaves`.
@@ -1810,5 +1841,51 @@ mod tests {
     fn test_commitments_maps_join_the_batches_rocksdb() {
         let temp_dir = Arc::new(tempfile::tempdir().unwrap());
         check_maps_join_the_batches(BlockDB::<CurrentNetwork>::open(StorageMode::new_test(Some(temp_dir))).unwrap());
+    }
+
+    /// Checks that `write_commitments_outside_batch` writes at once while an atomic batch is in progress, and
+    /// that aborting the batch keeps the write.
+    fn check_write_outside_batch<B: BlockStorage<CurrentNetwork>>(storage: B) {
+        let counts = storage.commitment_count_map();
+        storage.start_atomic();
+        counts.insert(1, 1).unwrap();
+        let write = CommitmentsMapsWrite { counts: vec![(2, Some(2))], ..Default::default() };
+        storage.write_commitments_outside_batch(write).unwrap();
+        assert_eq!(counts.get_confirmed(&2).unwrap().map(|count| *count), Some(2));
+        assert_eq!(counts.get_confirmed(&1).unwrap(), None);
+        storage.abort_atomic();
+        assert_eq!(counts.get_confirmed(&2).unwrap().map(|count| *count), Some(2));
+        assert_eq!(counts.get_confirmed(&1).unwrap(), None);
+
+        // A removal outside the batch.
+        let write = CommitmentsMapsWrite { counts: vec![(2, None)], ..Default::default() };
+        storage.write_commitments_outside_batch(write).unwrap();
+        assert_eq!(counts.get_confirmed(&2).unwrap(), None);
+    }
+
+    /// Ensures a write outside the batch is independent of a batch in progress, with in-memory storage.
+    #[test]
+    fn test_write_outside_batch() {
+        check_write_outside_batch(BlockMemory::<CurrentNetwork>::open(StorageMode::new_test(None)).unwrap());
+    }
+
+    /// Ensures a write outside the batch is independent of a batch in progress, and of a paused batch that is
+    /// discarded, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_write_outside_batch_rocksdb() {
+        let temp_dir = Arc::new(tempfile::tempdir().unwrap());
+        let storage = BlockDB::<CurrentNetwork>::open(StorageMode::new_test(Some(temp_dir))).unwrap();
+        check_write_outside_batch(storage.clone());
+
+        let counts = storage.commitment_count_map();
+        storage.pause_atomic_writes().unwrap();
+        atomic_batch_scope!(storage, { counts.insert(3, 3) }).unwrap();
+        let write = CommitmentsMapsWrite { counts: vec![(4, Some(4))], ..Default::default() };
+        storage.write_commitments_outside_batch(write).unwrap();
+        assert_eq!(counts.get_confirmed(&4).unwrap().map(|count| *count), Some(4));
+        storage.unpause_atomic_writes::<true>().unwrap();
+        assert_eq!(counts.get_confirmed(&3).unwrap(), None);
+        assert_eq!(counts.get_confirmed(&4).unwrap().map(|count| *count), Some(4));
     }
 }

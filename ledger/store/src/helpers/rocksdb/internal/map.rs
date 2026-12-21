@@ -868,6 +868,29 @@ impl<K: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> DataMap<K
         Ok(self.database.put(raw_key, bincode::serialize(value)?)?)
     }
 
+    /// Adds `operations` to `batch`: each writes its value, or removes its key if the value is `None`.
+    /// [`Self::write_outside_batch`] writes `batch`, which may hold the operations of several maps.
+    pub(crate) fn add_to_write_batch(
+        &self,
+        batch: &mut rocksdb::WriteBatch,
+        operations: impl IntoIterator<Item = (K, Option<V>)>,
+    ) -> Result<()> {
+        for (key, value) in operations {
+            let raw_key = self.create_prefixed_key(&key)?;
+            match value {
+                Some(value) => batch.put(raw_key, bincode::serialize(&value)?),
+                None => batch.delete(raw_key),
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes `batch` now, as one atomic write, outside the atomic batch, whether or not one is in
+    /// progress or paused.
+    pub(crate) fn write_outside_batch(&self, batch: rocksdb::WriteBatch) -> Result<()> {
+        Ok(self.database.write(batch)?)
+    }
+
     /// Compacts slice `i` of `slices` of this map's keys (see [`slice_bounds`]), rewriting
     /// bottom-level files too (see `RocksDB::compact_key_range`).
     pub(crate) fn compact_slice(&self, i: usize, slices: usize) -> Result<()> {
