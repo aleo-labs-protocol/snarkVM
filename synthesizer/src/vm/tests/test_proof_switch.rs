@@ -795,7 +795,8 @@ fn test_proof_switch_activation() {
 }
 
 /// A `protocol_vote` built-in starts with the other built-ins. Before the version, a vote and a
-/// built-in `transfer_public` are refused and aborted. The first block of the version accepts both,
+/// built-in `transfer_public` are refused and aborted, and a block that confirms the vote is
+/// refused. The first block of the version accepts both,
 /// in either order, and a disable passed in it is in force from the second block. There, an
 /// execution with a signed fee is rejected and charged, and one with a proof fee is aborted.
 #[test]
@@ -815,6 +816,16 @@ fn test_protocol_vote_starts_with_the_builtin_version() {
     assert!(error.contains("Built-in 'protocol_vote' transactions are inactive"), "{error}");
     assert!(env.vm.check_transaction(&transfer, None, rng).is_err());
     assert!(!would_pass(&env, &vote));
+    // A block that accepts the vote, and a block that rejects it, are refused.
+    let execution = proven_transfer(&env, 3, rng);
+    let (block, _) = env.next_block(std::slice::from_ref(&execution), rng);
+    let operation = confirmed_of(&block, &execution).finalize_operations()[0];
+    let accepted = ConfirmedTransaction::accepted_builtin(0, vote.clone(), vec![operation; 3]).unwrap();
+    let rejected = ConfirmedTransaction::rejected_builtin(0, vote.clone(), vec![operation]).unwrap();
+    for forged in [accepted, rejected] {
+        let (_, add_error) = block_errors(&env, vec![forged], rng);
+        assert!(add_error.contains("Built-in 'protocol_vote' transactions are inactive"), "{add_error}");
+    }
     let block = env.add_block(&[vote.clone(), transfer.clone()], rng);
     assert_eq!(block.height(), next_height);
     assert_eq!(outcome(&block, &vote), "aborted");
