@@ -221,7 +221,7 @@ mod tests {
     use super::*;
     use circuit::AleoV0;
     use console::{
-        network::MainnetV0,
+        network::{MainnetV0, TestnetV0},
         program::{
             BLOCKS_DEPTH,
             BlockPath,
@@ -418,6 +418,24 @@ mod tests {
             assert_eq!((varuna_constraints, varuna_variables), (64144, 64049));
             assert!(varuna_constraints <= 1 << 16 && varuna_variables <= 1 << 16);
 
+            // The shipped verifying keys are for this circuit. The zero-knowledge constraint adds a non-zero to each matrix.
+            let (a, b, c) = assignment.num_nonzeros();
+            for circuit_info in [
+                MainnetV0::inclusion_v2_verifying_key().circuit_info,
+                TestnetV0::inclusion_v2_verifying_key().circuit_info,
+            ] {
+                assert_eq!(circuit_info.num_public_inputs as u64, num_public.next_power_of_two());
+                assert_eq!(circuit_info.num_public_and_private_variables as u64, varuna_variables);
+                assert_eq!(circuit_info.num_constraints as u64, varuna_constraints);
+                assert_eq!(
+                    (
+                        circuit_info.num_non_zero_a as u64,
+                        circuit_info.num_non_zero_b as u64,
+                        circuit_info.num_non_zero_c as u64
+                    ),
+                    (a + 1, b + 1, c + 1)
+                );
+            }
         }
         Ok(())
     }

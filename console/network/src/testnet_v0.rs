@@ -385,6 +385,54 @@ impl Network for TestnetV0 {
     }
 
     #[cfg(not(feature = "wasm"))]
+    /// Returns the `proving key` for the inclusion_v2 circuit.
+    fn inclusion_v2_proving_key() -> &'static Arc<VarunaProvingKey<Self>> {
+        static INSTANCE: OnceLock<Arc<VarunaProvingKey<Console>>> = OnceLock::new();
+        INSTANCE.get_or_init(|| {
+            // Skipping the first byte, which is the encoded version.
+            Arc::new(
+                CircuitProvingKey::from_bytes_le(&snarkvm_parameters::testnet::INCLUSION_V2_PROVING_KEY[1..])
+                    .expect("Failed to load inclusion_v2 proving key."),
+            )
+        })
+    }
+
+    #[cfg(feature = "wasm")]
+    /// Returns the `proving key` for the inclusion_v2 circuit.
+    fn inclusion_v2_proving_key(inclusion_key_bytes: Option<Vec<u8>>) -> &'static Arc<VarunaProvingKey<Self>> {
+        static INSTANCE: OnceLock<Arc<VarunaProvingKey<Console>>> = OnceLock::new();
+        INSTANCE.get_or_init(|| {
+            inclusion_key_bytes
+                .map(|bytes| {
+                    snarkvm_parameters::testnet::InclusionV2Prover::verify_bytes(&bytes)
+                        .expect("Bytes provided did not match expected inclusion_v2 checksum.");
+                    Arc::new(
+                        CircuitProvingKey::from_bytes_le(&bytes[1..])
+                            .expect("Failed to load inclusion_v2 proving key."),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    Arc::new(
+                        CircuitProvingKey::from_bytes_le(&snarkvm_parameters::testnet::INCLUSION_V2_PROVING_KEY[1..])
+                            .expect("Failed to load inclusion_v2 proving key."),
+                    )
+                })
+        })
+    }
+
+    /// Returns the `verifying key` for the inclusion_v2 circuit.
+    fn inclusion_v2_verifying_key() -> &'static Arc<VarunaVerifyingKey<Self>> {
+        static INSTANCE: OnceLock<Arc<VarunaVerifyingKey<Console>>> = OnceLock::new();
+        INSTANCE.get_or_init(|| {
+            // Skipping the first byte, which is the encoded version.
+            Arc::new(
+                CircuitVerifyingKey::from_bytes_le(&snarkvm_parameters::testnet::INCLUSION_V2_VERIFYING_KEY[1..])
+                    .expect("Failed to load inclusion_v2 verifying key."),
+            )
+        })
+    }
+
+    #[cfg(not(feature = "wasm"))]
     /// Returns the `proving key` for the credits.aleo credits record translation circuit.
     fn translation_credits_proving_key() -> &'static Arc<VarunaProvingKey<Self>> {
         static INSTANCE: OnceLock<Arc<VarunaProvingKey<Console>>> = OnceLock::new();

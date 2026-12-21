@@ -500,6 +500,17 @@ pub trait Network:
     /// Returns the `verifying key` for the inclusion circuit.
     fn inclusion_verifying_key() -> &'static Arc<VarunaVerifyingKey<Self>>;
 
+    #[cfg(not(feature = "wasm"))]
+    /// Returns the `proving key` for the inclusion_v2 circuit.
+    fn inclusion_v2_proving_key() -> &'static Arc<VarunaProvingKey<Self>>;
+
+    #[cfg(feature = "wasm")]
+    /// Returns the `proving key` for the inclusion_v2 circuit.
+    fn inclusion_v2_proving_key(bytes: Option<Vec<u8>>) -> &'static Arc<VarunaProvingKey<Self>>;
+
+    /// Returns the `verifying key` for the inclusion_v2 circuit.
+    fn inclusion_v2_verifying_key() -> &'static Arc<VarunaVerifyingKey<Self>>;
+
     /// Sets the inclusion proving key to the key in `file`, read against `srs` so that it shares its powers. `file`
     /// must be the shipped inclusion proving key file, which this checks by its size and checksum. Call it before
     /// anything proves inclusion. Fails if the key is already set, if `file` is not the shipped file, or if `srs`
