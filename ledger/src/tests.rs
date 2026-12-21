@@ -2873,7 +2873,7 @@ function foo:
 #[cfg(feature = "dev-network")]
 mod valid_solutions {
     use super::*;
-    use crate::is_solution_limit_reached::stake_requirements_per_solution;
+    use crate::{CheckBlockError, is_solution_limit_reached::stake_requirements_per_solution};
     use rand::prelude::SliceRandom;
     use snarkvm_ledger_block::{Header, Metadata, Solutions, block_reward, to_next_targets};
     use snarkvm_ledger_puzzle::{PuzzleSolutions, Solution};
@@ -3765,7 +3765,30 @@ mod valid_solutions {
             metadata,
         )?;
         let block_with_solutions = forge_block(header, Solutions::from(Some(solutions)))?;
+        // The ledger rejects it before speculating on it.
+        let pending_block = ledger.check_block_subdag(block_with_solutions.clone(), &[])?;
+        let error = ledger.check_block_content(pending_block, rng).unwrap_err();
+        assert!(
+            matches!(error, CheckBlockError::SolutionsAfterPuzzleRetirement { height } if height == v25_height),
+            "{error}"
+        );
         let error = ledger.check_next_block(&block_with_solutions, rng).unwrap_err();
+        assert!(error.to_string().contains("SolutionsAfterPuzzleRetirement"), "{error}");
+        // `Block::verify` rejects it as well, for callers that do not go through the ledger.
+        let committee_lookback = ledger.get_committee_lookback_for_round(block.round())?.unwrap();
+        let previous_committee_lookback = ledger.get_committee_lookback_for_round(block.round() - 1)?.unwrap();
+        let error = block_with_solutions
+            .verify(
+                &previous_block,
+                ledger.latest_state_root(),
+                &previous_committee_lookback,
+                &committee_lookback,
+                ledger.puzzle(),
+                ledger.latest_epoch_hash()?,
+                block.timestamp(),
+                vec![],
+            )
+            .unwrap_err();
         assert!(error.to_string().contains("the prover puzzle is retired"), "{error}");
 
         // Forge a variant of the block that omits the solution from the aborted solution IDs.
