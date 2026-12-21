@@ -195,6 +195,69 @@ pub enum RecordsFilter<N: Network> {
 /// The constructor is [`Ledger::load`],
 /// which loads the ledger from storage,
 /// or initializes it with the genesis block if the storage is empty
+///
+/// # Locking
+///
+/// `advance_lock` orders the advance of the ledger against the checks and the preparation of blocks:
+/// - [`Ledger::advance_to_next_block`] holds it for writing while the VM adds the block,
+///   and while the ledger updates the caches and then swaps in the new `current_block`.
+/// - [`Ledger::check_block_subdag`], [`Ledger::check_block_content`], [`Ledger::check_next_block`],
+///   and the `prepare_advance_to_next_*_block` functions hold it for reading.
+///   They work from a snapshot of `current_block` that they take after they get `advance_lock`.
+///
+/// So no check or preparation of a block runs while the ledger advances,
+/// and each one sees `current_block`, the caches, and the stores of one block.
+///
+/// The other locks hold values that the ledger caches:
+/// - `current_block`: the latest block and its epoch hash. [`Ledger::advance_to_next_block`] writes it only to swap
+///   in both at once.
+/// - `current_committee` and `epoch_provers_cache`: values that come from the latest block
+///   and the stores. [`Ledger::advance_to_next_block`] writes them before it swaps `current_block`.
+///   [`Ledger::epoch_provers`] gives out `epoch_provers_cache` to other crates, which must follow the same rules.
+/// - `committee_cache`: recent committees by round. Any committee lookup fills it, also from `rayon` tasks.
+///
+/// [`Ledger::load`] advances to the genesis block through [`Ledger::advance_to_next_block`] if the stores are empty.
+/// After that, it writes the final values of `current_block` and the caches without `advance_lock`,
+/// while no other thread can see the ledger.
+///
+/// The plain getters, such as [`Ledger::latest_height`], do not take `advance_lock`.
+/// They take a cache lock only to copy a value, so they do not wait for an advance.
+/// snarkOS calls them from async tasks.
+/// While the ledger advances, the getters do not see one consistent state.
+/// The stores and the caches can be ahead of `current_block`, but never behind it:
+/// - The stores can hold block N+1 while `current_block` is still block N.
+///   For example, [`Ledger::get_block`], [`Ledger::contains_block_hash`], and [`Ledger::latest_state_root`]
+///   can show block N+1 before [`Ledger::latest_height`] does.
+///   With in-memory storage, the block store holds block N+1 for the whole finalize,
+///   and drops it again if the finalize fails.
+/// - The caches can be those of block N+1 while `current_block` is still block N,
+///   from the update of the caches to the swap of `current_block`.
+///   For example, [`Ledger::is_solution_limit_reached`] can pair the timestamp of block N
+///   with the prover counts of block N+1.
+///
+/// [`Ledger::latest_epoch_hash`] changes with `current_block`. Two separate getter calls can still straddle the swap.
+///
+/// ## Lock order
+///
+/// `advance_lock` comes first. The cache locks are leaf locks: code holds one only to copy or swap a value,
+/// and takes no other lock while it holds it. So no code takes `advance_lock` while it holds `current_block`.
+///
+/// ## Hazards
+///
+/// - `parking_lot`'s `RwLock` is fair: while a writer waits, new readers wait too.
+/// - Do not hold a cache lock across `rayon`, across a call into the VM or the stores,
+///   or across a wait for the sequential operation thread of the VM.
+///   While a writer waits for that lock, each getter that reads it also waits for the work,
+///   and a `rayon` task that reads it deadlocks the holder.
+/// - `advance_lock` is held across work on the global `rayon` pool, and across the wait for the
+///   sequential operation thread, which finalizes the block on that pool.
+///   No task on a `rayon` pool that a holder of `advance_lock` waits for, and no code that the VM runs
+///   while it adds a block, may take `advance_lock`. Today that pool is the global `rayon` pool.
+///   Such a task can wait for the holder, or for a writer that waits behind the holder,
+///   while the holder waits for the task.
+///   A task on a separate `rayon` pool that no holder waits for, such as the one of the snarkOS CDN sync, can take it.
+/// - Do not take `advance_lock` for reading on a thread that already holds it.
+///   If a writer waits between the two reads, the second read waits forever.
 #[derive(Clone)]
 pub struct Ledger<N: Network, C: ConsensusStorage<N>>(Arc<InnerLedger<N, C>>);
 
@@ -213,8 +276,10 @@ pub struct InnerLedger<N: Network, C: ConsensusStorage<N>> {
     /// The genesis block.
     genesis_block: Block<N>,
 
-    /// The current epoch hash.
-    current_epoch_hash: RwLock<Option<N::BlockHash>>,
+    /// Taken for writing by an advance, and for reading by the checks and the preparation of blocks.
+    ///
+    /// Take it before any other lock of the ledger. See the locking section of [`Ledger`].
+    advance_lock: RwLock<()>,
 
     /// The committee resulting from all the on-chain staking activity.
     ///
@@ -231,13 +296,14 @@ pub struct InnerLedger<N: Network, C: ConsensusStorage<N>> {
     /// So the `Option` should always be `Some`,
     /// but there are cases in which it is `None`,
     /// probably only temporarily when loading/initializing the ledger,
+    ///
+    /// A leaf lock. See the locking section of [`Ledger`].
     current_committee: RwLock<Option<Committee<N>>>,
 
-    /// The latest block that was added to the ledger.
+    /// The latest block that was added to the ledger, and its epoch hash.
     ///
-    /// This lock is also to ensure *atomicity* of calls to `[Ledger::advance`], i.e., to guarantee that
-    /// there cannot be multiple concurrent ledger advancements and that ledger state cannot be read while advancement happens.
-    current_block: RwLock<Block<N>>,
+    /// A leaf lock. See the locking section of [`Ledger`].
+    current_block: RwLock<LatestBlock<N>>,
 
     /// The recent committees of interest paired with their applicable rounds.
     ///
@@ -246,8 +312,12 @@ pub struct InnerLedger<N: Network, C: ConsensusStorage<N>> {
     /// i.e. resulting from all the bonding and unbonding transactions before `R`.
     /// If `L` is the lookback round distance, `C` is the active committee at round `R + L`
     /// (i.e. the committee in charge of running consensus at round `R + L`).
+    ///
+    /// A leaf lock. See the locking section of [`Ledger`].
     committee_cache: Mutex<LruCache<u64, Committee<N>>>,
     /// The cache that holds the provers and the number of solutions they have submitted for the current epoch.
+    ///
+    /// A leaf lock. See the locking section of [`Ledger`].
     epoch_provers_cache: Arc<RwLock<IndexMap<Address<N>, u32>>>,
 
     /// Optional dev committee, returned for any round `>= committee.starting_round()`.
@@ -257,6 +327,17 @@ pub struct InnerLedger<N: Network, C: ConsensusStorage<N>> {
     /// on-chain `current_committee` continue to read from the finalize store.
     #[cfg(feature = "dev-committee-override")]
     dev_committee: Option<Committee<N>>,
+}
+
+/// The latest block of the ledger, and the epoch hash that the ledger publishes with it.
+#[derive(Clone)]
+struct LatestBlock<N: Network> {
+    /// The latest block.
+    block: Arc<Block<N>>,
+    /// The epoch hash at the height of `block`, as [`Ledger::get_epoch_hash`] returns it.
+    /// `None` until the ledger first sets it. If an advance fails to compute it at an epoch boundary,
+    /// it keeps the value of the previous block.
+    epoch_hash: Option<N::BlockHash>,
 }
 
 /// Wraps a failure to open the consensus store. The `snarkos clean` advice is left out for an
@@ -301,7 +382,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// the remaining block data is checked.
     fn check_random_blocks(&self) -> Result<()> {
         const NUM_BLOCKS: usize = 10;
-        let latest_height = self.current_block.read().height();
+        let latest_height = self.current_block.read().block.height();
         // The callers have checked that the ledger contains the genesis block, so `max_height` is `Some`.
         debug_assert_eq!(latest_height, self.vm.block_store().max_height().unwrap(), "Mismatch in latest height");
         let num_blocks = usize::try_from(latest_height)?.min(NUM_BLOCKS);
@@ -411,9 +492,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         let ledger = Self(Arc::new(InnerLedger {
             vm,
             genesis_block: genesis_block.clone(),
-            current_epoch_hash: Default::default(),
+            advance_lock: RwLock::new(()),
             current_committee: RwLock::new(current_committee),
-            current_block: RwLock::new(genesis_block.clone()),
+            current_block: RwLock::new(LatestBlock { block: Arc::new(genesis_block.clone()), epoch_hash: None }),
             committee_cache,
             epoch_provers_cache: Default::default(),
             #[cfg(feature = "dev-committee-override")]
@@ -462,12 +543,11 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             .get_block(latest_height)
             .with_context(|| format!("Failed to load block {latest_height} from the ledger"))?;
 
-        // Set the current block.
-        *ledger.current_block.write() = block;
+        // Set the current block and its epoch hash.
+        let epoch_hash = Some(ledger.get_epoch_hash(latest_height)?);
+        *ledger.current_block.write() = LatestBlock { block: Arc::new(block), epoch_hash };
         // Set the current committee (and ensures the latest committee exists).
         *ledger.current_committee.write() = Some(ledger.latest_committee()?);
-        // Set the current epoch hash.
-        *ledger.current_epoch_hash.write() = Some(ledger.get_epoch_hash(latest_height)?);
         // Set the epoch prover cache.
         *ledger.epoch_provers_cache.write() = ledger.load_epoch_provers();
 
@@ -557,8 +637,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// Returns the latest committee,
     /// i.e. the committee resulting from all the on-chain staking activity.
     pub fn latest_committee(&self) -> Result<Committee<N>> {
-        match self.current_committee.read().as_ref() {
-            Some(committee) => Ok(committee.clone()),
+        let cached_committee = self.current_committee.read().clone();
+        match cached_committee {
+            Some(committee) => Ok(committee),
             None => self.vm.finalize_store().committee_store().current_committee(),
         }
     }
@@ -570,91 +651,102 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 
     /// Returns the latest epoch number.
     pub fn latest_epoch_number(&self) -> u32 {
-        self.current_block.read().height() / N::NUM_BLOCKS_PER_EPOCH
+        self.current_block.read().block.height() / N::NUM_BLOCKS_PER_EPOCH
     }
 
     /// Returns the latest epoch hash.
     pub fn latest_epoch_hash(&self) -> Result<N::BlockHash> {
-        match self.current_epoch_hash.read().as_ref() {
-            Some(epoch_hash) => Ok(*epoch_hash),
-            None => self.get_epoch_hash(self.latest_height()),
+        let LatestBlock { block, epoch_hash } = self.latest_snapshot();
+        match epoch_hash {
+            Some(epoch_hash) => Ok(epoch_hash),
+            None => self.get_epoch_hash(block.height()),
         }
+    }
+
+    /// Returns the latest block and its epoch hash, without a copy of the contents of the block.
+    fn latest_snapshot(&self) -> LatestBlock<N> {
+        self.current_block.read().clone()
+    }
+
+    /// Returns the latest block, without a copy of its contents.
+    fn latest_block_snapshot(&self) -> Arc<Block<N>> {
+        self.current_block.read().block.clone()
     }
 
     /// Returns the latest block.
     pub fn latest_block(&self) -> Block<N> {
-        self.current_block.read().clone()
+        Block::clone(&self.latest_block_snapshot())
     }
 
     /// Returns the latest round number.
     pub fn latest_round(&self) -> u64 {
-        self.current_block.read().round()
+        self.current_block.read().block.round()
     }
 
     /// Returns the latest block height.
     pub fn latest_height(&self) -> u32 {
-        self.current_block.read().height()
+        self.current_block.read().block.height()
     }
 
     /// Returns the latest block hash.
     pub fn latest_hash(&self) -> N::BlockHash {
-        self.current_block.read().hash()
+        self.current_block.read().block.hash()
     }
 
     /// Returns the latest block hash and height, read together from the same block.
     pub fn latest_hash_and_height(&self) -> (N::BlockHash, u32) {
-        let block = self.current_block.read();
-        (block.hash(), block.height())
+        let latest = self.current_block.read();
+        (latest.block.hash(), latest.block.height())
     }
 
     /// Returns the latest block header.
     pub fn latest_header(&self) -> Header<N> {
-        *self.current_block.read().header()
+        *self.current_block.read().block.header()
     }
 
     /// Returns the latest block cumulative weight.
     pub fn latest_cumulative_weight(&self) -> u128 {
-        self.current_block.read().cumulative_weight()
+        self.current_block.read().block.cumulative_weight()
     }
 
     /// Returns the latest block cumulative proof target.
     pub fn latest_cumulative_proof_target(&self) -> u128 {
-        self.current_block.read().cumulative_proof_target()
+        self.current_block.read().block.cumulative_proof_target()
     }
 
     /// Returns the latest block solutions root.
     pub fn latest_solutions_root(&self) -> Field<N> {
-        self.current_block.read().header().solutions_root()
+        self.current_block.read().block.header().solutions_root()
     }
 
     /// Returns the latest block coinbase target.
     pub fn latest_coinbase_target(&self) -> u64 {
-        self.current_block.read().coinbase_target()
+        self.current_block.read().block.coinbase_target()
     }
 
     /// Returns the latest block proof target.
     pub fn latest_proof_target(&self) -> u64 {
-        self.current_block.read().proof_target()
+        self.current_block.read().block.proof_target()
     }
 
     /// Returns the last coinbase target.
     pub fn last_coinbase_target(&self) -> u64 {
-        self.current_block.read().last_coinbase_target()
+        self.current_block.read().block.last_coinbase_target()
     }
 
     /// Returns the last coinbase timestamp.
     pub fn last_coinbase_timestamp(&self) -> i64 {
-        self.current_block.read().last_coinbase_timestamp()
+        self.current_block.read().block.last_coinbase_timestamp()
     }
 
     /// Returns the latest block timestamp.
     pub fn latest_timestamp(&self) -> i64 {
-        self.current_block.read().timestamp()
+        self.current_block.read().block.timestamp()
     }
 
     /// Returns the latest block transactions.
     pub fn latest_transactions(&self) -> Transactions<N> {
-        self.current_block.read().transactions().clone()
+        self.latest_block_snapshot().transactions().clone()
     }
 }
 
