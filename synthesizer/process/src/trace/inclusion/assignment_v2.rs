@@ -117,6 +117,24 @@ impl<N: Network> InclusionV2Assignment<N> {
 
     /// Synthesizes the circuit for record commitment inclusion in the current circuit state, and ejects its assignment.
     fn to_circuit_assignment_inner<A: circuit::Aleo<Network = N>>(&self) -> Result<circuit::Assignment<N::Field>> {
+        self.synthesize::<A>()?;
+        // Eject the assignment and reset the circuit environment.
+        Ok(A::eject_assignment_and_reset())
+    }
+
+    /// Returns the constraint system of the circuit for record commitment inclusion, synthesized in a fresh circuit.
+    #[cfg(test)]
+    pub(super) fn to_circuit_r1cs<A: circuit::Aleo<Network = N>>(
+        &self,
+    ) -> Result<circuit::environment::R1CS<<A as circuit::Environment>::BaseField>> {
+        A::with_fresh_circuit(|| {
+            self.synthesize::<A>()?;
+            Ok(A::eject_r1cs_and_reset())
+        })
+    }
+
+    /// Synthesizes the circuit for record commitment inclusion in the current circuit state.
+    fn synthesize<A: circuit::Aleo<Network = N>>(&self) -> Result<()> {
         use circuit::Inject;
 
         // Inject the commitments path as `Mode::Private`.
@@ -180,8 +198,7 @@ impl<N: Network> InclusionV2Assignment<N> {
             "InclusionV2Assignment".to_string(),
         );
 
-        // Eject the assignment and reset the circuit environment.
-        Ok(A::eject_assignment_and_reset())
+        Ok(())
     }
 }
 

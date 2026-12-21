@@ -376,7 +376,7 @@ impl<N: Network> Inclusion<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use circuit::AleoV0;
+    use circuit::{AleoTestnetV0, AleoV0, environment::compare_constraints};
     use console::{
         network::{MainnetV0, TestnetV0},
         program::{
@@ -553,13 +553,28 @@ mod tests {
         }
     }
 
-    /// Locks the size of the inclusion V2 circuit, which must fit Varuna's 2^16 constraint and variable domains.
+    /// The SHA-256 digest of the structure of the inclusion V2 constraint system, as
+    /// `R1CS::structural_digest` computes it: each constraint's linear combinations, with their constants,
+    /// variable indexes and coefficients, but no values.
+    const INCLUSION_V2_R1CS_DIGEST: &str = "b1e8ae4b62c2721e67efa46ddcaf10c48d14112e89b39d24032f3a166d87fc32";
+
+    /// Locks the size and the structure of the inclusion V2 circuit. The circuit must fit Varuna's 2^16 constraint
+    /// and variable domains.
+    ///
+    /// Any change to the constraints, their order, or their variables or coefficients changes the digest. A change of
+    /// the digest means the shipped keys must be generated again. The test does not index the circuit, so it does not
+    /// show that the shipped verifying keys were generated from this constraint system: it checks only that their
+    /// sizes match it. `parameters/examples/inclusion.rs` generates the keys from the sample that
+    /// `sample_v2_assignment(1, 0, true, ..)` has the shape of.
     #[test]
     fn test_inclusion_v2_circuit_size() -> Result<()> {
         let rng = &mut TestRng::default();
         for (num_leaves, leaf_index, is_global) in [(1, 0, true), (5, 3, true), (6, 5, false)] {
-            let assignment =
-                sample_v2_assignment(num_leaves, leaf_index, is_global, rng)?.to_circuit_assignment::<AleoV0>()?;
+            let sample = sample_v2_assignment(num_leaves, leaf_index, is_global, rng)?;
+            let digest = sample.to_circuit_r1cs::<AleoV0>()?.structural_digest(0, 0, 0);
+            let digest = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            assert_eq!(digest, INCLUSION_V2_R1CS_DIGEST, "R1CS digest");
+            let assignment = sample.to_circuit_assignment::<AleoV0>()?;
             assert!(is_satisfied(&assignment));
             let num_public = assignment.num_public();
             let num_private = assignment.num_private();
@@ -575,7 +590,8 @@ mod tests {
             assert_eq!((varuna_constraints, varuna_variables), (64144, 64049));
             assert!(varuna_constraints <= 1 << 16 && varuna_variables <= 1 << 16);
 
-            // The shipped verifying keys are for this circuit. The zero-knowledge constraint adds a non-zero to each matrix.
+            // The shipped verifying keys have the sizes of this circuit. The zero-knowledge constraint adds a non-zero
+            // to each matrix.
             let (a, b, c) = assignment.num_nonzeros();
             for circuit_info in [
                 MainnetV0::inclusion_v2_verifying_key().circuit_info,
@@ -594,6 +610,66 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// The keys are indexed from one sample: a global record in a tree of one leaf, with the upgrade check passed at
+    /// an upgrade leaf index of zero. A proof of any other witness verifies against them only if its constraint
+    /// system is the same. It is for a local spend with the check failed at the largest upgrade leaf index, a global
+    /// spend at a leaf index above 2^31, and the testnet circuit.
+    #[test]
+    fn test_inclusion_v2_r1cs_is_witness_independent() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let key_sample = sample_v2_assignment(1, 0, true, rng)?.to_circuit_assignment::<AleoV0>()?;
+        assert!(is_satisfied(&key_sample));
+
+        // A local spend at index 20 of 37.
+        let commitments = (0..37).map(|_| Field::<CurrentNetwork>::rand(rng)).collect::<Vec<_>>();
+        let leaves = commitments.iter().map(|commitment| commitment.to_bits_le()).collect::<Vec<_>>();
+        let local_tree = CurrentNetwork::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&leaves)?;
+        let (gamma, serial_number) = sample_serial_number(commitments[20], rng)?;
+        let local = InclusionV2Assignment::new_local(
+            &local_tree.prove(20, &leaves[20])?,
+            commitments[20],
+            gamma,
+            serial_number,
+            Field::rand(rng),
+            *local_tree.root(),
+            false,
+            u32::MAX,
+        )?
+        .to_circuit_assignment::<AleoV0>()?;
+        assert!(is_satisfied(&local));
+        compare_constraints(&key_sample, &local)?;
+
+        // A global spend at a leaf index above 2^31, with the upgrade leaf index below it.
+        let commitment = Field::rand(rng);
+        let (path, root) = sample_commitments_path(commitment, 0x8000_0005, rng)?;
+        let (gamma, serial_number) = sample_serial_number(commitment, rng)?;
+        let high =
+            InclusionV2Assignment::new_global(path, commitment, gamma, serial_number, root, Field::rand(rng), true, 7)
+                .to_circuit_assignment::<AleoV0>()?;
+        assert!(is_satisfied(&high));
+        compare_constraints(&key_sample, &high)?;
+
+        // The testnet circuit has the constraint system of the mainnet circuit, so one key serves both.
+        let commitment = Field::<TestnetV0>::rand(rng);
+        let leaf = commitment.to_bits_le();
+        let tree = TestnetV0::merkle_tree_bhp::<COMMITMENTS_DEPTH>(std::slice::from_ref(&leaf))?;
+        let gamma = Group::<TestnetV0>::rand(rng);
+        let serial_number = Record::<TestnetV0, Plaintext<TestnetV0>>::serial_number_from_gamma(&gamma, commitment)?;
+        let testnet = InclusionV2Assignment::<TestnetV0>::new_global(
+            tree.prove(0, &leaf)?,
+            commitment,
+            gamma,
+            serial_number,
+            *tree.root(),
+            *TestnetV0::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&[])?.root(),
+            true,
+            0,
+        )
+        .to_circuit_assignment::<AleoTestnetV0>()?;
+        compare_constraints(&key_sample, &testnet)?;
         Ok(())
     }
 
@@ -1016,6 +1092,38 @@ mod tests {
 
     /// Every record output of the earlier transitions of an execution can be spent, from every position of the local
     /// commitments tree, against the local commitments root the verifier computes for the spending transition.
+    /// A local spend cannot prove a record at a padding position of a partly filled local tree. The path of the last
+    /// record is moved to the position after it, with that record's leaf hash as its sibling at level 0.
+    #[test]
+    fn test_local_padding_positions_admit_no_proof() -> Result<()> {
+        let rng = &mut TestRng::default();
+        for num_leaves in [1usize, 3, 5, 17] {
+            let leaves = (0..num_leaves).map(|_| Field::<CurrentNetwork>::rand(rng).to_bits_le()).collect::<Vec<_>>();
+            let tree = CurrentNetwork::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&leaves)?;
+            let last = num_leaves - 1;
+            let path = tree.prove(last, &leaves[last])?;
+            let mut siblings = path.siblings().to_vec();
+            siblings[0] = CurrentNetwork::hash_bhp1024(&[&[false], &leaves[last][..]].concat())?;
+            let padding_path =
+                LocalCommitmentsPath::<CurrentNetwork>::try_from((U64::new(*path.leaf_index() ^ 1), siblings))?;
+            let commitment = Field::rand(rng);
+            let (gamma, serial_number) = sample_serial_number(commitment, rng)?;
+            let assignment = InclusionV2Assignment::new_local(
+                &padding_path,
+                commitment,
+                gamma,
+                serial_number,
+                Field::rand(rng),
+                *tree.root(),
+                true,
+                0,
+            )?
+            .to_circuit_assignment::<AleoV0>()?;
+            assert!(!is_satisfied(&assignment), "{num_leaves} leaves");
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_local_spends() -> Result<()> {
         let rng = &mut TestRng::default();
