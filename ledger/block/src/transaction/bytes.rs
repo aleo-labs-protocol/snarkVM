@@ -125,8 +125,9 @@ impl<N: Network> ToBytes for Transaction<N> {
 }
 
 impl<N: Network> Transaction<N> {
-    /// Returns the digest ID of the transaction: the BLAKE2b-512 digest of [`Self::write_digest_preimage`], under
-    /// `TRANSACTION_ID_PERSONALIZATION`.
+    /// Returns the digest ID of the transaction: the BLAKE2b-512 digest, under `TRANSACTION_ID_PERSONALIZATION`, of
+    /// the network ID, then the bytes that `ToBytes::write_le` writes for the transaction without its transaction
+    /// ID, with the proof of the execution and the proof of the fee written as absent.
     ///
     /// The digest ID does not depend on the transaction ID that the transaction holds, on the proof of the
     /// execution, or on the proof of the fee. It depends on every other byte that `ToBytes::write_le` writes.
