@@ -17,7 +17,7 @@ use crate::QueryTrait;
 
 use snarkvm_console::{
     network::Network,
-    program::{ProgramID, StatePath},
+    program::{CommitmentsPath, ProgramID, StatePath},
     types::Field,
 };
 use snarkvm_ledger_block::Transaction;
@@ -236,6 +236,72 @@ impl<N: Network> QueryTrait<N> for RestQuery<N> {
     #[cfg(feature = "async")]
     async fn current_block_height_async(&self) -> Result<u32> {
         self.get_request_async("block/height/latest").await
+    }
+
+    /// Returns the current record commitments root.
+    fn current_commitments_root(&self) -> Result<Field<N>> {
+        self.get_request("commitmentsRoot/latest")
+    }
+
+    /// Returns the current record commitments root.
+    #[cfg(feature = "async")]
+    async fn current_commitments_root_async(&self) -> Result<Field<N>> {
+        self.get_request_async("commitmentsRoot/latest").await
+    }
+
+    /// Returns a record commitments root, and the path of each of the given `commitment`s against it.
+    /// The node answers with the JSON of `(root, paths)`.
+    fn get_commitment_paths(&self, commitments: &[Field<N>]) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
+        // See `get_state_paths_for_commitments`.
+        if commitments.is_empty() {
+            return Ok((self.current_commitments_root()?, Vec::new()));
+        }
+        // Construct the comma separated string of commitments.
+        let commitments_string = commitments.iter().map(|cm| cm.to_string()).collect::<Vec<_>>().join(",");
+        let (root, paths): (Field<N>, Vec<CommitmentsPath<N>>) =
+            self.get_request(&format!("commitmentPaths?commitments={commitments_string}"))?;
+        ensure!(
+            paths.len() == commitments.len(),
+            "Expected {} commitment paths, found {}",
+            commitments.len(),
+            paths.len()
+        );
+        Ok((root, paths))
+    }
+
+    /// Returns a record commitments root, and the path of each of the given `commitment`s against it.
+    /// The node answers with the JSON of `(root, paths)`.
+    #[cfg(feature = "async")]
+    async fn get_commitment_paths_async(
+        &self,
+        commitments: &[Field<N>],
+    ) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
+        // See `get_state_paths_for_commitments`.
+        if commitments.is_empty() {
+            return Ok((self.current_commitments_root_async().await?, Vec::new()));
+        }
+        // Construct the comma separated string of commitments.
+        let commitments_string = commitments.iter().map(|cm| cm.to_string()).collect::<Vec<_>>().join(",");
+        let (root, paths): (Field<N>, Vec<CommitmentsPath<N>>) =
+            self.get_request_async(&format!("commitmentPaths?commitments={commitments_string}")).await?;
+        ensure!(
+            paths.len() == commitments.len(),
+            "Expected {} commitment paths, found {}",
+            commitments.len(),
+            paths.len()
+        );
+        Ok((root, paths))
+    }
+
+    /// Returns the number of record commitments in blocks up to and including `N::INCLUSION_UPGRADE_HEIGHT()`.
+    fn upgrade_leaf_index(&self) -> Result<u32> {
+        self.get_request("commitmentsUpgradeLeafIndex")
+    }
+
+    /// Returns the number of record commitments in blocks up to and including `N::INCLUSION_UPGRADE_HEIGHT()`.
+    #[cfg(feature = "async")]
+    async fn upgrade_leaf_index_async(&self) -> Result<u32> {
+        self.get_request_async("commitmentsUpgradeLeafIndex").await
     }
 }
 
@@ -508,6 +574,52 @@ mod tests {
     /// given up on a pooled connection looks like to a client still holding it.
     fn abandoning_node() -> (String, Arc<AtomicUsize>) {
         node(|stream| answer_requests(stream, 1))
+    }
+
+    /// A node that records the first line of each request it reads, and answers it with the JSON `body`.
+    fn recording_node(body: String) -> (String, std::sync::mpsc::Receiver<String>) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (url, _) = node(move |mut stream| {
+            let mut buffer = [0u8; 4096];
+            let Ok(read) = stream.read(&mut buffer) else { return };
+            let request = String::from_utf8_lossy(&buffer[..read]);
+            let _ = sender.send(request.lines().next().unwrap_or_default().to_string());
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+            let _ = stream.flush();
+        });
+        (url, receiver)
+    }
+
+    /// The commitment paths of a query come from `commitmentPaths`, answered with the JSON of `(root, paths)`.
+    #[test]
+    fn test_commitment_paths_route() -> Result<()> {
+        use snarkvm_console::{network::prelude::*, program::COMMITMENTS_DEPTH, types::Field};
+
+        let commitments = [Field::<CurrentNetwork>::from_u64(1), Field::from_u64(2)];
+        let leaves = commitments.iter().map(|commitment| commitment.to_bits_le()).collect::<Vec<_>>();
+        let tree = CurrentNetwork::merkle_tree_bhp::<COMMITMENTS_DEPTH>(&leaves)?;
+        let paths = vec![tree.prove(0, &leaves[0])?, tree.prove(1, &leaves[1])?];
+
+        let (url, requests) = recording_node(serde_json::to_string(&(*tree.root(), &paths))?);
+        let query = RestQuery::<CurrentNetwork>::from_str(&url)?;
+        assert_eq!(query.get_commitment_paths(&commitments)?, (*tree.root(), paths));
+        assert_eq!(
+            requests.recv()?,
+            format!("GET /testnet/commitmentPaths?commitments={},{} HTTP/1.1", commitments[0], commitments[1])
+        );
+
+        // The other routes.
+        let (url, requests) = recording_node(serde_json::to_string(tree.root())?);
+        assert_eq!(RestQuery::<CurrentNetwork>::from_str(&url)?.current_commitments_root()?, *tree.root());
+        assert_eq!(requests.recv()?, "GET /testnet/commitmentsRoot/latest HTTP/1.1");
+        let (url, requests) = recording_node("42".to_string());
+        assert_eq!(RestQuery::<CurrentNetwork>::from_str(&url)?.upgrade_leaf_index()?, 42);
+        assert_eq!(requests.recv()?, "GET /testnet/commitmentsUpgradeLeafIndex HTTP/1.1");
+        Ok(())
     }
 
     /// A timeout is not a lost request, so it is not asked again: the bounds

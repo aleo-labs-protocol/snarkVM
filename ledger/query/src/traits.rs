@@ -13,7 +13,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use snarkvm_console::{network::Network, prelude::Result, program::StatePath, types::Field};
+use snarkvm_console::{
+    network::Network,
+    prelude::Result,
+    program::{CommitmentsPath, StatePath},
+    types::Field,
+};
+
+use anyhow::bail;
 
 #[cfg_attr(feature = "async", async_trait::async_trait(?Send))]
 pub trait QueryTrait<N: Network> {
@@ -44,4 +51,44 @@ pub trait QueryTrait<N: Network> {
     /// Returns the current block height
     #[cfg(feature = "async")]
     async fn current_block_height_async(&self) -> Result<u32>;
+
+    /// Returns the current record commitments root.
+    fn current_commitments_root(&self) -> Result<Field<N>> {
+        bail!("This query does not serve the record commitments tree")
+    }
+
+    /// Returns the current record commitments root.
+    #[cfg(feature = "async")]
+    async fn current_commitments_root_async(&self) -> Result<Field<N>> {
+        bail!("This query does not serve the record commitments tree")
+    }
+
+    /// Returns a record commitments root, and the path of each of the given `commitment`s in the record commitments
+    /// tree with that root. All paths are against the returned root. For no commitments, the root is the current one.
+    fn get_commitment_paths(&self, _commitments: &[Field<N>]) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
+        bail!("This query does not serve the record commitments tree")
+    }
+
+    /// Returns a record commitments root, and the path of each of the given `commitment`s in the record commitments
+    /// tree with that root. All paths are against the returned root. For no commitments, the root is the current one.
+    #[cfg(feature = "async")]
+    async fn get_commitment_paths_async(
+        &self,
+        _commitments: &[Field<N>],
+    ) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
+        bail!("This query does not serve the record commitments tree")
+    }
+
+    /// Returns the number of record commitments in blocks at heights up to and including
+    /// `N::INCLUSION_UPGRADE_HEIGHT()`, which is the leaf index of the first record commitment of a later block.
+    fn upgrade_leaf_index(&self) -> Result<u32> {
+        bail!("This query does not serve the record commitments tree")
+    }
+
+    /// Returns the number of record commitments in blocks at heights up to and including
+    /// `N::INCLUSION_UPGRADE_HEIGHT()`, which is the leaf index of the first record commitment of a later block.
+    #[cfg(feature = "async")]
+    async fn upgrade_leaf_index_async(&self) -> Result<u32> {
+        bail!("This query does not serve the record commitments tree")
+    }
 }
