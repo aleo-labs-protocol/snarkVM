@@ -66,7 +66,7 @@ pub enum InclusionVersion {
         /// A `credits.aleo` record at a lower leaf index can only be spent by `credits.aleo/upgrade`.
         ///
         /// It is a public input of each record spent by a `credits.aleo` transition, and of no other input. It may be
-        /// `None` if no `credits.aleo` transition spends a record: verifier inputs for such a record are refused
+        /// `None` if no `credits.aleo` transition spends a record: verifier inputs for such a record are rejected
         /// without it.
         upgrade_leaf_index: Option<u32>,
     },
@@ -1213,7 +1213,7 @@ mod tests {
         )
     }
 
-    /// The verifier refuses inputs for a record spent by `credits.aleo` without the upgrade leaf index, and needs it
+    /// The verifier rejects inputs for a record spent by `credits.aleo` without the upgrade leaf index, and needs it
     /// for no other input.
     #[test]
     fn test_upgrade_leaf_index_is_needed_only_for_credits_records() -> Result<()> {
