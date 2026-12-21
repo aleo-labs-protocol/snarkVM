@@ -21,6 +21,9 @@ pub use assignment_v0::*;
 mod assignment;
 pub use assignment::*;
 
+mod assignment_v2;
+pub use assignment_v2::*;
+
 use crate::Stack;
 
 use circuit::{
@@ -29,7 +32,17 @@ use circuit::{
 };
 use console::{
     network::prelude::*,
-    program::{InputID, StatePath, TRANSACTION_DEPTH, TransactionLeaf, TransitionLeaf, TransitionPath},
+    program::{
+        COMMITMENTS_DEPTH,
+        CommitmentsPath,
+        InputID,
+        LocalCommitmentsPath,
+        StatePath,
+        TRANSACTION_DEPTH,
+        TransactionLeaf,
+        TransitionLeaf,
+        TransitionPath,
+    },
     types::{Field, Group},
 };
 use snarkvm_ledger_block::{Transaction, Transition};
@@ -212,7 +225,9 @@ mod tests {
         program::{
             BLOCKS_DEPTH,
             BlockPath,
+            COMMITMENTS_DEPTH,
             Identifier,
+            LOCAL_COMMITMENTS_DEPTH,
             Plaintext,
             ProgramID,
             Record,
@@ -223,6 +238,14 @@ mod tests {
     use snarkvm_ledger_block::{Input, Output};
 
     type CurrentNetwork = MainnetV0;
+
+    /// Returns `true` if the assignment satisfies all of its constraints.
+    fn is_satisfied(assignment: &circuit::Assignment<<CurrentNetwork as Environment>::Field>) -> bool {
+        assignment.constraints().iter().all(|constraint| {
+            let (a, b, c) = constraint.to_terms();
+            a.value() * b.value() == c.value()
+        })
+    }
 
     /// Returns `true` if the inclusion circuit accepts a record from block `height`, spent by `program`/`function`.
     fn accepts(program: &str, function: &str, height: u32, rng: &mut TestRng) -> Result<bool> {
@@ -316,6 +339,85 @@ mod tests {
             assert_eq!(accepts("credits.aleo", "upgrade", height, rng)?, needs_upgrade, "height {height}");
             // Other programs' records carry no height check.
             assert!(accepts("token.aleo", "transfer", height, rng)?, "height {height}");
+        }
+        Ok(())
+    }
+
+    /// Returns a gamma for `commitment`, and the serial number of the record.
+    fn sample_serial_number(
+        commitment: Field<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Result<(Group<CurrentNetwork>, Field<CurrentNetwork>)> {
+        let gamma = Group::rand(rng);
+        Ok((gamma, Record::<CurrentNetwork, Plaintext<CurrentNetwork>>::serial_number_from_gamma(&gamma, commitment)?))
+    }
+
+    /// Returns an inclusion V2 assignment for a record at `leaf_index` in a tree of `num_leaves` leaves: the record
+    /// commitments tree if `is_global`, and the local commitments tree otherwise. The other root is random.
+    fn sample_v2_assignment(
+        num_leaves: usize,
+        leaf_index: usize,
+        is_global: bool,
+        rng: &mut TestRng,
+    ) -> Result<InclusionV2Assignment<CurrentNetwork>> {
+        let leaves = (0..num_leaves).map(|_| Field::<CurrentNetwork>::rand(rng).to_bits_le()).collect::<Vec<_>>();
+        let commitment = Field::from_bits_le(&leaves[leaf_index])?;
+        let (gamma, serial_number) = sample_serial_number(commitment, rng)?;
+        let other_root = Field::rand(rng);
+        match is_global {
+            true => {
+                let tree = CurrentNetwork::merkle_tree_bhp::<COMMITMENTS_DEPTH>(&leaves)?;
+                let path = tree.prove(leaf_index, &leaves[leaf_index])?;
+                Ok(InclusionV2Assignment::new_global(
+                    path,
+                    commitment,
+                    gamma,
+                    serial_number,
+                    *tree.root(),
+                    other_root,
+                    true,
+                    0,
+                ))
+            }
+            false => {
+                let tree = CurrentNetwork::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&leaves)?;
+                let path = tree.prove(leaf_index, &leaves[leaf_index])?;
+                InclusionV2Assignment::new_local(
+                    &path,
+                    commitment,
+                    gamma,
+                    serial_number,
+                    other_root,
+                    *tree.root(),
+                    true,
+                    0,
+                )
+            }
+        }
+    }
+
+    /// Locks the size of the inclusion V2 circuit, which must fit Varuna's 2^16 constraint and variable domains.
+    #[test]
+    fn test_inclusion_v2_circuit_size() -> Result<()> {
+        let rng = &mut TestRng::default();
+        for (num_leaves, leaf_index, is_global) in [(1, 0, true), (5, 3, true), (6, 5, false)] {
+            let assignment =
+                sample_v2_assignment(num_leaves, leaf_index, is_global, rng)?.to_circuit_assignment::<AleoV0>()?;
+            assert!(is_satisfied(&assignment));
+            let num_public = assignment.num_public();
+            let num_private = assignment.num_private();
+            let num_constraints = assignment.num_constraints();
+            assert_eq!(num_public, 6, "public, with the constant one");
+            assert_eq!(num_private, 64038, "private");
+            assert_eq!(num_constraints, 64143, "constraints");
+            assert_eq!(assignment.num_nonzeros(), (137639, 83735, 114635), "non-zeros");
+            // Varuna adds one constraint and three private variables for zero knowledge,
+            // and pads the public variables to a power of two.
+            let (varuna_constraints, varuna_variables) =
+                (num_constraints + 1, num_public.next_power_of_two() + num_private + 3);
+            assert_eq!((varuna_constraints, varuna_variables), (64144, 64049));
+            assert!(varuna_constraints <= 1 << 16 && varuna_variables <= 1 << 16);
+
         }
         Ok(())
     }

@@ -20,4 +20,9 @@ impl<E: Environment, const DEPTH: u8> MerklePath<E, DEPTH> {
     pub const fn leaf_index(&self) -> &U64<E> {
         &self.leaf_index
     }
+
+    /// Returns the sibling hashes of the merkle path, from the leaf to the root.
+    pub fn siblings(&self) -> &[Field<E>] {
+        &self.siblings
+    }
 }
