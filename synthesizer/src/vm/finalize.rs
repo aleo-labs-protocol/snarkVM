@@ -402,6 +402,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         self.maximum_confirmed_transactions.store(maximum, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Sets a hook that runs once, on the sequential operation thread, when this VM or a clone of it next adds a block.
+    /// The hook runs after the VM inserts the block into the block store, and before it finalizes the block.
+    /// The VM holds the process lock only after the hook returns. So a hook that waits can pause an advance of the ledger.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn set_finalize_entry_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.finalize_entry_hook.lock() = Some(Box::new(hook));
+    }
+
     /// Performs atomic speculation over a list of transactions.
     ///
     /// Returns the ratifications, confirmed transactions, aborted transactions,

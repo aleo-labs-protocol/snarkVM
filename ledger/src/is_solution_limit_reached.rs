@@ -229,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn test_solution_limit_helper_avoids_current_block_reentry_with_pending_writer() {
+    fn test_solution_limit_helper_runs_with_pending_advance() {
         let rng = &mut TestRng::default();
 
         let private_key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
@@ -243,21 +243,21 @@ mod tests {
         let expected = ledger.num_remaining_solutions(&validator_address, 0);
 
         // Mimic check_next_block() holding a read guard while a writer queues behind it.
-        let latest_block = ledger.current_block.read();
-        let latest_timestamp = latest_block.timestamp();
+        let advance_guard = ledger.advance_lock.read();
+        let latest_timestamp = ledger.latest_timestamp();
 
         let ledger_clone = ledger.clone();
         let next_block_clone = next_block.clone();
         let writer = thread::spawn(move || ledger_clone.advance_to_next_block(&next_block_clone));
 
         thread::sleep(Duration::from_millis(50));
-        assert!(!writer.is_finished(), "advance_to_next_block should be waiting on current_block.write()");
+        assert!(!writer.is_finished(), "advance_to_next_block should be waiting on advance_lock.write()");
 
         let actual = ledger.num_remaining_solutions_at_timestamp(&validator_address, 0, latest_timestamp);
         assert_eq!(actual, expected);
         assert_eq!(ledger.is_solution_limit_reached_at_timestamp(&validator_address, 0, latest_timestamp), actual == 0);
 
-        drop(latest_block);
+        drop(advance_guard);
         writer.join().unwrap().unwrap();
     }
 }
