@@ -35,8 +35,6 @@ use anyhow::Context;
 
 /// The number of bytes in a root of a version 2 header.
 const DIGEST_ROOT_SIZE_IN_BYTES: usize = 64;
-/// The number of bytes in the root of the record commitment tree.
-const COMMITMENTS_ROOT_SIZE_IN_BYTES: usize = 32;
 /// The digits of lowercase hex.
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
@@ -71,7 +69,7 @@ fn from_hex<const SIZE: usize>(hex: &str) -> Option<[u8; SIZE]> {
 /// The header for the block contains metadata that uniquely identifies the block.
 ///
 /// A version 1 header holds five roots that are field elements. A version 2 header holds the five roots as
-/// 64-byte digests, and also the root of the record commitment tree.
+/// 64-byte digests, and also the 64-byte root of the record commitment tree.
 ///
 /// `FromBytes`, `FromStr` and `Deserialize` read a version 1 header only. They reject a version 2 header, because
 /// they read data from peers, and a node that accepts a version 2 header there disagrees with a node that rejects it.
@@ -118,7 +116,7 @@ enum HeaderRoots<N: Network> {
         /// The subdag root of the authority.
         subdag_root: [u8; DIGEST_ROOT_SIZE_IN_BYTES],
         /// The root of the record commitment tree.
-        commitments_root: [u8; COMMITMENTS_ROOT_SIZE_IN_BYTES],
+        commitments_root: [u8; DIGEST_ROOT_SIZE_IN_BYTES],
     },
 }
 
@@ -190,7 +188,7 @@ impl<N: Network> Header<N> {
         ratifications_root: [u8; 64],
         solutions_root: [u8; 64],
         subdag_root: [u8; 64],
-        commitments_root: [u8; 32],
+        commitments_root: [u8; 64],
         metadata: Metadata<N>,
     ) -> Result<Self> {
         // The genesis header is a version 1 header.
@@ -303,7 +301,7 @@ impl<N: Network> Header<N> {
     }
 
     /// Returns the root of the record commitment tree in the block header. A version 1 header has none.
-    pub const fn commitments_root(&self) -> Option<[u8; 32]> {
+    pub const fn commitments_root(&self) -> Option<[u8; 64]> {
         match self.roots {
             HeaderRoots::V1 { .. } => None,
             HeaderRoots::V2 { commitments_root, .. } => Some(commitments_root),
@@ -400,13 +398,13 @@ pub mod test_helpers {
     pub(crate) const PINNED_V1_HEADER_JSON: &str = r#"{"previous_state_root":"sr1t2ul87wvy33jmtg7w0jykd4z0red8jlaa2c583plktr4lgjc358qpjfnv4","transactions_root":"5700551184017900177373118934952432244543062246938500912890287982014120481273field","finalize_root":"4505823468429597895720947114456241365803193176773322017240272865759003926598field","ratifications_root":"4080778942556350445959629100068232009363031225385723724444204869059083410876field","solutions_root":"1727998228494726288812002644341811767017448305178785269085032081140593943146field","subdag_root":"2461687889041825392147938658027390849245878690337123959590288754612297633714field","metadata":{"network":0,"round":1000017,"height":1000000,"cumulative_weight":"123456789012345","cumulative_proof_target":"987654321","coinbase_target":1073741824,"proof_target":268435456,"last_coinbase_target":1073741819,"last_coinbase_timestamp":1725465600,"timestamp":1725469200}}"#;
 
     /// The bytes of the header that [`pinned_v2_header`] returns, encoded as hex.
-    pub(crate) const PINNED_V2_HEADER_HEX: &str = "025ab9f3f9cc24632dad1e73e44b36a278f2d3cbfdeab143c43fb2c75fa2588d0e000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfefffffefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0dfdedddcdbdad9d8d7d6d5d4d3d2d1d0cfcecdcccbcac9c8c7c6c5c4c3c2c1c00104070a0d101316191c1f2225282b2e3134373a3d404346494c4f5255585b5e01000051420f000000000040420f0079df0d86487000000000000000000000b168de3a00000000000000000000000000000040000000000000001000000000fbffff3f000000000084d866000000001092d86600000000";
+    pub(crate) const PINNED_V2_HEADER_HEX: &str = "025ab9f3f9cc24632dad1e73e44b36a278f2d3cbfdeab143c43fb2c75fa2588d0e000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfefffffefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0dfdedddcdbdad9d8d7d6d5d4d3d2d1d0cfcecdcccbcac9c8c7c6c5c4c3c2c1c00104070a0d101316191c1f2225282b2e3134373a3d404346494c4f5255585b5e6164676a6d707376797c7f8285888b8e9194979a9da0a3a6a9acafb2b5b8bbbe01000051420f000000000040420f0079df0d86487000000000000000000000b168de3a00000000000000000000000000000040000000000000001000000000fbffff3f000000000084d866000000001092d86600000000";
 
     /// The JSON-string of the header that [`pinned_v2_header`] returns.
-    pub(crate) const PINNED_V2_HEADER_JSON: &str = r#"{"previous_state_root":"sr1t2ul87wvy33jmtg7w0jykd4z0red8jlaa2c583plktr4lgjc358qpjfnv4","transactions_root":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f","finalize_root":"404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f","ratifications_root":"808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf","solutions_root":"c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff","subdag_root":"fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0dfdedddcdbdad9d8d7d6d5d4d3d2d1d0cfcecdcccbcac9c8c7c6c5c4c3c2c1c0","commitments_root":"0104070a0d101316191c1f2225282b2e3134373a3d404346494c4f5255585b5e","metadata":{"network":0,"round":1000017,"height":1000000,"cumulative_weight":"123456789012345","cumulative_proof_target":"987654321","coinbase_target":1073741824,"proof_target":268435456,"last_coinbase_target":1073741819,"last_coinbase_timestamp":1725465600,"timestamp":1725469200}}"#;
+    pub(crate) const PINNED_V2_HEADER_JSON: &str = r#"{"previous_state_root":"sr1t2ul87wvy33jmtg7w0jykd4z0red8jlaa2c583plktr4lgjc358qpjfnv4","transactions_root":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f","finalize_root":"404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f","ratifications_root":"808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf","solutions_root":"c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff","subdag_root":"fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0dfdedddcdbdad9d8d7d6d5d4d3d2d1d0cfcecdcccbcac9c8c7c6c5c4c3c2c1c0","commitments_root":"0104070a0d101316191c1f2225282b2e3134373a3d404346494c4f5255585b5e6164676a6d707376797c7f8285888b8e9194979a9da0a3a6a9acafb2b5b8bbbe","metadata":{"network":0,"round":1000017,"height":1000000,"cumulative_weight":"123456789012345","cumulative_proof_target":"987654321","coinbase_target":1073741824,"proof_target":268435456,"last_coinbase_target":1073741819,"last_coinbase_timestamp":1725465600,"timestamp":1725469200}}"#;
 
     /// The number of bytes in the byte form of a version 2 header.
-    pub(crate) const V2_HEADER_SIZE_IN_BYTES: usize = 472;
+    pub(crate) const V2_HEADER_SIZE_IN_BYTES: usize = 504;
 
     /// Returns the bytes `start`, `start + step`, `start + 2 * step`, and so on, modulo 256.
     pub(crate) fn byte_pattern<const SIZE: usize>(start: u8, step: u8) -> [u8; SIZE] {
@@ -556,7 +554,7 @@ mod tests {
 
         let state_root = Field::<CurrentNetwork>::rand(rng).into();
         let roots: [[u8; 64]; 5] = rng.random();
-        let commitments_root: [u8; 32] = rng.random();
+        let commitments_root: [u8; 64] = rng.random();
         let metadata = *pinned_v1_header().metadata();
         let header = Header::<CurrentNetwork>::from_digest_roots(
             state_root,
@@ -606,7 +604,7 @@ mod tests {
 
         let state_root: <CurrentNetwork as Network>::StateRoot = Field::<CurrentNetwork>::rand(rng).into();
         let root: [u8; 64] = rng.random();
-        let commitments_root: [u8; 32] = rng.random();
+        let commitments_root: [u8; 64] = rng.random();
         let metadata = *pinned_v1_header().metadata();
         let zero = [0u8; 64];
         let zero_state_root: <CurrentNetwork as Network>::StateRoot = Field::<CurrentNetwork>::zero().into();
@@ -629,7 +627,7 @@ mod tests {
 
         // The control is accepted. A zero solutions root, subdag root and commitments root are accepted.
         assert_eq!(error(state_root, [root; 5], commitments_root, metadata), Ok(()));
-        assert_eq!(error(state_root, [root, root, root, zero, zero], [0u8; 32], metadata), Ok(()));
+        assert_eq!(error(state_root, [root, root, root, zero, zero], [0u8; 64], metadata), Ok(()));
 
         // A version 2 header at height 0 is rejected.
         let genesis_metadata = Metadata::genesis().unwrap();

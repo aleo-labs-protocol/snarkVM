@@ -79,7 +79,7 @@ impl<N: Network> Header<N> {
         let ratifications_root = <[u8; DIGEST_ROOT_SIZE_IN_BYTES]>::read_le(&mut reader)?;
         let solutions_root = <[u8; DIGEST_ROOT_SIZE_IN_BYTES]>::read_le(&mut reader)?;
         let subdag_root = <[u8; DIGEST_ROOT_SIZE_IN_BYTES]>::read_le(&mut reader)?;
-        let commitments_root = <[u8; COMMITMENTS_ROOT_SIZE_IN_BYTES]>::read_le(&mut reader)?;
+        let commitments_root = <[u8; DIGEST_ROOT_SIZE_IN_BYTES]>::read_le(&mut reader)?;
         let metadata = Metadata::read_le(&mut reader)?;
 
         // Construct the block header.
@@ -273,7 +273,7 @@ mod tests {
         layout.extend_from_slice(&byte_pattern::<64>(0x80, 1));
         layout.extend_from_slice(&byte_pattern::<64>(0xc0, 1));
         layout.extend_from_slice(&byte_pattern::<64>(0xff, 0xff));
-        layout.extend_from_slice(&byte_pattern::<32>(0x01, 3));
+        layout.extend_from_slice(&byte_pattern::<64>(0x01, 3));
         layout.extend_from_slice(&v1_bytes[193..]);
         assert_eq!(expected_bytes, layout);
         Ok(())
@@ -375,7 +375,7 @@ mod tests {
             assert!(Header::<CurrentNetwork>::read_le_any_version(&bytes[..]).is_err());
         }
         // A zero solutions root, subdag root or commitments root is accepted.
-        for range in [225..289, 289..353, 353..385] {
+        for range in [225..289, 289..353, 353..417] {
             let mut bytes = bytes.clone();
             bytes[range].fill(0);
             assert!(Header::<CurrentNetwork>::read_le_any_version(&bytes[..]).is_ok());
@@ -386,7 +386,7 @@ mod tests {
         assert!(Header::<CurrentNetwork>::read_le_any_version(&invalid[..]).is_err());
 
         // A version 2 header with the metadata of a genesis header is rejected.
-        let mut genesis = bytes[..385].to_vec();
+        let mut genesis = bytes[..417].to_vec();
         Metadata::<CurrentNetwork>::genesis()?.write_le(&mut genesis)?;
         assert_eq!(genesis.len(), bytes.len());
         assert!(Header::<CurrentNetwork>::read_le_any_version(&genesis[..]).is_err());
