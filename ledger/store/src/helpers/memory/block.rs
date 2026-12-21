@@ -80,6 +80,8 @@ pub struct BlockMemory<N: Network> {
     commitments_root_map: MemoryMap<u32, Field<N>>,
     /// The reverse commitments root map.
     reverse_commitments_root_map: MemoryMap<Field<N>, u32>,
+    /// The reverse commitment leaf map.
+    reverse_commitment_leaf_map: MemoryMap<Field<N>, u32>,
     /// The transaction store.
     transaction_store: TransactionStore<N, TransactionMemory<N>>,
 }
@@ -110,6 +112,7 @@ impl<N: Network> BlockStorage<N> for BlockMemory<N> {
     type CommitmentCountMap = MemoryMap<u32, u64>;
     type CommitmentsRootMap = MemoryMap<u32, Field<N>>;
     type ReverseCommitmentsRootMap = MemoryMap<Field<N>, u32>;
+    type ReverseCommitmentLeafMap = MemoryMap<Field<N>, u32>;
     type TransactionStorage = TransactionMemory<N>;
     type TransitionStorage = TransitionMemory<N>;
 
@@ -143,6 +146,7 @@ impl<N: Network> BlockStorage<N> for BlockMemory<N> {
             commitment_count_map: MemoryMap::default(),
             commitments_root_map: MemoryMap::default(),
             reverse_commitments_root_map: MemoryMap::default(),
+            reverse_commitment_leaf_map: MemoryMap::default(),
             transaction_store,
         })
     }
@@ -255,6 +259,11 @@ impl<N: Network> BlockStorage<N> for BlockMemory<N> {
     /// Returns the reverse commitments root map.
     fn reverse_commitments_root_map(&self) -> &Self::ReverseCommitmentsRootMap {
         &self.reverse_commitments_root_map
+    }
+
+    /// Returns the reverse commitment leaf map.
+    fn reverse_commitment_leaf_map(&self) -> &Self::ReverseCommitmentLeafMap {
+        &self.reverse_commitment_leaf_map
     }
 
     /// Keeps only the certificate rows whose value `retain` accepts.

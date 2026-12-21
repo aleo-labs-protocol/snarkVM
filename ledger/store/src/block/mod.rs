@@ -476,6 +476,8 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
     type CommitmentsRootMap: for<'a> Map<'a, u32, Field<N>>;
     /// The mapping of an anchor `record commitments root` to the first block height after which it is the root.
     type ReverseCommitmentsRootMap: for<'a> Map<'a, Field<N>, u32>;
+    /// The mapping of `record commitment` to its `leaf index` in the record commitments tree.
+    type ReverseCommitmentLeafMap: for<'a> Map<'a, Field<N>, u32>;
     /// The transaction storage.
     type TransactionStorage: TransactionStorage<N, TransitionStorage = Self::TransitionStorage>;
     /// The transition storage.
@@ -528,6 +530,8 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
     fn commitments_root_map(&self) -> &Self::CommitmentsRootMap;
     /// Returns the reverse commitments root map.
     fn reverse_commitments_root_map(&self) -> &Self::ReverseCommitmentsRootMap;
+    /// Returns the reverse commitment leaf map.
+    fn reverse_commitment_leaf_map(&self) -> &Self::ReverseCommitmentLeafMap;
 
     /// Compacts the certificate map's storage, so its deleted rows stop costing reads. Storage
     /// without deferred compaction does nothing.
@@ -640,6 +644,7 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         self.commitment_count_map().start_atomic();
         self.commitments_root_map().start_atomic();
         self.reverse_commitments_root_map().start_atomic();
+        self.reverse_commitment_leaf_map().start_atomic();
         self.transaction_store().start_atomic();
     }
 
@@ -667,6 +672,7 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
             || self.commitment_count_map().is_atomic_in_progress()
             || self.commitments_root_map().is_atomic_in_progress()
             || self.reverse_commitments_root_map().is_atomic_in_progress()
+            || self.reverse_commitment_leaf_map().is_atomic_in_progress()
             || self.transaction_store().is_atomic_in_progress()
     }
 
@@ -694,6 +700,7 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         self.commitment_count_map().atomic_checkpoint();
         self.commitments_root_map().atomic_checkpoint();
         self.reverse_commitments_root_map().atomic_checkpoint();
+        self.reverse_commitment_leaf_map().atomic_checkpoint();
         self.transaction_store().atomic_checkpoint();
     }
 
@@ -721,6 +728,7 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         self.commitment_count_map().clear_latest_checkpoint();
         self.commitments_root_map().clear_latest_checkpoint();
         self.reverse_commitments_root_map().clear_latest_checkpoint();
+        self.reverse_commitment_leaf_map().clear_latest_checkpoint();
         self.transaction_store().clear_latest_checkpoint();
     }
 
@@ -748,6 +756,7 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         self.commitment_count_map().atomic_rewind();
         self.commitments_root_map().atomic_rewind();
         self.reverse_commitments_root_map().atomic_rewind();
+        self.reverse_commitment_leaf_map().atomic_rewind();
         self.transaction_store().atomic_rewind();
     }
 
@@ -775,6 +784,7 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         self.commitment_count_map().abort_atomic();
         self.commitments_root_map().abort_atomic();
         self.reverse_commitments_root_map().abort_atomic();
+        self.reverse_commitment_leaf_map().abort_atomic();
         self.transaction_store().abort_atomic();
     }
 
@@ -785,9 +795,10 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         self.id_map().finish_atomic()?;
         self.reverse_id_map().finish_atomic()?;
         self.header_map().finish_atomic()?;
-        // The in-memory maps commit one by one. The leaves go before the counts and the roots, so a reader
-        // that finds a count or a root also finds its leaves.
+        // The in-memory maps commit one by one. The leaves go before their indexes, the counts and the roots,
+        // so a reader that finds an index, a count or a root also finds its leaves.
         self.commitment_leaf_map().finish_atomic()?;
+        self.reverse_commitment_leaf_map().finish_atomic()?;
         self.commitment_count_map().finish_atomic()?;
         self.commitments_root_map().finish_atomic()?;
         self.reverse_commitments_root_map().finish_atomic()?;
@@ -2096,7 +2107,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     }
 
     /// Returns the leaf index of `commitment` in the record commitments tree, or `None` if no block
-    /// holds it.
+    /// holds it. A commitment that occurs more than once has the index of its first leaf.
     pub fn find_commitment_leaf_index(&self, commitment: &Field<N>) -> Result<Option<u64>> {
         let trees = self.trees.read();
         ensure!(trees.commitments_complete, "The record commitments tree is incomplete");
@@ -2105,7 +2116,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 
     /// Returns the current record commitments root and, for each of `commitments`, its Merkle path to
     /// that root. One read lock covers every path, so a block inserted meanwhile cannot give them
-    /// different roots. Fails if the root is not an anchor, or if a commitment is in no block.
+    /// different roots. Each path reads one leaf index, so the lock is held for a few point reads per
+    /// commitment. Fails if the root is not an anchor, or if a commitment is in no block.
     ///
     /// Accepts at most [`Self::MAX_COMMITMENT_PATHS`] commitments.
     pub fn get_commitment_paths(&self, commitments: &[Field<N>]) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
