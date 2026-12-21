@@ -20,8 +20,8 @@ use super::*;
 use console::program::{Identifier, Literal, Plaintext, Value};
 
 /// The consensus version from which the proof switch is enforced and `protocol_vote` built-in
-/// transactions are accepted.
-pub const PROOF_SWITCH_CONSENSUS_VERSION: ConsensusVersion = ConsensusVersion::V26;
+/// transactions are accepted. It is the version of the other built-in transactions.
+pub const PROOF_SWITCH_CONSENSUS_VERSION: ConsensusVersion = ConsensusVersion::V25;
 
 /// The most `(address, signature)` entries a protocol vote carries. This is the length of the
 /// committee list that `aleo_protocol_controls.aleo/submit_votes` takes.
