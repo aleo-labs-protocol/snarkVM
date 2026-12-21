@@ -2232,6 +2232,576 @@ mod tests {
         check_maps_join_the_batches(BlockDB::<CurrentNetwork>::open(StorageMode::new_test(Some(temp_dir))).unwrap());
     }
 
+    /// Opens a new memory store over the storage of `store`, whose anchors start at `ANCHOR_HEIGHT`.
+    fn reopen_memory(
+        store: BlockStore<CurrentNetwork, BlockMemory<CurrentNetwork>>,
+    ) -> Result<BlockStore<CurrentNetwork, BlockMemory<CurrentNetwork>>> {
+        BlockStore::from_storage(store.storage.clone(), None, Some(ANCHOR_HEIGHT))
+    }
+
+    /// Opens a fresh RocksDB store whose anchors start at `ANCHOR_HEIGHT`.
+    #[cfg(feature = "rocks")]
+    fn open_fresh_rocks() -> BlockStore<CurrentNetwork, BlockDB<CurrentNetwork>> {
+        open_rocks(&StorageMode::new_test(Some(Arc::new(tempfile::tempdir().unwrap()))), Some(ANCHOR_HEIGHT)).unwrap()
+    }
+
+    /// Closes `store` and opens its RocksDB storage again, as after a restart.
+    #[cfg(feature = "rocks")]
+    fn reopen_rocks(
+        store: BlockStore<CurrentNetwork, BlockDB<CurrentNetwork>>,
+    ) -> Result<BlockStore<CurrentNetwork, BlockDB<CurrentNetwork>>> {
+        let storage_mode = store.storage_mode().clone();
+        drop(store);
+        open_rocks(&storage_mode, Some(ANCHOR_HEIGHT))
+    }
+
+    /// Inserts `blocks` into `store`, clears the maps, and returns a store reopened over the same storage,
+    /// which is behind, as a store written by an earlier version opens.
+    fn reopen_behind<B: BlockStorage<CurrentNetwork>>(
+        store: BlockStore<CurrentNetwork, B>,
+        blocks: &[Block<CurrentNetwork>],
+        reopen: &impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) -> BlockStore<CurrentNetwork, B> {
+        for block in blocks {
+            store.insert(block).unwrap();
+        }
+        clear_commitments_maps(&store.storage);
+        let store = reopen(store).unwrap();
+        assert!(!is_ready(&store));
+        store
+    }
+
+    /// Returns the snapshot of a store over `blocks` whose maps only inserts wrote.
+    fn inserted_snapshot(blocks: &[Block<CurrentNetwork>], anchor_height: Option<u32>) -> Snapshot {
+        let store = open_memory(anchor_height);
+        for block in blocks {
+            store.insert(block).unwrap();
+        }
+        snapshot(&store)
+    }
+
+    /// Runs steps of `max_heights` heights until the tree is ready, checks the progress of each, and returns
+    /// the number of steps.
+    fn build_with_steps<B: BlockStorage<CurrentNetwork>>(
+        store: &BlockStore<CurrentNetwork, B>,
+        max_heights: u32,
+    ) -> u32 {
+        let tip = store.current_block_height();
+        let mut watermark = watermark_height(store);
+        for steps in 1..=10_000 {
+            let progress = store.advance_commitments_tree(max_heights).unwrap();
+            assert_eq!(progress.tip_height, Some(tip));
+            assert_eq!(progress.watermark_height, watermark_height(store));
+            // A step writes at most `max_heights` blocks.
+            let advanced = match (watermark, progress.watermark_height) {
+                (None, None) => 0,
+                (None, Some(height)) => height + 1,
+                (Some(before), Some(after)) => after.checked_sub(before).unwrap(),
+                (Some(_), None) => panic!("The watermark went away without a removal"),
+            };
+            assert!(advanced <= max_heights, "a step of {max_heights} heights wrote {advanced}");
+            watermark = progress.watermark_height;
+            assert_eq!(progress.ready, is_ready(store));
+            if progress.ready {
+                assert_eq!(watermark, Some(tip));
+                return steps;
+            }
+        }
+        panic!("The record commitments tree is not ready after 10,000 steps");
+    }
+
+    /// Checks that the maps a chain gets from steps alone equal the ones it gets from inserts alone, with
+    /// chunks of one height, of several, and of more than the chain.
+    fn check_steps_equal_inserts<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let num_blocks = u32::try_from(blocks.len()).unwrap();
+        let expected = inserted_snapshot(&blocks, Some(ANCHOR_HEIGHT));
+        for max_heights in [1, 2, 5, STEP_HEIGHTS, 1000] {
+            let store = reopen_behind(open(), &blocks, &reopen);
+            let steps = build_with_steps(&store, max_heights);
+            assert_eq!(steps, num_blocks.div_ceil(max_heights), "chunks of {max_heights}");
+            assert_eq!(snapshot(&store), expected, "chunks of {max_heights}");
+            // A ready store's step does nothing.
+            assert!(store.advance_commitments_tree(max_heights).unwrap().ready);
+            assert_eq!(snapshot(&store), expected, "chunks of {max_heights}");
+        }
+    }
+
+    /// Ensures the maps steps build equal the maps inserts write, with in-memory storage.
+    #[test]
+    fn test_steps_equal_inserts() {
+        check_steps_equal_inserts(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
+    }
+
+    /// Ensures the maps steps build equal the maps inserts write, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_steps_equal_inserts_rocksdb() {
+        check_steps_equal_inserts(open_fresh_rocks, reopen_rocks);
+    }
+
+    /// Ensures steps run in a rayon pool of one thread build the same maps and tree as steps run in the
+    /// default pool, and as inserts.
+    #[test]
+    fn test_steps_in_one_thread_equal_steps_in_the_pool() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let expected = inserted_snapshot(&blocks, Some(ANCHOR_HEIGHT));
+        let one_thread = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        for in_one_thread in [true, false] {
+            let store = reopen_behind(open_memory(Some(ANCHOR_HEIGHT)), &blocks, &reopen_memory);
+            match in_one_thread {
+                true => one_thread.install(|| catch_up(&store, 7)).unwrap(),
+                false => catch_up(&store, 7).unwrap(),
+            };
+            assert_eq!(snapshot(&store), expected, "in one thread: {in_one_thread}");
+        }
+    }
+
+    /// Checks that a store reopened after any number of steps, as after a crash between two steps, resumes
+    /// and ends with the maps inserts write. The run starts from the leftovers of an interrupted clear, so it
+    /// stops in the clear, in the rebuild of the steps' tree, between chunks, and before the switch to ready.
+    fn check_steps_resume_after_reopen<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        const MAX_HEIGHTS: u32 = 3;
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let expected = inserted_snapshot(&blocks, Some(ANCHOR_HEIGHT));
+        let interrupted = || {
+            let store = open();
+            for block in &blocks {
+                store.insert(block).unwrap();
+            }
+            interrupt_clear(&store.storage, 0);
+            let store = reopen(store).unwrap();
+            assert!(!is_ready(&store));
+            store
+        };
+        let total = catch_up(&interrupted(), MAX_HEIGHTS).unwrap();
+        // The clear takes several steps, and so do the chunks.
+        assert!(total > blocks.len() / 3 + 2, "{total} steps");
+        for steps in 0..total {
+            let store = interrupted();
+            for _ in 0..steps {
+                assert!(!store.advance_commitments_tree(MAX_HEIGHTS).unwrap().ready);
+            }
+            let store = reopen(store).unwrap();
+            assert!(!is_ready(&store), "stopped after {steps} steps");
+            catch_up(&store, MAX_HEIGHTS).unwrap();
+            assert_eq!(snapshot(&store), expected, "stopped after {steps} steps");
+        }
+    }
+
+    /// Ensures the steps resume after a reopen between any two steps, with in-memory storage.
+    #[test]
+    fn test_steps_resume_after_reopen() {
+        check_steps_resume_after_reopen(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
+    }
+
+    /// Ensures the steps resume after a reopen between any two steps, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_steps_resume_after_reopen_rocksdb() {
+        check_steps_resume_after_reopen(open_fresh_rocks, reopen_rocks);
+    }
+
+    /// Inserts `block` as the VM does with RocksDB: deferred, in a paused batch.
+    fn insert_deferred<B: BlockStorage<CurrentNetwork>>(
+        store: &BlockStore<CurrentNetwork, B>,
+        block: &Block<CurrentNetwork>,
+    ) {
+        store.pause_atomic_writes().unwrap();
+        store.insert_deferring_block_tree(block).unwrap();
+        store.commit_paused_writes_and_publish_block_tree(block).unwrap();
+    }
+
+    /// Checks that blocks inserted while the tree is behind, directly and deferred, write nothing to the maps,
+    /// that later steps pick them up, and that the result equals the maps inserts write.
+    fn check_inserts_while_behind<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let expected = inserted_snapshot(&blocks, Some(ANCHOR_HEIGHT));
+        let store = reopen_behind(open(), &blocks[..10], &reopen);
+        for (i, block) in blocks[10..].iter().enumerate() {
+            let before = maps(&store.storage);
+            match i % 2 {
+                0 => store.insert(block).unwrap(),
+                _ => insert_deferred(&store, block),
+            }
+            assert_eq!(maps(&store.storage), before, "block {}", block.height());
+            // One height per step: the maps stay as far behind as they start.
+            let progress = store.advance_commitments_tree(1).unwrap();
+            assert!(!progress.ready);
+            assert_eq!(progress.tip_height, Some(block.height()));
+        }
+        catch_up(&store, STEP_HEIGHTS).unwrap();
+        assert_eq!(snapshot(&store), expected);
+    }
+
+    /// Ensures blocks inserted while the tree is behind are picked up by later steps, with in-memory storage.
+    #[test]
+    fn test_inserts_while_behind() {
+        check_inserts_while_behind(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
+    }
+
+    /// Ensures blocks inserted while the tree is behind are picked up by later steps, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_inserts_while_behind_rocksdb() {
+        check_inserts_while_behind(open_fresh_rocks, reopen_rocks);
+    }
+
+    /// Checks that, while the tree is behind, removing blocks above the watermark changes nothing in the maps,
+    /// that removing blocks at or below it rolls the maps back to those an insert-only store has at the new
+    /// latest block, and that later steps build the maps of the chain that follows. Then removes every block.
+    fn check_removals_while_behind<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        // The maps of an insert-only store at each height.
+        let ready = open_memory(Some(ANCHOR_HEIGHT));
+        let mut maps_at = Vec::with_capacity(blocks.len());
+        for block in &blocks {
+            ready.insert(block).unwrap();
+            maps_at.push(maps(&ready.storage));
+        }
+
+        let store = reopen_behind(open(), &blocks, &reopen);
+        build_up_to(&store, 4, 15);
+        let before = maps(&store.storage);
+        assert_eq!(before, maps_at[15]);
+        // Above the watermark.
+        store.remove_last_n(3).unwrap();
+        assert_eq!(maps(&store.storage), before);
+        // Through the watermark.
+        store.remove_last_n(8).unwrap();
+        assert_eq!(store.current_block_height(), 13);
+        assert_eq!(maps(&store.storage), maps_at[13]);
+        assert!(!is_ready(&store));
+
+        // A fork of other blocks follows, and the steps build its maps.
+        let mut fork = blocks[..=13].to_vec();
+        for records in [&[2][..], &[], &[1, 4], &[3]] {
+            let block = sample_block(fork.last().unwrap(), records, rng);
+            store.insert(&block).unwrap();
+            fork.push(block);
+        }
+        catch_up(&store, 4).unwrap();
+        assert_eq!(snapshot(&store), inserted_snapshot(&fork, Some(ANCHOR_HEIGHT)));
+
+        // Removing every block of a store that is behind empties the maps, and a step makes it ready.
+        let store = reopen_behind(open(), &blocks, &reopen);
+        build_up_to(&store, 4, 3);
+        store.remove_last_n(u32::try_from(blocks.len()).unwrap()).unwrap();
+        assert_eq!(maps(&store.storage), maps(&open_memory(Some(ANCHOR_HEIGHT)).storage));
+        catch_up(&store, 4).unwrap();
+        assert_tree_holds(&store, &[], Some(ANCHOR_HEIGHT));
+    }
+
+    /// Ensures removals while the tree is behind roll the maps back only where they hold the removed blocks,
+    /// with in-memory storage.
+    #[test]
+    fn test_removals_while_behind() {
+        check_removals_while_behind(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
+    }
+
+    /// Ensures removals while the tree is behind roll the maps back only where they hold the removed blocks,
+    /// with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_removals_while_behind_rocksdb() {
+        check_removals_while_behind(open_fresh_rocks, reopen_rocks);
+    }
+
+    /// Checks that a removal between the reading and the writing half of a step makes the step write nothing:
+    /// above the chunk the step read, into it, a removal of a block that is inserted again, and through the
+    /// watermark. The steps then build the maps of the remaining chain.
+    fn check_removal_between_the_halves_of_a_step<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let store = reopen_behind(open(), &blocks, &reopen);
+        build_up_to(&store, 4, 7);
+        // The number of blocks to remove, and the blocks to insert again before the writing half.
+        let cases: [(u32, &[Block<CurrentNetwork>]); 4] = [(2, &[]), (13, &[]), (1, &blocks[9..=9]), (3, &[])];
+        for (removed, inserted) in cases {
+            let before = maps(&store.storage);
+            let tip = store.current_block_height();
+            let mut building = store.commitments_step.lock();
+            let CommitmentsStep::Read(chunk) = store.read_commitments_chunk(&mut building, 4).unwrap() else {
+                panic!("The step must read a chunk");
+            };
+            assert_eq!(chunk.start, 8);
+            assert_eq!(chunk.blocks.len(), usize::try_from(tip.min(11) - 7).unwrap());
+            store.remove_last_n(removed).unwrap();
+            for block in inserted {
+                store.insert(block).unwrap();
+            }
+            let after_removal = maps(&store.storage);
+            let progress = store.write_commitments_chunk(&mut building, chunk).unwrap();
+            drop(building);
+            assert!(!progress.ready);
+            assert_eq!(maps(&store.storage), after_removal, "removing {removed}");
+            // Only the removal through the watermark changed the maps.
+            assert_eq!(after_removal == before, removed != 3, "removing {removed}");
+        }
+        assert_eq!(store.current_block_height(), 6);
+        for block in &blocks[7..] {
+            store.insert(block).unwrap();
+        }
+        catch_up(&store, 4).unwrap();
+        assert_eq!(snapshot(&store), inserted_snapshot(&blocks, Some(ANCHOR_HEIGHT)));
+    }
+
+    /// Ensures a removal between the halves of a step makes it write nothing, with in-memory storage.
+    #[test]
+    fn test_removal_between_the_halves_of_a_step() {
+        check_removal_between_the_halves_of_a_step(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
+    }
+
+    /// Ensures a removal between the halves of a step makes it write nothing, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_removal_between_the_halves_of_a_step_rocksdb() {
+        check_removal_between_the_halves_of_a_step(open_fresh_rocks, reopen_rocks);
+    }
+
+    /// Ensures that after the last step the store is ready, that a following insert appends directly, and
+    /// that paths from the store verify against its root.
+    #[test]
+    fn test_ready_after_the_last_step() {
+        let rng = &mut TestRng::default();
+        let mut blocks = sample_chain(rng);
+        let reopen = |store: BlockStore<CurrentNetwork, BlockMemory<CurrentNetwork>>| {
+            BlockStore::from_storage(store.storage.clone(), None, Some(0))
+        };
+        let store = reopen_behind(open_memory(Some(0)), &blocks, &reopen);
+        catch_up(&store, STEP_HEIGHTS).unwrap();
+        assert!(is_ready(&store));
+        assert_eq!(snapshot(&store), inserted_snapshot(&blocks, Some(0)));
+
+        let next = sample_block(blocks.last().unwrap(), &[2, 1], rng);
+        let root_after = store.commitments_root_after(next.height(), next.transactions()).unwrap();
+        store.insert(&next).unwrap();
+        blocks.push(next);
+        assert_eq!(store.current_commitments_root().unwrap(), root_after);
+        assert_eq!(snapshot(&store), inserted_snapshot(&blocks, Some(0)));
+
+        let leaves = leaves_of(&blocks);
+        let commitments = [leaves[0], leaves[leaves.len() / 2], *leaves.last().unwrap()];
+        let (root, paths) = store.get_commitment_paths(&commitments).unwrap();
+        assert_eq!(root, root_after);
+        for (commitment, path) in commitments.iter().zip_eq(&paths) {
+            assert!(CurrentNetwork::verify_merkle_path_bhp(path, &root, &commitment.to_bits_le()));
+        }
+        assert!(!CurrentNetwork::verify_merkle_path_bhp(&paths[0], &root, &leaves[1].to_bits_le()));
+    }
+
+    /// Checks that the steps do not make the tree ready while a deferred block waits to be committed, as it
+    /// was stored while the tree was behind, and that the tree may become ready after the VM pauses writes
+    /// and before it defers the block.
+    fn check_ready_and_deferred_blocks<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let expected = inserted_snapshot(&blocks[..=20], Some(ANCHOR_HEIGHT));
+
+        // A deferred block waits: the maps reach the latest block, but the tree stays behind.
+        let store = reopen_behind(open(), &blocks[..20], &reopen);
+        store.pause_atomic_writes().unwrap();
+        store.insert_deferring_block_tree(&blocks[20]).unwrap();
+        build_up_to(&store, STEP_HEIGHTS, 19);
+        for _ in 0..3 {
+            let progress = store.advance_commitments_tree(STEP_HEIGHTS).unwrap();
+            assert!(!progress.ready);
+            assert_eq!(progress.watermark_height, Some(19));
+            assert_eq!(progress.tip_height, Some(19));
+        }
+        store.commit_paused_writes_and_publish_block_tree(&blocks[20]).unwrap();
+        catch_up(&store, STEP_HEIGHTS).unwrap();
+        assert_eq!(snapshot(&store), expected);
+
+        // The tree becomes ready while writes are paused, before the block is deferred.
+        let store = reopen_behind(open(), &blocks[..20], &reopen);
+        store.pause_atomic_writes().unwrap();
+        catch_up(&store, STEP_HEIGHTS).unwrap();
+        store.insert_deferring_block_tree(&blocks[20]).unwrap();
+        store.commit_paused_writes_and_publish_block_tree(&blocks[20]).unwrap();
+        assert_eq!(snapshot(&store), expected);
+    }
+
+    /// Ensures the tree becomes ready only while no deferred block waits, with in-memory storage.
+    #[test]
+    fn test_ready_and_deferred_blocks() {
+        check_ready_and_deferred_blocks(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
+    }
+
+    /// Ensures the tree becomes ready only while no deferred block waits, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_ready_and_deferred_blocks_rocksdb() {
+        check_ready_and_deferred_blocks(open_fresh_rocks, reopen_rocks);
+    }
+
+    /// Ensures every read of the record commitments tree fails while the tree is behind, before and after
+    /// some steps, and succeeds once it is ready.
+    #[test]
+    fn test_queries_while_behind() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let tip = u32::try_from(blocks.len() - 1).unwrap();
+        let reopen = |store: BlockStore<CurrentNetwork, BlockMemory<CurrentNetwork>>| {
+            BlockStore::from_storage(store.storage.clone(), None, Some(0))
+        };
+        let store = reopen_behind(open_memory(Some(0)), &blocks, &reopen);
+        let leaf = leaves_of(&blocks)[0];
+        let root = Field::rand(rng);
+        let next = sample_block(&blocks[tip as usize], &[1], rng);
+        let reads = |store: &BlockStore<CurrentNetwork, BlockMemory<CurrentNetwork>>| {
+            [
+                store.current_commitments_root().err(),
+                store.contains_commitments_root(&root).err(),
+                store.get_commitments_root(0).err(),
+                store.find_block_height_from_commitments_root(&root).err(),
+                store.get_commitment_count(0).err(),
+                store.find_commitment_leaf_index(&leaf).err(),
+                store.get_commitment_paths(&[leaf]).err(),
+                store.commitments_root_after(tip + 1, next.transactions()).err(),
+            ]
+        };
+        for watermark in [None, Some(12)] {
+            if let Some(height) = watermark {
+                build_up_to(&store, 5, height);
+            }
+            for (read, error) in reads(&store).into_iter().enumerate() {
+                let Some(error) = error else { panic!("Read {read} succeeded with the watermark at {watermark:?}") };
+                assert!(error.to_string().contains(COMMITMENTS_TREE_BEHIND), "read {read}: {error}");
+            }
+        }
+        catch_up(&store, 5).unwrap();
+        for (read, error) in reads(&store).into_iter().enumerate() {
+            assert!(error.is_none(), "read {read}: {error:?}");
+        }
+    }
+
+    /// Checks a store without blocks and a store with only genesis: a store without blocks opens ready, also
+    /// after the steps clear leftover entries; a store with only genesis and no maps is ready after one step.
+    fn check_empty_and_genesis_only_stores<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        let rng = &mut TestRng::default();
+        let empty = maps(&open_memory(Some(0)).storage);
+        let empty_tree: Tree = CurrentNetwork::merkle_tree_bhp(&[]).unwrap();
+        let empty_root = *empty_tree.root();
+
+        let store = open();
+        assert!(is_ready(&store));
+        let progress = store.advance_commitments_tree(1).unwrap();
+        assert_eq!(progress, CommitmentsTreeProgress { ready: true, watermark_height: None, tip_height: None });
+        assert_eq!(store.current_commitments_root().unwrap(), empty_root);
+
+        // Leftover entries without a watermark.
+        store.storage.commitment_leaf_map().insert(0, Field::rand(rng)).unwrap();
+        store.storage.commitment_count_map().insert(0, 1).unwrap();
+        let store = reopen(store).unwrap();
+        assert!(!is_ready(&store));
+        catch_up(&store, 1).unwrap();
+        assert_eq!(maps(&store.storage), empty);
+        assert_eq!(store.current_commitments_root().unwrap(), empty_root);
+
+        let genesis = snarkvm_ledger_test_helpers::sample_genesis_block(rng);
+        let store = reopen_behind(store, std::slice::from_ref(&genesis), &reopen);
+        let progress = store.advance_commitments_tree(1).unwrap();
+        assert_eq!(progress, CommitmentsTreeProgress { ready: true, watermark_height: Some(0), tip_height: Some(0) });
+        assert_eq!(snapshot(&store), inserted_snapshot(&[genesis], Some(ANCHOR_HEIGHT)));
+    }
+
+    /// Ensures a store without blocks and a store with only genesis become ready, with in-memory storage.
+    #[test]
+    fn test_empty_and_genesis_only_stores() {
+        check_empty_and_genesis_only_stores(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
+    }
+
+    /// Ensures a store without blocks and a store with only genesis become ready, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_empty_and_genesis_only_stores_rocksdb() {
+        check_empty_and_genesis_only_stores(open_fresh_rocks, reopen_rocks);
+    }
+
+    /// Ensures steps called from several threads at once wait for each other and build the same maps.
+    #[test]
+    fn test_concurrent_steps() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let store = reopen_behind(open_memory(Some(ANCHOR_HEIGHT)), &blocks, &reopen_memory);
+        std::thread::scope(|scope| {
+            let threads = (0..4).map(|_| scope.spawn(|| catch_up(&store, 2).unwrap())).collect::<Vec<_>>();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+        });
+        assert_eq!(snapshot(&store), inserted_snapshot(&blocks, Some(ANCHOR_HEIGHT)));
+    }
+
+    /// Checks that steps on one thread and deferred inserts on another, as the VM inserts blocks, run side by
+    /// side, and end with the maps inserts write. The interleaving differs from run to run, so it runs several
+    /// rounds.
+    fn check_steps_beside_deferred_inserts<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let expected = inserted_snapshot(&blocks, Some(ANCHOR_HEIGHT));
+        for round in 0..4 {
+            let store = reopen_behind(open(), &blocks[..5], &reopen);
+            std::thread::scope(|scope| {
+                let inserter = scope.spawn(|| {
+                    for block in &blocks[5..] {
+                        insert_deferred(&store, block);
+                    }
+                });
+                while !inserter.is_finished() {
+                    store.advance_commitments_tree(2).unwrap();
+                }
+                // A panic of the inserting thread fails the test here.
+                inserter.join().unwrap();
+            });
+            catch_up(&store, 2).unwrap();
+            assert_eq!(snapshot(&store), expected, "round {round}");
+        }
+    }
+
+    /// Ensures steps run beside deferred inserts, with in-memory storage.
+    #[test]
+    fn test_steps_beside_deferred_inserts() {
+        check_steps_beside_deferred_inserts(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
+    }
+
+    /// Ensures steps run beside deferred inserts, whose batches RocksDB pauses.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_steps_beside_deferred_inserts_rocksdb() {
+        check_steps_beside_deferred_inserts(open_fresh_rocks, reopen_rocks);
+    }
+
     /// Checks that `write_commitments_outside_batch` writes at once while an atomic batch is in progress, and
     /// that aborting the batch keeps the write.
     fn check_write_outside_batch<B: BlockStorage<CurrentNetwork>>(storage: B) {
