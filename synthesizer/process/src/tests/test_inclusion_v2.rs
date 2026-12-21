@@ -159,7 +159,7 @@ fn credits_accepts(
     let Ok(execution) = trace.prove_execution::<CurrentAleo, _>(function, VARUNA_VERSION, rng) else {
         return Ok(false);
     };
-    Ok(verify(process, &execution, InclusionVersion::V2 { upgrade_leaf_index }).is_ok())
+    Ok(verify(process, &execution, InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) }).is_ok())
 }
 
 #[test]
@@ -192,16 +192,16 @@ fn test_transfer_private_inclusion_v2() -> Result<()> {
 
     // The execution carries the commitments root in its global state root.
     assert_eq!(*execution.global_state_root(), root);
-    verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index })?;
+    verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) })?;
 
     // It does not verify with another upgrade leaf index past the record.
-    assert!(verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index: 5 }).is_err());
+    assert!(verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index: Some(5) }).is_err());
     // It does not verify as inclusion V1.
     assert!(verify(&process, &execution, InclusionVersion::V1).is_err());
     // It does not verify against another root.
     let other_root = Field::<CurrentNetwork>::rand(rng).into();
     let moved = Execution::from(execution.transitions().cloned(), other_root, execution.proof().cloned())?;
-    assert!(verify(&process, &moved, InclusionVersion::V2 { upgrade_leaf_index }).is_err());
+    assert!(verify(&process, &moved, InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) }).is_err());
     Ok(())
 }
 
@@ -270,7 +270,7 @@ function local_transfer:
     let (query, _) = sample_query(&global, 2, 3, upgrade_leaf_index, rng)?;
     trace.prepare_v2(&query)?;
     let execution = trace.prove_execution::<CurrentAleo, _>("local_spend.aleo/local_transfer", VARUNA_VERSION, rng)?;
-    verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index })?;
+    verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) })?;
     assert!(verify(&process, &execution, InclusionVersion::V1).is_err());
     Ok(())
 }
@@ -302,9 +302,9 @@ fn test_fee_private_inclusion_v2() -> Result<()> {
     let verify_fee = |inclusion_version| {
         process.verify_fee(CONSENSUS_VERSION, VARUNA_VERSION, inclusion_version, &fee, execution_id)
     };
-    verify_fee(InclusionVersion::V2 { upgrade_leaf_index })?;
+    verify_fee(InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) })?;
     // A fee record below the upgrade leaf index cannot be spent.
-    assert!(verify_fee(InclusionVersion::V2 { upgrade_leaf_index: 2 }).is_err());
+    assert!(verify_fee(InclusionVersion::V2 { upgrade_leaf_index: Some(2) }).is_err());
     assert!(verify_fee(InclusionVersion::V1).is_err());
     Ok(())
 }
@@ -345,7 +345,7 @@ fn test_credits_without_records_inclusion_v2() -> Result<()> {
     let execution =
         trace.prove_execution::<CurrentAleo, _>("credits.aleo/transfer_public_to_private", VARUNA_VERSION, rng)?;
     assert_eq!(*execution.global_state_root(), root);
-    verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index: 3 })?;
+    verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index: Some(3) })?;
 
     // `fee_public` spends no record.
     let execution_id = Field::rand(rng);
@@ -359,7 +359,7 @@ fn test_credits_without_records_inclusion_v2() -> Result<()> {
     process.verify_fee(
         CONSENSUS_VERSION,
         VARUNA_VERSION,
-        InclusionVersion::V2 { upgrade_leaf_index: 3 },
+        InclusionVersion::V2 { upgrade_leaf_index: Some(3) },
         &fee,
         execution_id,
     )?;
@@ -435,7 +435,7 @@ fn test_dynamic_records_inclusion_v2() -> Result<()> {
     let (query, _) = sample_query(&global, 0, 1, 0, rng)?;
     trace.prepare_v2(&query)?;
     let execution = trace.prove_execution::<CurrentAleo, _>("caller.aleo/main", VARUNA_VERSION, rng)?;
-    verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index: 0 })?;
+    verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index: Some(0) })?;
     Ok(())
 }
 
@@ -504,14 +504,14 @@ function spend: input r0 as coin.record; add r0.amount 0u64 into r1; output r1 a
     v1_trace.prepare(&query)?;
     let execution = v1_trace.prove_execution::<CurrentAleo, _>("token.aleo/spend", VARUNA_VERSION, rng)?;
     verify(&process, &execution, InclusionVersion::V1)?;
-    assert!(verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index: 0 }).is_err());
+    assert!(verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index: Some(0) }).is_err());
 
     // The same execution with inclusion V2 verifies only as inclusion V2.
     let (query, _) = sample_query(&global, 0, 1, 0, rng)?;
     let mut v2_trace = trace;
     v2_trace.prepare_v2(&query)?;
     let execution = v2_trace.prove_execution::<CurrentAleo, _>("token.aleo/spend", VARUNA_VERSION, rng)?;
-    verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index: 0 })?;
+    verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index: Some(0) })?;
     assert!(verify(&process, &execution, InclusionVersion::V1).is_err());
     Ok(())
 }
