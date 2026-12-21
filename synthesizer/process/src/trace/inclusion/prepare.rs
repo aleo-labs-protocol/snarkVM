@@ -158,6 +158,129 @@ macro_rules! prepare_impl {
     }};
 }
 
+macro_rules! prepare_v2_impl {
+    ($self:ident, $transitions:ident, $query:ident, $current_commitments_root:ident, $get_commitment_paths:ident, $upgrade_leaf_index:ident $(, $await:ident)?) => {{
+        // Ensure the number of leaves is within the Merkle tree size.
+        Transaction::<N>::check_execution_size($transitions.len())?;
+
+        // Fetch all the record commitments for the transitions, except those from earlier transitions.
+        let commitments: Vec<_> = $transitions
+            .iter()
+            .flat_map(|t| $self.input_tasks.get(t.id()).into_iter().flatten())
+            .filter_map(|task| task.local.is_none().then_some(task.commitment))
+            .collect();
+
+        // Fetch the commitments root, and the paths of the commitments against it.
+        let (commitments_root, mut commitment_paths) = match commitments.is_empty() {
+            true => {
+                let root = $query.$current_commitments_root()
+                    $(.$await)??;
+                (root, VecDeque::new())
+            }
+            false => {
+                let (root, paths) = $query.$get_commitment_paths(&commitments)
+                    $(.$await)??;
+                ensure!(
+                    paths.len() == commitments.len(),
+                    "Expected {} commitment paths, found {}", commitments.len(), paths.len()
+                );
+                (root, VecDeque::from(paths))
+            }
+        };
+
+        // Ensure the commitments root is not zero.
+        if commitments_root == Field::zero() {
+            bail!("Inclusion expected the commitments root to *not* be zero")
+        }
+
+        // Fetch the upgrade leaf index once, if a `credits.aleo` transition spends a record.
+        let mut queried_upgrade_leaf_index = None;
+        for transition in $transitions.iter() {
+            if transition.is_credits() && $self.input_tasks.get(transition.id()).is_some_and(|tasks| !tasks.is_empty()) {
+                queried_upgrade_leaf_index = Some($query.$upgrade_leaf_index()
+                    $(.$await)??);
+                break;
+            }
+        }
+
+        // Initialize the local commitments tree.
+        let mut local_commitments_tree = LocalCommitments::<N>::new();
+        // Initialize a vector for the assignments.
+        let mut assignments = vec![];
+
+        for transition in $transitions.iter() {
+            // Process the input tasks.
+            match $self.input_tasks.get(transition.id()) {
+                Some(tasks) => {
+                    for task in tasks {
+                        // Determine the `is_record_leaf_index_reached` flag and the threshold. The upgrade leaf index
+                        // was queried only if a `credits.aleo` transition has a task.
+                        // This should be consistent with `Inclusion::prepare_verifier_inputs`.
+                        let (is_record_leaf_index_reached, upgrade_leaf_index) =
+                            Self::upgrade_check_v2(transition, || {
+                                queried_upgrade_leaf_index.ok_or_else(|| anyhow!("Missing the upgrade leaf index"))
+                            })?;
+
+                        // Retrieve the local commitments root.
+                        let local_commitments_root = local_commitments_tree.root()?;
+
+                        let leaf = task.commitment.to_bits_le();
+                        let assignment = match &task.local {
+                            // A record of an earlier transition is in the local commitments tree.
+                            Some(_) => {
+                                let path = local_commitments_tree.prove(&task.commitment)?;
+                                // Ensure the path takes the commitment to the local commitments root.
+                                if !N::verify_merkle_path_bhp(&path, &local_commitments_root, &leaf) {
+                                    bail!("Invalid local commitment path for commitment {}", task.commitment)
+                                }
+                                InclusionV2Assignment::new_local(
+                                    &path,
+                                    task.commitment,
+                                    task.gamma,
+                                    task.serial_number,
+                                    commitments_root,
+                                    local_commitments_root,
+                                    is_record_leaf_index_reached,
+                                    upgrade_leaf_index,
+                                )?
+                            }
+                            // Any other record is in the record commitments tree.
+                            None => {
+                                let path = commitment_paths
+                                    .pop_front()
+                                    .ok_or_else(|| anyhow!("Missing commitment path for commitment {}", task.commitment))?;
+                                // Ensure the path takes the commitment to the commitments root.
+                                if !N::verify_merkle_path_bhp(&path, &commitments_root, &leaf) {
+                                    bail!("Invalid commitment path for commitment {}", task.commitment)
+                                }
+                                InclusionV2Assignment::new_global(
+                                    path,
+                                    task.commitment,
+                                    task.gamma,
+                                    task.serial_number,
+                                    commitments_root,
+                                    local_commitments_root,
+                                    is_record_leaf_index_reached,
+                                    upgrade_leaf_index,
+                                )
+                            }
+                        };
+
+                        // Add the assignment to the assignments.
+                        assignments.push(InclusionAssignmentWrapper::V2(assignment));
+                    }
+                }
+                None => bail!("Missing input tasks for transition {} in inclusion", transition.id()),
+            }
+
+            // Append the record outputs of the transition to the local commitments tree.
+            local_commitments_tree.append_transition(transition);
+        }
+
+        Ok((assignments, N::StateRoot::from(commitments_root)))
+    }};
+}
+
 impl<N: Network> Inclusion<N> {
     /// Returns the inclusion assignments for the given transitions.
     pub fn prepare(
@@ -189,6 +312,35 @@ impl<N: Network> Inclusion<N> {
             current_state_root_async,
             current_block_height_async,
             get_state_paths_for_commitments_async,
+            await
+        )
+    }
+
+    /// Returns the inclusion V2 assignments for the given transitions, and the record commitments root they prove
+    /// against.
+    pub fn prepare_v2(
+        &self,
+        transitions: &[Transition<N>],
+        query: &dyn QueryTrait<N>,
+    ) -> Result<(Vec<InclusionAssignmentWrapper<N>>, N::StateRoot)> {
+        prepare_v2_impl!(self, transitions, query, current_commitments_root, get_commitment_paths, upgrade_leaf_index)
+    }
+
+    /// Returns the inclusion V2 assignments for the given transitions, and the record commitments root they prove
+    /// against.
+    #[cfg(feature = "async")]
+    pub async fn prepare_v2_async(
+        &self,
+        transitions: &[Transition<N>],
+        query: &dyn QueryTrait<N>,
+    ) -> Result<(Vec<InclusionAssignmentWrapper<N>>, N::StateRoot)> {
+        prepare_v2_impl!(
+            self,
+            transitions,
+            query,
+            current_commitments_root_async,
+            get_commitment_paths_async,
+            upgrade_leaf_index_async,
             await
         )
     }

@@ -173,21 +173,7 @@ impl<N: Network> Trace<N> {
         // Compute the inclusion and translation assignments.
         let (inclusion_assignments, global_state_root) = self.inclusion_tasks.prepare(&self.transitions, query)?;
         let translation_assignments = self.translation_tasks.prepare(&self.transitions, &self.call_graph)?;
-
-        // Store the inclusion assignments.
-        self.inclusion_assignments
-            .set(inclusion_assignments)
-            .map_err(|_| anyhow!("Failed to set inclusion assignments"))?;
-
-        // Store the translation assignments.
-        self.translation_assignments
-            .set(translation_assignments)
-            .map_err(|_| anyhow!("Failed to set translation assignments"))?;
-
-        // Store the global state root.
-        self.global_state_root.set(global_state_root).map_err(|_| anyhow!("Failed to set global state root"))?;
-
-        Ok(())
+        self.set_prepared(inclusion_assignments, translation_assignments, global_state_root)
     }
 
     /// Returns the inclusion assignments, translation assignments, and global state root for the current transition(s).
@@ -197,20 +183,43 @@ impl<N: Network> Trace<N> {
         let (inclusion_assignments, global_state_root) =
             self.inclusion_tasks.prepare_async(&self.transitions, query).await?;
         let translation_assignments = self.translation_tasks.prepare_async(&self.transitions, &self.call_graph).await?;
+        self.set_prepared(inclusion_assignments, translation_assignments, global_state_root)
+    }
 
-        // Store the inclusion assignments.
+    /// Prepares the inclusion V2 assignments, translation assignments, and record commitments root for the current
+    /// transition(s). The record commitments root takes the place of the global state root.
+    pub fn prepare_v2(&mut self, query: &dyn QueryTrait<N>) -> Result<()> {
+        // Compute the inclusion and translation assignments.
+        let (inclusion_assignments, commitments_root) = self.inclusion_tasks.prepare_v2(&self.transitions, query)?;
+        let translation_assignments = self.translation_tasks.prepare(&self.transitions, &self.call_graph)?;
+        self.set_prepared(inclusion_assignments, translation_assignments, commitments_root)
+    }
+
+    /// Prepares the inclusion V2 assignments, translation assignments, and record commitments root for the current
+    /// transition(s). The record commitments root takes the place of the global state root.
+    #[cfg(feature = "async")]
+    pub async fn prepare_v2_async(&mut self, query: &dyn QueryTrait<N>) -> Result<()> {
+        // Compute the inclusion and translation assignments.
+        let (inclusion_assignments, commitments_root) =
+            self.inclusion_tasks.prepare_v2_async(&self.transitions, query).await?;
+        let translation_assignments = self.translation_tasks.prepare_async(&self.transitions, &self.call_graph).await?;
+        self.set_prepared(inclusion_assignments, translation_assignments, commitments_root)
+    }
+
+    /// Stores the inclusion assignments, translation assignments, and global state root.
+    fn set_prepared(
+        &mut self,
+        inclusion_assignments: Vec<InclusionAssignmentWrapper<N>>,
+        translation_assignments: Vec<(ProvingKey<N>, Vec<(TranslationAssignment<N>, u16)>)>,
+        global_state_root: N::StateRoot,
+    ) -> Result<()> {
         self.inclusion_assignments
             .set(inclusion_assignments)
             .map_err(|_| anyhow!("Failed to set inclusion assignments"))?;
-
-        // Store the translation assignments.
         self.translation_assignments
             .set(translation_assignments)
             .map_err(|_| anyhow!("Failed to set translation assignments"))?;
-
-        // Store the global state root.
         self.global_state_root.set(global_state_root).map_err(|_| anyhow!("Failed to set global state root"))?;
-
         Ok(())
     }
 
@@ -415,6 +424,13 @@ impl<N: Network> Trace<N> {
                     }
                     assignment_v1.to_circuit_assignment::<A>()?
                 }
+                InclusionAssignmentWrapper::V2(assignment_v2) => {
+                    // Ensure the record commitments root, in place of the global state root, is the same across iterations.
+                    if *global_state_root != assignment_v2.commitments_root() {
+                        bail!("Inclusion expected the global state root to be the same across iterations")
+                    }
+                    assignment_v2.to_circuit_assignment::<A>()?
+                }
             };
             batch_inclusions.push(assignment);
         }
@@ -425,6 +441,7 @@ impl<N: Network> Trace<N> {
             let proving_key = match inclusion_version {
                 Some(InclusionAssignmentWrapper::V0(..)) => ProvingKey::<N>::new(N::inclusion_v0_proving_key().clone()),
                 Some(InclusionAssignmentWrapper::V1(..)) => ProvingKey::<N>::new(N::inclusion_proving_key().clone()),
+                Some(InclusionAssignmentWrapper::V2(..)) => ProvingKey::<N>::new(N::inclusion_v2_proving_key().clone()),
                 None => bail!("Invalid or missing inclusion version"),
             };
             #[cfg(feature = "wasm")]
@@ -434,6 +451,9 @@ impl<N: Network> Trace<N> {
                 }
                 Some(InclusionAssignmentWrapper::V1(..)) => {
                     ProvingKey::<N>::new(N::inclusion_proving_key(None).clone())
+                }
+                Some(InclusionAssignmentWrapper::V2(..)) => {
+                    ProvingKey::<N>::new(N::inclusion_v2_proving_key(None).clone())
                 }
                 None => bail!("Invalid or missing inclusion version"),
             };
@@ -495,6 +515,7 @@ impl<N: Network> Trace<N> {
             let verifying_key = match inclusion_version {
                 InclusionVersion::V0 => N::inclusion_v0_verifying_key().clone(),
                 InclusionVersion::V1 => N::inclusion_verifying_key().clone(),
+                InclusionVersion::V2 { .. } => N::inclusion_v2_verifying_key().clone(),
             };
             // Retrieve the number of public and private variables.
             // Note: This number does *NOT* include the number of constants. This is safe because
