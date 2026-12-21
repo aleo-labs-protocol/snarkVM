@@ -574,6 +574,15 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
     #[doc(hidden)]
     fn write_commitments_outside_batch(&self, write: CommitmentsMapsWrite<N>) -> Result<()>;
 
+    /// Takes a point-in-time view of the record commitments in the transition store now, and returns a
+    /// function that counts the record commitments in that view, whatever is written later. Storage whose
+    /// count takes constant time counts now.
+    #[doc(hidden)]
+    fn record_commitments_counter(&self) -> Box<dyn FnOnce() -> usize + '_> {
+        let num_commitments = self.transition_store().num_commitments();
+        Box::new(move || num_commitments)
+    }
+
     /// Returns the number of background jobs of the storage engine that have failed since it opened.
     fn background_error_count(&self) -> u64 {
         0

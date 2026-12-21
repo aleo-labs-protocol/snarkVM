@@ -273,6 +273,11 @@ impl<N: Network> BlockStorage<N> for BlockDB<N> {
         self.block_metadata_map.put_outside_batch(&key, &value)
     }
 
+    fn record_commitments_counter(&self) -> Box<dyn FnOnce() -> usize + '_> {
+        // A count over all records takes time proportional to their number, so it counts a snapshot.
+        Box::new(self.transaction_store.transition_store().output_store().record_map().len_at_snapshot())
+    }
+
     fn write_commitments_outside_batch(&self, write: CommitmentsMapsWrite<N>) -> Result<()> {
         let mut batch = rocksdb::WriteBatch::default();
         self.commitment_leaf_map.add_to_write_batch(&mut batch, write.leaves)?;

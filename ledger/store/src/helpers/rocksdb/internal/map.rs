@@ -430,30 +430,7 @@ impl<
     ///
     fn len_confirmed(&self) -> usize {
         // A raw iterator doesn't allocate.
-        let mut iter = self.database.raw_iterator();
-        // Find the first key with the map prefix.
-        iter.seek(&self.context);
-
-        // Count the number of keys belonging to the map.
-        let mut len = 0usize;
-        while iter.valid() {
-            if let Some(key) = iter.key() {
-                // Only compare the map ID - the network ID is guaranteed to
-                // remain the same as long as there is more than a single map.
-                if key[2..][..2] != self.context[2..][..2] {
-                    // If the map ID is different, it's the end of iteration.
-                    break;
-                }
-
-                // Increment the length and go to the next record.
-                len += 1;
-                iter.next();
-            } else {
-                break;
-            }
-        }
-
-        len
+        count_entries(self.database.raw_iterator(), &self.context)
     }
 
     ///
@@ -836,6 +813,33 @@ fn slice_bounds(i: usize, slices: usize) -> ([u8; 2], Option<[u8; 2]>) {
     (start(i), (i + 1 < slices).then(|| start(i + 1)))
 }
 
+/// Counts the entries of the map whose prefix is `context`, which `iter` reads.
+fn count_entries(mut iter: rocksdb::DBRawIterator<'_>, context: &[u8]) -> usize {
+    // Find the first key with the map prefix.
+    iter.seek(context);
+
+    // Count the number of keys belonging to the map.
+    let mut len = 0usize;
+    while iter.valid() {
+        if let Some(key) = iter.key() {
+            // Only compare the map ID - the network ID is guaranteed to
+            // remain the same as long as there is more than a single map.
+            if key[2..][..2] != context[2..][..2] {
+                // If the map ID is different, it's the end of iteration.
+                break;
+            }
+
+            // Increment the length and go to the next record.
+            len += 1;
+            iter.next();
+        } else {
+            break;
+        }
+    }
+
+    len
+}
+
 impl<K: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> DataMap<K, V> {
     /// Compacts this map's keys. See `RocksDB::compact_prefix`.
     pub fn compact(&self) -> Result<()> {
@@ -853,6 +857,13 @@ impl<K: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> DataMap<K
                 && file.end_key.as_deref().is_none_or(|last| last >= lower.as_slice())
         };
         Ok(compaction_slices(self.database.live_files()?.iter().filter(|file| overlaps(file)).count()))
+    }
+
+    /// Takes a snapshot of the database now, and returns a function that counts the entries the map holds
+    /// in that snapshot: the confirmed entries when this was called, whatever is written later.
+    pub(crate) fn len_at_snapshot(&self) -> impl FnOnce() -> usize + '_ {
+        let snapshot = self.database.snapshot();
+        move || count_entries(snapshot.raw_iterator(), &self.context)
     }
 
     /// Returns the leading part of the confirmed value for `key`, decoded as `T`, without decoding

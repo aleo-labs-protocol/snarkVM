@@ -64,18 +64,27 @@
 //! Only [`BlockStore::advance_commitments_tree`] moves the tree from *behind* to *ready*, and nothing
 //! moves it back while the store is open. Each call is one step: it clears a chunk of leftover entries,
 //! rebuilds its own tree from the leaf map, or reads a chunk of blocks after the watermark and writes
-//! their entries and the new watermark. When the maps reach the latest block, it checks the leaf count
-//! against the record commitments in the store, and installs its tree.
+//! their entries and the new watermark. When the step's tree first reaches the latest block, the step
+//! checks its leaf count against the record commitments in the store, and marks the tree checked. A
+//! checked tree stays checked while later chunks extend it, and loses the mark when it is rebuilt or
+//! rolled back. A step installs a checked tree that is at the latest block.
 //!
 //! # Locks
 //!
-//! - `BlockStore::trees` guards the block tree, the state, and `Trees::removal_epoch`. An insert and a
-//!   removal hold its write lock across the block's batch. A step holds it to write a chunk and to
-//!   install its tree, and checks first that no removal ran since it read: a removal between the reading
-//!   and the writing of a step makes the step write nothing.
+//! - `BlockStore::trees` guards the block tree, the state, and `Trees::removal_epoch`. An insert, the
+//!   commit of a deferred block and a removal hold its write lock across the block's batch. A step holds
+//!   it to write a chunk and to install its tree, and checks first that no removal ran since it read: a
+//!   removal between the reading and the writing of a step makes the step write nothing.
 //! - `BlockStore::prepared_roots` guards a block stored by `insert_deferring_block_tree` and not yet
 //!   committed. A step installs its tree only while no such block waits, because that block was stored
 //!   without entries in the maps.
+//!
+//! While a step holds `prepared_roots` and the trees' read lock, the stored blocks are exactly the blocks
+//! of the block tree: the writers above hold the write lock, and a deferred block, which storage may
+//! hold before its commit, waits in `prepared_roots`. There the size check takes a point-in-time view of
+//! the record commitments, [`BlockStorage::record_commitments_counter`], and counts the view outside the
+//! locks. A count over all records can take longer than a block interval, and blocks inserted during it do
+//! not change it.
 //! - `BlockStore::commitments_step` lets one step run at a time; a second caller waits. It holds the
 //!   tree the steps build, from one step to the next.
 //!
@@ -534,6 +543,9 @@ pub(super) struct BuildingTree<N: Network> {
     tree: CommitmentsTree<N>,
     /// The watermark of the maps the tree matches, or `None` for maps that hold no block.
     watermark: Option<CommitmentsWatermark<N>>,
+    /// Whether the size check passed for the tree at an earlier tip. Chunks that extend the tree keep it;
+    /// a rebuild or a rollback of the tree clears it.
+    size_checked: bool,
 }
 
 /// What the reading half of a step read: the blocks after `watermark`, from `start` up to at most the
@@ -574,13 +586,21 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     /// - reads up to `max_heights` blocks after the watermark, in parallel, and writes their entries and the
     ///   new watermark in one write.
     ///
-    /// When the maps reach the latest block, the step checks the number of leaves against the number of
-    /// record commitments in the store and, if no block waits to be committed, makes the tree ready. Blocks
-    /// may be inserted and removed meanwhile: a step after which a removal ran writes nothing.
+    /// A step that rebuilds its tree reads the whole leaf map, however large; the other steps are bounded.
+    ///
+    /// When its tree first reaches the latest block, the step checks the number of leaves against the
+    /// number of record commitments in the store: it takes a point-in-time view of them under the locks,
+    /// and counts the view outside them. The check runs once per build of the tree. Once the tree is checked
+    /// and at the latest block, and no block waits to be committed, the step makes the tree ready. Blocks may
+    /// be inserted and removed meanwhile: a step after which a removal ran writes nothing, and a removal
+    /// that rolls the step's tree back makes the next step check it again.
     ///
     /// One step runs at a time: a second caller waits for the first. Fails on a secondary instance while
-    /// the tree is behind, as it cannot write. If the size check fails, the step removes the watermark, so
-    /// that the following steps clear the maps, build them again, and check them again.
+    /// the tree is behind, as it cannot write.
+    ///
+    /// A failed size check is not transient: the stored blocks and records disagree. The step removes the
+    /// watermark and returns the error. A caller that calls the step again clears the maps, builds them
+    /// again from every block, and gets the same error.
     pub fn advance_commitments_tree(&self, max_heights: u32) -> Result<CommitmentsTreeProgress> {
         let mut building = self.commitments_step.lock();
         match self.read_commitments_chunk(&mut building, max_heights)? {
@@ -714,7 +734,10 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
                 (None, _) => false,
             };
             match rolled_back {
-                true => built.watermark = watermark,
+                true => {
+                    built.watermark = watermark;
+                    built.size_checked = false;
+                }
                 false => *building = None,
             }
         }
@@ -724,7 +747,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
                 None => N::merkle_tree_bhp(&[]),
             };
             match tree {
-                Ok(tree) => *building = Some(BuildingTree { tree, watermark }),
+                Ok(tree) => *building = Some(BuildingTree { tree, watermark, size_checked: false }),
                 Err(error) => {
                     warn!("Failed to load the record commitments tree ({error}); rebuilding its maps");
                     remove_commitments_watermark(&self.storage)?;
@@ -745,6 +768,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     ) -> Result<CommitmentsTreeProgress> {
         let Some(built) = building.as_mut() else { bail!("The record commitments tree's step has no tree") };
         ensure!(built.watermark == chunk.watermark, "The record commitments tree's step read from another watermark");
+        let removal_epoch = chunk.removal_epoch;
         if let Some((top_hash, _)) = chunk.blocks.last() {
             let leaves_before = u64::try_from(built.tree.number_of_leaves())?;
             let (write, watermark) = match self.chunk_write(&mut built.tree, &chunk, *top_hash) {
@@ -760,6 +784,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
                 Ok(false) => {
                     // A removal ran since the step began. The tree goes back to the watermark it began from.
                     // The tree rejects removing zero leaves.
+                    built.size_checked = false;
                     if appended > 0 && built.tree.remove_last_n(appended).is_err() {
                         *building = None;
                     }
@@ -771,7 +796,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
                 }
             }
         }
-        self.finish_commitments_tree(building)
+        self.finish_commitments_tree(building, removal_epoch)
     }
 
     /// Writes `write`, the entries of `chunk` and the new `watermark`, if no removal ran since the step began.
@@ -844,39 +869,59 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         Ok((write, watermark))
     }
 
-    /// Makes the step's tree the store's, if the maps reach the latest block, the size check passes, and no
-    /// block waits to be committed. The size check counts the record commitments in the store outside the
-    /// locks, and counts only if no block was inserted or removed meanwhile.
-    fn finish_commitments_tree(&self, building: &mut Option<BuildingTree<N>>) -> Result<CommitmentsTreeProgress> {
-        let Some(built) = building.as_ref() else { bail!("The record commitments tree's step has no tree") };
-        let (tip, removal_epoch) = {
-            let trees = self.trees.read();
-            (tip_height(&trees)?, trees.removal_epoch)
-        };
-        if built.watermark.map(|watermark| watermark.height) != tip {
-            return self.commitments_progress();
+    /// Makes the step's tree the store's, if the tree is at the latest block, its size is checked, no removal
+    /// ran since the step began at `removal_epoch`, and no block waits to be committed.
+    ///
+    /// The size check runs when the tree first reaches the latest block, and not again while chunks extend
+    /// the tree. Under `prepared_roots` and the trees' lock, the stored blocks are exactly the blocks of the
+    /// trees: an insert, a commit of a deferred block and a removal write their batches while they hold the
+    /// trees' write lock, and a deferred block is stored before its batch is committed only while
+    /// `prepared_roots` holds its roots. There the check takes a point-in-time view of the record
+    /// commitments, and counts the view outside the locks. Blocks inserted during the count do not change it.
+    fn finish_commitments_tree(
+        &self,
+        building: &mut Option<BuildingTree<N>>,
+        removal_epoch: u64,
+    ) -> Result<CommitmentsTreeProgress> {
+        let Some(built) = building.as_mut() else { bail!("The record commitments tree's step has no tree") };
+        let height = built.watermark.map(|watermark| watermark.height);
+        if !built.size_checked {
+            let counter = {
+                let prepared = self.prepared_roots.lock();
+                let trees = self.trees.read();
+                if prepared.is_some() || trees.removal_epoch != removal_epoch || tip_height(&trees)? != height {
+                    drop(trees);
+                    drop(prepared);
+                    return self.commitments_progress();
+                }
+                self.storage.record_commitments_counter()
+            };
+            let num_commitments = counter();
+            #[cfg(test)]
+            self.after_commitments_count();
+            if let Err(error) = check_commitments_tree_size(&self.storage, &built.tree, num_commitments) {
+                *building = None;
+                // The trees' write lock keeps removals, which write the watermark, out.
+                let _trees = self.trees.write();
+                remove_commitments_watermark(&self.storage)?;
+                return Err(error);
+            }
+            built.size_checked = true;
         }
-        let num_commitments = self.storage.transition_store().num_commitments();
-        #[cfg(test)]
-        self.after_commitments_count();
         {
             let prepared = self.prepared_roots.lock();
             let mut trees = self.trees.write();
-            if prepared.is_some() || trees.removal_epoch != removal_epoch || tip_height(&trees)? != tip {
+            if prepared.is_some() || trees.removal_epoch != removal_epoch || tip_height(&trees)? != height {
                 drop(trees);
                 drop(prepared);
                 return self.commitments_progress();
-            }
-            if let Err(error) = check_commitments_tree_size(&self.storage, &built.tree, num_commitments) {
-                *building = None;
-                return Err(error);
             }
             // `building` holds a tree here.
             let Some(built) = building.take() else { bail!("The record commitments tree's step has no tree") };
             info!(
                 "The record commitments tree is ready: {} leaves up to block {}",
                 built.tree.number_of_leaves(),
-                tip.map_or_else(|| "none".to_string(), |tip| tip.to_string())
+                height.map_or_else(|| "none".to_string(), |height| height.to_string())
             );
             trees.commitments = Some(built.tree);
         }
@@ -885,8 +930,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 }
 
 /// Checks that the tree has one leaf per record commitment in the store, `num_commitments`. On a mismatch,
-/// removes the watermark, so that the next steps clear the maps, build them again and fail again, instead
-/// of using them.
+/// the caller removes the watermark, so that the next steps clear the maps, build them again and fail
+/// again, instead of using them.
 ///
 /// The check assumes that no record commitment occurs twice in the chain: the tree has a leaf per record
 /// output, and the transition store a record per distinct commitment. The VM and block verification reject
@@ -904,7 +949,6 @@ fn check_commitments_tree_size<N: Network, B: BlockStorage<N>>(
     }
     // The reverse leaf map has an entry per distinct commitment of the leaves.
     let distinct = storage.reverse_commitment_leaf_map().len_confirmed();
-    remove_commitments_watermark(storage)?;
     let mut findings = Vec::with_capacity(2);
     if leaves != distinct {
         findings.push(format!(
@@ -2863,5 +2907,117 @@ mod tests {
         storage.unpause_atomic_writes::<true>().unwrap();
         assert_eq!(counts.get_confirmed(&3).unwrap(), None);
         assert_eq!(counts.get_confirmed(&4).unwrap().map(|count| *count), Some(4));
+    }
+    /// Returns the number of times `store`'s steps counted the record commitments for their size check.
+    fn size_checks<B: BlockStorage<CurrentNetwork>>(store: &BlockStore<CurrentNetwork, B>) -> usize {
+        store.commitments_size_checks.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Checks that blocks inserted after the size check's count, one after each count, do not make the steps
+    /// count again: the steps count once, extend the checked tree with the new blocks, and install it. The
+    /// maps, root and leaf count then equal those of the insert-only chain.
+    fn check_one_count_beside_inserts<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let store = reopen_behind(open(), &blocks[..15], &reopen);
+        let later = blocks[15..].to_vec();
+        let mut later = later.into_iter();
+        *store.after_commitments_count.lock() = Some(Box::new(move |store| {
+            if let Some(block) = later.next() {
+                store.insert(&block).unwrap();
+            }
+        }));
+        catch_up(&store, STEP_HEIGHTS).unwrap();
+        let tip = store.current_block_height();
+        assert_eq!(size_checks(&store), 1, "the steps counted again for blocks up to {tip}");
+        assert_eq!(tip, 15);
+        assert_eq!(snapshot(&store), inserted_snapshot(&blocks[..=tip as usize], Some(ANCHOR_HEIGHT)));
+    }
+
+    /// Ensures blocks inserted after the size check's count do not make the steps count again, with
+    /// in-memory storage.
+    #[test]
+    fn test_one_count_beside_inserts() {
+        check_one_count_beside_inserts(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
+    }
+
+    /// Ensures blocks inserted after the size check's count do not make the steps count again, with RocksDB
+    /// storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_one_count_beside_inserts_rocksdb() {
+        check_one_count_beside_inserts(open_fresh_rocks, reopen_rocks);
+    }
+
+    /// Checks that a removal after the size check's count makes the steps count again before they install
+    /// their tree, and that the result equals the insert-only chain.
+    fn check_removal_after_the_count<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let store = reopen_behind(open(), &blocks[..15], &reopen);
+        let mut removed = false;
+        *store.after_commitments_count.lock() = Some(Box::new(move |store| {
+            if !removed {
+                removed = true;
+                store.remove_last_n(1).unwrap();
+            }
+        }));
+        catch_up(&store, STEP_HEIGHTS).unwrap();
+        assert_eq!(size_checks(&store), 2);
+        assert_eq!(store.current_block_height(), 13);
+        assert_eq!(snapshot(&store), inserted_snapshot(&blocks[..=13], Some(ANCHOR_HEIGHT)));
+    }
+
+    /// Ensures a removal after the size check's count makes the steps count again, with in-memory storage.
+    #[test]
+    fn test_removal_after_the_count() {
+        check_removal_after_the_count(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
+    }
+
+    /// Ensures a removal after the size check's count makes the steps count again, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_removal_after_the_count_rocksdb() {
+        check_removal_after_the_count(open_fresh_rocks, reopen_rocks);
+    }
+
+    /// Checks that the record commitments counter counts the record commitments stored when it was taken,
+    /// and not those of blocks committed after it.
+    fn check_counter_ignores_later_blocks<B: BlockStorage<CurrentNetwork>>(store: BlockStore<CurrentNetwork, B>) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        for block in &blocks[..10] {
+            store.insert(block).unwrap();
+        }
+        let before = store.storage.transition_store().num_commitments();
+        let counter = store.storage.record_commitments_counter();
+        for block in &blocks[10..12] {
+            insert(&store, block, true);
+        }
+        let after = store.storage.transition_store().num_commitments();
+        assert!(after > before, "the later blocks must hold record commitments");
+        assert_eq!(counter(), before);
+        assert_eq!(store.storage.record_commitments_counter()(), after);
+    }
+
+    /// Ensures the record commitments counter ignores blocks committed after it was taken, with in-memory
+    /// storage.
+    #[test]
+    fn test_counter_ignores_later_blocks() {
+        check_counter_ignores_later_blocks(open_memory(Some(ANCHOR_HEIGHT)));
+    }
+
+    /// Ensures the record commitments counter ignores blocks committed after it was taken, with RocksDB
+    /// storage, whose counter counts a snapshot.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_counter_ignores_later_blocks_rocksdb() {
+        check_counter_ignores_later_blocks(open_fresh_rocks());
     }
 }

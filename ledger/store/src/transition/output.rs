@@ -639,6 +639,12 @@ impl<N: Network, O: OutputStorage<N>> OutputStore<N, O> {
         self.record.len_confirmed()
     }
 
+    /// Returns the record map, whose keys are the record commitments.
+    #[cfg(feature = "rocks")]
+    pub(crate) fn record_map(&self) -> &O::RecordMap {
+        &self.record
+    }
+
     /// Returns an iterator over the external record output IDs, for all transition outputs that are external records.
     pub(crate) fn external_output_ids(&self) -> impl '_ + Iterator<Item = Cow<'_, Field<N>>> {
         self.external_record.keys_confirmed()
