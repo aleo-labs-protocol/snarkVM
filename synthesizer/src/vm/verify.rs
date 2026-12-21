@@ -194,12 +194,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         Ok(())
     }
 
-    /// Ensures that a deployment uses no syntax that the given consensus version does not allow yet.
+    /// Ensures that a deployment uses no syntax that the given consensus version does not allow yet, or no longer
+    /// allows.
     ///
     /// A block stores the program of a rejected deployment, and a node on a build that predates the syntax
     /// cannot decode that block. So `should_abort_transaction` runs this for every deployment, including one
     /// that is frozen or that a block lists as rejected without `check_transaction`. A gate for syntax that
-    /// released builds cannot decode belongs here, not only in `check_transaction`.
+    /// released builds cannot decode belongs here, not only in `check_transaction`. So does a gate for retired
+    /// syntax, so that speculation aborts a frozen deployment that uses it.
     pub(super) fn ensure_deployment_syntax_is_active(
         transaction: &Transaction<N>,
         consensus_version: ConsensusVersion,
@@ -216,6 +218,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             ensure!(
                 !deployment.program().exceeds_max_array_size(u32::try_from(max_array_elements)?),
                 "Invalid deployment transaction '{id}' - program contains an array that exceeds the maximum allowed size of {max_array_elements} elements",
+            );
+        }
+        if let Transaction::Deploy(id, _, _, deployment, _) = transaction
+            && consensus_version >= ConsensusVersion::V25
+        {
+            ensure!(
+                !deployment.program().contains_snark_verify(),
+                "Invalid deployment transaction '{id}' - program uses `snark.verify` or `snark.verify.batch`, which are not allowed from `ConsensusVersion::V25`"
             );
         }
         Ok(())
@@ -552,6 +562,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 //   - the deployment has one verifying key per function and one per record
                 // If the `CONSENSUS_VERSION` is greater than or equal to `V15`, ensure that
                 //   - the closures in the program do not output Records, DynamicRecords or ExternalRecords.
+                // If the `CONSENSUS_VERSION` is greater than or equal to `V25`, ensure that
+                //   - the program does not use `snark.verify` or `snark.verify.batch` (checked above, in
+                //     `ensure_deployment_syntax_is_active`).
                 if consensus_version >= ConsensusVersion::V9 {
                     ensure!(
                         deployment.program_checksum().is_some(),

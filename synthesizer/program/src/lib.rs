@@ -1510,6 +1510,32 @@ impl<N: Network> ProgramCore<N> {
         instruction_contains || command_contains
     }
 
+    /// Returns `true` if a program uses the `snark.verify` or `snark.verify.batch` opcode.
+    ///
+    /// This is enforced to be `false` for programs deployed from `ConsensusVersion::V25`.
+    #[inline]
+    pub fn contains_snark_verify(&self) -> bool {
+        let is_snark_verify = |instruction: &Instruction<N>| {
+            matches!(instruction, Instruction::SnarkVerify(_) | Instruction::SnarkVerifyBatch(_))
+        };
+
+        // Determine if any function or closure instructions use the opcode.
+        let instruction_contains = cfg_iter!(self.functions())
+            .flat_map(|(_, function)| function.instructions())
+            .chain(cfg_iter!(self.closures()).flat_map(|(_, closure)| closure.instructions()))
+            .any(is_snark_verify);
+
+        // Determine if any finalize, constructor, or view commands use the opcode.
+        let command_contains = cfg_iter!(self.functions())
+            .flat_map(|(_, function)| function.finalize_logic().map(|finalize| finalize.commands()))
+            .flatten()
+            .chain(cfg_iter!(self.constructor).flat_map(|constructor| constructor.commands()))
+            .chain(cfg_iter!(self.views).flat_map(|(_, view)| view.commands()))
+            .any(|command| matches!(command, Command::Instruction(instruction) if is_snark_verify(instruction)));
+
+        instruction_contains || command_contains
+    }
+
     /// Returns `true` if a program contains any string type.
     /// Before ConsensusVersion::V12, variable-length string sampling when using them as inputs caused deployment synthesis to be inconsistent and abort with probability 63/64.
     /// After ConsensusVersion::V12, string types are disallowed.
@@ -1992,6 +2018,8 @@ finalize foo:
     snark.verify.batch r0 1u8 r1 r2 into r3;",
         )?;
         assert!(snark_verify_batch.contains_v14_syntax()?);
+        assert!(snark_verify.contains_snark_verify());
+        assert!(snark_verify_batch.contains_snark_verify());
 
         // A program with `aleo::GENERATOR` as an operand.
         let aleo_generator = Program::<CurrentNetwork>::from_str(
@@ -2002,6 +2030,7 @@ function foo:
     output r1 as group.public;",
         )?;
         assert!(aleo_generator.contains_v14_syntax()?);
+        assert!(!aleo_generator.contains_snark_verify());
 
         // A program with `aleo::GENERATOR_POWERS` as an operand.
         let aleo_generator_powers = Program::<CurrentNetwork>::from_str(

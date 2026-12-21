@@ -1214,7 +1214,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         }
 
         // Abort a transaction that uses the built-in freeze program before the deployment freeze version, a
-        // deployment that uses syntax its version does not allow yet, or a transaction that carries an array its
+        // deployment that uses syntax its version does not allow, or a transaction that carries an array its
         // version does not allow yet, as a node without them would. `check_transaction` rejects all three too, but
         // `check_speculate` reconstructs a rejected execution or deployment without calling it, and a frozen
         // deployment never reaches it. Like `check_transaction`, this uses the version at the current tip.

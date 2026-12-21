@@ -20,6 +20,8 @@ mod ecdsa_p521_sha512;
 
 // Tests on the `mldsa65.verify` opcode.
 mod mldsa65_verify;
+// Tests on the `snark.verify` and `snark.verify.batch` opcodes.
+mod snark_verify;
 
 use super::*;
 
