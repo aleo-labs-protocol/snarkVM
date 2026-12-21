@@ -589,6 +589,21 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         }
     }
 
+    /// Counts a count of the size check, and runs the hook a test set for it.
+    #[cfg(test)]
+    fn after_commitments_count(&self) {
+        self.commitments_size_checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // The hook runs outside its lock, so that it can insert and remove blocks.
+        let hook = self.after_commitments_count.lock().take();
+        if let Some(mut hook) = hook {
+            hook(self);
+            let mut slot = self.after_commitments_count.lock();
+            if slot.is_none() {
+                *slot = Some(hook);
+            }
+        }
+    }
+
     /// Returns how far the record commitments tree is.
     fn commitments_progress(&self) -> Result<CommitmentsTreeProgress> {
         let trees = self.trees.read();
@@ -842,6 +857,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             return self.commitments_progress();
         }
         let num_commitments = self.storage.transition_store().num_commitments();
+        #[cfg(test)]
+        self.after_commitments_count();
         {
             let prepared = self.prepared_roots.lock();
             let mut trees = self.trees.write();

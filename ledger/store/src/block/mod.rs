@@ -1585,6 +1585,10 @@ struct PreparedRoots<N: Network> {
     commitments: Option<Field<N>>,
 }
 
+/// A function that a test runs after each count of the steps' size check.
+#[cfg(test)]
+type CommitmentsCountHook<N, B> = Box<dyn FnMut(&BlockStore<N, B>) + Send>;
+
 /// The `BlockStore` is the user facing API that either uses `BlockMemory` or `BlockDB` as its storae backend.
 #[derive(Clone)]
 pub struct BlockStore<N: Network, B: BlockStorage<N>> {
@@ -1599,6 +1603,12 @@ pub struct BlockStore<N: Network, B: BlockStorage<N>> {
     /// The record commitments tree that `advance_commitments_tree` builds while the tree is behind. The lock
     /// lets one step run at a time.
     commitments_step: Arc<Mutex<Option<BuildingTree<N>>>>,
+    /// The number of times the steps counted the record commitments in the store for their size check.
+    #[cfg(test)]
+    commitments_size_checks: Arc<std::sync::atomic::AtomicUsize>,
+    /// Runs after each count of the steps' size check, before the step installs its tree.
+    #[cfg(test)]
+    after_commitments_count: Arc<Mutex<Option<CommitmentsCountHook<N, B>>>>,
     /// Cache of the most recent blocks.
     block_cache: Arc<Option<RwLock<BlockCache<N>>>>,
     /// The authority retention window in blocks if this store prunes authority data.
@@ -1694,6 +1704,10 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             prepared_roots: Arc::new(Mutex::new(None)),
             commitments_anchor_height,
             commitments_step: Default::default(),
+            #[cfg(test)]
+            commitments_size_checks: Default::default(),
+            #[cfg(test)]
+            after_commitments_count: Default::default(),
             block_cache: Arc::new(Some(block_cache)),
             authority_retention,
             authority_compaction: Default::default(),
