@@ -37,7 +37,7 @@ use snarkvm_ledger_query::QueryTrait;
 
 use std::collections::{HashMap, VecDeque};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InclusionVersion {
     V0,
     V1,
