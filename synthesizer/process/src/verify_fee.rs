@@ -142,14 +142,8 @@ impl<N: Network> Process<N> {
                 Self::verify_fee_public_signature(fee, signature, *tvk)?;
                 None
             }
-            (false, _) => {
-                // From `ConsensusVersion::V26`, only a signature authorizes a `fee_public` transition.
-                ensure!(
-                    consensus_version < ConsensusVersion::V26,
-                    "A 'fee_public' transition must be authorized by a signature from consensus version V26"
-                );
-                Some(self.verify_fee_public_transition(&fee)?)
-            }
+            // A proof authorizes a `fee_public` transition at every consensus version.
+            (false, _) => Some(self.verify_fee_public_transition(&fee)?),
         };
         timing_event!("Verify the fee transition");
         drop(timer);
@@ -638,7 +632,7 @@ mod tests {
         Fee::from_unchecked(transition, fee.global_state_root(), fee.authorization().clone())
     }
 
-    /// A signed `fee_public` verifies natively from V25, and a proof `fee_public` verifies through V25.
+    /// A signed `fee_public` verifies natively from V25, and a proof `fee_public` verifies before and from V25.
     #[test]
     fn test_verify_fee_public_signature() -> Result<()> {
         let rng = &mut TestRng::default();
@@ -647,29 +641,23 @@ mod tests {
         let fee = sample_signature_fee(rng);
         assert!(fee.signature().is_some());
         verify_at(&process, ConsensusVersion::V25, &fee)?;
-        verify_at(&process, ConsensusVersion::V26, &fee)?;
 
         // A signed fee is refused before V25.
         let error = verify_at(&process, ConsensusVersion::V24, &fee).unwrap_err();
         assert_eq!(error.to_string(), "A signature-authorized fee is not accepted before consensus version V25");
 
-        // A proof `fee_public` is accepted through V25 and refused from V26.
+        // A proof `fee_public` is accepted before V25 and from it.
         let Transaction::Fee(_, proof_fee) = snarkvm_ledger_test_helpers::sample_fee_public_transaction(rng) else {
             bail!("Expected a fee transaction")
         };
         verify_at(&process, ConsensusVersion::V24, &proof_fee)?;
         verify_at(&process, ConsensusVersion::V25, &proof_fee)?;
-        let error = verify_at(&process, ConsensusVersion::V26, &proof_fee).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "A 'fee_public' transition must be authorized by a signature from consensus version V26"
-        );
 
         // A proof `fee_private` is accepted at every version.
         let Transaction::Fee(_, private_fee) = snarkvm_ledger_test_helpers::sample_fee_private_transaction(rng) else {
             bail!("Expected a fee transaction")
         };
-        for version in [ConsensusVersion::V24, ConsensusVersion::V25, ConsensusVersion::V26] {
+        for version in [ConsensusVersion::V24, ConsensusVersion::V25] {
             verify_at(&process, version, &private_fee)?;
         }
         Ok(())
@@ -700,7 +688,7 @@ mod tests {
             private_fee.global_state_root(),
             signature_fee.authorization().clone(),
         );
-        let error = verify_at(&process, ConsensusVersion::V26, &fee).unwrap_err();
+        let error = verify_at(&process, ConsensusVersion::V25, &fee).unwrap_err();
         assert_eq!(error.to_string(), "A 'fee_private' transition cannot be authorized by a signature");
         Ok(())
     }
@@ -938,7 +926,6 @@ mod tests {
                 FeeAuthorization::new_signature(*request.signature(), *request.tvk()),
             )?;
             verify_at(&process, ConsensusVersion::V25, &fee)?;
-            verify_at(&process, ConsensusVersion::V26, &fee)?;
 
             // A native evaluation gives the transition of the circuit: the input IDs, the output future and its
             // ID, `tpk`, `tcm` and `scm`.
