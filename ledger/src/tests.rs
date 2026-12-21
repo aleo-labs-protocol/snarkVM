@@ -36,7 +36,7 @@ use console::{
     types::U16,
 };
 use snarkvm_ledger_authority::Authority;
-use snarkvm_ledger_block::{Block, ConfirmedTransaction, Execution, Ratify, Rejected, Transaction};
+use snarkvm_ledger_block::{Block, ConfirmedTransaction, Execution, Ratifications, Ratify, Rejected, Transaction};
 use snarkvm_ledger_committee::{Committee, MIN_VALIDATOR_STAKE};
 use snarkvm_ledger_narwhal::{BatchHeader, Data, Subdag, Transmission, TransmissionID};
 use snarkvm_ledger_store::ConsensusStore;
@@ -133,6 +133,212 @@ fn test_load_unchecked() {
     assert_eq!(ledger.latest_height(), genesis.height());
     assert_eq!(ledger.latest_round(), genesis.round());
     assert_eq!(ledger.latest_block(), genesis);
+}
+
+/// Returns a ledger on a new genesis beacon block, the genesis block, and the private key of the beacon.
+fn sample_beacon_ledger(rng: &mut TestRng) -> (CurrentLedger, Block<CurrentNetwork>, PrivateKey<CurrentNetwork>) {
+    let private_key = PrivateKey::<CurrentNetwork>::new(rng).expect("failed to sample a private key");
+    let store = ConsensusStore::<_, LedgerType>::open(StorageMode::new_test(None)).expect("failed to open the store");
+    let genesis = VM::from(store)
+        .expect("failed to create the VM")
+        .genesis_beacon(&private_key, rng)
+        .expect("failed to create the genesis block");
+    let ledger = CurrentLedger::load(genesis.clone(), StorageMode::new_test(None)).expect("failed to load the ledger");
+    (ledger, genesis, private_key)
+}
+
+/// Pauses the finalize of the next block that `ledger` adds, before the finalize takes the process lock.
+///
+/// Returns a receiver that gets a message once the finalize is paused, and a sender that resumes the finalize.
+/// The finalize also resumes when the sender is dropped.
+fn pause_next_finalize(ledger: &CurrentLedger) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (paused_sender, paused_receiver) = std::sync::mpsc::channel();
+    let (resume_sender, resume_receiver) = std::sync::mpsc::channel::<()>();
+    ledger.vm().set_finalize_entry_hook(move || {
+        // An error means that the test no longer waits for the pause.
+        let _ = paused_sender.send(());
+        // An error means that the resume sender was dropped, which also resumes the finalize.
+        let _ = resume_receiver.recv();
+    });
+    (paused_receiver, resume_sender)
+}
+
+/// Advances `ledger` to `block` on a new thread.
+fn spawn_advance(ledger: &CurrentLedger, block: &Block<CurrentNetwork>) -> std::thread::JoinHandle<Result<()>> {
+    let ledger = ledger.clone();
+    let block = block.clone();
+    std::thread::spawn(move || ledger.advance_to_next_block(&block))
+}
+
+/// Waits until the finalize that [`pause_next_finalize`] paused has started, inside an advance of `ledger`.
+fn wait_for_paused_finalize(ledger: &CurrentLedger, paused: &std::sync::mpsc::Receiver<()>) {
+    paused.recv_timeout(std::time::Duration::from_secs(60)).expect("the finalize of the block did not start");
+    assert!(ledger.advance_lock.try_read().is_none(), "the block is finalized without advance_lock");
+}
+
+/// Calls `getter` on another thread, and panics if it does not return within 60 s.
+fn call_without_waiting<T: Send + 'static>(
+    ledger: &CurrentLedger,
+    getter: impl FnOnce(&CurrentLedger) -> T + Send + 'static,
+) -> T {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let ledger = ledger.clone();
+    std::thread::spawn(move || sender.send(getter(&ledger)).expect("the test stopped receiving"));
+    // The timeout only bounds a failure. On success, the getter returns at once.
+    receiver.recv_timeout(std::time::Duration::from_secs(60)).expect("the getter waited for advance_to_next_block")
+}
+
+#[test]
+fn test_latest_getters_do_not_wait_for_advance() {
+    let rng = &mut TestRng::default();
+    let (ledger, genesis, private_key) = sample_beacon_ledger(rng);
+    let next_block = ledger
+        .prepare_advance_to_next_beacon_block(&private_key, vec![], vec![], vec![], rng)
+        .expect("failed to prepare the next block");
+    let epoch_hash = ledger.latest_epoch_hash().expect("failed to get the epoch hash");
+    let committee = ledger.latest_committee().expect("failed to get the committee");
+
+    let (paused, resume) = pause_next_finalize(&ledger);
+    let advancer = spawn_advance(&ledger, &next_block);
+    wait_for_paused_finalize(&ledger, &paused);
+
+    // While the finalize is paused, the getters return the previous block and its caches.
+    let (hash_and_height, header, latest_epoch_hash, latest_committee) = call_without_waiting(&ledger, |ledger| {
+        (ledger.latest_hash_and_height(), ledger.latest_header(), ledger.latest_epoch_hash(), ledger.latest_committee())
+    });
+    assert_eq!(hash_and_height, (genesis.hash(), genesis.height()));
+    assert_eq!(header, *genesis.header());
+    assert_eq!(latest_epoch_hash.expect("failed to get the epoch hash"), epoch_hash);
+    assert_eq!(latest_committee.expect("failed to get the committee"), committee);
+
+    drop(resume);
+    advancer.join().expect("the advancing thread panicked").expect("failed to advance to the next block");
+    assert_eq!(ledger.latest_hash_and_height(), (next_block.hash(), next_block.height()));
+}
+
+#[test]
+fn test_failed_advance_leaves_the_ledger_at_the_previous_block() {
+    let rng = &mut TestRng::default();
+    let (ledger, genesis, private_key) = sample_beacon_ledger(rng);
+    let next_block = ledger
+        .prepare_advance_to_next_beacon_block(&private_key, vec![], vec![], vec![], rng)
+        .expect("failed to prepare the next block");
+    // The finalize rejects a genesis ratification above height 0. The VM inserts the block before the finalize.
+    let ratifications =
+        Ratifications::try_from_iter(genesis.ratifications().iter().chain(next_block.ratifications().iter()).cloned())
+            .expect("failed to construct the ratifications");
+    let failing_block = Block::new_beacon(
+        &private_key,
+        next_block.previous_hash(),
+        *next_block.header(),
+        ratifications,
+        next_block.solutions().clone(),
+        next_block.aborted_solution_ids().clone(),
+        next_block.transactions().clone(),
+        next_block.aborted_transaction_ids().clone(),
+        rng,
+    )
+    .expect("failed to construct the failing block");
+    assert_eq!(failing_block.hash(), next_block.hash());
+
+    let state_root = ledger.latest_state_root();
+    let epoch_hash = ledger.latest_epoch_hash().expect("failed to get the epoch hash");
+    let committee = ledger.latest_committee().expect("failed to get the committee");
+    let epoch_provers = ledger.epoch_provers_cache.read().clone();
+
+    let (paused, resume) = pause_next_finalize(&ledger);
+    let advancer = spawn_advance(&ledger, &failing_block);
+    wait_for_paused_finalize(&ledger, &paused);
+
+    // While the finalize is paused, the getters return the previous block.
+    let hash_and_height = call_without_waiting(&ledger, |ledger| ledger.latest_hash_and_height());
+    assert_eq!(hash_and_height, (genesis.hash(), genesis.height()));
+    // The in-memory block store already holds the new block. RocksDB writes the block in one batch with the finalize.
+    let contains_block = ledger.contains_block_hash(&next_block.hash()).expect("failed to check the block store");
+    assert_eq!(contains_block, !cfg!(feature = "rocks"));
+
+    drop(resume);
+    let error = advancer
+        .join()
+        .expect("the advancing thread panicked")
+        .expect_err("the advance to a block with a genesis ratification succeeded");
+    assert!(format!("{error:#}").contains("Ratify::Genesis(..) expected a genesis block"), "{error:#}");
+
+    // The ledger, its caches, and its stores stay at the previous block.
+    assert_eq!(ledger.latest_block(), genesis);
+    assert_eq!(ledger.latest_state_root(), state_root);
+    assert_eq!(ledger.latest_epoch_hash().expect("failed to get the epoch hash"), epoch_hash);
+    assert_eq!(ledger.latest_committee().expect("failed to get the committee"), committee);
+    assert_eq!(*ledger.epoch_provers_cache.read(), epoch_provers);
+    assert!(!ledger.contains_block_hash(&next_block.hash()).expect("failed to check the block store"));
+    assert!(!ledger.contains_block_height(next_block.height()).expect("failed to check the block store"));
+
+    // The ledger then advances to a valid block of the same height.
+    ledger.advance_to_next_block(&next_block).expect("failed to advance to the next block");
+    assert_eq!(ledger.latest_block(), next_block);
+}
+
+#[test]
+fn test_epoch_boundary_publishes_the_epoch_hash_with_the_block() {
+    let rng = &mut TestRng::default();
+    let crate::test_helpers::TestEnv { ledger, validators, .. } = crate::test_helpers::sample_test_env(rng);
+    let boundary = CurrentNetwork::NUM_BLOCKS_PER_EPOCH;
+    crate::test_helpers::advance_to_height(&ledger, &validators, boundary - 1, rng);
+    let previous_block = ledger.latest_block();
+    let previous_epoch_hash = ledger.latest_epoch_hash().expect("failed to get the epoch hash");
+    let boundary_block = prepare_quorum_block(&ledger, &validators, vec![], vec![], rng).expect("failed to prepare");
+    assert_eq!(boundary_block.height(), boundary);
+
+    let (paused, resume) = pause_next_finalize(&ledger);
+    let advancer = spawn_advance(&ledger, &boundary_block);
+    wait_for_paused_finalize(&ledger, &paused);
+
+    // While the finalize is paused, the getters return the previous block and the previous epoch hash.
+    let (hash_and_height, epoch_hash) =
+        call_without_waiting(&ledger, |ledger| (ledger.latest_hash_and_height(), ledger.latest_epoch_hash()));
+    assert_eq!(hash_and_height, (previous_block.hash(), previous_block.height()));
+    assert_eq!(epoch_hash.expect("failed to get the epoch hash"), previous_epoch_hash);
+
+    // From the resume to the end of the advance, the epoch hash changes together with the latest block.
+    // Two getter calls can straddle the swap, so each order checks one direction.
+    let advance_ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observer = {
+        let ledger = ledger.clone();
+        let advance_ended = advance_ended.clone();
+        std::thread::spawn(move || {
+            loop {
+                let ended = advance_ended.load(std::sync::atomic::Ordering::Acquire);
+                // A reader that sees the boundary block also sees the new epoch hash.
+                let height = ledger.latest_height();
+                let epoch_hash = ledger.latest_epoch_hash().expect("failed to get the epoch hash");
+                if height == boundary {
+                    assert_ne!(
+                        epoch_hash, previous_epoch_hash,
+                        "the boundary block is visible with the previous epoch"
+                    );
+                }
+                // A reader that sees the new epoch hash also sees the boundary block.
+                let epoch_hash = ledger.latest_epoch_hash().expect("failed to get the epoch hash");
+                let height = ledger.latest_height();
+                if epoch_hash != previous_epoch_hash {
+                    assert_eq!(height, boundary, "the new epoch hash is visible before the boundary block");
+                }
+                if ended {
+                    break;
+                }
+            }
+        })
+    };
+    drop(resume);
+    advancer.join().expect("the advancing thread panicked").expect("failed to advance to the boundary block");
+    advance_ended.store(true, std::sync::atomic::Ordering::Release);
+    observer.join().expect("the observer saw the epoch hash and the latest block out of step");
+
+    assert_eq!(ledger.latest_hash_and_height(), (boundary_block.hash(), boundary));
+    let epoch_hash = ledger.latest_epoch_hash().expect("failed to get the epoch hash");
+    assert_ne!(epoch_hash, previous_epoch_hash);
+    assert_eq!(epoch_hash, ledger.get_epoch_hash(boundary).expect("failed to get the epoch hash"));
+    assert_eq!(ledger.latest_proof_target(), boundary_block.proof_target());
 }
 
 /// Loads a ledger whose genesis state root is `Field::one()`.
