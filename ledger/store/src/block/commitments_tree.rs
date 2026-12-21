@@ -78,6 +78,8 @@
 //! - `BlockStore::prepared_roots` guards a block stored by `insert_deferring_block_tree` and not yet
 //!   committed. A step installs its tree only while no such block waits, because that block was stored
 //!   without entries in the maps.
+//! - `BlockStore::commitments_step` lets one step run at a time; a second caller waits. It holds the
+//!   tree the steps build, from one step to the next.
 //!
 //! While a step holds `prepared_roots` and the trees' read lock, the stored blocks are exactly the blocks
 //! of the block tree: the writers above hold the write lock, and a deferred block, which storage may
@@ -85,10 +87,8 @@
 //! the record commitments, [`BlockStorage::record_commitments_counter`], and counts the view outside the
 //! locks. A count over all records can take longer than a block interval, and blocks inserted during it do
 //! not change it.
-//! - `BlockStore::commitments_step` lets one step run at a time; a second caller waits. It holds the
-//!   tree the steps build, from one step to the next.
 //!
-//! A step takes them in the order `commitments_step`, `prepared_roots`, `trees`, as an insert and a removal
+//! A step takes the locks in the order `commitments_step`, `prepared_roots`, `trees`, as an insert and a removal
 //! take the last two. It writes outside the store's atomic batch, with
 //! [`BlockStorage::write_commitments_outside_batch`]: the VM keeps a block's batch open or paused across
 //! calls that hold none of these locks, and a batch opened from the step's thread then would join that
@@ -2908,6 +2908,7 @@ mod tests {
         assert_eq!(counts.get_confirmed(&3).unwrap(), None);
         assert_eq!(counts.get_confirmed(&4).unwrap().map(|count| *count), Some(4));
     }
+
     /// Returns the number of times `store`'s steps counted the record commitments for their size check.
     fn size_checks<B: BlockStorage<CurrentNetwork>>(store: &BlockStore<CurrentNetwork, B>) -> usize {
         store.commitments_size_checks.load(std::sync::atomic::Ordering::SeqCst)
