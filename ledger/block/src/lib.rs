@@ -1044,14 +1044,14 @@ mod tests {
 
     /// The digest hash of the block with the legacy previous hash `pinned_legacy_previous_hash` and the header in
     /// `PINNED_V2_HEADER_HEX`, encoded as hex.
-    const PINNED_DIGEST_HASH_AFTER_LEGACY_HEX: &str = "59b278ca41b536d595a88dca99607819863a9f46a333e45388a1bf7c3c4db60096b1306c69d2711c0422dc3a256e2ef19b91fca96188f586bb51788f3466da41";
+    const PINNED_DIGEST_HASH_AFTER_LEGACY_HEX: &str = "c092a03962a65dfeeef927f3bd95c8384ea72cf37ed10d18cc0202c16cd998178bd30581bd9693729fc9b99bae2039d8e555c1351ad56f8e07dd65ef5e6bf5b7";
 
     /// The digest hash of the block with the digest previous hash `pinned_digest_previous_hash` and the header in
     /// `PINNED_V2_HEADER_HEX`, encoded as hex.
-    const PINNED_DIGEST_HASH_AFTER_DIGEST_HEX: &str = "4595c3fefe615e368e6c0e04ae9a2898b3c51447a7d736ad72ad67da82835a21e5347f61d2e4df8acb88639ffd8df985611bb55dd8dbf669837ff999a57a1935";
+    const PINNED_DIGEST_HASH_AFTER_DIGEST_HEX: &str = "8817603789246af006c3d37814c6635a1117dad77ac051d6dbfcc2d265afaa6c78a6c6bc93ca342f08d51751ee9e94f9c7adfb42b0622b982416a3157095c7cd";
 
     /// The digest hash in `PINNED_DIGEST_HASH_AFTER_LEGACY_HEX`, as a string.
-    const PINNED_DIGEST_HASH_AFTER_LEGACY: &str = "ab1txe83jjpk5mdt9dg3h9fjcrcrxrr486x5ve7g5ug5xlhc0zdkcqfdvfsd35ayuguqs3dcw39dch0rxu3lj5krz84s6a4z7y0x3nd5sgsr9h4y";
+    const PINNED_DIGEST_HASH_AFTER_LEGACY: &str = "ab1czf2qwtz5ewlamheylemm9wg8p82wt8n0mgs6xxvqgpvzmxenqtch5c9sx7edymjnlymnxawyqua3e24cy6344t03cra6e00te4ltdcy0v59j";
 
     type BlockHash = <CurrentNetwork as Network>::BlockHash;
 
@@ -1143,7 +1143,7 @@ mod tests {
             root(roots[3]),
             root(roots[4]),
             root(roots[5]),
-            [roots[6]; 32],
+            [roots[6]; 64],
             Metadata::new(
                 N::ID,
                 round,
@@ -1175,7 +1175,7 @@ mod tests {
         let mainnet_bytes = mainnet_header.to_bytes_le()?;
         let testnet_bytes = testnet_header.to_bytes_le()?;
         let differences: Vec<_> = (0..mainnet_bytes.len()).filter(|i| mainnet_bytes[*i] != testnet_bytes[*i]).collect();
-        assert_eq!(differences, [1 + 32 + 5 * 64 + 32 + 1]);
+        assert_eq!(differences, [1 + 32 + 6 * 64 + 1]);
 
         // The same previous hash, on both networks.
         let digest = crate::header::test_helpers::byte_pattern::<64>(200, 3);
@@ -1259,7 +1259,7 @@ mod tests {
 
         // Change one bit of each byte of the six roots, and read the header that the bytes encode.
         let header_bytes = header.to_bytes_le()?;
-        for index in 1 + 32..1 + 32 + 5 * 64 + 32 {
+        for index in 1 + 32..1 + 32 + 6 * 64 {
             let mut changed = header_bytes.clone();
             changed[index] ^= 1;
             let other = Header::<CurrentNetwork>::read_le_any_version(&changed[..])?;
@@ -1268,7 +1268,7 @@ mod tests {
         }
 
         // Each change gives another hash.
-        assert_eq!(hashes.len(), 1 + 3 + 7 + 1 + 10 + 352);
+        assert_eq!(hashes.len(), 1 + 3 + 7 + 1 + 10 + 384);
         let unique: std::collections::HashSet<_> = hashes.iter().map(|hash| hash.to_string()).collect();
         assert_eq!(unique.len(), hashes.len());
         Ok(())
@@ -1374,7 +1374,7 @@ mod tests {
                 Ratifications::<CurrentNetwork>::try_from(vec![])?.to_ratifications_digest_root()?,
                 Solutions::<CurrentNetwork>::from(None).to_solutions_digest_root()?,
                 [0u8; 64],
-                [0u8; 32],
+                [0u8; 64],
                 self.next_metadata()?,
             )?;
             self.push(header, transactions)

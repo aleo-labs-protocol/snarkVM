@@ -836,7 +836,7 @@ mod tests {
 
         // Every reader rejects the block.
         let bytes = candidate.to_bytes_le()?;
-        assert_eq!(bytes.len() - 472, copy.to_bytes_le()?.len() - 280);
+        assert_eq!(bytes.len() - 504, copy.to_bytes_le()?.len() - 280);
         for unchecked in [false, true] {
             let error = Block::<CurrentNetwork>::read_le_with_unchecked(&bytes[..], unchecked).unwrap_err();
             assert_eq!(error.to_string(), "Invalid header version");
