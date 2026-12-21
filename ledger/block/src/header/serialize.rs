@@ -249,7 +249,7 @@ mod tests {
             for root in ROOTS {
                 assert_eq!(json[root].as_str().unwrap().len(), 128);
             }
-            assert_eq!(json["commitments_root"].as_str().unwrap().len(), 64);
+            assert_eq!(json["commitments_root"].as_str().unwrap().len(), 128);
 
             // The explicit reader reads the header.
             assert_eq!(expected, Header::from_str_any_version(&expected_string)?);
@@ -328,7 +328,7 @@ mod tests {
         check_rejected(&json);
 
         // A header with digests is rejected if a root or the commitments root is not lowercase hex of its size.
-        for (field, size) in ROOTS.into_iter().map(|root| (root, 128)).chain([("commitments_root", 64)]) {
+        for (field, size) in ROOTS.into_iter().map(|root| (root, 128)).chain([("commitments_root", 128)]) {
             let hex = json_v2[field].as_str().unwrap().to_string();
             assert_eq!(hex.len(), size);
             let invalid_values = [

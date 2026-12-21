@@ -418,7 +418,7 @@ fn test_check_next_block_rejects_a_version_2_header() -> Result<()> {
         [3u8; 64],
         [4u8; 64],
         [5u8; 64],
-        [6u8; 32],
+        [6u8; 64],
         *block.metadata(),
     )?;
     assert_eq!(header.version(), 2);
