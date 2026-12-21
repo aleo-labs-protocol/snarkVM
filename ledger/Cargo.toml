@@ -200,6 +200,10 @@ features = [ "preserve_order" ]
 [dev-dependencies.snarkvm-circuit]
 workspace = true
 
+[dev-dependencies.snarkvm-synthesizer]
+workspace = true
+features = [ "test-helpers" ]
+
 [dev-dependencies.tracing-subscriber]
 workspace = true
 features = [ "env-filter", "std" ]
