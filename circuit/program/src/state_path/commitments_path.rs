@@ -35,22 +35,65 @@ pub type CommitmentsPath<A> = MerklePath<A, COMMITMENTS_DEPTH>;
 /// computed).
 ///
 /// # Soundness
-/// Write `e` for the empty hash `BHP512(true || 0 || 0)`. A console tree pads its leaf level with `e`, and pads each
-/// level above its smallest power-of-two subtree with `e` as the right sibling. The node hash is collision resistant
-/// and fixes its two children, and the leaf index bit fixes which child the walk came from, so a walk that reaches
-/// a tree's node at level `d` passes through that tree's node at every level below `d`, at the position the low `d`
-/// index bits name. At level 0 that node is either a leaf hash `BHP1024(false || c)`, which fixes `c` to the leaf's
-/// commitment, or the padding `e`. Reaching a padding node is infeasible: `e` at level 0 would make a leaf hash equal
-/// to a node hash, and `e` as a padding sibling above level 0 would make the walk's node below it zero, which no
-/// BHP hash outputs without a discrete-logarithm relation between its bases. The empty tree is the padding alone
-/// (`e` at level 0, then `e` siblings), so its root admits no commitment.
+/// Write `LH(c) = BHP1024(false || c)` for the leaf hash and `NH(l, r) = BHP512(true || l || r)` for the node hash.
+/// The argument uses four properties. (1) and (2) are the collision resistance of BHP. A failure of (3) or (4) is a
+/// discrete-logarithm relation between BHP bases. The BHP trees of `StatePath` rest on the same four:
+/// 1. `NH` is collision resistant: a node fixes its two children and their order.
+/// 2. `LH` is collision resistant: a leaf hash fixes its commitment.
+/// 3. No leaf hash equals a node hash.
+/// 4. No leaf hash and no node hash is zero.
 ///
-/// A local spend therefore holds a leaf of the tree whose root is `local_commitments_root`, which the verifier
-/// computes from the transitions before this one. Its node at level `LOCAL_COMMITMENTS_DEPTH` depends only on the
-/// commitment, the first `LOCAL_COMMITMENTS_DEPTH` siblings and the first `LOCAL_COMMITMENTS_DEPTH` index bits. The
-/// siblings and index bits above them only reach the node at level `COMMITMENTS_DEPTH`, which `is_global` discards,
-/// and the leaf index, which the caller compares only for a global spend. A global spend is checked as
-/// `MerklePath::verify` checks it, over all `COMMITMENTS_DEPTH` levels.
+/// ## The console tree
+/// Write `e = NH(0, 0)` for the empty hash. A console tree of depth `D` over `n` leaves is a complete tree over
+/// `2^t >= n` leaf hashes, padded with `e` at level 0. Above it are `D - t` levels whose right child is `e`.
+/// ```text
+///  level D           root = NH(X_{D-1}, e)
+///                      /            \
+///   ...            X_{D-1}           e         D - t levels: the right child is `e`
+///                  /     \
+///  level t       X_t      e
+///               /   \
+///   ...       ..     ..                        t levels: a complete tree
+///            /  \   /  \
+///  level 0   LH(c_0) .. LH(c_{n-1})  e .. e    2^t nodes: the leaf hashes, then padding
+/// ```
+/// A tree with no leaf has `t = 0`, and its node at level 0 is `e`.
+///
+/// ## The walk
+/// The walk starts at `node_0 = LH(commitment)`. At level `j`, the index bit `b_j` puts `node_j` to the left (`0`)
+/// or to the right (`1`) of the sibling `s_j`, and `node_{j+1}` is `NH` of the two. If `node_D` is the root of a
+/// console tree of depth `D`, then `commitment` is the leaf of that tree at the index `b_{D-1} .. b_0`:
+/// - **Levels `D - 1` down to `t`.** By (1), `node_j` and `s_j` are `X_j` and `e`, in the order that `b_j` gives. If
+///   `b_j = 1`, then `node_j = e = NH(0, 0)`. For `j > 0`, `node_j` is a node hash, so by (1) `node_{j-1} = 0`, which
+///   (4) excludes. For `j = 0`, `node_0` is a leaf hash, which (3) excludes. So `b_j = 0` and `node_j = X_j`.
+/// - **Levels `t - 1` down to `0`.** Every node of the complete tree above level 0 is `NH` of its two children. By
+///   (1), `node_j` is the child that `b_j` names.
+/// - **Level 0.** `node_0 = LH(commitment)` is the tree's node at the index. By (3) it is not the padding `e`, so the
+///   index is below `n`. By (2), `commitment` is the leaf at the index. A tree with no leaf has only `e` at level 0,
+///   so no walk reaches its root.
+///
+/// ## Global spend
+/// `is_global` selects `node_32` and `commitments_root`. This is the check of `MerklePath::verify` over all
+/// `COMMITMENTS_DEPTH` levels. So `commitment` is the leaf of the record commitments tree at the lower
+/// `COMMITMENTS_DEPTH` bits of the leaf index. `commitments_leaf_index` enforces that the other bits are zero.
+///
+/// ## Local spend
+/// `!is_global` selects `node_10` and `local_commitments_root`. The verifier computes that root: it is the root of the
+/// console tree of depth `LOCAL_COMMITMENTS_DEPTH` over the record commitments of the transitions before this one.
+/// ```text
+///   s_31, b_31  -->  node_32      discarded: `!is_global` selects `node_10`
+///      ...             ...
+///   s_10, b_10  -->  node_11
+///  ------------------------------------------------------------------
+///   s_9,  b_9   -->  node_10  ==  [[ local_commitments_root ]]
+///      ...             ...
+///   s_0,  b_0   -->  node_1
+///                    node_0   =   LH(commitment)
+/// ```
+/// `node_10` depends only on `commitment`, `s_0 .. s_9` and `b_0 .. b_9`. So the argument of the walk, with `D = 10`,
+/// makes `commitment` a leaf of the local tree, and a local tree with no leaf admits no commitment. The prover is
+/// free to choose `s_10 .. s_31` and `b_10 .. b_31`. They reach only `node_11 .. node_32`, which the selection
+/// discards, and the leaf index, which the caller compares only for a global spend.
 pub fn verify_commitments_path<A: Aleo>(
     path: &CommitmentsPath<A>,
     commitments_root: &Field<A>,
