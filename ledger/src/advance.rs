@@ -399,7 +399,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             true => (None, vec![], Field::<N>::zero(), 0u128),
             // From V25, the prover puzzle is retired, so every candidate solution is aborted unverified.
             false if N::CONSENSUS_VERSION(next_height)? >= ConsensusVersion::V25 => {
-                // Keep the first candidate for each solution ID, as validators deduplicate the subdag's solution IDs.
+                // Keep the first candidate for each solution ID, as `Block::check_subdag_transmissions` does.
                 let mut seen_solution_ids = HashSet::with_capacity(candidate_solutions.len());
                 let aborted_solutions = candidate_solutions
                     .into_iter()
