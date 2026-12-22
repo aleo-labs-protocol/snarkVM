@@ -83,7 +83,7 @@ use snarkvm_synthesizer::{
     vm::VM,
 };
 use snarkvm_utilities::{
-    locks::{Mutex, RwLock},
+    locks::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
     timing_event,
     timing_span,
 };
@@ -268,18 +268,27 @@ pub enum RecordsFilter<N: Network> {
 /// The steps run on a `rayon` pool that the thread owns, not on the global pool.
 /// The thread holds a clone of the block store, not the ledger, and takes none of the locks above.
 ///
+/// From `ConsensusVersion::V25` on, the header of a block holds the root of the tree after the block.
+/// So [`Ledger::check_block_content`], [`Ledger::check_next_block`], the `prepare_advance_to_next_*_block` functions,
+/// and [`Ledger::advance_to_next_block`] need a ready tree when the next block is at such a height.
+/// If the tree is behind then, they release `advance_lock`, wait until the thread ends, and take `advance_lock` again.
+/// They return an error if the thread fails, or if no thread builds the tree, as on a secondary instance.
+/// Below that version, and once the tree is ready, they do not wait:
+/// the ledger advances while the thread builds the tree.
+///
 /// `commitments_build` holds the state of the thread:
 /// - `ready`: set once the ledger has seen the tree ready. A ready tree stays ready while its store is open.
 /// - `state`: whether the thread runs, and the error it failed with.
-/// - `running`: the thread holds it for writing while it runs.
+/// - `running`: the thread holds it for writing while it runs. A function that waits for the thread reads it.
 ///
 /// ## Lock order
 ///
 /// `advance_lock` comes first. The cache locks are leaf locks: code holds one only to copy or swap a value,
 /// and takes no other lock while it holds it. So no code takes `advance_lock` while it holds `current_block`.
 ///
-/// `commitments_build.state` is a leaf lock too. The thread holds `commitments_build.running`, and takes
-/// neither `advance_lock` nor a cache lock.
+/// `commitments_build.state` is a leaf lock too. No code holds `commitments_build.running` together with
+/// `advance_lock` or a cache lock: the thread takes neither, and a function that waits for the thread
+/// reads `running` while it holds no other lock of the ledger.
 ///
 /// ## Hazards
 ///
@@ -297,6 +306,10 @@ pub enum RecordsFilter<N: Network> {
 ///   A task on a separate `rayon` pool that no holder waits for, such as the one of the snarkOS CDN sync, can take it.
 /// - Do not take `advance_lock` for reading on a thread that already holds it.
 ///   If a writer waits between the two reads, the second read waits forever.
+/// - Do not wait for the record commitments tree while you hold `advance_lock` or a cache lock.
+///   The wait lasts as long as the build of the tree, and every check, preparation, and advance would wait with it.
+/// - A function that waits for the record commitments tree blocks its thread until the build ends.
+///   On a `rayon` pool, it keeps a thread of that pool for that time.
 /// - Do not take `advance_lock`, and do not run steps on the global `rayon` pool, on the thread `commitments-tree`.
 ///   A holder of `advance_lock` works on the global pool, and the steps mostly wait for disk reads.
 #[derive(Clone)]
@@ -407,6 +420,9 @@ struct CommitmentsBuildSignal {
     /// The thread holds this lock for writing while it runs, from before `Ledger::start_commitments_build`
     /// returns. A read of it waits for the thread to end. See the locking section of [`Ledger`].
     running: RwLock<()>,
+    /// The number of waits for the thread that have begun.
+    #[cfg(test)]
+    waits: std::sync::atomic::AtomicUsize,
 }
 
 /// The build of the record commitments tree of the block store, on a thread of the ledger.
@@ -425,6 +441,8 @@ impl CommitmentsBuild {
             stop: AtomicBool::new(false),
             state: Mutex::new(CommitmentsBuildState::Idle),
             running: RwLock::new(()),
+            #[cfg(test)]
+            waits: Default::default(),
         };
         Self { signal: Arc::new(signal), thread: Mutex::new(None) }
     }
@@ -863,14 +881,14 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
                     std::process::abort();
                 }
             };
-            // The state is set before `running` is released.
+            // The state is set before `running` is released, so a waiter that wakes reads it.
             *signal.state.lock() = state;
         };
         let build_state = &self.commitments_build.signal.state;
         *build_state.lock() = CommitmentsBuildState::Running;
         match std::thread::Builder::new().name("commitments-tree".into()).spawn(build) {
             Ok(thread) => {
-                // Wait until the thread holds `running`.
+                // Wait until the thread holds `running`, so that every wait finds it held.
                 let _ = has_started.recv();
                 *self.commitments_build.thread.lock() = Some(thread);
             }
@@ -880,6 +898,79 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             }
         }
         Ok(())
+    }
+
+    /// Returns the height of the next block if that block needs the record commitments tree and the
+    /// ledger has not seen the tree ready, and `None` otherwise.
+    ///
+    /// The height is that of one block only under `advance_lock`.
+    fn next_height_without_commitments_tree(&self) -> Result<Option<u32>> {
+        if self.commitments_build.signal.ready.load(SeqCst) {
+            return Ok(None);
+        }
+        let height = self.latest_height().saturating_add(1);
+        Ok((N::CONSENSUS_VERSION(height)? >= ConsensusVersion::V25).then_some(height))
+    }
+
+    /// Waits until the record commitments tree is ready, for the block at `height`, which needs it.
+    /// Fails if the tree stays behind: the build failed, or no thread builds the tree.
+    ///
+    /// The wait takes as long as the build. Call it with no lock of the ledger held.
+    fn wait_for_commitments_tree(&self, height: u32) -> Result<()> {
+        let signal = &self.commitments_build.signal;
+        let no_root = || format!("This node cannot compute the commitments root of block {height}");
+        let state = signal.state.lock().clone();
+        if state == CommitmentsBuildState::Running {
+            warn!("Block {height} waits for the build of the record commitments tree");
+            let timer = Instant::now();
+            #[cfg(test)]
+            signal.waits.fetch_add(1, SeqCst);
+            // The thread holds `running` for writing until it ends.
+            drop(signal.running.read());
+            info!(
+                "Block {height} waited {:.1} s for the build of the record commitments tree",
+                timer.elapsed().as_secs_f64()
+            );
+        }
+        if signal.ready.load(SeqCst) {
+            return Ok(());
+        }
+        let state = signal.state.lock().clone();
+        if let CommitmentsBuildState::Failed(error) = state {
+            return Err(anyhow!(error).context("The build of the record commitments tree failed").context(no_root()));
+        }
+        // No thread builds the tree. The tree is ready only if another caller of the steps built it.
+        self.vm.block_store().current_commitments_root().with_context(no_root)?;
+        signal.ready.store(true, SeqCst);
+        Ok(())
+    }
+
+    /// Takes `advance_lock` for reading, for a check or a preparation of the next block.
+    ///
+    /// If that block needs the record commitments tree and the tree is behind, this first waits for the
+    /// tree, without the lock. Fails if the tree stays behind.
+    fn read_advance_lock_for_next_block(&self) -> Result<RwLockReadGuard<'_, ()>> {
+        loop {
+            let guard = self.advance_lock.read();
+            let Some(height) = self.next_height_without_commitments_tree()? else {
+                return Ok(guard);
+            };
+            drop(guard);
+            self.wait_for_commitments_tree(height)?;
+        }
+    }
+
+    /// Takes `advance_lock` for writing, for an advance to the next block. Waits and fails as
+    /// [`Self::read_advance_lock_for_next_block`] does.
+    fn write_advance_lock_for_next_block(&self) -> Result<RwLockWriteGuard<'_, ()>> {
+        loop {
+            let guard = self.advance_lock.write();
+            let Some(height) = self.next_height_without_commitments_tree()? else {
+                return Ok(guard);
+            };
+            drop(guard);
+            self.wait_for_commitments_tree(height)?;
+        }
     }
 }
 
@@ -1004,7 +1095,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// the block.
     ///
     /// From `ConsensusVersion::V25` on, fails while the record commitments tree of the block store is
-    /// behind. The failure says nothing about the block.
+    /// behind. The failure says nothing about the block. A caller that took `advance_lock` with
+    /// [`Self::read_advance_lock_for_next_block`] has waited for the tree.
     fn next_commitments_root(&self, height: u32, transactions: &Transactions<N>) -> Result<Option<Field<N>>> {
         if N::CONSENSUS_VERSION(height)? < ConsensusVersion::V25 {
             return Ok(None);

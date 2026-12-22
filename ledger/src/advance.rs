@@ -30,6 +30,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// This function holds `advance_lock` for reading, so it waits for an advance in progress,
     /// and the ledger does not advance while it runs. See the locking section of [`Ledger`].
     ///
+    /// From `ConsensusVersion::V25` on, it first waits until the record commitments tree of the block store
+    /// is ready, and fails if the tree stays behind.
+    ///
     /// # Panics
     /// This function panics if called from an async context.
     pub fn prepare_advance_to_next_quorum_block<R: Rng + CryptoRng>(
@@ -39,7 +42,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         rng: &mut R,
     ) -> Result<Block<N>, CheckBlockError<N>> {
         // Hold this lock while preparing the template, so that the ledger does not advance mid-speculation.
-        let _advance_guard = self.advance_lock.read();
+        let _advance_guard = self.read_advance_lock_for_next_block()?;
         // Retrieve the latest block as the previous block (for the next block).
         let previous_block = self.latest_block_snapshot();
 
@@ -143,6 +146,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     ///
     /// `kind` is [`BlockTemplateKind::BeaconNow`] or [`BlockTemplateKind::BeaconAt`].
     ///
+    /// From `ConsensusVersion::V25` on, it first waits until the record commitments tree of the block store
+    /// is ready, and fails if the tree stays behind.
+    ///
     /// # Panics
     /// This function panics if called from an async context.
     fn prepare_advance_to_next_beacon_block_inner<R: Rng + CryptoRng>(
@@ -160,7 +166,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         }
 
         // Hold this lock while preparing the template, so that the ledger does not advance mid-speculation.
-        let _advance_guard = self.advance_lock.read();
+        let _advance_guard = self.read_advance_lock_for_next_block()?;
         // Retrieve the latest block as the previous block (for the next block).
         let previous_block = self.latest_block_snapshot();
 
@@ -211,11 +217,15 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// It is still possible that a *previously* valid block is rejected by a call to this function,
     /// if the ledger advanced between calling `prepare_advance_to_next_*_block` and passing it to this function.
     ///
+    /// From `ConsensusVersion::V25` on, this function first waits, without `advance_lock`, until the record
+    /// commitments tree of the block store is ready, and fails if the tree stays behind.
+    /// So the block store checks the commitments root in the header of every block from that version on.
+    ///
     /// # Panics
     /// This function panics if called from an async context.
     pub fn advance_to_next_block(&self, block: &Block<N>) -> Result<()> {
         // Hold this lock until the caches are updated, so that no other advance, check, or preparation runs.
-        let _advance_guard = self.advance_lock.write();
+        let _advance_guard = self.write_advance_lock_for_next_block()?;
         // Only an advance changes the latest block, so it stays the same until the swap below.
         // The genesis check uses `rayon`, so it runs on a snapshot and not under the lock of `current_block`.
         let (current_height, current_is_genesis, current_epoch_hash) = {
