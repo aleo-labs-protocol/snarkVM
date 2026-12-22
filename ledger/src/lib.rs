@@ -267,19 +267,32 @@ pub enum RecordsFilter<N: Network> {
 /// The block store holds the record commitments tree, which is *ready* or *behind*:
 /// a store that holds blocks without the tree's maps, as one written by an earlier version, opens *behind*.
 /// If the tree is behind when the ledger loads, and the store is not a secondary instance,
-/// the ledger starts the thread `commitments-tree`. The thread calls
-/// [`BlockStore::advance_commitments_tree`] until the tree is ready, and then ends.
+/// the ledger starts the thread `commitments-tree`. Each load function starts it as its last step:
+/// the thread writes to the store, so [`Ledger::load`] starts it only after its checks of the genesis block
+/// and of random blocks have passed. A load that fails starts no thread.
+/// The thread calls [`BlockStore::advance_commitments_tree`] until the tree is ready, and then ends.
 /// It also ends at the first step that fails, and between two steps when the ledger drops, which joins it.
 /// The steps run on a `rayon` pool that the thread owns, not on the global pool.
 /// The thread holds a clone of the block store, not the ledger, and takes none of the locks above.
 ///
+/// One step follows the other without a pause, with one exception.
+/// The tree becomes ready only while its maps reach the latest block and the store holds no block between
+/// its insert and its commit, which is the time of the finalize of that block.
+/// A step that finds the maps at the latest block and cannot make the tree ready returns at once.
+/// After a second such step, the thread pauses for `COMMITMENTS_BUILD_STALL_PAUSE` before each next step,
+/// until a step changes the watermark or the latest block.
+///
 /// From `ConsensusVersion::V25` on, the header of a block holds the root of the tree after the block.
-/// So [`Ledger::check_block_content`], [`Ledger::check_next_block`], the `prepare_advance_to_next_*_block` functions,
-/// and [`Ledger::advance_to_next_block`] need a ready tree when the next block is at such a height.
+/// So the `prepare_advance_to_next_*_block` functions need a ready tree when the next block is at such a height,
+/// and so do [`Ledger::check_block_content`], [`Ledger::check_next_block`], and [`Ledger::advance_to_next_block`]
+/// when their block is at the next height.
 /// If the tree is behind then, they release `advance_lock`, wait until the thread ends, and take `advance_lock` again.
 /// They return an error if the thread fails, or if no thread builds the tree, as on a secondary instance.
-/// Below that version, and once the tree is ready, they do not wait:
-/// the ledger advances while the thread builds the tree.
+/// They do not wait in the other cases:
+/// - Below that version, and once the tree is ready. The ledger advances while the thread builds the tree.
+/// - With a block that is not at the next height. The checks of the call reject that block with their own error.
+/// - In [`Ledger::check_block_subdag`], and in the subDAG check of [`Ledger::check_next_block`], which do not
+///   read the root.
 ///
 /// `commitments_build` holds the state of the thread:
 /// - `ready`: set once the ledger has seen the tree ready. A ready tree stays ready while its store is open.
@@ -317,6 +330,14 @@ pub enum RecordsFilter<N: Network> {
 ///   On a `rayon` pool, it keeps a thread of that pool for that time.
 /// - Do not take `advance_lock`, and do not run steps on the global `rayon` pool, on the thread `commitments-tree`.
 ///   A holder of `advance_lock` works on the global pool, and the steps mostly wait for disk reads.
+/// - Do not start the thread `commitments-tree` before the last check of a load. The thread clears and writes
+///   the maps of the tree, and a load that fails must leave the store as it found it.
+/// - Do not call one step after the other without the pause above. With the maps at the latest block,
+///   a step returns at once for the whole finalize of a block, and takes the write lock of the trees of the
+///   block store each time once the size check has passed.
+/// - Below `ConsensusVersion::V25` no function waits for the tree, so blocks can follow one another without a gap.
+///   The thread then makes the tree ready only when a step falls between the commit of one block and the
+///   insert of the next.
 #[derive(Clone)]
 pub struct Ledger<N: Network, C: ConsensusStorage<N>>(Arc<InnerLedger<N, C>>);
 
