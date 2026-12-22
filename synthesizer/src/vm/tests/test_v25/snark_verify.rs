@@ -79,27 +79,7 @@ fn check_deployment_across_v25(opcode: &str) {
     let error = vm.check_transaction(&held, None, rng).unwrap_err();
     assert!(error.to_string().contains(DEPLOYMENT_ERROR), "Unexpected error: {error}");
     // Speculation without `check_transaction`, as `check_speculate` runs it, aborts it too.
-    let previous_hash = vm.block_store().get_block_hash(v25_height).unwrap().unwrap();
-    let previous_block = vm.block_store().get_block(&previous_hash).unwrap().unwrap();
-    let timestamp = previous_block.timestamp().saturating_add(CurrentNetwork::BLOCK_TIME as i64);
-    let state =
-        FinalizeGlobalState::from(v25_height as u64 + 1, v25_height + 1, Some(timestamp), [0u8; 32], None, None);
-    for deployments_frozen in [false, true] {
-        let (_, confirmed, aborted, _) = vm
-            .atomic_speculate(
-                state,
-                CurrentNetwork::BLOCK_TIME as i64,
-                None,
-                vec![],
-                None.into(),
-                vec![held.clone()],
-                deployments_frozen,
-            )
-            .unwrap();
-        assert!(confirmed.is_empty(), "deployments_frozen: {deployments_frozen}");
-        assert_eq!(aborted.len(), 1, "deployments_frozen: {deployments_frozen}");
-        assert!(aborted[0].1.contains(DEPLOYMENT_ERROR), "{}", aborted[0].1);
-    }
+    assert_speculation_aborts(&vm, &held, DEPLOYMENT_ERROR, opcode);
     let block = sample_next_block(&vm, &caller_private_key, &[held], rng).unwrap();
     assert_eq!(block.transactions().num_accepted(), 0);
     assert_eq!(block.transactions().num_rejected(), 0);

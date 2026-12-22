@@ -206,19 +206,17 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         transaction: &Transaction<N>,
         consensus_version: ConsensusVersion,
     ) -> Result<()> {
-        if let Transaction::Deploy(id, _, _, deployment, _) = transaction
-            && consensus_version < ConsensusVersion::V25
-        {
+        let Transaction::Deploy(id, _, _, deployment, _) = transaction else {
+            return Ok(());
+        };
+        if consensus_version < ConsensusVersion::V25 {
             ensure!(
                 !deployment.program().contains_v25_syntax(),
                 "Invalid deployment transaction '{id}' - program uses syntax that is not allowed before `ConsensusVersion::V25`"
             );
             // `check_transaction` also applies the lower limits of earlier versions.
             Self::ensure_program_arrays_fit(id, deployment.program(), Self::max_array_elements_before_v25()?)?;
-        }
-        if let Transaction::Deploy(id, _, _, deployment, _) = transaction
-            && consensus_version >= ConsensusVersion::V25
-        {
+        } else {
             ensure!(
                 !deployment.program().contains_snark_verify(),
                 "Invalid deployment transaction '{id}' - program uses `snark.verify` or `snark.verify.batch`, which are not allowed from `ConsensusVersion::V25`"
@@ -567,9 +565,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 //   - the deployment has one verifying key per function and one per record
                 // If the `CONSENSUS_VERSION` is greater than or equal to `V15`, ensure that
                 //   - the closures in the program do not output Records, DynamicRecords or ExternalRecords.
-                // If the `CONSENSUS_VERSION` is greater than or equal to `V25`, ensure that
-                //   - the program does not use `snark.verify` or `snark.verify.batch` (checked above, in
-                //     `ensure_deployment_syntax_is_active`).
                 if consensus_version >= ConsensusVersion::V9 {
                     ensure!(
                         deployment.program_checksum().is_some(),

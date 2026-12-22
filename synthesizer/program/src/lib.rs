@@ -1484,30 +1484,14 @@ impl<N: Network> ProgramCore<N> {
     /// Note that `contains_v11_syntax` also returns `true` for `ecdsa.verify.p521.sha512`, as it starts with `ecdsa.verify`.
     #[inline]
     pub fn contains_v25_syntax(&self) -> bool {
-        let is_v25 = |instruction: &Instruction<N>| {
+        self.contains_instruction(|instruction| {
             matches!(
                 instruction,
                 Instruction::ECDSAVerifyP521Sha512(_)
                     | Instruction::MLDSA65Verify(_)
                     | Instruction::MLDSA65VerifyCtx(_)
             )
-        };
-
-        // Determine if any function or closure instructions contain the new syntax.
-        let instruction_contains = cfg_iter!(self.functions())
-            .flat_map(|(_, function)| function.instructions())
-            .chain(cfg_iter!(self.closures()).flat_map(|(_, closure)| closure.instructions()))
-            .any(is_v25);
-
-        // Determine if any finalize, constructor, or view commands contain the new syntax.
-        let command_contains = cfg_iter!(self.functions())
-            .flat_map(|(_, function)| function.finalize_logic().map(|finalize| finalize.commands()))
-            .flatten()
-            .chain(cfg_iter!(self.constructor).flat_map(|constructor| constructor.commands()))
-            .chain(cfg_iter!(self.views).flat_map(|(_, view)| view.commands()))
-            .any(|command| matches!(command, Command::Instruction(instruction) if is_v25(instruction)));
-
-        instruction_contains || command_contains
+        })
     }
 
     /// Returns `true` if a program uses the `snark.verify` or `snark.verify.batch` opcode.
@@ -1515,23 +1499,25 @@ impl<N: Network> ProgramCore<N> {
     /// This is enforced to be `false` for programs deployed from `ConsensusVersion::V25`.
     #[inline]
     pub fn contains_snark_verify(&self) -> bool {
-        let is_snark_verify = |instruction: &Instruction<N>| {
+        self.contains_instruction(|instruction| {
             matches!(instruction, Instruction::SnarkVerify(_) | Instruction::SnarkVerifyBatch(_))
-        };
+        })
+    }
 
-        // Determine if any function or closure instructions use the opcode.
+    /// Returns `true` if an instruction in a function, closure, finalize scope, constructor or view satisfies
+    /// `predicate`.
+    fn contains_instruction(&self, predicate: impl Fn(&Instruction<N>) -> bool + Sync + Send) -> bool {
         let instruction_contains = cfg_iter!(self.functions())
             .flat_map(|(_, function)| function.instructions())
             .chain(cfg_iter!(self.closures()).flat_map(|(_, closure)| closure.instructions()))
-            .any(is_snark_verify);
+            .any(&predicate);
 
-        // Determine if any finalize, constructor, or view commands use the opcode.
         let command_contains = cfg_iter!(self.functions())
             .flat_map(|(_, function)| function.finalize_logic().map(|finalize| finalize.commands()))
             .flatten()
             .chain(cfg_iter!(self.constructor).flat_map(|constructor| constructor.commands()))
             .chain(cfg_iter!(self.views).flat_map(|(_, view)| view.commands()))
-            .any(|command| matches!(command, Command::Instruction(instruction) if is_snark_verify(instruction)));
+            .any(|command| matches!(command, Command::Instruction(instruction) if predicate(instruction)));
 
         instruction_contains || command_contains
     }
@@ -2018,8 +2004,6 @@ finalize foo:
     snark.verify.batch r0 1u8 r1 r2 into r3;",
         )?;
         assert!(snark_verify_batch.contains_v14_syntax()?);
-        assert!(snark_verify.contains_snark_verify());
-        assert!(snark_verify_batch.contains_snark_verify());
 
         // A program with `aleo::GENERATOR` as an operand.
         let aleo_generator = Program::<CurrentNetwork>::from_str(
@@ -2030,7 +2014,6 @@ function foo:
     output r1 as group.public;",
         )?;
         assert!(aleo_generator.contains_v14_syntax()?);
-        assert!(!aleo_generator.contains_snark_verify());
 
         // A program with `aleo::GENERATOR_POWERS` as an operand.
         let aleo_generator_powers = Program::<CurrentNetwork>::from_str(
@@ -2134,53 +2117,77 @@ finalize foo:
         Ok(())
     }
 
-    #[test]
-    fn test_contains_v25_syntax() -> Result<()> {
-        // Each V25 opcode, in each scope that can hold an instruction.
-        for (opcode, context) in
-            [("ecdsa.verify.p521.sha512", ""), ("mldsa65.verify", ""), ("mldsa65.verify.ctx", " 0u8")]
-        {
-            let programs = [
-                format!(
-                    r"program test.aleo;
+    /// Returns one program per scope that can hold an instruction: a function, its finalize scope, a closure, a
+    /// constructor and a view. Each runs `operation(r)` into a new register, where `r` is a `u8` operand.
+    fn programs_in_every_scope(operation: impl Fn(&str) -> String) -> Result<Vec<Program<CurrentNetwork>>> {
+        let (register, literal) = (operation("r0"), operation("0u8"));
+        [
+            format!(
+                r"program test.aleo;
 function foo:
     input r0 as u8.public;
     async foo r0 into r1;
     output r1 as test.aleo/foo.future;
 finalize foo:
     input r0 as u8.public;
-    {opcode} r0 r0 r0{context} into r1;"
-                ),
-                format!(
-                    r"program test.aleo;
+    {register} into r1;"
+            ),
+            format!(
+                r"program test.aleo;
 function foo:
     input r0 as u8.public;
-    {opcode} r0 r0 r0{context} into r1;"
-                ),
-                format!(
-                    r"program test.aleo;
+    {register} into r1;"
+            ),
+            format!(
+                r"program test.aleo;
 closure foo:
     input r0 as u8;
-    {opcode} r0 r0 r0{context} into r1;
+    {register} into r1;
     output r1 as boolean;"
-                ),
-                format!(
-                    r"program test.aleo;
+            ),
+            format!(
+                r"program test.aleo;
 function dummy:
 constructor:
-    {opcode} 0u8 0u8 0u8{context} into r0;"
-                ),
-                format!(
-                    r"program test.aleo;
+    {literal} into r0;"
+            ),
+            format!(
+                r"program test.aleo;
 function dummy:
 view foo:
     input r0 as u8.public;
-    {opcode} r0 r0 r0{context} into r1;
+    {register} into r1;
     output r1 as boolean.public;"
-                ),
-            ];
-            for program in programs {
-                assert!(Program::<CurrentNetwork>::from_str(&program)?.contains_v25_syntax(), "{opcode}");
+            ),
+        ]
+        .iter()
+        .map(|program| Program::from_str(program))
+        .collect()
+    }
+
+    #[test]
+    fn test_contains_snark_verify() -> Result<()> {
+        // Each opcode, in each scope that can hold an instruction.
+        for opcode in ["snark.verify", "snark.verify.batch"] {
+            for program in programs_in_every_scope(|r| format!("{opcode} {r} 1u8 {r} {r}"))? {
+                assert!(program.contains_snark_verify(), "{opcode}");
+            }
+        }
+        // Another opcode in each scope.
+        for program in programs_in_every_scope(|r| format!("is.eq {r} {r}"))? {
+            assert!(!program.contains_snark_verify());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_contains_v25_syntax() -> Result<()> {
+        // Each V25 opcode, in each scope that can hold an instruction.
+        for (opcode, context) in
+            [("ecdsa.verify.p521.sha512", ""), ("mldsa65.verify", ""), ("mldsa65.verify.ctx", " 0u8")]
+        {
+            for program in programs_in_every_scope(|r| format!("{opcode} {r} {r} {r}{context}"))? {
+                assert!(program.contains_v25_syntax(), "{opcode}");
             }
         }
 
