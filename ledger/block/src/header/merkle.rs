@@ -27,7 +27,14 @@ impl<N: Network> Header<N> {
         self.to_tree()?.prove(leaf.index() as usize, &leaf.to_bits_le())
     }
 
-    /// Returns the Merkle leaf for the given ID in the header.
+    /// Returns the Merkle leaf of the commitments root, the 6th leaf, or `None` if the header has no
+    /// commitments root.
+    pub fn to_commitments_leaf(&self) -> Option<HeaderLeaf<N>> {
+        self.commitments_root.map(|commitments_root| HeaderLeaf::<N>::new(6, commitments_root))
+    }
+
+    /// Returns the Merkle leaf for the given ID in the header. If several leaves hold the ID, it returns the
+    /// one with the lowest index; [`Self::to_commitments_leaf`] always returns the leaf of the commitments root.
     pub fn to_leaf(&self, id: &Field<N>) -> Result<HeaderLeaf<N>> {
         // If the ID is the previous state root, return the 0th leaf.
         if id == &*self.previous_state_root {
@@ -229,9 +236,13 @@ mod tests {
                     Some(commitments_root) => {
                         let leaf = header.to_leaf(&commitments_root)?;
                         assert_eq!(leaf.index(), 6);
+                        assert_eq!(header.to_commitments_leaf(), Some(leaf));
                         check_path(header.to_path(&leaf)?, root, &leaf)?;
                     }
-                    None => assert!(header.to_leaf(&Field::zero()).is_err()),
+                    None => {
+                        assert!(header.to_leaf(&Field::zero()).is_err());
+                        assert_eq!(header.to_commitments_leaf(), None);
+                    }
                 }
 
                 // Check the 7th leaf.
@@ -241,6 +252,29 @@ mod tests {
             }
         }
 
+        Ok(())
+    }
+
+    /// Ensures a commitments root that equals the transactions root has its own leaf: `to_leaf` returns the
+    /// transactions leaf for that ID, and `to_commitments_leaf` returns the 6th leaf.
+    #[test]
+    fn test_commitments_leaf_of_a_repeated_root() -> Result<()> {
+        let header = crate::header::test_helpers::pinned_v1_header();
+        let header = crate::header::test_helpers::with_commitments_root(&header, Some(header.transactions_root()))?;
+        let root = header.to_root()?;
+
+        let transactions_leaf = header.to_leaf(&header.transactions_root())?;
+        assert_eq!(transactions_leaf.index(), 1);
+        let commitments_leaf = header.to_commitments_leaf().unwrap();
+        assert_eq!((commitments_leaf.index(), commitments_leaf.id()), (6, header.transactions_root()));
+
+        // Each leaf has its own path, and the path of one does not verify the other.
+        let transactions_path = header.to_path(&transactions_leaf)?;
+        let commitments_path = header.to_path(&commitments_leaf)?;
+        check_path(transactions_path.clone(), root, &transactions_leaf)?;
+        check_path(commitments_path.clone(), root, &commitments_leaf)?;
+        assert_ne!(transactions_path, commitments_path);
+        assert!(!CurrentNetwork::verify_merkle_path_bhp(&transactions_path, &root, &commitments_leaf.to_bits_le()));
         Ok(())
     }
 }
