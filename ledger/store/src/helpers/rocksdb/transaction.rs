@@ -380,4 +380,9 @@ impl<N: Network> FeeStorage<N> for FeeDB<N> {
     fn transition_store(&self) -> &TransitionStore<N, Self::TransitionStorage> {
         &self.transition_store
     }
+
+    /// Stamps the database with the version that a fee authorized by a signature needs.
+    fn allow_signed_fees(&self) -> Result<()> {
+        self.fee_map.raise_storage_version(rocksdb::StorageVersion::V3)
+    }
 }
