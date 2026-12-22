@@ -1109,6 +1109,16 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             false => InclusionVersion::V1,
         };
 
+        // Check the kind of the fee authorization for every fee, also for one that is not verified again: a
+        // signature authorizes only a `fee_public` transition, and only from `ConsensusVersion::V25`.
+        if fee.authorization().is_signature() {
+            ensure!(fee.is_fee_public(), "A 'fee_private' transition cannot be authorized by a signature");
+            ensure!(
+                consensus_version >= ConsensusVersion::V25,
+                "A signature-authorized fee is not accepted before consensus version V25"
+            );
+        }
+
         // Verify the fee, if the transaction has not been partially-verified before.
         // `cache_key` is `Some` only if this call verified the fee proof.
         let (verification, cache_key) = match is_partially_verified {
@@ -2055,6 +2065,10 @@ finalize verify:
         assert!(error.to_string().contains("not accepted before consensus version V25"), "{error}");
         vm.check_transaction(&proof_transaction, None, rng)?;
         let error = vm.check_transaction(&signed_transaction, None, rng).unwrap_err();
+        assert!(error.to_string().contains("not accepted before consensus version V25"), "{error}");
+        // A partially-verified fee is not verified again, and its kind is still checked.
+        vm.check_fee_internal(&proof_fee, execution_id, true)?;
+        let error = vm.check_fee_internal(&signature_fee, execution_id, true).unwrap_err();
         assert!(error.to_string().contains("not accepted before consensus version V25"), "{error}");
 
         // At V25, both are accepted, and the signed fee is the default.
