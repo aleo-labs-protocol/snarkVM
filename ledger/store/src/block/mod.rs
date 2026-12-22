@@ -143,6 +143,11 @@ pub(crate) fn block_tree_cache_path<N: Network, B: BlockStorage<N>>(storage: &B)
     }
 }
 
+/// Returns the leaf in the block tree of the block that is stored under `block_hash`.
+pub(crate) fn block_tree_leaf<N: Network>(block_hash: &N::BlockHash) -> Field<N> {
+    **block_hash
+}
+
 fn missing_block_in_tree_error(height: u32, block_tree_cache_path: Option<&std::path::Path>) -> String {
     match block_tree_cache_path {
         Some(path) => format!(
@@ -1090,7 +1095,8 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
 
         // Construct the global state root and block path.
         let global_state_root = *block_tree.root();
-        let block_path = block_tree.prove(block_height as usize, &block_hash.to_bits_le())?;
+        let block_leaf = block_tree_leaf::<N>(&block_hash);
+        let block_path = block_tree.prove(block_height as usize, &block_leaf.to_bits_le())?;
 
         // Ensure the global state root exists in storage.
         // A block tree that contains only genesis uses the `Field::one()` stored at height 0.
@@ -1132,13 +1138,13 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         Ok(StatePath::from(
             global_state_root.into(),
             block_path,
-            block_hash,
-            previous_hash,
+            block_leaf,
+            block_tree_leaf::<N>(&previous_hash),
             header_root,
             header_path,
             header_leaf,
             transactions_path,
-            transaction.id(),
+            transaction.inclusion_root(),
             transaction_path,
             transaction_leaf,
             transition_root,
@@ -1571,9 +1577,9 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         // Acquire the write lock on the block tree.
         let mut tree = self.tree.write();
         Self::ensure_next_height(&tree, block)?;
-        // Append the block hash to the block tree in place.
-        tree.append(&[block.hash().to_bits_le()])?;
-        // Insert the (state root, block height) pair, removing the block hash again if that fails.
+        // Append the block's inclusion hash to the block tree in place.
+        tree.append(&[block.inclusion_hash().to_bits_le()])?;
+        // Insert the (state root, block height) pair, removing the inclusion hash again if that fails.
         self.storage
             .insert(stored_state_root(block.height(), *tree.root()), block, self.authority_retention)
             .or_else(|error| Self::undo_append(&mut tree, error))?;
@@ -1593,11 +1599,11 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     pub fn insert_deferring_block_tree(&self, block: &Block<N>) -> Result<()> {
         let mut prepared = self.prepared_block_tree_root.lock();
         ensure!(prepared.is_none(), "A block tree root is already waiting to be installed");
-        // Compute the block tree root containing the new block hash.
+        // Compute the block tree root containing the new block's inclusion hash.
         let root = {
             let tree = self.tree.read();
             Self::ensure_next_height(&tree, block)?;
-            tree.append_root(&[block.hash().to_bits_le()])?
+            tree.append_root(&[block.inclusion_hash().to_bits_le()])?
         };
         // Insert the (state root, block height) pair.
         self.storage.insert(stored_state_root(block.height(), root), block, self.authority_retention)?;
@@ -1616,8 +1622,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         let root = prepared.take().context("No block tree root is waiting to be installed")?;
         // Hold the live tree exclusive until the batch write returns.
         let mut tree = self.tree.write();
-        // Append the block hash to the block tree in place, removing it again if the batch write fails.
-        if let Err(error) = tree.append_if_matches(&[block.hash().to_bits_le()], &root) {
+        // Append the block's inclusion hash to the block tree in place, removing it again if the batch write fails.
+        if let Err(error) = tree.append_if_matches(&[block.inclusion_hash().to_bits_le()], &root) {
             self.storage
                 .unpause_atomic_writes::<true>()
                 .with_context(|| format!("Failed to discard the paused batch after: {error}"))?;
@@ -3354,11 +3360,11 @@ mod tests {
             state_path.transition_root().to_string(),
             state_path.tcm().to_string(),
             state_path.transaction_leaf().to_string(),
-            state_path.transaction_id().to_string(),
+            <CurrentNetwork as Network>::TransactionID::from(*state_path.transaction_id()).to_string(),
             state_path.header_leaf().to_string(),
             state_path.header_root().to_string(),
-            state_path.previous_block_hash().to_string(),
-            state_path.block_hash().to_string(),
+            <CurrentNetwork as Network>::BlockHash::from(state_path.previous_block_hash()).to_string(),
+            <CurrentNetwork as Network>::BlockHash::from(state_path.block_hash()).to_string(),
             state_path.global_state_root().to_string(),
         ];
         let expected = [
@@ -3398,7 +3404,7 @@ mod tests {
         storage.get_state_path_for_commitment(commitment, &genesis_tree).unwrap();
 
         // A tree that is not the stored genesis tree is rejected, even for a genesis commitment.
-        let mut extra_leaf = block.hash().to_bits_le();
+        let mut extra_leaf = block.inclusion_hash().to_bits_le();
         extra_leaf[0] = !extra_leaf[0];
         let foreign_tree = genesis_tree.prepare_append(&[extra_leaf]).unwrap();
         let error = storage.get_state_path_for_commitment(commitment, &foreign_tree).unwrap_err();
@@ -3522,7 +3528,7 @@ mod tests {
         };
 
         let mut blocks = vec![snarkvm_ledger_test_helpers::sample_genesis_block(rng)];
-        let mut hashes = vec![blocks[0].hash().to_bits_le()];
+        let mut hashes = vec![blocks[0].inclusion_hash().to_bits_le()];
         block_store.insert(&blocks[0]).unwrap();
         assert_tree(&hashes);
         for _ in 1..18 {
@@ -3536,7 +3542,7 @@ mod tests {
             } else {
                 block_store.insert(&block).unwrap();
             }
-            hashes.push(block.hash().to_bits_le());
+            hashes.push(block.inclusion_hash().to_bits_le());
             blocks.push(block);
             assert_tree(&hashes);
         }
@@ -3556,7 +3562,7 @@ mod tests {
         assert!(block_store.insert(&next).is_err());
         assert!(block_store.remove_last_n(1).is_err());
         block_store.commit_paused_writes_and_publish_block_tree(&next).unwrap();
-        hashes.push(next.hash().to_bits_le());
+        hashes.push(next.inclusion_hash().to_bits_le());
         blocks.push(next);
         assert_tree(&hashes);
         let commitment = blocks[0].transactions().commitments().next().unwrap();
@@ -3569,7 +3575,7 @@ mod tests {
             block_store.pause_atomic_writes().unwrap();
         }
         block_store.insert_deferring_block_tree(&next).unwrap();
-        block_store.tree.write().append(&[taken.hash().to_bits_le()]).unwrap();
+        block_store.tree.write().append(&[taken.inclusion_hash().to_bits_le()]).unwrap();
         let tree = block_store.tree.read().clone();
         assert!(block_store.commit_paused_writes_and_publish_block_tree(&next).is_err());
         assert_eq!(block_store.tree.read().tree(), tree.tree());

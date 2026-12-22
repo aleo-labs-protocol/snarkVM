@@ -291,7 +291,7 @@ mod tests {
             serial_number,
             is_record_block_height_reached.is_one(),
             upgrade_block_height,
-            Field::<CurrentNetwork>::new(local_state_root).into(),
+            Field::<CurrentNetwork>::new(local_state_root),
             true,
         )
         .to_circuit_assignment::<AleoV0>()?;
