@@ -24,7 +24,7 @@ use console::{
     program::{Identifier, Literal, Plaintext, Register, Value},
 };
 use snarkvm_synthesizer_process::Stack;
-use snarkvm_synthesizer_program::{MLDSA65Verify, MLDSA65VerifyCtx, Operand, Program, RegistersTrait as _};
+use snarkvm_synthesizer_program::{Operand, Program, RegistersTrait as _, SignatureVerify, SignatureVerifyVariant};
 
 type CurrentNetwork = MainnetV0;
 
@@ -46,18 +46,29 @@ finalize run:
     ))
 }
 
-/// Runs the opcode in the finalize scope of a program whose message has type `message_type`, and returns its output.
-fn finalize(message_type: &str, message: Plaintext<CurrentNetwork>) -> Result<bool> {
-    let stack = Stack::new(shared_process(), &program("[u8; 3309u32]", "[u8; 1952u32]", message_type)?)?;
-    let inputs = [byte_array(&vector("valid_signature")), byte_array(&vector("valid_public_key")), message];
-    let mut registers = sample_finalize_registers(&stack, &Identifier::from_str("run")?, &inputs)?;
+/// Runs the `VARIANT` instruction on `inputs` in the finalize scope of `program`, and returns its output.
+fn run<const VARIANT: u8>(program: &Program<CurrentNetwork>, inputs: &[Plaintext<CurrentNetwork>]) -> Result<bool> {
+    let stack = Stack::new(shared_process(), program)?;
+    let mut registers = sample_finalize_registers(&stack, &Identifier::from_str("run")?, inputs)?;
 
-    let operands = (0..3).map(|locator| Operand::Register(Register::Locator(locator))).collect();
-    MLDSA65Verify::new(operands, Register::Locator(3))?.finalize(&stack, None, &mut registers)?;
-    match registers.load(&stack, &Operand::Register(Register::Locator(3)))? {
+    let num_inputs = inputs.len() as u64;
+    let operands = (0..num_inputs).map(|locator| Operand::Register(Register::Locator(locator))).collect();
+    SignatureVerify::<CurrentNetwork, VARIANT>::new(operands, Register::Locator(num_inputs))?.finalize(
+        &stack,
+        None,
+        &mut registers,
+    )?;
+    match registers.load(&stack, &Operand::Register(Register::Locator(num_inputs)))? {
         Value::Plaintext(Plaintext::Literal(Literal::Boolean(output), _)) => Ok(*output),
         output => bail!("Unexpected output '{output}'"),
     }
+}
+
+/// Runs `mldsa65.verify` on the NIST ACVP signature, with a message of type `message_type`, and returns its output.
+fn finalize(message_type: &str, message: Plaintext<CurrentNetwork>) -> Result<bool> {
+    let program = program("[u8; 3309u32]", "[u8; 1952u32]", message_type)?;
+    let inputs = [byte_array(&vector("valid_signature")), byte_array(&vector("valid_public_key")), message];
+    run::<{ SignatureVerifyVariant::MLDSA65 as u8 }>(&program, &inputs)
 }
 
 #[test]
@@ -179,21 +190,13 @@ finalize run:
 fn test_mldsa65_verify_ctx_finalize() -> Result<()> {
     let finalize = |context: &[u8]| -> Result<bool> {
         let program = program_with_context(&format!("[u8; {}u32]", context.len()))?;
-        let stack = Stack::new(shared_process(), &program)?;
         let inputs = [
             byte_array(&vector("context_signature")),
             byte_array(&vector("context_public_key")),
             byte_array(&vector("context_message")),
             byte_array(context),
         ];
-        let mut registers = sample_finalize_registers(&stack, &Identifier::from_str("run")?, &inputs)?;
-
-        let operands = (0..4).map(|locator| Operand::Register(Register::Locator(locator))).collect();
-        MLDSA65VerifyCtx::new(operands, Register::Locator(4))?.finalize(&stack, None, &mut registers)?;
-        match registers.load(&stack, &Operand::Register(Register::Locator(4)))? {
-            Value::Plaintext(Plaintext::Literal(Literal::Boolean(output), _)) => Ok(*output),
-            output => bail!("Unexpected output '{output}'"),
-        }
+        run::<{ SignatureVerifyVariant::MLDSA65Ctx as u8 }>(&program, &inputs)
     };
 
     // The NIST ACVP signature verifies with its context, and with no other.

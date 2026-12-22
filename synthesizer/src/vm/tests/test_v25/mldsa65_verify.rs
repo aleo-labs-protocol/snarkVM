@@ -15,7 +15,7 @@
 
 use super::*;
 
-use console::{algorithms::mldsa65_acvp_vector as vector, types::U8};
+use console::algorithms::mldsa65_acvp_vector as vector;
 
 /// A program whose `verify` finalize scope stores the result of `mldsa65.verify` in `results[r3]`.
 const PROGRAM: &str = r"
@@ -46,11 +46,6 @@ constructor:
 ";
 
 /// Returns `bytes` as a `[u8; bytes.len()]` value.
-fn byte_array(bytes: &[u8]) -> Value<CurrentNetwork> {
-    let elements = bytes.iter().map(|byte| Plaintext::from(Literal::U8(U8::new(*byte)))).collect();
-    Value::Plaintext(Plaintext::Array(elements, Default::default()))
-}
-
 // A deployment of a program that uses `mldsa65.verify` is aborted before V25 and accepted from V25. Its finalize scope
 // stores `true` for a NIST ACVP signature and `false` once a bit of the message is flipped.
 #[test]

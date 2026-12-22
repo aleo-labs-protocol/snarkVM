@@ -1039,6 +1039,26 @@ impl<N: Network> RegisterTypes<N> {
         Ok(())
     }
 
+    /// Ensures the opcode is a valid opcode and corresponds to the correct `mldsa65.verify` instruction.
+    #[inline]
+    pub(crate) fn check_mldsa_opcode(opcode: &str, instruction: &Instruction<N>) -> Result<()> {
+        // Ensure the instruction has one destination register.
+        ensure!(instruction.destinations().len() == 1, "Instruction '{instruction}' has multiple destinations.");
+        // Ensure the instruction is the correct one.
+        match opcode {
+            "mldsa65.verify" => ensure!(
+                matches!(instruction, Instruction::MLDSA65Verify(..)),
+                "Instruction '{instruction}' is not for opcode '{opcode}'."
+            ),
+            "mldsa65.verify.ctx" => ensure!(
+                matches!(instruction, Instruction::MLDSA65VerifyCtx(..)),
+                "Instruction '{instruction}' is not for opcode '{opcode}'."
+            ),
+            _ => bail!("Instruction '{instruction}' is not for opcode '{opcode}'."),
+        }
+        Ok(())
+    }
+
     /// Ensures the opcode is a valid opcode and corresponds to the `serialize` instruction.
     #[inline]
     pub(crate) fn check_serialize_opcode(opcode: &str, instruction: &Instruction<N>) -> Result<()> {

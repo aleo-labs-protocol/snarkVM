@@ -52,14 +52,6 @@ constructor:
     assert.eq true true;
 ";
 
-fn byte_array(hex: &str) -> Value<CurrentNetwork> {
-    let bytes = hex::decode(hex).unwrap();
-    Value::Plaintext(Plaintext::Array(
-        bytes.into_iter().map(|byte| Plaintext::from(Literal::U8(U8::new(byte)))).collect(),
-        Default::default(),
-    ))
-}
-
 // This test verifies that:
 // - a program that uses `ecdsa.verify.p521.sha512` cannot be deployed before `V25`, and can be deployed at `V25`.
 // - executing the program stores the result of the verification, for valid and invalid signatures.
@@ -79,9 +71,9 @@ fn test_ecdsa_p521_sha512() {
     for (key, signature, message, expected) in cases {
         let inputs = [
             Value::Plaintext(Plaintext::from(Literal::U8(U8::new(key)))),
-            byte_array(signature),
-            byte_array(PUBLIC_KEY),
-            byte_array(message),
+            byte_array(&hex::decode(signature).unwrap()),
+            byte_array(&hex::decode(PUBLIC_KEY).unwrap()),
+            byte_array(&hex::decode(message).unwrap()),
         ];
         let execution = vm
             .execute(&caller_private_key, ("ecdsa_p521.aleo", "verify"), inputs.into_iter(), None, 0, None, rng)
