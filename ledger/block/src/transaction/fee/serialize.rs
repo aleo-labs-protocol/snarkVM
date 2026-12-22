@@ -101,6 +101,10 @@ impl<'de, N: Network> Deserialize<'de> for FeeAuthorization<N> {
         match deserializer.is_human_readable() {
             true => {
                 let mut value = serde_json::Value::deserialize(deserializer)?;
+                // A value that is not an object has no members, and would read as an absent authorization.
+                if !value.is_object() {
+                    return Err(de::Error::custom("A fee authorization must be a JSON object"));
+                }
                 Self::take_from_value::<D>(&mut value)
             }
             false => {
@@ -285,6 +289,29 @@ mod tests {
         let both = with(&signature_fee, "proof", serde_json::to_value(proof)?)?;
         assert!(Fee::<CurrentNetwork>::from_str(&both).is_err());
 
+        Ok(())
+    }
+
+    /// A standalone authorization is a JSON object. An empty object is an absent authorization, and a value of
+    /// another type is refused.
+    #[test]
+    fn test_serde_json_authorization_is_an_object() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        for fee in [
+            crate::transaction::fee::test_helpers::sample_fee_public_hardcoded(rng),
+            crate::transaction::fee::test_helpers::sample_fee_public_signature_hardcoded(rng),
+        ] {
+            let string = serde_json::to_string(fee.authorization())?;
+            assert_eq!(serde_json::from_str::<FeeAuthorization<CurrentNetwork>>(&string)?, *fee.authorization());
+        }
+        assert_eq!(serde_json::to_string(&FeeAuthorization::<CurrentNetwork>::None)?, "{}");
+        assert_eq!(serde_json::from_str::<FeeAuthorization<CurrentNetwork>>("{}")?, FeeAuthorization::None);
+
+        for malformed in ["[]", "42", "null", "\"proof\"", "true"] {
+            let error = serde_json::from_str::<FeeAuthorization<CurrentNetwork>>(malformed).unwrap_err();
+            assert!(error.to_string().contains("must be a JSON object"), "{malformed}: {error}");
+        }
         Ok(())
     }
 
