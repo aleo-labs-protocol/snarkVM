@@ -3567,6 +3567,7 @@ version = "5.1.0"
 dependencies = [
  "anyhow",
  "bincode",
+ "blake2b_simd",
  "indexmap 2.14.0",
  "rayon",
  "rocksdb",

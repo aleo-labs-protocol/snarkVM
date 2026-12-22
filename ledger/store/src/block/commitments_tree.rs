@@ -114,11 +114,12 @@
 //! open, [`BlockStore::cache_block_tree`] also writes a *ready* tree to the file `commitments_tree` in
 //! the ledger directory, beside the block tree's cache file and independent of it. Only RocksDB storage
 //! keeps the file, and a secondary instance neither writes nor reads it. The file holds, in this order:
-//! - [`COMMITMENTS_TREE_CACHE_PREFIX`], which names the format;
+//! - the prefix `aleo.commitments_tree.01`, which names the format;
 //! - the watermark the tree was at: the little-endian height, the byte form of the block hash, and the
 //!   little-endian number of leaves;
 //! - the tree's nodes, as the `bincode` form of its `MerkleTreeState`;
-//! - the little-endian checksum of everything after the prefix, see [`CacheChecksum`].
+//! - the checksum of everything between the prefix and itself: its BLAKE2b digest of 32 bytes,
+//!   personalized for this file.
 //!
 //! The file is never trusted. The open that makes the tree *ready* loads the tree from the file instead of
 //! the leaf map only if all of these hold, and rebuilds it from the leaf map if any does not:
@@ -127,13 +128,14 @@
 //! - the watermark in the file is the stored watermark: the same height, block hash and number of leaves;
 //! - the tree's root is the root stored for the watermark's height, if that height has one, and the
 //!   commitments root in the latest header, if that header has one;
-//! - for the last leaf and [`COMMITMENTS_CACHE_SAMPLED_LEAVES`] more, the leaf map's commitment is the
-//!   tree's leaf, and the tree's path for it leads to the tree's root.
+//! - for the last leaf and 16 more, evenly spaced from the first, the leaf map's commitment is the tree's
+//!   leaf, and the tree's path for it leads to the tree's root.
 //!
 //! These checks do not hash the tree again, so they do not prove that every node matches the leaf map.
 //! Below the anchor height no root is stored, and a file with a valid checksum and the stored watermark
 //! whose tree differs from the leaf map only in leaves outside the sample passes them. No store writes such
-//! a file: the block hash of the watermark fixes every leaf up to it.
+//! a file: the block hash of the watermark fixes every leaf up to it. The checksum has no key, so it finds a
+//! file that was damaged or cut short, and not one that was written with other content.
 //!
 //! A file that fails a check is no error of the open. Every open of a store that keeps the file removes
 //! it, whether it loaded the tree from it or not, so a file is used at most once, and a store that stops
@@ -169,14 +171,10 @@
 
 use super::*;
 
+#[cfg(feature = "rocks")]
 use console::network::MerkleTreeState;
 
-use std::{
-    collections::HashSet,
-    hash::{DefaultHasher, Hasher},
-    path::Path,
-    time::Instant,
-};
+use std::{collections::HashSet, path::Path, time::Instant};
 use tracing::warn;
 
 /// The number of leaves read from the leaf map per append when a tree is rebuilt from it.
@@ -192,10 +190,16 @@ const COMMITMENTS_CLEAR_CHUNK: usize = if cfg!(test) { 7 } else { 100_000 };
 
 /// The prefix of the cache file of the record commitments tree, which names its format. A file with
 /// another prefix is not loaded, so the trailing digits change whenever the format does.
+#[cfg(feature = "rocks")]
 const COMMITMENTS_TREE_CACHE_PREFIX: &[u8; 24] = b"aleo.commitments_tree.01";
+
+/// The personalization of the checksum of the cache file, which no other use of the hash shares.
+#[cfg(feature = "rocks")]
+const COMMITMENTS_TREE_CACHE_PERSONAL: &[u8; 16] = b"commitments_tree";
 
 /// The number of leaves, besides the last, at which a tree loaded from the cache file is checked against
 /// the leaf map.
+#[cfg(feature = "rocks")]
 const COMMITMENTS_CACHE_SAMPLED_LEAVES: u64 = 16;
 
 /// The size of the buffer through which the cache file is written. Unit tests use a small buffer, so the
@@ -745,27 +749,33 @@ fn check_stored_commitments_root<N: Network, B: BlockStorage<N>>(
     Ok(())
 }
 
-/// The checksum of the cache file: SipHash-1-3 with a zero key, as `DefaultHasher::new` computes it, over
-/// the bytes after the prefix. It finds a file that was damaged or cut short, not one that was forged.
-///
-/// The standard library does not fix the algorithm of `DefaultHasher` across releases. A file whose
-/// checksum another algorithm wrote fails the check, and the tree is rebuilt from the leaf map once.
-struct CacheChecksum(DefaultHasher);
+/// The checksum of the cache file: the BLAKE2b digest of [`Self::LENGTH`] bytes, personalized with
+/// [`COMMITMENTS_TREE_CACHE_PERSONAL`], of the bytes between the prefix and the checksum. It has no key: it
+/// finds a file that was damaged or cut short, not one that was written with other content.
+#[cfg(feature = "rocks")]
+struct CacheChecksum(blake2b_simd::State);
 
+#[cfg(feature = "rocks")]
 impl CacheChecksum {
+    /// The number of bytes of the checksum.
+    const LENGTH: usize = 32;
+
     /// Returns the checksum of no bytes.
     fn new() -> Self {
-        Self(DefaultHasher::new())
+        let mut params = blake2b_simd::Params::new();
+        Self(params.hash_length(Self::LENGTH).personal(COMMITMENTS_TREE_CACHE_PERSONAL).to_state())
     }
 
     /// Adds `bytes`. The checksum depends on the bytes added, not on how the calls divide them.
     fn update(&mut self, bytes: &[u8]) {
-        self.0.write(bytes);
+        self.0.update(bytes);
     }
 
     /// Returns the stored form of the checksum.
-    fn finish(&self) -> [u8; 8] {
-        self.0.finish().to_le_bytes()
+    fn finish(&self) -> [u8; Self::LENGTH] {
+        let mut checksum = [0; Self::LENGTH];
+        checksum.copy_from_slice(self.0.finalize().as_bytes());
+        checksum
     }
 }
 
@@ -816,9 +826,20 @@ fn write_commitments_tree_cache<N: Network>(
     Ok(())
 }
 
+/// Returns no tree: without the `rocks` feature, no store keeps a cache file.
+#[cfg(not(feature = "rocks"))]
+fn load_cached_commitments_tree<N: Network, B: BlockStorage<N>>(
+    _storage: &B,
+    _path: &Path,
+    _watermark: &CommitmentsWatermark<N>,
+) -> Result<Option<CommitmentsTree<N>>> {
+    Ok(None)
+}
+
 /// Returns the tree in the cache file at `path`, or `None` if there is no file. Fails if the file does
 /// not pass the checks that "The cache file" in the module documentation lists, but for the commitments
 /// root in the latest header, which the caller checks.
+#[cfg(feature = "rocks")]
 fn load_cached_commitments_tree<N: Network, B: BlockStorage<N>>(
     storage: &B,
     path: &Path,
@@ -832,7 +853,7 @@ fn load_cached_commitments_tree<N: Network, B: BlockStorage<N>>(
     let Some(checksummed) = bytes.strip_prefix(COMMITMENTS_TREE_CACHE_PREFIX) else {
         bail!("The cache file has another format");
     };
-    let Some((body, stored_checksum)) = checksummed.split_last_chunk::<8>() else {
+    let Some((body, stored_checksum)) = checksummed.split_last_chunk::<{ CacheChecksum::LENGTH }>() else {
         bail!("The cache file is cut short");
     };
     let mut checksum = CacheChecksum::new();
@@ -869,6 +890,7 @@ fn load_cached_commitments_tree<N: Network, B: BlockStorage<N>>(
 /// Checks `tree` against the leaf map at its last leaf and at [`COMMITMENTS_CACHE_SAMPLED_LEAVES`] more,
 /// evenly spaced from the first: the leaf map's commitment is the tree's leaf, and the tree's path for it
 /// leads to the tree's root.
+#[cfg(feature = "rocks")]
 fn check_sampled_leaves<N: Network, B: BlockStorage<N>>(storage: &B, tree: &CommitmentsTree<N>) -> Result<()> {
     let Some(last) = u64::try_from(tree.number_of_leaves())?.checked_sub(1) else {
         return Ok(());
@@ -4240,11 +4262,10 @@ mod tests {
             watermark.block_hash.write_le(&mut start).unwrap();
             watermark.leaves.write_le(&mut start).unwrap();
             assert!(file.starts_with(&start));
-            let body = &file[24..file.len() - 8];
+            let body = &file[24..file.len() - 32];
             assert!(body.len() > 16 * COMMITMENTS_CACHE_WRITE_BUFFER);
-            let mut checksum = std::hash::DefaultHasher::new();
-            checksum.write(body);
-            assert_eq!(file[file.len() - 8..], checksum.finish().to_le_bytes());
+            let checksum = blake2b_simd::Params::new().hash_length(32).personal(b"commitments_tree").hash(body);
+            assert_eq!(file[file.len() - 32..], *checksum.as_bytes());
 
             let (store, loads) = open_counting(&storage_mode, anchor_height);
             assert_eq!(loads, CACHED);
@@ -4392,7 +4413,8 @@ mod tests {
             ("the prefix alone", valid[..prefix].to_vec()),
             ("cut short in the watermark", valid[..prefix + 3].to_vec()),
             ("cut short in the tree", valid[..length / 2].to_vec()),
-            ("cut short before the checksum", valid[..length - 8].to_vec()),
+            ("cut short before the checksum", valid[..length - 32].to_vec()),
+            ("cut short in the checksum", valid[..length - 8].to_vec()),
             ("cut short by one byte", valid[..length - 1].to_vec()),
             ("one byte too long", [valid, &[0]].concat()),
             ("garbage after the prefix", garbage),
@@ -4490,7 +4512,7 @@ mod tests {
     /// Returns `bytes`, a cache file, with the checksum of its bytes as they are.
     #[cfg(feature = "rocks")]
     fn with_checksum(mut bytes: Vec<u8>) -> Vec<u8> {
-        let end = bytes.len() - 8;
+        let end = bytes.len() - CacheChecksum::LENGTH;
         let mut checksum = CacheChecksum::new();
         checksum.update(&bytes[COMMITMENTS_TREE_CACHE_PREFIX.len()..end]);
         bytes[end..].copy_from_slice(&checksum.finish());
@@ -4550,13 +4572,13 @@ mod tests {
             let (num_nodes, num_leaves) = (tree.tree().len(), tree.number_of_leaves());
             let nodes_start = COMMITMENTS_TREE_CACHE_PREFIX.len() + (4 + 32 + 8) + 32 + 8;
             let nodes_end = nodes_start + 32 * num_nodes;
-            assert_eq!(valid.len(), nodes_end + 32 + 8 + 8);
+            assert_eq!(valid.len(), nodes_end + 32 + 8 + CacheChecksum::LENGTH);
             for (index, node) in tree.tree().iter().enumerate() {
                 assert_eq!(valid[nodes_start + 32 * index..][..32], node.to_bytes_le().unwrap());
             }
 
             // A change of any byte outside the nodes is rejected.
-            for index in (0..nodes_start).chain(nodes_end..valid.len() - 8) {
+            for index in (0..nodes_start).chain(nodes_end..valid.len() - CacheChecksum::LENGTH) {
                 let mut bytes = valid.clone();
                 bytes[index] ^= 1;
                 assert!(!loads(bytes), "byte {index}");
