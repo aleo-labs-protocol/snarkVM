@@ -145,10 +145,13 @@
 //! of the leaf map, unless the tree in memory and the maps differed before the write: the writer does not
 //! compare them.
 //!
-//! A file that fails a check is no error of the open. Every open of a store that keeps the file removes
-//! it, whether it loaded the tree from it or not, so a file is used at most once, and a store that stops
-//! without writing a file has none at its next open. The file is written without the trees' lock, and in
-//! place: a write that is interrupted leaves a file that fails the checks. The open reads the file once,
+//! A file that fails a check is no error of the open. An open that reaches the record commitments tree
+//! removes the file, whether it loaded the tree from it or not: a store that stops without writing a file
+//! then has none at its next open. An open that fails earlier leaves the file in place: if the storage
+//! does not open, if the block tree ends above the stored blocks, or if the pruning of authorities fails.
+//! A file that is left is loaded only by an open whose stored watermark is the file's, as any file is. The
+//! file is written without the trees' lock, and in place: a write that is interrupted leaves a file that
+//! fails the checks. The open reads the file once,
 //! through the checksum, into the tree's nodes, so it holds no second copy of the file. It compares the
 //! watermark and the length before it reads the nodes, so a file from another state of the store, or of
 //! another length, costs one read.
@@ -591,7 +594,8 @@ pub(super) fn open_commitments_tree<N: Network, B: BlockStorage<N>>(
 ) -> Result<Option<CommitmentsTree<N>>> {
     let cache_path = commitments_tree_cache_path::<N, B>(storage);
     let tree = open_commitments_tree_with_cache(storage, latest_height, anchor_height, writable, cache_path.as_deref());
-    // A cache file is used at most once: one from an earlier height must not wait for a later open.
+    // The file goes whether it was loaded or not, so that one from an earlier height does not wait for a
+    // later open.
     if let Some(path) = cache_path {
         let _ = std::fs::remove_file(path);
     }
