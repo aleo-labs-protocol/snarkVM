@@ -124,9 +124,8 @@ impl<N: Network> Stack<N> {
         )
     }
 
-    /// Returns the encoded `(size, height)` in bits of a future of the function at `locator`, as
-    /// `FinalizeType::future_size_in_bits` counts it. Each argument type is resolved in the program that declares
-    /// the function. `height` counts the levels of futures nested below this one, which `N::MAX_DATA_DEPTH`
+    /// Returns the `(size, height)` in bits of a future of the function at `locator`, as `Future::write_bits_le`
+    /// encodes it. Each argument type is resolved in the program that declares the function. `height` counts the levels of futures nested below this one, which `N::MAX_DATA_DEPTH`
     /// bounds. `memoized_futures` holds the futures already sized, so that a future shared by many arguments is
     /// expanded at most once.
     pub(crate) fn future_type_size_in_bits(
@@ -172,25 +171,28 @@ impl<N: Network> Stack<N> {
         .ok_or_else(|| anyhow!("The size of future '{locator}' overflowed"))?;
         let mut height = 0;
         for input in finalize.inputs() {
-            let argument = match input.finalize_type() {
+            // Each argument starts with a variant bit. A dynamic future adds 12 zero bits after it.
+            let (tag, payload) = match input.finalize_type() {
                 FinalizeType::Plaintext(plaintext_type) => {
-                    stack.plaintext_type_size_in_bits(plaintext_type, memoized)?
+                    (1, stack.plaintext_type_size_in_bits(plaintext_type, memoized)?)
                 }
                 FinalizeType::Future(inner) => {
-                    let (argument, argument_height) =
+                    let (payload, payload_height) =
                         stack.future_type_size_in_bits(inner, depth + 1, memoized, memoized_futures)?;
-                    height = height.max(argument_height + 1);
-                    argument
+                    height = height.max(payload_height + 1);
+                    (1, payload)
                 }
-                FinalizeType::DynamicFuture => DynamicFuture::<N>::size_in_bits()?,
+                FinalizeType::DynamicFuture => (13, DynamicFuture::<N>::size_in_bits()?),
             };
-            // A variant bit, and a 16-bit length, or a 32-bit length above `u16::MAX` bits.
-            let header = match argument <= u16::MAX as usize {
-                true => 17,
-                false => 33,
+            let argument =
+                payload.checked_add(tag).ok_or_else(|| anyhow!("The size of future '{locator}' overflowed"))?;
+            // The tagged argument has a 16-bit length, or a 32-bit length above `u16::MAX` bits.
+            let length = match argument <= u16::MAX as usize {
+                true => 16,
+                false => 32,
             };
             size = size
-                .checked_add(header)
+                .checked_add(length)
                 .and_then(|size| size.checked_add(argument))
                 .ok_or_else(|| anyhow!("The size of future '{locator}' overflowed"))?;
         }
