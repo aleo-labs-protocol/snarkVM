@@ -1429,6 +1429,101 @@ mod commitments_build {
         }
         Ok(())
     }
+
+    /// The line the block store logs when it loads the block tree from its cache file.
+    const BLOCK_TREE_CACHED: &str = "Loading the cached block tree from";
+    /// The line the block store logs when the block tree in its cache file fails to load.
+    const BLOCK_TREE_CACHE_FAILED: &str = "Failed to load the cached block tree";
+    /// The line the block store logs when it loads the record commitments tree from its cache file.
+    const COMMITMENTS_TREE_CACHED: &str = "Loaded the cached record commitments tree of";
+    /// The line the block store logs when it rebuilds the record commitments tree from its leaf map.
+    const COMMITMENTS_TREE_REBUILT: &str = "Loaded the record commitments tree of";
+
+    /// Returns the result of `load`, and the lines it logged on this thread at the debug level and above.
+    fn with_logs<T>(load: impl FnOnce() -> T) -> (T, String) {
+        #[derive(Clone, Default)]
+        struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                // The lock is not poisoned: no holder panics.
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let result = tracing::subscriber::with_default(subscriber, load);
+        // The lock is not poisoned: no holder panics.
+        let logged = String::from_utf8_lossy(&lines.0.lock().unwrap()).into_owned();
+        (result, logged)
+    }
+
+    /// Returns the paths of the cache files of the block tree and of the record commitments tree of `chain`.
+    fn cache_files(chain: &Chain) -> [std::path::PathBuf; 2] {
+        let directory = snarkvm_ledger_store::aleo_ledger_dir(CurrentNetwork::ID, &chain.storage_mode);
+        ["block_tree", "commitments_tree"].map(|name| directory.join(name))
+    }
+
+    /// Ensures a ledger caches the block tree and the record commitments tree, each in its own file, on
+    /// request and when it is dropped, and that the next load takes both trees from the files, removes
+    /// the files, and starts no build.
+    #[test]
+    fn test_drop_caches_both_trees_and_a_reload_uses_them() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let tip = FIRST_RECORD_HEIGHT + 2;
+        let (ledger, mut chain) = sample_chain(tip, &[FIRST_RECORD_HEIGHT, tip], rng);
+        let expected = snapshot(&ledger);
+        let block_root = ledger.vm().block_store().get_block_tree_root();
+        let files = cache_files(&chain);
+        assert!(files.iter().all(|file| !file.exists()));
+
+        // On request.
+        ledger.cache_block_tree()?;
+        assert!(files.iter().all(|file| file.exists()));
+        for file in &files {
+            std::fs::remove_file(file)?;
+        }
+        // On drop.
+        drop(ledger);
+        assert!(files.iter().all(|file| file.exists()));
+
+        let (ledger, logged) = with_logs(|| CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone()));
+        let ledger = ledger?;
+        assert!(logged.contains(BLOCK_TREE_CACHED) && !logged.contains(BLOCK_TREE_CACHE_FAILED), "{logged}");
+        assert!(logged.contains(COMMITMENTS_TREE_CACHED) && !logged.contains(COMMITMENTS_TREE_REBUILT), "{logged}");
+        assert!(files.iter().all(|file| !file.exists()));
+        assert!(ledger.commitments_build.thread.lock().is_none());
+        assert_eq!(snapshot(&ledger), expected);
+        assert_eq!(ledger.vm().block_store().get_block_tree_root(), block_root);
+
+        // The ledger checks and adds blocks over the cached trees.
+        extend(&ledger, &mut chain, tip + 2, &[tip + 1], rng);
+        let expected = snapshot(&ledger);
+        assert_eq!(expected.1, Some(ledger.vm().block_store().get_commitment_count(tip)?.unwrap() + 1));
+        drop(ledger);
+
+        // Without the file of the record commitments tree, the load takes the block tree from its file
+        // and rebuilds the record commitments tree, to the same tree.
+        std::fs::remove_file(&files[1])?;
+        let (ledger, logged) = with_logs(|| CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone()));
+        let ledger = ledger?;
+        assert!(logged.contains(BLOCK_TREE_CACHED) && !logged.contains(BLOCK_TREE_CACHE_FAILED), "{logged}");
+        assert!(!logged.contains(COMMITMENTS_TREE_CACHED) && logged.contains(COMMITMENTS_TREE_REBUILT), "{logged}");
+        assert!(ledger.commitments_build.thread.lock().is_none());
+        assert_eq!(snapshot(&ledger), expected);
+        Ok(())
+    }
 }
 
 #[test]
