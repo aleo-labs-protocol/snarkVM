@@ -19,7 +19,8 @@ mod serialize;
 mod string;
 
 use console::{
-    network::{error, prelude::*},
+    algorithms::Blake2b512,
+    network::{SOLUTIONS_ROOT_PERSONALIZATION, error, prelude::*},
     types::Field,
 };
 use snarkvm_ledger_committee::Committee;

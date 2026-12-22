@@ -203,6 +203,52 @@ impl<N: Network> ToBits for FinalizeOperation<N> {
                 // Write the mapping ID.
                 mapping_id.write_bits_le(vec);
             }
+            Self::InitializeMappingDigest(mapping_id) => {
+                // Write the variant.
+                6u8.write_bits_le(vec);
+                // Write the mapping ID.
+                mapping_id.write_bits_le(vec);
+            }
+            Self::InsertKeyValueDigest(mapping_id, key_id, value_id) => {
+                // Write the variant.
+                7u8.write_bits_le(vec);
+                // Write the mapping ID.
+                mapping_id.write_bits_le(vec);
+                // Write the key ID.
+                key_id.write_bits_le(vec);
+                // Write the value ID.
+                value_id.write_bits_le(vec);
+            }
+            Self::UpdateKeyValueDigest(mapping_id, key_id, value_id) => {
+                // Write the variant.
+                8u8.write_bits_le(vec);
+                // Write the mapping ID.
+                mapping_id.write_bits_le(vec);
+                // Write the key ID.
+                key_id.write_bits_le(vec);
+                // Write the value ID.
+                value_id.write_bits_le(vec);
+            }
+            Self::RemoveKeyValueDigest(mapping_id, key_id) => {
+                // Write the variant.
+                9u8.write_bits_le(vec);
+                // Write the mapping ID.
+                mapping_id.write_bits_le(vec);
+                // Write the key ID.
+                key_id.write_bits_le(vec);
+            }
+            Self::ReplaceMappingDigest(mapping_id) => {
+                // Write the variant.
+                10u8.write_bits_le(vec);
+                // Write the mapping ID.
+                mapping_id.write_bits_le(vec);
+            }
+            Self::RemoveMappingDigest(mapping_id) => {
+                // Write the variant.
+                11u8.write_bits_le(vec);
+                // Write the mapping ID.
+                mapping_id.write_bits_le(vec);
+            }
         }
     }
 
@@ -255,6 +301,52 @@ impl<N: Network> ToBits for FinalizeOperation<N> {
                 // Write the mapping ID.
                 mapping_id.write_bits_be(vec);
             }
+            Self::InitializeMappingDigest(mapping_id) => {
+                // Write the variant.
+                6u8.write_bits_be(vec);
+                // Write the mapping ID.
+                mapping_id.write_bits_be(vec);
+            }
+            Self::InsertKeyValueDigest(mapping_id, key_id, value_id) => {
+                // Write the variant.
+                7u8.write_bits_be(vec);
+                // Write the mapping ID.
+                mapping_id.write_bits_be(vec);
+                // Write the key ID.
+                key_id.write_bits_be(vec);
+                // Write the value ID.
+                value_id.write_bits_be(vec);
+            }
+            Self::UpdateKeyValueDigest(mapping_id, key_id, value_id) => {
+                // Write the variant.
+                8u8.write_bits_be(vec);
+                // Write the mapping ID.
+                mapping_id.write_bits_be(vec);
+                // Write the key ID.
+                key_id.write_bits_be(vec);
+                // Write the value ID.
+                value_id.write_bits_be(vec);
+            }
+            Self::RemoveKeyValueDigest(mapping_id, key_id) => {
+                // Write the variant.
+                9u8.write_bits_be(vec);
+                // Write the mapping ID.
+                mapping_id.write_bits_be(vec);
+                // Write the key ID.
+                key_id.write_bits_be(vec);
+            }
+            Self::ReplaceMappingDigest(mapping_id) => {
+                // Write the variant.
+                10u8.write_bits_be(vec);
+                // Write the mapping ID.
+                mapping_id.write_bits_be(vec);
+            }
+            Self::RemoveMappingDigest(mapping_id) => {
+                // Write the variant.
+                11u8.write_bits_be(vec);
+                // Write the mapping ID.
+                mapping_id.write_bits_be(vec);
+            }
         }
     }
 }
@@ -262,6 +354,10 @@ impl<N: Network> ToBits for FinalizeOperation<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logic::finalize_operation::test_helpers::*;
+    use console::network::MainnetV0;
+
+    type CurrentNetwork = MainnetV0;
 
     #[test]
     fn test_bits_le() {
@@ -278,6 +374,34 @@ mod tests {
             // Check the bit representation.
             let expected_bits = expected.to_bits_be();
             assert_eq!(expected, FinalizeOperation::from_bits_be(&expected_bits[..]).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_digest_bits() {
+        let (mapping_id, key_id, value_id) = (digest_id_pattern(10), digest_id_pattern(20), digest_id_pattern(30));
+        let ids = [&mapping_id[..], &key_id, &value_id];
+
+        let operations = digest_finalize_operations(mapping_id, key_id, value_id);
+        for (variant, (operation, num_ids)) in (6u8..12).zip_eq(operations.into_iter().zip_eq(NUM_IDS)) {
+            // The bits are the bits of the variant, then the bits of each byte of each ID.
+            let bytes = [&[variant][..], &ids[..num_ids].concat()].concat();
+            assert_eq!(operation.to_bits_le(), bytes.to_bits_le());
+            assert_eq!(operation.to_bits_be(), bytes.to_bits_be());
+            assert_eq!(operation.to_bits_le().len(), 8 * (1 + 64 * num_ids));
+        }
+    }
+
+    #[test]
+    fn test_from_bits_rejects_digest() {
+        for expected in sample_digest_finalize_operations() {
+            let variant = expected.to_bytes_le().unwrap()[0];
+            let expected_error = format!("Invalid finalize operation variant '{variant}'");
+
+            let error = FinalizeOperation::<CurrentNetwork>::from_bits_le(&expected.to_bits_le()).unwrap_err();
+            assert_eq!(error.to_string(), expected_error);
+            let error = FinalizeOperation::<CurrentNetwork>::from_bits_be(&expected.to_bits_be()).unwrap_err();
+            assert_eq!(error.to_string(), expected_error);
         }
     }
 }

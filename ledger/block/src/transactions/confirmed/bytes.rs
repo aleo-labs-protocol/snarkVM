@@ -183,6 +183,44 @@ impl<N: Network> ToBytes for ConfirmedTransaction<N> {
     }
 }
 
+impl<N: Network> ConfirmedTransaction<N> {
+    /// Returns the leaf of the confirmed transaction in the digest Merkle tree for transactions.
+    ///
+    /// The leaf is the variant and the index as `ToBytes::write_le` writes them, then the 64 bytes of the digest ID
+    /// of the transaction, and then, for a rejected transaction, the 64 bytes of the rejected digest. The leaf of
+    /// an accepted transaction is 69 bytes, and the leaf of a rejected transaction is 133 bytes.
+    ///
+    /// The rejected digest is the BLAKE2b-512 digest, under `REJECTED_DIGEST_PERSONALIZATION`, of the bytes that
+    /// `ToBytes::write_le` writes for the rejected deployment or execution, with the proof of the execution
+    /// written as absent.
+    /// The leaf does not hold the finalize operations.
+    pub(crate) fn to_digest_leaf(&self) -> Result<Vec<u8>> {
+        let (variant, index, transaction, rejected) = match self {
+            Self::AcceptedDeploy(index, transaction, _) => (0u8, index, transaction, None),
+            Self::AcceptedExecute(index, transaction, _) => (1u8, index, transaction, None),
+            Self::RejectedDeploy(index, transaction, rejected, _) => (2u8, index, transaction, Some(rejected)),
+            Self::RejectedExecute(index, transaction, rejected, _) => (3u8, index, transaction, Some(rejected)),
+        };
+        // Compute the digest ID of the transaction.
+        let digest = transaction.to_digest_id_bytes()?;
+
+        let mut leaf = Vec::with_capacity(1 + 4 + digest.len() + if rejected.is_some() { 64 } else { 0 });
+        // Write the variant.
+        variant.write_le(&mut leaf)?;
+        // Write the index.
+        index.write_le(&mut leaf)?;
+        // Write the digest ID.
+        leaf.extend_from_slice(&digest);
+        // Write the digest of the rejected deployment or execution.
+        if let Some(rejected) = rejected {
+            let mut hasher = Blake2b512::new(&REJECTED_DIGEST_PERSONALIZATION);
+            rejected.write_le_internal(&mut hasher, false)?;
+            leaf.extend_from_slice(&hasher.finalize());
+        }
+        Ok(leaf)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

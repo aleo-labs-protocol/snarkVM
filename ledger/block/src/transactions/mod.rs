@@ -29,7 +29,8 @@ mod string;
 
 use crate::{Transaction, Transition};
 use console::{
-    network::prelude::*,
+    collections::blake2b_merkle_tree::Blake2bMerkleTree,
+    network::{FINALIZE_ROOT_PERSONALIZATION, TRANSACTIONS_ROOT_PERSONALIZATION, prelude::*},
     program::{
         Ciphertext,
         FINALIZE_ID_DEPTH,

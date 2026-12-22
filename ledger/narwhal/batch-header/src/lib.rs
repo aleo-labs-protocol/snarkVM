@@ -26,6 +26,8 @@ mod to_id;
 
 use console::{
     account::{Address, ComputeKeyCache, PrivateKey, Signature},
+    algorithms::Blake2b512,
+    network::BATCH_DIGEST_PERSONALIZATION,
     prelude::*,
     types::Field,
 };

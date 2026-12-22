@@ -24,6 +24,8 @@ mod string;
 
 use console::{
     account::{Address, ComputeKeyCache},
+    collections::blake2b_merkle_tree::Blake2bMerkleTree,
+    network::SUBDAG_ROOT_PERSONALIZATION,
     prelude::*,
     program::SUBDAG_CERTIFICATES_DEPTH,
     types::Field,
@@ -357,6 +359,25 @@ impl<N: Network> Subdag<N> {
         // Compute the subdag root.
         Ok(*N::merkle_tree_bhp::<SUBDAG_CERTIFICATES_DEPTH>(&leaves)?.root())
     }
+
+    /// Returns the digest subdag root of the certificates: the root of the BLAKE2b Merkle tree of depth
+    /// `SUBDAG_CERTIFICATES_DEPTH`, under `SUBDAG_ROOT_PERSONALIZATION`, with one leaf for each round in order.
+    /// The leaf of a round is the batch digest of each certificate of the round in order.
+    pub fn to_subdag_digest_root(&self) -> Result<[u8; 64]> {
+        // Prepare the leaves.
+        let leaves = cfg_iter!(self.subdag)
+            .map(|(_, certificates)| {
+                let mut leaf = Vec::with_capacity(certificates.len() * 64);
+                for certificate in certificates {
+                    leaf.extend_from_slice(&certificate.batch_header().to_digest()?);
+                }
+                Ok(leaf)
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        // Compute the subdag root.
+        Blake2bMerkleTree::<SUBDAG_CERTIFICATES_DEPTH>::root_of(&SUBDAG_ROOT_PERSONALIZATION, &leaves)
+    }
 }
 
 impl<N: Network> Deref for Subdag<N> {
@@ -468,7 +489,7 @@ pub mod test_helpers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use console::network::ConsensusVersion;
+    use console::{account::Signature, network::ConsensusVersion, types::Scalar};
     use snarkvm_ledger_narwhal_batch_header::BatchHeader;
 
     use crate::test_helpers::subdag_with_cert_count;
@@ -717,5 +738,210 @@ mod tests {
             assert_eq!(min_certs, 2 * (f + 1), "min_certificates must equal 2*(f+1) for N={n}");
             assert_eq!(Subdag::<CurrentNetwork>::min_certificates(n), min_certs);
         }
+    }
+
+    /// The bytes of a subdag with two certificates at round 1 and the leader certificate at round 2, encoded as hex.
+    const PINNED_SUBDAG_HEX: &str = "010200000001000000000000000200010140ea15565adc7867ce4b07ce7f7ae018e3506774fa03fe802ef1c09f219349011491bd71c3c68aac237fd153ee0120ea18ef86f578566a48f662dbb87b48c80d01000000000000001092d866000000002261cd1b0a685d78f942e283367d503ffa4f06b21e2ba28f92ecd2e5613236040100000002e023afa1c5184ea671ce8e41ea97fb83beb0796c21bed2a77c808b4947ff17047766554433221100efcdab896745230100006521aee7749866239f3a47f3dd33fdaf249fd64c01cb6973fa0574f61d851702a873a275ec0751072954dda8845958ec16524a5f073618f398ece5db8f0123003ab4ca050db50986cdef8488e88a81e3334643549ffb2b4f821fbf6796a4121193d217533c3597df44df85963349b5ffc3ec2ca2be33dace0633c353aaf8ac0c0100918ca052422c3afda39695da4e52b25298be63c5ac1b71f77891b001808ba10222c14b38621f6f6746930b38085d4e6160114499b7a2da09a3bdf7ab6d9e2202fe4178d26209f9aeb480001105db11c010a8b8efbaa1e2590a832a8d6ce1f40be6f6b6f4553920cc3c9587f5289b677222f4c152bf5666ca0bb751686b7fd30701018eb70425f24e428e95e5524e1e940d2f87cabe33a41c94a618580a89344eda09cef764eb9abd1170f3e9647f1fd2000de4775e831401095a7a83bb0d3b2c321201000000000000001192d866000000002261cd1b0a685d78f942e283367d503ffa4f06b21e2ba28f92ecd2e5613236040100000001887766554433221100112233445566778899aabbccddeeff00004e164b3911ae8a0f3df7144f54e088917ee7ce107781fd165c580125aea836032e81cb3bb4e47d3ff5fc31a645065631cc3c685c0bbdada792a0ec24d551b102fe4178d26209f9aeb480001105db11c010a8b8efbaa1e2590a832a8d6ce1f40be6f6b6f4553920cc3c9587f5289b677222f4c152bf5666ca0bb751686b7fd30701005ea64492d92d418e1f00941eaa65c072ab61ff23993a662a44173b58fbf56700ed4512e18b420930b0719d908495cd1dc7b98ee41424d990e3bea560256795043331797a1f45f18d9c18cfb940bc4fdb6d430f034a1a05ae3ec6ee5665ed820009d14d4a3d01532aa30a09d2e60a75f19f969aa29336791f8dd614e60a885c100200000000000000010001013f6e5fc69f4ac001448912697fde8177426ef1e49695f32c02e506839bb36a05e39f4cfabb2db4d1ca8cada3d7185398bda6fb847db328b92e12b126a8955b0202000000000000001292d866000000002261cd1b0a685d78f942e283367d503ffa4f06b21e2ba28f92ecd2e561323604030000000001887766554433221100112233445566778899aabbccddeeff02e023afa1c5184ea671ce8e41ea97fb83beb0796c21bed2a77c808b4947ff17047766554433221100efcdab8967452301020040ea15565adc7867ce4b07ce7f7ae018e3506774fa03fe802ef1c09f219349018eb70425f24e428e95e5524e1e940d2f87cabe33a41c94a618580a89344eda099226b6fffdd8ec94bc79c7e3d4994b2f4eed9b6b2fc8dbc8af91952f551c6502f1815e8b041bc31131ad693e851cad956c8bebff30ebabb3e8a6c257231e7c033331797a1f45f18d9c18cfb940bc4fdb6d430f034a1a05ae3ec6ee5665ed820009d14d4a3d01532aa30a09d2e60a75f19f969aa29336791f8dd614e60a885c1001006425f70f71824abb4d3d10dfb929c04be707498b586fac42094268bae437d70346194461f6bd5fda5d58f7cd2caa7c729284a925e3d574aa9529f01b5c8a57023ab4ca050db50986cdef8488e88a81e3334643549ffb2b4f821fbf6796a4121193d217533c3597df44df85963349b5ffc3ec2ca2be33dace0633c353aaf8ac0c";
+
+    /// The subdag root of the subdag in [`PINNED_SUBDAG_HEX`].
+    const PINNED_SUBDAG_ROOT: &str =
+        "1977789481183907494829174560281284538298855711619556722255506837113826492584field";
+
+    /// The batch digest of each certificate of the subdag in [`PINNED_SUBDAG_HEX`] in order, encoded as hex.
+    const PINNED_BATCH_DIGESTS_HEX: [&str; 3] = [
+        "d510d24b3de57b7565012586d5fc5dfbddd5f8d4753430646730cbdd7ac019afe6904bb520ac16ba718c6e77615582f1a0ea175f7d77ba2766d0ec5eba114beb",
+        "3dc5076a6434c4f8a746afd2a64514877f5fd9bd58deb7196fe3eec3defe84d748ba390faf7d9bc3f9ece70b0bbad0f312f6d8960db9e18a0130cec600931629",
+        "97c545eac6fd2b82ae90bf0a6810031fa66ce9ebdb03b1cfc2d368c1ed87e345c35f4a1501985dcd83007c4a15d3b457fa970f0838d4dd7fb067196fa3f19f26",
+    ];
+
+    /// The digest subdag root of the subdag in [`PINNED_SUBDAG_HEX`], encoded as hex.
+    const PINNED_SUBDAG_DIGEST_ROOT_HEX: &str = "6dd159157ea32a470afe5426b09180462edcc2d98767fce3a21209ec88692d17a22f175566a66d507b149a5ef4f9a4b0310d7c73a2bd6701dbc3cc926e339f1b";
+
+    /// The digest subdag root of a subdag without rounds, encoded as hex.
+    const PINNED_EMPTY_SUBDAG_DIGEST_ROOT_HEX: &str = "032af665e04aa0a3732ea62028a64cf9631e1e673979fcaf0ff2d165994153c5aba86744ab50c5352aa58aa15500eb93d2307d10d88cf9612cb95797a6ba07bd";
+
+    /// Returns the bytes encoded by the hex string `hex`.
+    fn decode_hex(hex: &str) -> Vec<u8> {
+        // The hex constants in these tests are well-formed, so `unwrap` does not panic.
+        (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// Returns the lowercase hex string of the given bytes.
+    fn encode_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// Returns the certificates of the subdag in [`PINNED_SUBDAG_HEX`] in order: two at round 1, then the leader.
+    fn pinned_certificates() -> [BatchCertificate<CurrentNetwork>; 3] {
+        // The pinned bytes encode a valid subdag with three certificates, so the `unwrap`s do not panic.
+        let subdag = Subdag::<CurrentNetwork>::read_le(&decode_hex(PINNED_SUBDAG_HEX)[..]).unwrap();
+        subdag.certificates().cloned().collect::<Vec<_>>().try_into().ok().unwrap()
+    }
+
+    /// Returns the subdag that holds the given certificates in the given rounds, without checks.
+    fn subdag_of(rounds: &[(u64, &[&BatchCertificate<CurrentNetwork>])]) -> Subdag<CurrentNetwork> {
+        Subdag::from_unchecked(
+            rounds
+                .iter()
+                .map(|(round, certificates)| {
+                    (*round, certificates.iter().map(|certificate| (*certificate).clone()).collect())
+                })
+                .collect(),
+        )
+    }
+
+    /// Returns a signature that no key made, with the compute key of the author of the given certificate.
+    fn sample_signature(
+        certificate: &BatchCertificate<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Signature<CurrentNetwork> {
+        Signature::from((Scalar::rand(rng), Scalar::rand(rng), certificate.batch_header().signature().compute_key()))
+    }
+
+    /// Returns the certificate with the contents of `certificate`, whose batch header holds the same batch ID and a
+    /// timestamp that is one second later.
+    fn with_later_timestamp(certificate: &BatchCertificate<CurrentNetwork>) -> BatchCertificate<CurrentNetwork> {
+        let header = certificate.batch_header();
+        let header = BatchHeader::from_unchecked(
+            header.author(),
+            header.batch_id(),
+            header.round(),
+            header.timestamp() + 1,
+            header.committee_id(),
+            header.transmission_ids().clone(),
+            header.previous_certificate_ids().clone(),
+            *header.signature(),
+        );
+        // The certificate holds a signature, so `unwrap` does not panic.
+        BatchCertificate::from_unchecked(header, certificate.signatures().copied().collect()).unwrap()
+    }
+
+    #[test]
+    fn test_pinned_subdag_digest_root() -> Result<()> {
+        let bytes = decode_hex(PINNED_SUBDAG_HEX);
+        let subdag = Subdag::<CurrentNetwork>::read_le(&bytes[..])?;
+        assert_eq!(subdag.to_bytes_le()?, bytes);
+        assert_eq!(subdag.keys().copied().collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(subdag.to_subdag_root()?.to_string(), PINNED_SUBDAG_ROOT);
+
+        // Check the batch digest of each certificate.
+        let digests = subdag
+            .certificates()
+            .map(|certificate| certificate.batch_header().to_digest())
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(digests.iter().map(|digest| encode_hex(digest)).collect::<Vec<_>>(), PINNED_BATCH_DIGESTS_HEX);
+
+        // Check the digest subdag root.
+        let root = subdag.to_subdag_digest_root()?;
+        assert_eq!(encode_hex(&root), PINNED_SUBDAG_DIGEST_ROOT_HEX);
+
+        // The tree has one leaf for each round: the batch digest of each certificate of the round in order.
+        let leaves = [[digests[0], digests[1]].concat(), digests[2].to_vec()];
+        assert_eq!(root, Blake2bMerkleTree::<SUBDAG_CERTIFICATES_DEPTH>::root_of(b"AleoSubdagRoot00", &leaves)?);
+        assert_eq!(SUBDAG_CERTIFICATES_DEPTH, 16);
+
+        // A check outside of these tests reads these lines, which `--nocapture` shows, to recompute the values.
+        println!("VECTOR subdag {PINNED_SUBDAG_HEX}");
+        for (i, digest) in PINNED_BATCH_DIGESTS_HEX.iter().enumerate() {
+            println!("VECTOR subdag.batch_digest.{i} {digest}");
+        }
+        println!("VECTOR subdag.digest_root {PINNED_SUBDAG_DIGEST_ROOT_HEX}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_pinned_empty_subdag_digest_root() -> Result<()> {
+        let root = Subdag::<CurrentNetwork>::from_unchecked(BTreeMap::new()).to_subdag_digest_root()?;
+        assert_eq!(encode_hex(&root), PINNED_EMPTY_SUBDAG_DIGEST_ROOT_HEX);
+
+        let no_leaves: [&[u8]; 0] = [];
+        assert_eq!(root, Blake2bMerkleTree::<SUBDAG_CERTIFICATES_DEPTH>::root_of(b"AleoSubdagRoot00", &no_leaves)?);
+        println!("VECTOR empty.subdag_root {PINNED_EMPTY_SUBDAG_DIGEST_ROOT_HEX}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_subdag_digest_root_binds_the_certificates() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let [a, b, leader] = pinned_certificates();
+        let other = snarkvm_ledger_narwhal_batch_certificate::test_helpers::sample_batch_certificate_for_round(2, rng);
+        let expected = subdag_of(&[(1, &[&a, &b]), (2, &[&leader])]).to_subdag_digest_root()?;
+        assert_eq!(encode_hex(&expected), PINNED_SUBDAG_DIGEST_ROOT_HEX);
+
+        let subdags = [
+            // Two certificates of a round swap.
+            subdag_of(&[(1, &[&b, &a]), (2, &[&leader])]),
+            // A certificate moves to another round.
+            subdag_of(&[(1, &[&a]), (2, &[&b, &leader])]),
+            subdag_of(&[(1, &[&a]), (2, &[&leader, &b])]),
+            // Each certificate has its own round.
+            subdag_of(&[(1, &[&a]), (2, &[&b]), (3, &[&leader])]),
+            // All certificates have one round.
+            subdag_of(&[(1, &[&a, &b, &leader])]),
+            // Two rounds swap.
+            subdag_of(&[(1, &[&leader]), (2, &[&a, &b])]),
+            // A certificate is appended to a round, or in a new round.
+            subdag_of(&[(1, &[&a, &b, &other]), (2, &[&leader])]),
+            subdag_of(&[(1, &[&a, &b]), (2, &[&leader, &other])]),
+            subdag_of(&[(1, &[&a, &b]), (2, &[&leader]), (3, &[&other])]),
+            // A certificate is replaced.
+            subdag_of(&[(1, &[&a, &other]), (2, &[&leader])]),
+            // A certificate or a round is removed.
+            subdag_of(&[(1, &[&a]), (2, &[&leader])]),
+            subdag_of(&[(1, &[&a, &b])]),
+            subdag_of(&[(1, &[]), (2, &[&leader])]),
+            subdag_of(&[]),
+        ];
+        let mut roots = subdags.iter().map(Subdag::to_subdag_digest_root).collect::<Result<Vec<_>>>()?;
+        roots.push(expected);
+        for (i, root) in roots.iter().enumerate() {
+            assert!(!roots[i + 1..].contains(root), "root {i} is not unique");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_subdag_digest_root_binds_the_batch_header_contents() -> Result<()> {
+        let [a, b, leader] = pinned_certificates();
+        let subdag = subdag_of(&[(1, &[&a, &b]), (2, &[&leader])]);
+
+        // A certificate with another timestamp, which holds the batch ID of the original.
+        let changed = with_later_timestamp(&b);
+        assert_eq!(changed.id(), b.id());
+        let changed_subdag = subdag_of(&[(1, &[&a, &changed]), (2, &[&leader])]);
+
+        // The subdag root is over the batch IDs that the certificates hold. The digest subdag root is over the
+        // contents of the batch headers.
+        assert_eq!(changed_subdag.to_subdag_root()?, subdag.to_subdag_root()?);
+        assert_ne!(changed_subdag.to_subdag_digest_root()?, subdag.to_subdag_digest_root()?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_subdag_digest_root_does_not_bind_signatures_or_round_keys() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let [a, b, leader] = pinned_certificates();
+        let expected = subdag_of(&[(1, &[&a, &b]), (2, &[&leader])]).to_subdag_digest_root()?;
+
+        // Replace the signatures of each certificate.
+        let resigned = [&a, &b, &leader].map(|certificate| {
+            let signatures = [sample_signature(certificate, rng), sample_signature(certificate, rng)];
+            // The certificate holds two signatures, so `unwrap` does not panic.
+            BatchCertificate::from_unchecked(certificate.batch_header().clone(), signatures.into_iter().collect())
+                .unwrap()
+        });
+        for (certificate, resigned) in [&a, &b, &leader].into_iter().zip_eq(&resigned) {
+            assert_ne!(certificate.to_bytes_le()?, resigned.to_bytes_le()?);
+        }
+        let subdag = subdag_of(&[(1, &[&resigned[0], &resigned[1]]), (2, &[&resigned[2]])]);
+        assert_eq!(subdag.to_subdag_digest_root()?, expected);
+
+        // A leaf does not hold the round under which the subdag holds its certificates. Each batch digest binds
+        // the round of its batch header.
+        let subdag = subdag_of(&[(7, &[&a, &b]), (9, &[&leader])]);
+        assert_eq!(subdag.to_subdag_digest_root()?, expected);
+        Ok(())
     }
 }
