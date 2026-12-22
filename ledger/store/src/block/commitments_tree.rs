@@ -4335,4 +4335,413 @@ mod tests {
             assert_tree_holds(&store, &blocks[..=tip + 1], Some(ANCHOR_HEIGHT));
         }
     }
+
+    /// Returns the tree over `leaves`.
+    #[cfg(feature = "rocks")]
+    fn tree_of(leaves: &[Field<CurrentNetwork>]) -> Tree {
+        CurrentNetwork::merkle_tree_bhp(&leaves.iter().map(|leaf| leaf.to_bits_le()).collect::<Vec<_>>()).unwrap()
+    }
+
+    /// Returns the bytes of a cache file that holds `tree` under `watermark`, with its checksum.
+    #[cfg(feature = "rocks")]
+    fn cache_bytes(watermark: &CommitmentsWatermark<CurrentNetwork>, tree: &Tree) -> Vec<u8> {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cache");
+        write_commitments_tree_cache(&path, watermark, &tree.to_state()).unwrap();
+        std::fs::read(path).unwrap()
+    }
+
+    /// Returns the leaf indexes at which a tree of `leaves` leaves from the cache file is checked against
+    /// the leaf map: the last leaf, and 16 more, evenly spaced from the first.
+    #[cfg(feature = "rocks")]
+    fn sampled_leaves(leaves: usize) -> Vec<usize> {
+        (0..=16).map(|sample| sample * (leaves - 1) / 16).dedup().collect()
+    }
+
+    /// Returns cache files that an open of a store over `leaves`, at `watermark`, must not load, each with
+    /// what is wrong with it. `valid` is the file the store wrote. Every file but the first ones has a
+    /// valid checksum.
+    #[cfg(feature = "rocks")]
+    fn invalid_caches(
+        valid: &[u8],
+        watermark: CommitmentsWatermark<CurrentNetwork>,
+        leaves: &[Field<CurrentNetwork>],
+        rng: &mut TestRng,
+    ) -> Vec<(&'static str, Vec<u8>)> {
+        let tree = tree_of(leaves);
+        assert_eq!(valid, cache_bytes(&watermark, &tree));
+        let (prefix, length) = (COMMITMENTS_TREE_CACHE_PREFIX.len(), valid.len());
+        let with_byte = |index: usize, change: u8| {
+            let mut bytes = valid.to_vec();
+            bytes[index] ^= change;
+            bytes
+        };
+        let with_leaf = |index: usize, leaf: Field<CurrentNetwork>| {
+            let mut leaves = leaves.to_vec();
+            leaves[index] = leaf;
+            cache_bytes(&watermark, &tree_of(&leaves))
+        };
+        let mut garbage = valid.to_vec();
+        garbage[prefix..].iter_mut().for_each(|byte| *byte = rng.random());
+        let mut longer = leaves.to_vec();
+        longer.push(Field::rand(rng));
+        let last = leaves.len() - 1;
+        vec![
+            ("another prefix", with_byte(prefix - 1, 1)),
+            ("no bytes", Vec::new()),
+            ("the prefix alone", valid[..prefix].to_vec()),
+            ("cut short in the watermark", valid[..prefix + 3].to_vec()),
+            ("cut short in the tree", valid[..length / 2].to_vec()),
+            ("cut short before the checksum", valid[..length - 8].to_vec()),
+            ("cut short by one byte", valid[..length - 1].to_vec()),
+            ("one byte too long", [valid, &[0]].concat()),
+            ("garbage after the prefix", garbage),
+            ("a changed byte in the watermark", with_byte(prefix, 1)),
+            ("a changed byte in the tree", with_byte(length / 2, 0x80)),
+            ("a changed byte in the checksum", with_byte(length - 1, 1)),
+            (
+                "the height above",
+                cache_bytes(&CommitmentsWatermark { height: watermark.height + 1, ..watermark }, &tree),
+            ),
+            (
+                "the height below",
+                cache_bytes(&CommitmentsWatermark { height: watermark.height - 1, ..watermark }, &tree),
+            ),
+            ("another block hash", cache_bytes(&CommitmentsWatermark { block_hash: rng.random(), ..watermark }, &tree)),
+            (
+                "one leaf more in the watermark",
+                cache_bytes(&CommitmentsWatermark { leaves: watermark.leaves + 1, ..watermark }, &tree),
+            ),
+            (
+                "one leaf less in the watermark",
+                cache_bytes(&CommitmentsWatermark { leaves: watermark.leaves - 1, ..watermark }, &tree),
+            ),
+            ("a tree with one leaf more", cache_bytes(&watermark, &tree_of(&longer))),
+            ("a tree with one leaf less", cache_bytes(&watermark, &tree_of(&leaves[..last]))),
+            ("a tree without leaves", cache_bytes(&watermark, &tree_of(&[]))),
+            ("another last leaf", with_leaf(last, Field::rand(rng))),
+            ("another first leaf", with_leaf(0, Field::rand(rng))),
+            ("another leaf in the sample", with_leaf(sampled_leaves(leaves.len())[8], Field::rand(rng))),
+            ("two leaves in the sample exchanged", {
+                let sample = sampled_leaves(leaves.len());
+                let mut leaves = leaves.to_vec();
+                leaves.swap(sample[3], sample[4]);
+                cache_bytes(&watermark, &tree_of(&leaves))
+            }),
+        ]
+    }
+
+    /// Returns the first leaf index of a tree of `leaves` leaves that is not checked against the leaf map.
+    #[cfg(feature = "rocks")]
+    fn leaf_outside_the_sample(leaves: usize) -> usize {
+        let sample = sampled_leaves(leaves);
+        (0..leaves).find(|index| !sample.contains(index)).expect("The chain must have a leaf outside the sample")
+    }
+
+    /// Ensures an open does not load a cache file that fails a check, rebuilds the tree from the leaf map
+    /// instead, to the same tree, and removes the file: with roots stored from the anchor height, with no
+    /// root stored, and with no root stored but the root in the latest header.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_invalid_cache_file_falls_back_to_the_rebuild() {
+        let rng = &mut TestRng::default();
+        let plain = sample_chain(rng);
+        let with_roots = sample_chain_with_roots(rng);
+        for (blocks, anchor_height) in [(&plain, Some(ANCHOR_HEIGHT)), (&plain, None), (&with_roots, None)] {
+            let leaves = leaves_of(blocks);
+            let (store, storage_mode) = rocks_with(blocks, anchor_height);
+            let before = snapshot(&store);
+            let tree = nodes(&store);
+            let watermark = before.maps.watermark.unwrap();
+            let has_stored_root = !before.maps.root_map.is_empty();
+            let has_header_root = blocks.last().unwrap().header().commitments_root().is_some();
+            assert_eq!(has_stored_root, anchor_height.is_some());
+            store.cache_block_tree().unwrap();
+            drop(store);
+            let valid = std::fs::read(cache_file(&storage_mode)).unwrap();
+
+            let mut caches = invalid_caches(&valid, watermark, &leaves, rng);
+            // A changed leaf outside the sample changes the root, which only a stored root or a root in
+            // the latest header shows.
+            if has_stored_root || has_header_root {
+                let mut changed = leaves.clone();
+                changed[leaf_outside_the_sample(leaves.len())] = Field::rand(rng);
+                caches.push(("another leaf outside the sample", cache_bytes(&watermark, &tree_of(&changed))));
+            }
+            for (name, bytes) in caches {
+                std::fs::write(cache_file(&storage_mode), bytes).unwrap();
+                let (store, loads) = open_counting(&storage_mode, anchor_height);
+                assert_eq!(loads, REBUILT, "{name}");
+                assert!(!cache_file(&storage_mode).exists(), "{name}");
+                assert!(is_ready(&store), "{name}");
+                assert_eq!(snapshot(&store), before, "{name}");
+                assert_eq!(nodes(&store), tree, "{name}");
+            }
+
+            // The file the store wrote is loaded after all of them.
+            std::fs::write(cache_file(&storage_mode), &valid).unwrap();
+            let (store, loads) = open_counting(&storage_mode, anchor_height);
+            assert_eq!(loads, CACHED);
+            assert_eq!(snapshot(&store), before);
+            assert_eq!(nodes(&store), tree);
+        }
+    }
+
+    /// Returns `bytes`, a cache file, with the checksum of its bytes as they are.
+    #[cfg(feature = "rocks")]
+    fn with_checksum(mut bytes: Vec<u8>) -> Vec<u8> {
+        let end = bytes.len() - 8;
+        let mut checksum = CacheChecksum::new();
+        checksum.update(&bytes[COMMITMENTS_TREE_CACHE_PREFIX.len()..end]);
+        bytes[end..].copy_from_slice(&checksum.finish());
+        bytes
+    }
+
+    /// Ensures the loader rejects the cache file after a change of any one of its bytes, whichever check
+    /// the byte falls under, and loads the unchanged file.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_cache_file_with_a_changed_byte_is_rejected() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let (store, storage_mode) = rocks_with(&blocks, None);
+        let watermark = maps(&store.storage).watermark.unwrap();
+        let path = cache_file(&storage_mode);
+        store.cache_block_tree().unwrap();
+        let valid = std::fs::read(&path).unwrap();
+        let load = || load_cached_commitments_tree(&store.storage, &path, &watermark);
+        assert_eq!(load().unwrap().unwrap().tree(), nodes(&store));
+
+        for index in 0..valid.len() {
+            let mut bytes = valid.clone();
+            bytes[index] ^= 1 << (index % 8);
+            std::fs::write(&path, bytes).unwrap();
+            assert!(load().is_err(), "byte {index}");
+        }
+        // Without a file, there is nothing to load.
+        std::fs::remove_file(&path).unwrap();
+        assert!(load().unwrap().is_none());
+    }
+
+    /// Shows what the checks of a cache file cover once its checksum matches, as it does in a file that
+    /// was written with other content: every byte but the tree's nodes, and of the nodes the top node, the
+    /// sampled leaves, and the nodes beside the path from each sampled leaf to the top. A change of any
+    /// other node is loaded, with or without a stored root: only the checksum covers those nodes.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_checks_of_a_cache_file_with_a_matching_checksum() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        for anchor_height in [Some(ANCHOR_HEIGHT), None] {
+            let (store, storage_mode) = rocks_with(&blocks, anchor_height);
+            let watermark = maps(&store.storage).watermark.unwrap();
+            let path = cache_file(&storage_mode);
+            store.cache_block_tree().unwrap();
+            let valid = std::fs::read(&path).unwrap();
+            assert_eq!(with_checksum(valid.clone()), valid);
+            let tree = store.trees.read().commitments.clone().unwrap();
+            let loads = |bytes: Vec<u8>| {
+                std::fs::write(&path, with_checksum(bytes)).unwrap();
+                load_cached_commitments_tree(&store.storage, &path, &watermark).is_ok()
+            };
+
+            // The file: the prefix, the watermark, the root, the number of nodes, the nodes, the empty
+            // hash, the number of leaves, and the checksum.
+            let (num_nodes, num_leaves) = (tree.tree().len(), tree.number_of_leaves());
+            let nodes_start = COMMITMENTS_TREE_CACHE_PREFIX.len() + (4 + 32 + 8) + 32 + 8;
+            let nodes_end = nodes_start + 32 * num_nodes;
+            assert_eq!(valid.len(), nodes_end + 32 + 8 + 8);
+            for (index, node) in tree.tree().iter().enumerate() {
+                assert_eq!(valid[nodes_start + 32 * index..][..32], node.to_bytes_le().unwrap());
+            }
+
+            // A change of any byte outside the nodes is rejected.
+            for index in (0..nodes_start).chain(nodes_end..valid.len() - 8) {
+                let mut bytes = valid.clone();
+                bytes[index] ^= 1;
+                assert!(!loads(bytes), "byte {index}");
+            }
+
+            // The nodes that the checks read: the top node, and for each sampled leaf its node and the
+            // node beside each node on its way to the top.
+            let first_leaf = num_leaves.next_power_of_two() - 1;
+            let mut checked = HashSet::from([0]);
+            for leaf in sampled_leaves(num_leaves) {
+                let mut node = first_leaf + leaf;
+                checked.insert(node);
+                while node > 0 {
+                    let beside = if node % 2 == 1 { node + 1 } else { node - 1 };
+                    checked.insert(beside);
+                    node = (node - 1) / 2;
+                }
+            }
+            assert!(checked.len() < num_nodes);
+            for node in 0..num_nodes {
+                let mut bytes = valid.clone();
+                bytes[nodes_start + 32 * node] ^= 1;
+                assert_eq!(!loads(bytes), checked.contains(&node), "node {node}");
+            }
+        }
+    }
+
+    /// Shows the limit of the checks of a cache file: no check hashes the tree again. With no root stored
+    /// for the watermark's height and none in the latest header, a file with a valid checksum and the
+    /// stored watermark, whose tree differs from the leaf map in a leaf outside the sample, is loaded.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_cache_file_with_another_leaf_outside_the_sample_is_loaded_without_a_root() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let leaves = leaves_of(&blocks);
+        let (store, storage_mode) = rocks_with(&blocks, None);
+        let before = snapshot(&store);
+        drop(store);
+
+        let mut changed = leaves.clone();
+        changed[leaf_outside_the_sample(leaves.len())] = Field::rand(rng);
+        let tree = tree_of(&changed);
+        std::fs::write(cache_file(&storage_mode), cache_bytes(&before.maps.watermark.unwrap(), &tree)).unwrap();
+        let (store, loads) = open_counting(&storage_mode, None);
+        assert_eq!(loads, CACHED);
+        assert_eq!(store.current_commitments_root().unwrap(), *tree.root());
+        assert_ne!(*tree.root(), before.root);
+    }
+
+    /// Ensures a cache file from another state of the store is not loaded, and the store opens with the
+    /// tree of the stored blocks, rebuilt from the leaf map: after a stop without a new file, as a crash
+    /// is, with blocks added or removed since the file was written, and after another block took the
+    /// place of the latest block.
+    ///
+    /// The block tree's cache file is then from another state too. With it in place, the first open has
+    /// a block tree that is not the tree of the stored blocks: it leaves the maps as they are, or fails,
+    /// and the second open rebuilds the tree.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_stale_cache_file_falls_back_to_the_rebuild() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let fork = sample_block(&blocks[21], RECORDS[21], rng);
+        assert_eq!(fork.commitments().count(), blocks[22].commitments().count());
+        assert_ne!(fork.hash(), blocks[22].hash());
+        let with_fork = [&blocks[..22], std::slice::from_ref(&fork)].concat();
+
+        /// What the first open does while the block tree's cache file from another state is in place.
+        #[derive(Clone, Copy, PartialEq)]
+        enum FirstOpen {
+            /// The block tree ends below the stored blocks: the tree opens behind, and nothing is written.
+            Behind,
+            /// The block tree ends above the stored blocks: the open fails.
+            Fails,
+            /// The block tree ends at the latest block: the tree is rebuilt.
+            Rebuilds,
+        }
+        type Store = BlockStore<CurrentNetwork, BlockDB<CurrentNetwork>>;
+        type Change = fn(&Store, &[Block<CurrentNetwork>], &Block<CurrentNetwork>);
+        // The latest block when the files are written, the change after it, and the latest block then.
+        let cases: [(&str, usize, Change, usize, FirstOpen); 6] = [
+            (
+                "a block with record commitments added",
+                21,
+                |store, blocks, _| insert(store, &blocks[22], true),
+                22,
+                FirstOpen::Behind,
+            ),
+            (
+                "a block without record commitments added",
+                19,
+                |store, blocks, _| insert(store, &blocks[20], true),
+                20,
+                FirstOpen::Behind,
+            ),
+            (
+                "several blocks added",
+                17,
+                |store, blocks, _| blocks[18..=23].iter().for_each(|block| insert(store, block, false)),
+                23,
+                FirstOpen::Behind,
+            ),
+            (
+                "a block with record commitments removed",
+                22,
+                |store, _, _| store.remove_last_n(1).unwrap(),
+                21,
+                FirstOpen::Fails,
+            ),
+            (
+                "a block without record commitments removed",
+                21,
+                |store, _, _| store.remove_last_n(1).unwrap(),
+                20,
+                FirstOpen::Fails,
+            ),
+            (
+                "another block at the same height, with as many leaves",
+                22,
+                |store, _, fork| {
+                    store.remove_last_n(1).unwrap();
+                    insert(store, fork, true);
+                },
+                22,
+                FirstOpen::Rebuilds,
+            ),
+        ];
+        for (anchor_height, stale_block_tree) in
+            [(Some(ANCHOR_HEIGHT), true), (Some(ANCHOR_HEIGHT), false), (None, true), (None, false)]
+        {
+            for (name, cached_tip, change, tip, first_open) in cases {
+                let name = format!("{name}, anchor height {anchor_height:?}, stale block tree: {stale_block_tree}");
+                let (store, storage_mode) = rocks_with(&blocks[..=cached_tip], anchor_height);
+                store.cache_block_tree().unwrap();
+                change(&store, &blocks, &fork);
+                let before = snapshot(&store);
+                // The store stops without new files.
+                drop(store);
+                assert!(cache_file(&storage_mode).exists(), "{name}");
+                assert!(block_tree_cache_file(&storage_mode).exists(), "{name}");
+
+                let first_open = match stale_block_tree {
+                    true => first_open,
+                    false => {
+                        std::fs::remove_file(block_tree_cache_file(&storage_mode)).unwrap();
+                        FirstOpen::Rebuilds
+                    }
+                };
+                match first_open {
+                    FirstOpen::Behind => {
+                        let (store, loads) = open_counting(&storage_mode, anchor_height);
+                        assert_eq!(loads, (0, 0), "{name}");
+                        assert!(!is_ready(&store), "{name}");
+                        assert_eq!(maps(&store.storage), before.maps, "{name}");
+                        assert!(!cache_file(&storage_mode).exists(), "{name}");
+                    }
+                    FirstOpen::Fails => assert!(open_rocks(&storage_mode, anchor_height).is_err(), "{name}"),
+                    FirstOpen::Rebuilds => {}
+                }
+
+                let (store, loads) = open_counting(&storage_mode, anchor_height);
+                assert_eq!(loads, REBUILT, "{name}");
+                assert!(!cache_file(&storage_mode).exists(), "{name}");
+                assert!(!block_tree_cache_file(&storage_mode).exists(), "{name}");
+                assert!(is_ready(&store), "{name}");
+                assert_eq!(snapshot(&store), before, "{name}");
+                let stored = if name.starts_with("another block") { &with_fork[..] } else { &blocks[..=tip] };
+                assert_tree_holds(&store, stored, anchor_height);
+            }
+        }
+
+        // A file that the store wrote before it removed blocks is its tree again once the same blocks are
+        // back: the watermark's block hash fixes every leaf.
+        let (store, storage_mode) = rocks_with(&blocks[..=22], Some(ANCHOR_HEIGHT));
+        store.cache_block_tree().unwrap();
+        let before = snapshot(&store);
+        store.remove_last_n(3).unwrap();
+        for block in &blocks[20..=22] {
+            insert(&store, block, true);
+        }
+        drop(store);
+        let (store, loads) = open_counting(&storage_mode, Some(ANCHOR_HEIGHT));
+        assert_eq!(loads, CACHED);
+        assert_eq!(snapshot(&store), before);
+        assert_tree_holds(&store, &blocks[..=22], Some(ANCHOR_HEIGHT));
+    }
 }
