@@ -158,8 +158,19 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
         self.fee_store().finish_atomic()
     }
 
+    /// Marks the storage as one that may hold a built-in transaction, so that builds which do not know
+    /// that type refuse to open it. Storage without a schema version does nothing.
+    fn allow_builtins(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Stores the given `transaction` into storage.
     fn insert(&self, transaction: &Transaction<N>) -> Result<()> {
+        // Mark the storage before it holds the first built-in transaction.
+        if transaction.is_builtin() {
+            self.allow_builtins()?;
+        }
+
         atomic_batch_scope!(self, {
             match transaction {
                 Transaction::Deploy(..) => {
