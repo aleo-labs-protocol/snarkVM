@@ -99,6 +99,11 @@ impl<N: Network> TransactionStorage<N> for TransactionDB<N> {
         &self.builtin_map
     }
 
+    /// Stamps the database with the version that a built-in transaction needs.
+    fn allow_builtins(&self) -> Result<()> {
+        self.builtin_map.raise_storage_version(rocksdb::StorageVersion::V3)
+    }
+
     /// Returns the deployment store.
     fn deployment_store(&self) -> &DeploymentStore<N, Self::DeploymentStorage> {
         &self.deployment_store
