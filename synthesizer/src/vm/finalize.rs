@@ -891,9 +891,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             .finalize_builtin(&process, signed, state, &mut vote_committee)
                             .map_err(|e| e.to_string())?
                         {
-                            // The fee is checked above, before the compute spend is counted.
-                            // Note: This will abort the entire atomic batch.
-                            BuiltinOutcome::UnpayableFee => Err(anyhow!("Unpayable built-in fee in finalize")),
                             BuiltinOutcome::Accepted(operations) => {
                                 ConfirmedTransaction::accepted_builtin(counter, transaction.clone(), operations)
                             }
