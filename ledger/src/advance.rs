@@ -217,6 +217,10 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// It is still possible that a *previously* valid block is rejected by a call to this function,
     /// if the ledger advanced between calling `prepare_advance_to_next_*_block` and passing it to this function.
     ///
+    /// This function rejects a block below `ConsensusVersion::V25` whose header has a commitments root, and a
+    /// block from that version on whose header has none, as [`Self::check_next_block`] does.
+    /// It does not run the other checks of the block.
+    ///
     /// From `ConsensusVersion::V25` on, this function first waits, without `advance_lock`, until the record
     /// commitments tree of the block store is ready, and fails if the tree stays behind.
     /// It does not wait for a block that is not the direct successor of the latest block.
@@ -248,6 +252,16 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
                 current_height + 1 == block.height(),
                 "The given block is not the direct successor of the latest block"
             );
+        }
+        // A header has a commitments root from `ConsensusVersion::V25` on, and none below. A caller can advance
+        // without a check. The block store compares the root with the root of its tree.
+        let needs_root = N::CONSENSUS_VERSION(block.height())? >= ConsensusVersion::V25;
+        match (block.header().commitments_root(), needs_root) {
+            (Some(found), false) => {
+                bail!("Commitments root is present in block {} (found '{found}', expected none)", block.height())
+            }
+            (None, true) => bail!("Commitments root is missing in block {}", block.height()),
+            (None, false) | (Some(_), true) => (),
         }
         // Update the VM.
         self.vm.add_next_block(block).with_context(|| "Failed to add block to VM")?;
