@@ -156,6 +156,9 @@ pub enum Instruction<N: Network> {
     ECDSAVerifySha3_512Raw(ECDSAVerifySha3_512Raw<N>),
     /// Computes whether `signature` is valid for the given Ethereum `address` and `message` using ECDSA with SHA3-512 and raw inputs.
     ECDSAVerifySha3_512Eth(ECDSAVerifySha3_512Eth<N>),
+    /// Computes whether `signature` is a valid ECDSA signature over NIST P-521 for `public_key` on the SHA-512
+    /// digest of `message`, storing the outcome in `destination`.
+    ECDSAVerifyP521Sha512(ECDSAVerifyP521Sha512<N>),
     /// Gets a dynamic record entry.
     GetRecordDynamic(GetRecordDynamic<N>),
     /// Computes whether `first` is greater than `second` as a boolean, storing the outcome in `destination`.
@@ -484,6 +487,9 @@ macro_rules! instruction {
             CommitPED64Raw,
             CommitPED128Raw,
 
+            // New opcodes added in `ConsensusVersion::V25`
+            ECDSAVerifyP521Sha512,
+
             // New opcodes should be added here, with a comment on which consensus version they were added in.
         }}
     };
@@ -708,7 +714,7 @@ mod tests {
         // Sanity check the number of instructions is unchanged.
         // Note that the number of opcodes **MUST NOT** exceed u16::MAX.
         assert_eq!(
-            129,
+            130,
             Instruction::<CurrentNetwork>::OPCODES.len(),
             "Update me if the number of instructions changes."
         );

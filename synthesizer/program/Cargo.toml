@@ -75,6 +75,9 @@ features = [ "sha3" ]
 [dev-dependencies.bincode]
 workspace = true
 
+[dev-dependencies.hex]
+workspace = true
+
 [dev-dependencies.k256]
 workspace = true
 
