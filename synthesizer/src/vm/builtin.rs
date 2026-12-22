@@ -103,12 +103,18 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             body.function_name()
         );
         // The restrictions list applies to the call that the action mirrors, as it applies to the transitions
-        // of an execution.
+        // of an execution: at the height of the tip that the block at `height` extends.
         let (program_id, function_name) =
             (builtin_program_id(&body.action), Identifier::from_str(body.function_name())?);
+        let tip_height = height.checked_sub(1).ok_or_else(|| anyhow!("Built-in transactions are not in genesis"))?;
         ensure!(
-            !self.restrictions.is_call_restricted(&program_id, &function_name, &builtin_inputs(&body.action), height),
-            "Built-in transaction calls '{program_id}/{function_name}' with a restriction at height {height}"
+            !self.restrictions.is_call_restricted(
+                &program_id,
+                &function_name,
+                &builtin_inputs(&body.action),
+                tip_height
+            ),
+            "Built-in transaction calls '{program_id}/{function_name}' with a restriction at height {tip_height}"
         );
         ensure!(
             self.block_store().get_block_hash(0)? == Some(body.genesis),
