@@ -25,6 +25,7 @@ pub(crate) use commitments_tree::CommitmentsMapsWrite;
 use commitments_tree::{
     BuildingTree,
     COMMITMENTS_TREE_BEHIND,
+    check_header_commitments_root,
     commitment_leaves,
     insert_block_commitments,
     open_commitments_tree,
@@ -1728,6 +1729,9 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     }
 
     /// Stores the given block into storage.
+    ///
+    /// While the record commitments tree is ready, fails, and changes nothing, if the block's header has
+    /// a commitments root other than the tree's root after the block.
     pub fn insert(&self, block: &Block<N>) -> Result<()> {
         let prepared = self.prepared_roots.lock();
         ensure!(prepared.is_none(), "Cannot insert a block while a block tree root is waiting to be installed");
@@ -1736,12 +1740,18 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         Self::ensure_next_height(&trees, block)?;
         // While the record commitments tree is behind, the block adds nothing to it or to its maps.
         let leaves = match trees.commitments {
-            Some(_) => commitment_leaves(block),
+            Some(_) => commitment_leaves(block.transactions()),
             None => Vec::new(),
         };
         let leaves_before = trees.commitments.as_ref().map(|tree| tree.number_of_leaves());
         // Append the block hash and record commitments to the trees in place.
         Self::append(&mut trees, block, &leaves, None)?;
+        // Check the header's commitments root against the tree, removing the appended leaves again if it differs.
+        if let Some(root) = trees.commitments.as_ref().map(|tree| *tree.root())
+            && let Err(error) = check_header_commitments_root(block.header(), root)
+        {
+            return Self::undo_append(&mut trees, leaves.len(), error);
+        }
         let commitments = match (leaves_before, &trees.commitments) {
             (Some(leaves_before), Some(tree)) => {
                 Some(self.commitments_update(block.height(), leaves_before, leaves.len(), *tree.root())?)
@@ -1763,6 +1773,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     }
 
     /// Stores `block` and retains the block tree root and the record commitments root that contain it.
+    /// Fails as [`Self::insert`] does for a header with another commitments root.
     ///
     /// The live trees are unchanged, and `insert` and `remove_last_n` fail until the roots are
     /// installed or dropped. `commit_paused_writes_and_publish_block_tree` appends
@@ -1781,8 +1792,9 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             let block_root = trees.block.append_root(&[block.hash().to_bits_le()])?;
             match &trees.commitments {
                 Some(tree) => {
-                    let leaves = commitment_leaves(block);
+                    let leaves = commitment_leaves(block.transactions());
                     let root = tree.append_root(&leaves)?;
+                    check_header_commitments_root(block.header(), root)?;
                     let update =
                         self.commitments_update(block.height(), tree.number_of_leaves(), leaves.len(), root)?;
                     (PreparedRoots { block: block_root, commitments: Some(root) }, Some(update))
@@ -1813,7 +1825,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         // Hold the live trees exclusive until the batch write returns.
         let mut trees = self.trees.write();
         let leaves = match roots.commitments {
-            Some(_) => commitment_leaves(block),
+            Some(_) => commitment_leaves(block.transactions()),
             None => Vec::new(),
         };
         // Append the block to the trees in place, removing it again if the batch write fails.
@@ -2240,8 +2252,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             "Cannot compute the record commitments root of block {height}: it is not the next block"
         );
         let Some(tree) = &trees.commitments else { bail!("{COMMITMENTS_TREE_BEHIND}") };
-        let leaves = transactions.commitments().map(|commitment| commitment.to_bits_le()).collect::<Vec<_>>();
-        tree.append_root(&leaves)
+        tree.append_root(&commitment_leaves(transactions))
     }
 }
 
