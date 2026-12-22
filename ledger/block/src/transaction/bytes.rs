@@ -97,14 +97,19 @@ impl<N: Network> FromBytes for Transaction<N> {
                 let id = N::TransactionID::read_le(&mut reader)?;
                 // Read the signed built-in call.
                 let signed = SignedBuiltin::read_unverified(&mut reader)?;
-                // Initialize the transaction. The signature is verified in both modes, because the
-                // transaction ID does not cover it.
+                // Initialize the transaction. An unchecked read trusts the ID and the signature, as it trusts
+                // the ID and the proofs of the other transactions. The VM checks both for every built-in that it
+                // admits or finds in a block.
                 //
-                // Hazard: `from_builtin` runs `BuiltinBody::validate` on every read, with no block height,
-                // including reads of stored blocks. So its rules, such as the minimum bond, the commission
-                // limit and `N::MAX_FEE`, are part of the stored format. A rule may be loosened, but a
-                // tightened rule would stop stored blocks from decoding.
-                let transaction = Self::from_builtin(signed).map_err(|e| error(e.to_string()))?;
+                // Hazard: `BuiltinBody::validate` runs on every read, with no block height, including reads
+                // of stored blocks. So its rules, such as the minimum bond, the commission limit and
+                // `N::MAX_FEE`, are part of the stored format. A rule may be loosened, but a tightened rule
+                // would stop stored blocks from decoding.
+                let transaction = match unchecked {
+                    true => signed.body.validate().map(|()| Self::Builtin(id, Box::new(signed))),
+                    false => Self::from_builtin(signed),
+                }
+                .map_err(|e| error(e.to_string()))?;
                 // Return the ID and the transaction.
                 (id, transaction)
             }
