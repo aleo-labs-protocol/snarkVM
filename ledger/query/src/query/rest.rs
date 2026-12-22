@@ -127,7 +127,7 @@ pub struct RestError {
     /// The top-level error message.
     message: String,
     /// The chain of errors that led to the top-level error.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     chain: Vec<String>,
 }
 
@@ -135,7 +135,8 @@ impl RestError {
     /// Converts a `RestError` into an `anyhow::Error`.
     pub fn parse(self) -> anyhow::Error {
         let mut error: Option<anyhow::Error> = None;
-        for next in self.chain.into_iter() {
+        // The chain ends at the root cause, which is the innermost error.
+        for next in self.chain.into_iter().rev() {
             if let Some(previous) = error {
                 error = Some(previous.context(next));
             } else {
@@ -508,6 +509,27 @@ mod tests {
     /// given up on a pooled connection looks like to a client still holding it.
     fn abandoning_node() -> (String, Arc<AtomicUsize>) {
         node(|stream| answer_requests(stream, 1))
+    }
+
+    /// A JSON error of a node without a chain of causes. A node leaves an empty chain out.
+    const ERROR: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 52\r\n\r\n{\"message\":\"Missing block\",\"error_type\":\"not_found\"}";
+
+    /// A JSON error of a node with a chain of causes, which ends at the root cause.
+    const ERROR_WITH_CHAIN: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 95\r\n\r\n{\"message\":\"Missing block\",\"error_type\":\"not_found\",\"chain\":[\"Missing hash\",\"Closed database\"]}";
+
+    #[test]
+    fn a_json_error_is_read_without_and_with_a_chain() {
+        for (reply, expected) in [
+            (ERROR, vec!["not_found: Missing block"]),
+            (ERROR_WITH_CHAIN, vec!["not_found: Missing block", "Missing hash", "Closed database"]),
+        ] {
+            let (url, _) = stalling_node(reply);
+            let query = bounded_query(&url, Duration::from_secs(5), Duration::from_secs(5));
+            let error = query.current_block_height().unwrap_err();
+            // The first message is the endpoint that failed.
+            let messages: Vec<_> = error.chain().skip(1).map(ToString::to_string).collect();
+            assert_eq!(messages, expected);
+        }
     }
 
     /// A timeout is not a lost request, so it is not asked again: the bounds
