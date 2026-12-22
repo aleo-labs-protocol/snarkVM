@@ -126,7 +126,8 @@
 //! the leaf map only if all of these hold, and rebuilds it from the leaf map if any does not:
 //! - the prefix matches;
 //! - the watermark in the file is the stored watermark: the same height, block hash and number of leaves;
-//! - the tree's nodes decode, the checksum follows them at once, and it matches;
+//! - the file has the length of a file for that number of leaves;
+//! - the tree's nodes decode, and the checksum matches;
 //! - the nodes are a tree of the stored number of leaves whose root follows from its top node;
 //! - the tree's root is the root stored for the watermark's height, if that height has one, and the
 //!   commitments root in the latest header, if that header has one;
@@ -149,7 +150,8 @@
 //! without writing a file has none at its next open. The file is written without the trees' lock, and in
 //! place: a write that is interrupted leaves a file that fails the checks. The open reads the file once,
 //! through the checksum, into the tree's nodes, so it holds no second copy of the file. It compares the
-//! watermark before it reads the nodes, so a file from another state of the store costs one read.
+//! watermark and the length before it reads the nodes, so a file from another state of the store, or of
+//! another length, costs one read.
 //!
 //! The tree the steps build while the tree is *behind* is not cached.
 //!
@@ -862,6 +864,28 @@ fn write_commitments_tree_cache<N: Network>(
     Ok(())
 }
 
+/// Returns the length of the cache file of a tree at `watermark`, which follows from its number of
+/// leaves.
+///
+/// The number of nodes is the one that `MerkleTree::from_state` requires for a number of leaves: the nodes
+/// above the leaf level, which has the next power of two of places, then the leaves, and one empty leaf
+/// after an odd number of leaves above one. A tree without leaves has its top node alone.
+#[cfg(feature = "rocks")]
+fn commitments_tree_cache_length<N: Network>(watermark: &CommitmentsWatermark<N>) -> Result<u128> {
+    let leaves = u128::from(watermark.leaves);
+    let padding = if leaves > 1 { leaves % 2 } else { 0 };
+    let nodes = (leaves.next_power_of_two() - 1 + leaves + padding).max(1);
+    let field = u128::try_from(Field::<N>::size_in_bytes())?;
+    let count = u128::try_from(std::mem::size_of::<u64>())?;
+    let mut unmarked = Vec::new();
+    watermark.write_unmarked(&mut unmarked)?;
+    // The `bincode` form of the state: the root, the number of nodes, the nodes, the empty hash, and the
+    // number of leaves.
+    let state = field + count + nodes * field + field + count;
+    let fixed = COMMITMENTS_TREE_CACHE_PREFIX.len() + unmarked.len() + CacheChecksum::LENGTH;
+    Ok(u128::try_from(fixed)? + state)
+}
+
 /// Returns no tree: without the `rocks` feature, no store keeps a cache file.
 #[cfg(not(feature = "rocks"))]
 fn load_cached_commitments_tree<N: Network, B: BlockStorage<N>>(
@@ -888,7 +912,8 @@ fn load_cached_commitments_tree<N: Network, B: BlockStorage<N>>(
     };
     // The checksum is the end of the file, and covers the bytes between the prefix and itself.
     let fixed_length = u64::try_from(COMMITMENTS_TREE_CACHE_PREFIX.len() + CacheChecksum::LENGTH)?;
-    let Some(checksummed_length) = file.metadata()?.len().checked_sub(fixed_length) else {
+    let length = file.metadata()?.len();
+    let Some(checksummed_length) = length.checked_sub(fixed_length) else {
         bail!("The cache file is cut short");
     };
     let mut prefix = [0; COMMITMENTS_TREE_CACHE_PREFIX.len()];
@@ -909,18 +934,21 @@ fn load_cached_commitments_tree<N: Network, B: BlockStorage<N>>(
         watermark.height,
         watermark.block_hash
     );
+    // The watermark fixes the length of the file, so a file of another length is not read further.
+    let expected_length = commitments_tree_cache_length(watermark)?;
+    ensure!(
+        u128::from(length) == expected_length,
+        "The cache file has {length} bytes, and the file of a tree of {leaves} leaves has {expected_length}"
+    );
     // The state is not used before the checksum of its bytes is known to match.
     let state: MerkleTreeState<'_, N> = bincode::deserialize_from(&mut reader)?;
-    // The checksum covers what was read, so the state must end where the checksum begins.
-    ensure!(
-        std::io::BufRead::fill_buf(&mut reader)?.is_empty(),
-        "The cache file holds bytes between the tree and the checksum"
-    );
     let checksum = reader.into_inner().checksum.finish();
     let mut stored_checksum = [0; CacheChecksum::LENGTH];
     file.read_exact(&mut stored_checksum)?;
     ensure!(checksum == stored_checksum, "The cache file does not match its checksum");
     let tree: CommitmentsTree<N> = N::merkle_tree_bhp_from_state(state)?;
+    // A tree of the watermark's leaves has the nodes that the length of the file leaves room for, so the
+    // decode read, and the checksum covered, every byte between the watermark and the checksum.
     ensure!(
         u64::try_from(tree.number_of_leaves())? == watermark.leaves,
         "The tree in the cache file has {} leaves, and the maps hold {}",
@@ -4567,11 +4595,9 @@ mod tests {
             ("cut short in the checksum", valid[..length - 8].to_vec()),
             ("cut short by one byte", valid[..length - 1].to_vec()),
             ("one byte too long", [valid, &[0]].concat()),
-            ("a byte between the tree and its checksum", {
-                let (checksummed, checksum) = valid.split_at(length - CacheChecksum::LENGTH);
-                [checksummed, &[0], checksum].concat()
-            }),
-            ("a byte between the tree and the checksum of both", {
+            ("one byte more in the tree", with_checksum([&valid[..length / 2], &[0], &valid[length / 2..]].concat())),
+            ("one byte less in the tree", with_checksum([&valid[..length / 2], &valid[length / 2 + 1..]].concat())),
+            ("one byte more between the tree and the checksum", {
                 let (checksummed, checksum) = valid.split_at(length - CacheChecksum::LENGTH);
                 with_checksum([checksummed, &[0], checksum].concat())
             }),
@@ -4609,6 +4635,35 @@ mod tests {
                 cache_bytes(&watermark, &tree_of(&leaves))
             }),
         ]
+    }
+
+    /// Ensures the length that the loader requires of a cache file is the length of the file that the
+    /// writer writes, for trees around the numbers of leaves at which the number of nodes changes shape:
+    /// none, one, odd and even numbers, powers of two, and one more.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_cache_file_length_follows_from_the_number_of_leaves() {
+        let rng = &mut TestRng::default();
+        let leaves = (0..65).map(|_| Field::rand(rng)).collect::<Vec<_>>();
+        for count in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
+            let watermark = CommitmentsWatermark::<CurrentNetwork> {
+                height: rng.random(),
+                block_hash: rng.random(),
+                leaves: u64::try_from(count).unwrap(),
+                size_checked: true,
+            };
+            let file = cache_bytes(&watermark, &tree_of(&leaves[..count]));
+            let expected = commitments_tree_cache_length(&watermark).unwrap();
+            assert_eq!(u128::try_from(file.len()).unwrap(), expected, "{count} leaves");
+        }
+        // A number of leaves that no tree has gives a length, which no file has.
+        let watermark = CommitmentsWatermark::<CurrentNetwork> {
+            height: 0,
+            block_hash: rng.random(),
+            leaves: u64::MAX,
+            size_checked: true,
+        };
+        assert!(commitments_tree_cache_length(&watermark).unwrap() > u128::from(u64::MAX));
     }
 
     /// Returns the first leaf index of a tree of `leaves` leaves that is not checked against the leaf map.
