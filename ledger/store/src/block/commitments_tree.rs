@@ -4744,4 +4744,207 @@ mod tests {
         assert_eq!(snapshot(&store), before);
         assert_tree_holds(&store, &blocks[..=22], Some(ANCHOR_HEIGHT));
     }
+
+    /// Ensures a store whose tree came from the cache file and a store whose tree was rebuilt from the leaf
+    /// map give the same roots, nodes, maps and commitment paths through later inserts and removals.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_cached_tree_equals_the_rebuilt_tree_through_inserts_and_removals() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        for anchor_height in [Some(ANCHOR_HEIGHT), None] {
+            let open = |cache: bool| {
+                let (store, storage_mode) = rocks_with(&blocks[..=14], anchor_height);
+                if cache {
+                    store.cache_block_tree().unwrap();
+                }
+                drop(store);
+                let (store, loads) = open_counting(&storage_mode, anchor_height);
+                assert_eq!(loads, if cache { CACHED } else { REBUILT });
+                store
+            };
+            let (cached, rebuilt) = (open(true), open(false));
+            let mut tip = 14;
+            let compare = |tip: usize| {
+                assert_eq!(snapshot(&cached), snapshot(&rebuilt), "at block {tip}");
+                assert_eq!(nodes(&cached), nodes(&rebuilt), "at block {tip}");
+                assert_tree_holds(&cached, &blocks[..=tip], anchor_height);
+                // The root is an anchor, and has paths, only from the anchor height on.
+                let leaves = leaves_of(&blocks[..=tip]);
+                let has_paths = anchor_height.is_some_and(|anchor_height| tip >= anchor_height as usize);
+                for chunk in leaves.chunks(CurrentNetwork::MAX_INPUTS) {
+                    let (paths, expected) = (cached.get_commitment_paths(chunk), rebuilt.get_commitment_paths(chunk));
+                    assert_eq!(paths.is_ok(), has_paths, "at block {tip}");
+                    assert_eq!(paths.as_ref().ok(), expected.as_ref().ok(), "at block {tip}");
+                    if let Ok((root, paths)) = paths {
+                        for (commitment, path) in chunk.iter().zip_eq(&paths) {
+                            assert!(CurrentNetwork::verify_merkle_path_bhp(path, &root, &commitment.to_bits_le()));
+                        }
+                    }
+                }
+            };
+            compare(tip);
+            // Inserts, direct and in paused batches, then removals through blocks with and without record
+            // commitments, then inserts again.
+            for (step, target) in [18usize, 24, 21, 20, 16, 15, 22, 9, 24].into_iter().enumerate() {
+                while tip < target {
+                    tip += 1;
+                    let next = &blocks[tip];
+                    let root_after = cached.commitments_root_after(next.height(), next.transactions()).unwrap();
+                    assert_eq!(rebuilt.commitments_root_after(next.height(), next.transactions()).unwrap(), root_after);
+                    insert(&cached, next, step % 2 == 0);
+                    insert(&rebuilt, next, step % 2 == 0);
+                    assert_eq!(cached.current_commitments_root().unwrap(), root_after);
+                    compare(tip);
+                }
+                if tip > target {
+                    let n = u32::try_from(tip - target).unwrap();
+                    cached.remove_last_n(n).unwrap();
+                    rebuilt.remove_last_n(n).unwrap();
+                    tip = target;
+                    compare(tip);
+                }
+            }
+        }
+    }
+
+    /// Ensures the cache file of each tree is used whatever the state of the other's: a missing file or
+    /// one that fails to load makes only its own tree rebuild.
+    #[cfg(feature = "rocks")]
+    #[test]
+    #[tracing_test::traced_test]
+    fn test_tree_cache_files_are_independent() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let (store, storage_mode) = rocks_with(&blocks, Some(ANCHOR_HEIGHT));
+        let before = snapshot(&store);
+        let block_root = store.get_block_tree_root();
+        store.cache_block_tree().unwrap();
+        drop(store);
+        let (block_path, commitments_path) = (block_tree_cache_file(&storage_mode), cache_file(&storage_mode));
+        let block_cache = std::fs::read(&block_path).unwrap();
+        let commitments_cache = std::fs::read(&commitments_path).unwrap();
+        let garbage = |valid: &[u8], prefix: usize| [&valid[..prefix], &[0xff; 64]].concat();
+
+        // The lines that an open logs for the block tree: one of them per open.
+        const BLOCK_TREE_CACHED: &str = "Loading the cached block tree from";
+        const BLOCK_TREE_FAILED: &str = "Failed to load the cached block tree";
+        const BLOCK_TREE_REBUILT: &str = "Creating the block tree from scratch";
+        let block_tree_lines = || {
+            let counts = std::cell::Cell::new((0, 0, 0));
+            logs_assert(|lines: &[&str]| {
+                let count = |text: &str| lines.iter().filter(|line| line.contains(text)).count();
+                counts.set((count(BLOCK_TREE_CACHED), count(BLOCK_TREE_FAILED), count(BLOCK_TREE_REBUILT)));
+                Ok(())
+            });
+            counts.get()
+        };
+
+        // The block tree's file, the commitments tree's file, whether the block tree is loaded from its
+        // file, and the loads of the commitments tree.
+        let cases = [
+            (Some(block_cache.clone()), Some(commitments_cache.clone()), true, CACHED),
+            (Some(block_cache.clone()), None, true, REBUILT),
+            (Some(block_cache.clone()), Some(garbage(&commitments_cache, 24)), true, REBUILT),
+            (Some(block_cache.clone()), Some(garbage(&commitments_cache, 0)), true, REBUILT),
+            (None, Some(commitments_cache.clone()), false, CACHED),
+            (Some(garbage(&block_cache, 12)), Some(commitments_cache.clone()), false, CACHED),
+            (None, None, false, REBUILT),
+        ];
+        for (case, (block_file, commitments_file, block_tree_cached, commitments_loads)) in
+            cases.into_iter().enumerate()
+        {
+            let garbage_block_file = block_file.as_ref().is_some_and(|bytes| *bytes != block_cache);
+            for (path, file) in [(&block_path, block_file), (&commitments_path, commitments_file)] {
+                match file {
+                    Some(bytes) => std::fs::write(path, bytes).unwrap(),
+                    None => assert!(!path.exists(), "case {case}"),
+                }
+            }
+            let lines_before = block_tree_lines();
+            let (store, loads) = open_counting(&storage_mode, Some(ANCHOR_HEIGHT));
+            let lines = block_tree_lines();
+            let lines = (lines.0 - lines_before.0, lines.1 - lines_before.1, lines.2 - lines_before.2);
+            match (block_tree_cached, garbage_block_file) {
+                (true, _) => assert_eq!(lines, (1, 0, 0), "case {case}"),
+                (false, true) => assert_eq!(lines, (1, 1, 0), "case {case}"),
+                (false, false) => assert_eq!(lines, (0, 0, 1), "case {case}"),
+            }
+            assert_eq!(loads, commitments_loads, "case {case}");
+            assert!(!block_path.exists() && !commitments_path.exists(), "case {case}");
+            assert_eq!(store.get_block_tree_root(), block_root, "case {case}");
+            assert_eq!(snapshot(&store), before, "case {case}");
+        }
+
+        // A failure to write one file does not stop the write of the other: a directory is in its place.
+        let (store, _) = open_counting(&storage_mode, Some(ANCHOR_HEIGHT));
+        for (blocked, written) in [(&block_path, &commitments_path), (&commitments_path, &block_path)] {
+            std::fs::create_dir(blocked).unwrap();
+            assert!(store.cache_block_tree().is_err());
+            assert!(written.is_file());
+            std::fs::remove_dir(blocked).unwrap();
+            std::fs::remove_file(written).unwrap();
+        }
+    }
+
+    /// Ensures a secondary instance neither reads nor removes the cache file of its primary, and writes
+    /// none: it rebuilds its tree from the leaf map.
+    ///
+    /// Only one non-test database can be open per process, so each instance runs in its own.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_secondary_ignores_the_cache_file() {
+        use std::{env, path::PathBuf, process::Command};
+
+        const ROLE: &str = "CACHE_FILE_TEST_ROLE";
+        const PRIMARY: &str = "CACHE_FILE_TEST_PRIMARY";
+        const SECONDARY: &str = "CACHE_FILE_TEST_SECONDARY";
+
+        if let Ok(role) = env::var(ROLE) {
+            let rng = &mut TestRng::from_seed(1);
+            let blocks = sample_chain(rng);
+            let primary = PathBuf::from(env::var(PRIMARY).unwrap());
+            if role == "primary" {
+                let storage_mode = StorageMode::Custom(primary, None);
+                let store = open_rocks(&storage_mode, Some(ANCHOR_HEIGHT)).unwrap();
+                for block in &blocks {
+                    store.insert(block).unwrap();
+                }
+                store.cache_block_tree().unwrap();
+                assert!(cache_file(&storage_mode).exists());
+                return;
+            }
+            let secondary = PathBuf::from(env::var(SECONDARY).unwrap());
+            let storage_mode = StorageMode::Custom(primary, Some(secondary));
+            let (store, loads) = open_counting(&storage_mode, Some(ANCHOR_HEIGHT));
+            assert_eq!(loads, REBUILT);
+            assert_tree_holds(&store, &blocks, Some(ANCHOR_HEIGHT));
+            store.cache_block_tree().unwrap();
+            return;
+        }
+
+        let (primary, secondary) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let run = |role: &str| {
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["block::commitments_tree::tests::test_secondary_ignores_the_cache_file", "--exact"])
+                .env(ROLE, role)
+                .env(PRIMARY, primary.path())
+                .env(SECONDARY, secondary.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{role} failed: {stdout}");
+            // A test name that matches nothing also exits successfully.
+            assert!(stdout.contains("1 passed"), "{role} ran no test: {stdout}");
+        };
+        run("primary");
+        let files =
+            |directory: &Path| ["block_tree", "commitments_tree"].map(|name| std::fs::read(directory.join(name)).ok());
+        let cached = files(primary.path());
+        assert!(cached.iter().all(|file| file.is_some()));
+        run("secondary");
+        // The primary's files are as they were, and the secondary's directory has none.
+        assert_eq!(files(primary.path()), cached);
+        assert_eq!(files(secondary.path()), [None, None]);
+    }
 }
