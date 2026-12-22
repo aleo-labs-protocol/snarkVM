@@ -17,8 +17,6 @@
 //! encodings of every action, the frames a reader must refuse, the assertions of the function
 //! bodies that `BuiltinAction::validate` checks, and the number of writes of each finalize scope.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-
 use snarkvm_console::{
     account::{PrivateKey, Signature},
     network::{MainnetV0, prelude::*},
@@ -26,7 +24,7 @@ use snarkvm_console::{
     types::{Address, Field},
 };
 use snarkvm_ledger_block::{BuiltinAction, BuiltinBody, ConfirmedTransaction, SignedBuiltin, Transaction};
-use snarkvm_synthesizer_program::{Command, FinalizeCore, FinalizeOperation, Instruction, Operand, Program};
+use snarkvm_synthesizer_program::{Command, FinalizeOperation, Instruction, Program};
 
 use serde_json::{Value, json};
 
@@ -451,172 +449,6 @@ fn function_bodies_are_the_ones_that_validate_mirrors() -> Result<()> {
     Ok(())
 }
 
-/// What a path through a finalize scope has fixed so far.
-#[derive(Clone, Default)]
-struct PathFacts {
-    /// The registers whose boolean value the path fixes, by name.
-    booleans: HashMap<String, bool>,
-    /// The mapping and key of each entry that a `get` has read since the last `remove` from the
-    /// mapping. The entry is present, as a `get` of an absent key fails the scope.
-    read: HashSet<(String, String)>,
-}
-
-impl PathFacts {
-    /// Returns the boolean value of `operand`, if the path fixes it.
-    fn boolean(&self, operand: &Operand<CurrentNetwork>) -> Option<bool> {
-        match operand.to_string().as_str() {
-            "true" => Some(true),
-            "false" => Some(false),
-            register => self.booleans.get(register).copied(),
-        }
-    }
-
-    /// Returns the facts of the path on which the operands are equal, or unequal if `equal` is
-    /// `false`. Returns `None` if the path fixes the opposite.
-    fn assume(&self, first: &Operand<CurrentNetwork>, second: &Operand<CurrentNetwork>, equal: bool) -> Option<Self> {
-        let known = match (first == second, self.boolean(first), self.boolean(second)) {
-            (true, ..) => Some(true),
-            (false, Some(first), Some(second)) => Some(first == second),
-            _ => None,
-        };
-        if let Some(known) = known {
-            return (known == equal).then(|| self.clone());
-        }
-        // A register of unknown value, compared with a boolean, takes the value that the comparison needs.
-        let mut facts = self.clone();
-        for (register, other) in [(first, second), (second, first)] {
-            if let (None, Some(value)) = (self.boolean(register), self.boolean(other)) {
-                facts.booleans.insert(register.to_string(), value == equal);
-            }
-        }
-        Some(facts)
-    }
-
-    /// Records the result of a boolean `and`, `or`, `nand`, `nor` or `not`, if the path fixes it.
-    fn evaluate(&mut self, instruction: &Instruction<CurrentNetwork>) {
-        let values: Vec<_> = instruction.operands().iter().map(|operand| self.boolean(operand)).collect();
-        // The result of `and` if one operand is `false` or all are `true`, and of `or` in the converse.
-        let fixed = |absorbing: bool| {
-            if values.contains(&Some(absorbing)) {
-                Some(absorbing)
-            } else if values.iter().all(|value| *value == Some(!absorbing)) {
-                Some(!absorbing)
-            } else {
-                None
-            }
-        };
-        let (and, or) = (fixed(false), fixed(true));
-        let result = match *instruction.opcode() {
-            "and" => and,
-            "or" => or,
-            "nand" => and.map(|value| !value),
-            "nor" | "not" => or.map(|value| !value),
-            _ => None,
-        };
-        if let (Some(value), [destination]) = (result, instruction.destinations().as_slice()) {
-            self.booleans.insert(destination.to_string(), value);
-        }
-    }
-}
-
-/// Adds to `counts` the number of key-value operations of each path through `finalize` from the
-/// command at `index`, which follows `writes` operations. A `set` writes once. A `remove` writes once
-/// if the path has read its key, and once or not at all otherwise. A branch that contradicts the
-/// facts of the path is not taken. The facts hold booleans only, so a path that only arithmetic rules
-/// out is counted.
-fn count_writes(
-    finalize: &FinalizeCore<CurrentNetwork>,
-    mut index: usize,
-    mut facts: PathFacts,
-    mut writes: usize,
-    counts: &mut BTreeSet<usize>,
-) {
-    while let Some(command) = finalize.commands().get(index) {
-        index += 1;
-        let branch = match command {
-            Command::Get(get) => {
-                facts.read.insert((get.mapping().to_string(), get.key().to_string()));
-                None
-            }
-            Command::Set(_) => {
-                writes += 1;
-                None
-            }
-            Command::Remove(remove) => {
-                let mapping = remove.mapping_name().to_string();
-                let is_read = facts.read.contains(&(mapping.clone(), remove.key().to_string()));
-                facts.read.retain(|(name, _)| *name != mapping);
-                // The path on which the key is absent, and the `remove` writes nothing.
-                if !is_read {
-                    count_writes(finalize, index, facts.clone(), writes, counts);
-                }
-                writes += 1;
-                None
-            }
-            Command::Instruction(instruction) => {
-                facts.evaluate(instruction);
-                None
-            }
-            Command::BranchEq(branch) => Some((branch.first(), branch.second(), branch.position(), true)),
-            Command::BranchNeq(branch) => Some((branch.first(), branch.second(), branch.position(), false)),
-            _ => None,
-        };
-        if let Some((first, second, position, equal)) = branch {
-            let target = finalize.positions()[position];
-            assert!(target >= index, "A branch of 'finalize {}' goes backwards", finalize.name());
-            if let Some(taken) = facts.assume(first, second, equal) {
-                count_writes(finalize, target, taken, writes, counts);
-            }
-            match facts.assume(first, second, !equal) {
-                Some(next) => facts = next,
-                None => return,
-            }
-        }
-    }
-    counts.insert(writes);
-}
-
-/// Returns the least and the greatest number of key-value operations of a path through the finalize
-/// scope of the `credits.aleo` function `name`, as `count_writes` counts them.
-fn write_bounds(program: &Program<CurrentNetwork>, name: &str) -> Result<(usize, usize)> {
-    let function = program.get_function(&Identifier::from_str(name)?)?;
-    let finalize = function.finalize_logic().expect("A staking function has a finalize scope");
-    let mut counts = BTreeSet::new();
-    count_writes(finalize, 0, PathFacts::default(), 0, &mut counts);
-    match (counts.first(), counts.last()) {
-        (Some(least), Some(greatest)) => Ok((*least, *greatest)),
-        _ => bail!("'finalize {name}' has no path"),
-    }
-}
-
-#[test]
-fn accepted_staking_builtins_hold_the_writes_of_their_finalize_scope() -> Result<()> {
-    let program = Program::<CurrentNetwork>::credits()?;
-    let write = FinalizeOperation::UpdateKeyValue(CurrentField::one(), CurrentField::one(), CurrentField::one());
-    // The least and the greatest number of writes of each finalize scope, without the fee debit.
-    // `unbond_public` writes at least three times. After `branch.eq r13 true to unbond_validator`, the
-    // branch to `end` on `r28 = nor r13 r27` is never taken, and every path from there writes.
-    let expected = [(4, 6), (3, 5), (3, 9), (2, 3), (1, 1)];
-
-    for ((case, name), expected) in cases()?.iter().zip(STAKING_FUNCTIONS).zip_eq(expected) {
-        assert_eq!(case.function, name);
-        let (least, greatest) = write_bounds(&program, name)?;
-        assert_eq!((least, greatest), expected, "The writes of 'finalize {name}' changed");
-
-        // An accepted built-in holds the fee debit and the writes of one path.
-        let transaction = transaction(&case.action)?;
-        for count in 0..=greatest + 3 {
-            let accepted = ConfirmedTransaction::accepted_builtin(0, transaction.clone(), vec![write; count]);
-            assert_eq!(accepted.is_ok(), (least + 1..=greatest + 1).contains(&count), "{name}: {count} operations");
-            // The byte encoding of an accepted built-in has the same bounds.
-            if let Ok(accepted) = accepted {
-                assert_eq!(ConfirmedTransaction::read_le(&accepted.to_bytes_le()?[..])?, accepted);
-            }
-        }
-    }
-    Ok(())
-}
-
 /// A rejected built-in holds the fee debit alone, and has the ID of the accepted one. No accepted
 /// built-in holds the fee debit alone.
 #[test]
@@ -627,9 +459,15 @@ fn accepted_builtins_hold_more_than_the_fee_debit() -> Result<()> {
     for action in &actions {
         let transaction = transaction(action)?;
         ConfirmedTransaction::rejected_builtin(0, transaction.clone(), vec![fee_debit])?;
-        for count in 0..=1 {
+        // An accepted built-in holds the fee debit and at least one write, up to the limit of commands.
+        let max = CurrentNetwork::MAX_COMMANDS;
+        for (count, is_valid) in [(0, false), (1, false), (2, true), (3, true), (max, true), (max + 1, false)] {
             let accepted = ConfirmedTransaction::accepted_builtin(0, transaction.clone(), vec![fee_debit; count]);
-            assert!(accepted.is_err(), "{}: {count} operations", action.function_name());
+            assert_eq!(accepted.is_ok(), is_valid, "{}: {count} operations", action.function_name());
+            // The byte encoding of an accepted built-in has the same bounds.
+            if let Ok(accepted) = accepted {
+                assert_eq!(ConfirmedTransaction::read_le(&accepted.to_bytes_le()?[..])?, accepted);
+            }
         }
     }
     Ok(())

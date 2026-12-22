@@ -117,7 +117,7 @@ impl<N: Network> FromBytes for ConfirmedTransaction<N> {
                 let num_finalize = NumFinalizeSize::read_le(&mut reader)?;
                 // Ensure the number of finalize operations is within bounds. A rejected built-in has one.
                 let limit = match variant {
-                    4 => *Self::accepted_builtin_operation_count(&transaction).map_err(error)?.end(),
+                    4 => N::MAX_COMMANDS,
                     _ => 1,
                 };
                 if usize::from(num_finalize) > limit {

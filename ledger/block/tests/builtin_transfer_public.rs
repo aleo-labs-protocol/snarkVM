@@ -283,7 +283,7 @@ fn confirmed_builtin_round_trips() -> Result<()> {
     assert_eq!(ConfirmedTransaction::from_str(&accepted.to_string())?, accepted);
     assert_eq!(accepted.to_unconfirmed_transaction_id()?, transaction.id());
     assert_eq!(accepted.to_unconfirmed_transaction()?, transaction);
-    for count in [0, 1, 2, 4] {
+    for count in [0, 1] {
         assert!(ConfirmedTransaction::accepted_builtin(2, transaction.clone(), vec![write; count]).is_err(), "{count}");
     }
 

@@ -17,7 +17,7 @@ mod bytes;
 mod serialize;
 mod string;
 
-use crate::{BuiltinAction, Transaction, rejected::Rejected};
+use crate::{Transaction, rejected::Rejected};
 use console::{network::prelude::*, program::FINALIZE_ID_DEPTH, types::Field};
 use snarkvm_synthesizer_program::FinalizeOperation;
 
@@ -47,6 +47,9 @@ pub enum ConfirmedTransaction<N: Network> {
 }
 
 impl<N: Network> ConfirmedTransaction<N> {
+    /// The least number of finalize operations of an accepted built-in transaction: the fee debit and one write.
+    const MIN_ACCEPTED_BUILTIN_OPERATIONS: usize = 2;
+
     /// Returns a new instance of an accepted deploy transaction.
     pub fn accepted_deploy(
         index: u32,
@@ -139,8 +142,14 @@ impl<N: Network> ConfirmedTransaction<N> {
         transaction: Transaction<N>,
         finalize_operations: Vec<FinalizeOperation<N>>,
     ) -> Result<Self> {
-        // Ensure the number of finalize operations is within the range of the action.
-        let count = Self::accepted_builtin_operation_count(&transaction)?;
+        ensure!(transaction.is_builtin(), "Transaction '{}' is not a built-in transaction", transaction.id());
+        // Ensure the number of finalize operations is within bounds: the fee debit, then at least one write of
+        // the action. A rejected built-in holds the fee debit alone and keeps the ID of the transaction, so the
+        // number of operations tells the two apart.
+        //
+        // Hazard: every read of a confirmed transaction checks these bounds, including reads of stored
+        // blocks. They may be loosened, but tighter bounds would stop stored blocks from decoding.
+        let count = Self::MIN_ACCEPTED_BUILTIN_OPERATIONS..=N::MAX_COMMANDS;
         ensure!(
             count.contains(&finalize_operations.len()),
             "Transaction '{}' (builtin) must contain {count:?} finalize operations (found '{}')",
@@ -154,31 +163,6 @@ impl<N: Network> ConfirmedTransaction<N> {
             transaction.id()
         );
         Ok(Self::AcceptedBuiltin(index, transaction, finalize_operations))
-    }
-
-    /// Returns the range of finalize operations an accepted built-in action produces, fee debit included.
-    ///
-    /// Hazard: every read of a confirmed transaction checks this range, including reads of stored
-    /// blocks. A range may be widened, but a narrowed range would stop stored blocks from decoding.
-    fn accepted_builtin_operation_count(transaction: &Transaction<N>) -> Result<std::ops::RangeInclusive<usize>> {
-        let Transaction::Builtin(_, signed) = transaction else {
-            bail!("Transaction '{}' is not a built-in transaction", transaction.id())
-        };
-        // For a staking action, the range holds the fee debit and the writes of every path through the
-        // finalize scope of the `credits.aleo` function. A `set` writes once. A `remove` writes once, as
-        // each one removes a key that the scope has read with `get`. A rejected built-in holds the fee
-        // debit alone, so every range starts above 1.
-        Ok(match signed.body.action {
-            BuiltinAction::BondValidator { .. } => 5..=7,
-            BuiltinAction::BondPublic { .. } => 4..=6,
-            // A validator's own unbond never takes the branch to `end` on `r28 = nor r13 r27`, as `r13` is
-            // `true`. Every path writes at least three times.
-            BuiltinAction::UnbondPublic { .. } => 4..=10,
-            BuiltinAction::ClaimUnbondPublic { .. } => 3..=4,
-            BuiltinAction::SetValidatorState { .. } => 2..=2,
-            // The fee debit, then the payer debit and the recipient credit.
-            BuiltinAction::TransferPublic { .. } => 3..=3,
-        })
     }
 
     /// Returns a new instance of a rejected built-in transaction.
@@ -630,7 +614,7 @@ mod test {
             }
         };
 
-        // An accepted transfer has three key-value writes.
+        // An accepted built-in has the fee debit and at least one more key-value write.
         let operations: Vec<_> = (0..3).map(|_| write()).collect();
         let confirmed = ConfirmedTransaction::accepted_builtin(index, tx.clone(), operations.clone()).unwrap();
         assert!(confirmed.is_accepted());
@@ -640,12 +624,13 @@ mod test {
         assert_eq!(confirmed.to_unconfirmed_transaction_id().unwrap(), tx.id());
         assert_eq!(confirmed.to_unconfirmed_transaction().unwrap(), tx);
         assert_eq!(confirmed.to_rejected_id().unwrap(), None);
-        for count in [0, 1, 2, 4] {
+        for (count, is_valid) in [(0, false), (1, false), (2, true), (4, true)] {
             let operations = (0..count).map(|_| write()).collect();
-            assert!(ConfirmedTransaction::accepted_builtin(index, tx.clone(), operations).is_err(), "{count}");
+            let confirmed = ConfirmedTransaction::accepted_builtin(index, tx.clone(), operations);
+            assert_eq!(confirmed.is_ok(), is_valid, "{count}");
         }
         let initialize = FinalizeOperation::InitializeMapping(Uniform::rand(rng));
-        assert!(ConfirmedTransaction::accepted_builtin(index, tx.clone(), vec![initialize]).is_err());
+        assert!(ConfirmedTransaction::accepted_builtin(index, tx.clone(), vec![write(), initialize]).is_err());
 
         // A rejected built-in has exactly one key-value write, the fee debit.
         let confirmed = ConfirmedTransaction::rejected_builtin(index, tx.clone(), vec![write()]).unwrap();
@@ -658,7 +643,7 @@ mod test {
 
         // Neither constructor accepts another transaction kind.
         let execute = crate::transaction::test_helpers::sample_execution_transaction_with_fee(true, rng, 0);
-        assert!(ConfirmedTransaction::accepted_builtin(index, execute.clone(), vec![write()]).is_err());
+        assert!(ConfirmedTransaction::accepted_builtin(index, execute.clone(), vec![write(), write()]).is_err());
         assert!(ConfirmedTransaction::rejected_builtin(index, execute, vec![write()]).is_err());
         assert!(ConfirmedTransaction::accepted_execute(index, tx.clone(), vec![]).is_err());
         assert!(ConfirmedTransaction::accepted_deploy(index, tx, vec![]).is_err());
