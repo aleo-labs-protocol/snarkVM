@@ -1027,6 +1027,10 @@ impl<N: Network> RegisterTypes<N> {
                 matches!(instruction, Instruction::ECDSAVerifySha3_512Eth(..)),
                 "Instruction '{instruction}' is not for opcode '{opcode}'."
             ),
+            "ecdsa.verify.p521.sha512" => ensure!(
+                matches!(instruction, Instruction::ECDSAVerifyP521Sha512(..)),
+                "Instruction '{instruction}' is not for opcode '{opcode}'."
+            ),
             _ => bail!("Instruction '{instruction}' is not for opcode '{opcode}'."),
         }
         Ok(())

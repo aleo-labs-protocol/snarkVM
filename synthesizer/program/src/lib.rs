@@ -1476,6 +1476,33 @@ impl<N: Network> ProgramCore<N> {
         command_contains || view_output_contains
     }
 
+    /// Returns `true` if a program contains any V25 syntax.
+    /// This includes the `ecdsa.verify.p521.sha512` opcode.
+    ///
+    /// This is enforced to be `false` for programs before `ConsensusVersion::V25`.
+    ///
+    /// Note that `contains_v11_syntax` also returns `true` for this opcode, as it starts with `ecdsa.verify`.
+    #[inline]
+    pub fn contains_v25_syntax(&self) -> bool {
+        let is_v25 = |instruction: &Instruction<N>| matches!(instruction, Instruction::ECDSAVerifyP521Sha512(_));
+
+        // Determine if any function or closure instructions contain the new syntax.
+        let instruction_contains = cfg_iter!(self.functions())
+            .flat_map(|(_, function)| function.instructions())
+            .chain(cfg_iter!(self.closures()).flat_map(|(_, closure)| closure.instructions()))
+            .any(is_v25);
+
+        // Determine if any finalize, constructor, or view commands contain the new syntax.
+        let command_contains = cfg_iter!(self.functions())
+            .flat_map(|(_, function)| function.finalize_logic().map(|finalize| finalize.commands()))
+            .flatten()
+            .chain(cfg_iter!(self.constructor).flat_map(|constructor| constructor.commands()))
+            .chain(cfg_iter!(self.views).flat_map(|(_, view)| view.commands()))
+            .any(|command| matches!(command, Command::Instruction(instruction) if is_v25(instruction)));
+
+        instruction_contains || command_contains
+    }
+
     /// Returns `true` if a program contains any string type.
     /// Before ConsensusVersion::V12, variable-length string sampling when using them as inputs caused deployment synthesis to be inconsistent and abort with probability 63/64.
     /// After ConsensusVersion::V12, string types are disallowed.
@@ -1999,6 +2026,74 @@ constructor:
     assert.eq aleo::GENERATOR aleo::GENERATOR;",
         )?;
         assert!(constructor_v14.contains_v14_syntax()?);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_contains_v25_syntax() -> Result<()> {
+        // Each V25 opcode, in each scope that can hold an instruction.
+        for opcode in ["ecdsa.verify.p521.sha512"] {
+            let programs = [
+                format!(
+                    r"program test.aleo;
+function foo:
+    input r0 as u8.public;
+    async foo r0 into r1;
+    output r1 as test.aleo/foo.future;
+finalize foo:
+    input r0 as u8.public;
+    {opcode} r0 r0 r0 into r1;"
+                ),
+                format!(
+                    r"program test.aleo;
+function foo:
+    input r0 as u8.public;
+    {opcode} r0 r0 r0 into r1;"
+                ),
+                format!(
+                    r"program test.aleo;
+closure foo:
+    input r0 as u8;
+    {opcode} r0 r0 r0 into r1;
+    output r1 as boolean;"
+                ),
+                format!(
+                    r"program test.aleo;
+function dummy:
+constructor:
+    {opcode} 0u8 0u8 0u8 into r0;"
+                ),
+                format!(
+                    r"program test.aleo;
+function dummy:
+view foo:
+    input r0 as u8.public;
+    {opcode} r0 r0 r0 into r1;
+    output r1 as boolean.public;"
+                ),
+            ];
+            for program in programs {
+                assert!(Program::<CurrentNetwork>::from_str(&program)?.contains_v25_syntax(), "{opcode}");
+            }
+        }
+
+        // The secp256k1 opcodes are not V25 syntax.
+        let secp256k1 = Program::<CurrentNetwork>::from_str(
+            r"program test.aleo;
+function foo:
+    input r0 as [u8; 65u32].public;
+    input r1 as [u8; 33u32].public;
+    input r2 as u8.public;
+    async foo r0 r1 r2 into r3;
+    output r3 as test.aleo/foo.future;
+finalize foo:
+    input r0 as [u8; 65u32].public;
+    input r1 as [u8; 33u32].public;
+    input r2 as u8.public;
+    ecdsa.verify.keccak256.raw r0 r1 r2 into r3;",
+        )?;
+        assert!(!secp256k1.contains_v25_syntax());
 
         Ok(())
     }
