@@ -251,58 +251,59 @@ mod tests {
 
     #[test]
     fn test_future_register_size() -> Result<()> {
+        use console::program::{Argument, DynamicFuture, Future};
+
         let process = Process::<CurrentNetwork>::load()?;
+        // The future of `f` carries a struct that encodes to 65,535 bits and a dynamic future.
         process.lock().add_program(&Program::from_str(
             "program future_callee.aleo;
              struct s:
-                 a as u8;
+                 a as [u8; 1307u32];
+                 b as [boolean; 1u32];
              function f:
                  input r0 as s.public;
-                 input r1 as boolean.public;
-                 async f r0 r1 into r2;
-                 output r2 as future_callee.aleo/f.future;
+                 input r1 as address.public;
+                 input r2 as u64.public;
+                 call.dynamic 'credits' 'aleo' 'transfer_public_as_signer' with r1 r2 (as address.public u64.public) into r3 (as dynamic.future);
+                 async f r0 r3 into r4;
+                 output r4 as future_callee.aleo/f.future;
              finalize f:
                  input r0 as s.public;
-                 input r1 as boolean.public;
-                 assert.eq r1 r1;",
+                 input r1 as dynamic.future;
+                 await r1;",
         )?)?;
         // The caller declares its own `s`, of another size.
         let program = Program::from_str(
             "import future_callee.aleo;
              program future_caller.aleo;
              struct s:
-                 a as [u8; 100u32];
+                 a as u8;
              function g:
                  input r0 as future_callee.aleo/s.public;
-                 call future_callee.aleo/f r0 true into r1;
-                 async g r1 into r2;
-                 output r2 as future_caller.aleo/g.future;
+                 input r1 as address.public;
+                 call future_callee.aleo/f r0 r1 1u64 into r2;
+                 async g r2 into r3;
+                 output r3 as future_caller.aleo/g.future;
              finalize g:
                  input r0 as future_callee.aleo/f.future;
                  await r0;",
         )?;
         let stack = Stack::new(&process, &program)?;
 
-        let callee = process.get_stack("future_callee.aleo")?;
-        let get_struct = |name: &Identifier<CurrentNetwork>| callee.program().get_struct(name).cloned();
-        let get_external_struct = |_: &Locator<CurrentNetwork>| bail!("The callee has no external structs");
-        let get_future = |locator: &Locator<CurrentNetwork>| {
-            callee
-                .program()
-                .get_function_ref(locator.resource())?
-                .finalize_logic()
-                .map(|finalize| finalize.input_types())
-                .ok_or_else(|| anyhow!("'{locator}' has no finalize scope"))
-        };
-        let locator = Locator::from_str("future_callee.aleo/f")?;
-        let expected = console::program::FinalizeType::future_size_in_bits(
-            &locator,
-            &get_struct,
-            &get_external_struct,
-            &get_future,
-        )?;
+        let argument =
+            Plaintext::<CurrentNetwork>::from_str(&format!("{{ a: [{}], b: [true] }}", vec!["0u8"; 1307].join(", ")))?;
+        assert_eq!(argument.to_bits_le().len(), 65_535);
+        let transfer = Future::new(
+            ProgramID::from_str("credits.aleo")?,
+            Identifier::from_str("transfer_public_as_signer")?,
+            vec![],
+        );
+        let future = Future::new(ProgramID::from_str("future_callee.aleo")?, Identifier::from_str("f")?, vec![
+            Argument::Plaintext(argument),
+            Argument::DynamicFuture(DynamicFuture::from_future(&transfer)?),
+        ]);
         let types = stack.get_finalize_types(&Identifier::from_str("g")?)?;
-        assert_eq!(types.get_register_bits(0)?, u64::try_from(expected)?);
+        assert_eq!(types.get_register_bits(0)?, u64::try_from(future.to_bits_le().len())?);
         Ok(())
     }
 
