@@ -17,7 +17,8 @@ use circuit::AleoV0;
 use console::{
     network::MainnetV0,
     prelude::*,
-    program::{Identifier, Plaintext, Register, Value},
+    program::{Identifier, Literal, Plaintext, Register, Value},
+    types::U8,
 };
 use snarkvm_synthesizer_process::{Authorization, CallStack, FinalizeRegisters, Process, Registers, Stack};
 use snarkvm_synthesizer_program::{FinalizeGlobalState, RegistersCircuit as _, RegistersTrait as _};
@@ -97,4 +98,12 @@ pub fn sample_finalize_registers(
     }
 
     Ok(finalize_registers)
+}
+
+/// Returns `bytes` as a `[u8; N]` plaintext.
+pub fn byte_array(bytes: &[u8]) -> Plaintext<CurrentNetwork> {
+    Plaintext::Array(
+        bytes.iter().map(|byte| Plaintext::from(Literal::U8(U8::new(*byte)))).collect(),
+        Default::default(),
+    )
 }

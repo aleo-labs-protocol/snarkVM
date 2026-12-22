@@ -100,9 +100,9 @@ pub enum ConsensusVersion {
     /// V24: Activates the deployment freeze: while `aleo_protocol_controls.aleo/freeze[0u8]` is in force,
     ///      every deployment is rejected with its fee charged, without being verified.
     V24 = 24,
-    /// V25: Accepts a `credits.aleo/fee_public` transition authorized by the payer's account signature in
-    ///      place of a Varuna proof; a proof-authorized one stays valid. Activates built-in transactions,
-    ///      including the protocol vote, and the proof switch: while
+    /// V25: Introduces the `ecdsa.verify.p521.sha512` opcode. Accepts a `credits.aleo/fee_public` transition
+    ///      authorized by the payer's account signature in place of a Varuna proof; a proof-authorized one stays
+    ///      valid. Activates built-in transactions, including the protocol vote, and the proof switch: while
     ///      `aleo_protocol_controls.aleo/freeze[1u8]` is in force, no Varuna proof is accepted, executions
     ///      paying a signed fee are rejected with the fee charged, and other executions are aborted.
     V25 = 25,
@@ -749,6 +749,7 @@ mod tests {
         assert_eq!(varuna_version_from_consensus(ConsensusVersion::V22), VarunaVersion::V3);
         assert_eq!(varuna_version_from_consensus(ConsensusVersion::V23), VarunaVersion::V3);
         assert_eq!(varuna_version_from_consensus(ConsensusVersion::V24), VarunaVersion::V3);
+        assert_eq!(varuna_version_from_consensus(ConsensusVersion::V25), VarunaVersion::V3);
     }
 
     /// Ensure that every published consensus height table is well-formed.
