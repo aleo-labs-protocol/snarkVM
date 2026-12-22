@@ -378,9 +378,10 @@ fn advance_and_check_that_it_changes_with_the_block<T: Clone + PartialEq + std::
             }
         })
     };
-    ledger.advance_to_next_block(block).expect("failed to advance to the block");
+    let result = ledger.advance_to_next_block(block);
     advance_ended.store(true, std::sync::atomic::Ordering::Release);
     observer.join().expect("the observer saw the value and the latest block out of step");
+    result.expect("failed to advance to the block");
     assert_ne!(read(ledger), previous);
 }
 

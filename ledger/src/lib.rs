@@ -335,9 +335,11 @@ struct LatestBlock<N: Network> {
 impl<N: Network> LatestBlock<N> {
     /// Reads the block at `height`, and its committee and epoch hash, from the stores of `vm`.
     ///
-    /// `height` must be the latest height in the stores, because the committee store holds only the latest committee.
+    /// `height` must be the latest height in the stores, because `current_committee()` returns the committee of the
+    /// latest height.
     fn load<C: ConsensusStorage<N>>(vm: &VM<N, C>, genesis_block: &Block<N>, height: u32) -> Result<Self> {
-        let block = get::block_at(vm, genesis_block, height)?
+        let block = get::block_at(vm, genesis_block, height)
+            .and_then(|block| block.ok_or_else(|| anyhow!("Block {height} does not exist in storage")))
             .with_context(|| format!("Failed to load block {height} from the ledger"))?;
         Ok(Self {
             block: Arc::new(block),
@@ -505,7 +507,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         timing_event!("Initialize genesis");
 
         // The ledger is built only after the checks below, so a failed check does not write the block tree
-        // back to its cache file. Opening the store has removed that file, so the next start rebuilds the tree.
+        // back to its cache file. Opening the store tries to remove that file, so the next start rebuilds the tree.
 
         // Ensure that the greatest stored height matches that of the block tree.
         let tree_derived_block_height = vm.block_store().current_block_height();
@@ -513,8 +515,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             latest_height == tree_derived_block_height,
             "The stored height ({latest_height}) is different than the one in \
             the block tree ({tree_derived_block_height}); the block tree may \
-            come from a stale cache, which this start has discarded, so start \
-            the node again to rebuild the block tree from the storage"
+            come from a stale cache, so remove the `block_tree` file from the \
+            ledger directory if it still exists, then start the node again to \
+            rebuild the block tree from the storage"
         );
 
         // Verify that the root of the cached block tree matches the one in the storage.
@@ -527,9 +530,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         ensure!(
             tree_root == state_root,
             "The stored state root is different than the one in the block tree; \
-            the block tree may come from a stale cache, which this start has \
-            discarded, so start the node again to rebuild the block tree from \
-            the storage"
+            the block tree may come from a stale cache, so remove the \
+            `block_tree` file from the ledger directory if it still exists, \
+            then start the node again to rebuild the block tree from the storage"
         );
 
         // Read the latest block, and its committee and epoch hash.
