@@ -46,8 +46,8 @@ pub enum Opcode {
     Serialize(&'static str),
     /// The opcode is for signature verification (i.e. `sign.verify`).
     Sign(&'static str),
-    /// The opcode is for a `SignatureVerify` instruction, whose signature and public key are byte arrays of fixed
-    /// sizes (i.e. `ecdsa.verify.p521.sha512`, `mldsa65.verify`).
+    /// The opcode is for a `SignatureVerify` instruction, whose signature and public key are byte arrays of
+    /// fixed sizes (i.e. `ecdsa.verify.p521.sha512`, `mldsa65.verify` and `mldsa65.verify.ctx`).
     SignatureVerify(&'static str),
     /// The opcode is for snark verification (i.e. `snark.verify`).
     Snark(&'static str),
