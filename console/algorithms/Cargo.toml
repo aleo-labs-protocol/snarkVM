@@ -43,6 +43,9 @@ workspace = true
 [dependencies.snarkvm-utilities]
 workspace = true
 
+[dependencies.blake2b_simd]
+workspace = true
+
 [dependencies.blake2s_simd]
 workspace = true
 
