@@ -104,6 +104,38 @@ impl<N: Network> Stack<N> {
         Ok(())
     }
 
+    /// Returns the encoded size in bits of a plaintext type, resolving each struct in the program that defines it.
+    /// `memoized` holds the struct sizes already computed for this stack.
+    pub(crate) fn plaintext_type_size_in_bits(
+        &self,
+        plaintext_type: &PlaintextType<N>,
+        memoized: &mut HashMap<PlaintextType<N>, (usize, usize)>,
+    ) -> Result<usize> {
+        plaintext_type.size_in_bits_with_context_memoized(
+            &StackRef::Internal(self),
+            &|context| *context.program_id(),
+            &|context, name| context.program().get_struct(name).cloned(),
+            &|context, locator| {
+                let external = context.get_external_stack(locator.program_id())?;
+                let definition = external.program().get_struct(locator.resource())?.clone();
+                Ok((StackRef::External(external), definition))
+            },
+            memoized,
+        )
+    }
+
+    /// Checks that no finalize, constructor or view register is declared larger than
+    /// `N::MAX_FINALIZE_REGISTER_BITS`.
+    pub(crate) fn check_finalize_register_sizes(&self) -> Result<()> {
+        let constructor_types = self.constructor_types.read();
+        let finalize_types = self.finalize_types.read();
+        let view_types = self.view_types.read();
+        for types in constructor_types.iter().chain(finalize_types.values()).chain(view_types.values()) {
+            types.check_register_bits()?;
+        }
+        Ok(())
+    }
+
     /// Checks the plaintext destinations of each synthesized function and the closures it executes.
     pub(crate) fn check_deployment_register_sizes(&self, max_bits: usize) -> Result<()> {
         let mut memoized = HashMap::new();
@@ -303,6 +335,9 @@ impl<N: Network> Stack<N> {
             let max_bits = consensus_config_value_by_version!(N, MAX_PLAINTEXT_TYPE_SIZE_IN_BITS, consensus_version)
                 .ok_or_else(|| anyhow!("Missing consensus config value: MAX_PLAINTEXT_TYPE_SIZE_IN_BITS"))?;
             self.check_deployment_register_sizes(max_bits)?;
+        }
+        if consensus_version >= ConsensusVersion::V25 {
+            self.check_finalize_register_sizes()?;
         }
 
         // Construct the call stacks and assignments used to verify the certificates.

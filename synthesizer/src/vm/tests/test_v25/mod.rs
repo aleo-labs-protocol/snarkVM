@@ -17,6 +17,7 @@
 mod array_size;
 // Tests on the `ecdsa.verify.p521.sha512` opcode.
 mod ecdsa_p521_sha512;
+mod finalize_register_cap;
 
 use super::*;
 
