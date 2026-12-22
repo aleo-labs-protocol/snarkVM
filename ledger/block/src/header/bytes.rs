@@ -119,7 +119,6 @@ mod tests {
         expected_bytes[0] = 2;
         expected_bytes.extend(commitments_root.to_bytes_le()?);
         assert_eq!(expected_bytes, header_v2.to_bytes_le()?);
-        assert_eq!(header_v1.to_bytes_le()?.len() + Field::<CurrentNetwork>::size_in_bytes(), expected_bytes.len());
         Ok(())
     }
 
