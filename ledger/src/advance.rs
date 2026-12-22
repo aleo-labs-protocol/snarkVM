@@ -221,27 +221,13 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         // Hold this lock until the caches are updated, so that no other advance, check, or preparation runs.
         let _advance_guard = self.advance_lock.write();
         // Only an advance changes the latest block, so it stays the same until the swap below.
-        // The genesis check uses `rayon`, so it runs on a snapshot and not under the lock of `current_block`.
-        let (current_height, current_is_genesis, current_epoch_hash) = {
-            let LatestBlock { block: current_block, epoch_hash } = self.latest_snapshot();
-            (current_block.height(), current_block.is_genesis()?, epoch_hash)
-        };
+        let previous = self.latest_snapshot();
 
         // Check again for any possible race conditions.
-        if current_is_genesis {
-            // current block is initialized as the genesis block, but the ledger will
-            // also advance to it on startup.
-            ensure!(
-                current_height == block.height() || current_height + 1 == block.height(),
-                "The given block is not the direct successor of the latest block"
-            );
-        } else {
-            ensure!(block.height() != 0, "Non-genesis blocks cannot have height 0");
-            ensure!(
-                current_height + 1 == block.height(),
-                "The given block is not the direct successor of the latest block"
-            );
-        }
+        ensure!(
+            previous.block.height().checked_add(1) == Some(block.height()),
+            "The given block is not the direct successor of the latest block"
+        );
         // A header has a commitments root from `ConsensusVersion::V25` on, and none below. A caller can advance
         // without a check. The block store compares the root with the root of its tree.
         let needs_root = N::CONSENSUS_VERSION(block.height())? >= ConsensusVersion::V25;
@@ -257,23 +243,27 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         // Copy the block before the caches change, to keep the time from the cache updates to the swap below short.
         let next_block = Arc::new(block.clone());
 
-        // Update the cached committee from storage.
-        if let Ok(current_committee) = self.vm.finalize_store().committee_store().current_committee() {
-            *self.current_committee.write() = Some(current_committee);
-        }
+        // Read the committee to publish with the block. If the read fails, keep the previous committee.
+        let next_committee = match self.vm.finalize_store().committee_store().current_committee() {
+            Ok(committee) => Arc::new(committee),
+            Err(error) => {
+                error!("Failed to update the current committee at block {}: {error:#}", block.height());
+                previous.committee.clone()
+            }
+        };
 
-        // If the block is the start of a new epoch, or the epoch hash has not been set,
+        // If the block is the start of a new epoch,
         // compute the epoch hash to publish with the block, and clear the epoch prover cache.
-        let mut next_epoch_hash = current_epoch_hash;
-        if block.height().is_multiple_of(N::NUM_BLOCKS_PER_EPOCH) || current_epoch_hash.is_none() {
-            // Update and log the epoch hash.
-            match self.get_epoch_hash(block.height()).ok() {
-                Some(epoch_hash) => {
+        let mut next_epoch_hash = previous.epoch_hash;
+        if block.height().is_multiple_of(N::NUM_BLOCKS_PER_EPOCH) {
+            // Update and log the epoch hash. If the read fails, keep the previous epoch hash.
+            match self.get_epoch_hash(block.height()) {
+                Ok(epoch_hash) => {
                     trace!("Updating the current epoch hash at block {} to '{epoch_hash}'", block.height());
-                    next_epoch_hash = Some(epoch_hash);
+                    next_epoch_hash = epoch_hash;
                 }
-                None => {
-                    error!("Failed to update the current epoch hash at block {}", block.height());
+                Err(error) => {
+                    error!("Failed to update the current epoch hash at block {}: {error:#}", block.height());
                 }
             }
             // Clear the epoch provers cache. This is done because once the ledger enters a new epoch,
@@ -291,12 +281,11 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             }
         }
 
-        // Update the current block and its epoch hash last, so that a getter never sees the new block
-        // with the caches of the previous one.
-        // The write lock is held only for the swap, not for the drop of the previous block.
-        let next_block = LatestBlock { block: next_block, epoch_hash: next_epoch_hash };
-        let previous_block = std::mem::replace(&mut *self.current_block.write(), next_block);
-        drop(previous_block);
+        // Swap in the block, its committee and its epoch hash last, so that a getter never sees the new block
+        // with the prover counts of the previous one.
+        // `previous` holds the previous block until this function returns, so its drop never runs under the lock.
+        let next_block = LatestBlock { block: next_block, committee: next_committee, epoch_hash: next_epoch_hash };
+        *self.current_block.write() = next_block;
 
         Ok(())
     }
@@ -443,11 +432,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             }
             false => {
                 // Retrieve the latest epoch hash.
-                let cached_epoch_hash = self.current_block.read().epoch_hash;
-                let latest_epoch_hash = match cached_epoch_hash {
-                    Some(epoch_hash) => epoch_hash,
-                    None => self.get_epoch_hash(previous_block.height())?,
-                };
+                let latest_epoch_hash = self.current_block.read().epoch_hash;
                 // Retrieve the latest proof target.
                 let latest_proof_target = previous_block.proof_target();
                 // Separate the candidate solutions into valid and aborted solutions.
