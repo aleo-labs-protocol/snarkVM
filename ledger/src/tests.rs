@@ -392,14 +392,13 @@ fn test_check_next_block_rejects_a_commitments_root() -> Result<()> {
     let block = builder.generate_block(rng)?;
     ledger.check_next_block(&block, rng)?;
 
+    let Authority::Quorum(subdag) = block.authority() else { unreachable!("The block is a quorum block") };
     // Returns a copy of `block` with the given header and the block hash of that header.
     let with_header = |header: Header<CurrentNetwork>| {
-        let block_hash = CurrentNetwork::hash_bhp1024(&to_bits_le![block.previous_hash(), header.to_root()?])?;
-        Block::<CurrentNetwork>::from_unchecked(
-            block_hash.into(),
+        Block::<CurrentNetwork>::new_quorum(
             block.previous_hash(),
             header,
-            block.authority().clone(),
+            subdag.clone(),
             block.ratifications().clone(),
             block.solutions().clone(),
             block.aborted_solution_ids().clone(),
