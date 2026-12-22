@@ -627,9 +627,6 @@ impl<N: Network> RegisterTypes<N> {
                 ),
                 _ => bail!("Instruction '{instruction}' is not for opcode '{opcode}'."),
             },
-            Opcode::MLDSA(opcode) => {
-                bail!("Forbidden operation: Instruction '{instruction}' cannot invoke command '{opcode}'.")
-            }
             Opcode::Serialize(opcode) => Self::check_serialize_opcode(opcode, instruction)?,
             Opcode::Sign(_) => {
                 // Ensure the instruction has one destination register.
@@ -637,6 +634,9 @@ impl<N: Network> RegisterTypes<N> {
                     instruction.destinations().len() == 1,
                     "Instruction '{instruction}' has multiple destinations."
                 );
+            }
+            Opcode::SignatureVerify(opcode) => {
+                bail!("Forbidden operation: Instruction '{instruction}' cannot invoke command '{opcode}'.")
             }
             Opcode::Snark(opcode) => {
                 bail!("Forbidden operation: Instruction '{instruction}' cannot invoke command '{opcode}'.")
@@ -1030,22 +1030,22 @@ impl<N: Network> RegisterTypes<N> {
                 matches!(instruction, Instruction::ECDSAVerifySha3_512Eth(..)),
                 "Instruction '{instruction}' is not for opcode '{opcode}'."
             ),
-            "ecdsa.verify.p521.sha512" => ensure!(
-                matches!(instruction, Instruction::ECDSAVerifyP521Sha512(..)),
-                "Instruction '{instruction}' is not for opcode '{opcode}'."
-            ),
             _ => bail!("Instruction '{instruction}' is not for opcode '{opcode}'."),
         }
         Ok(())
     }
 
-    /// Ensures the opcode is a valid opcode and corresponds to the correct `mldsa65.verify` instruction.
+    /// Ensures the opcode is a valid opcode and corresponds to the correct `SignatureVerify` instruction.
     #[inline]
-    pub(crate) fn check_mldsa_opcode(opcode: &str, instruction: &Instruction<N>) -> Result<()> {
+    pub(crate) fn check_signature_verify_opcode(opcode: &str, instruction: &Instruction<N>) -> Result<()> {
         // Ensure the instruction has one destination register.
         ensure!(instruction.destinations().len() == 1, "Instruction '{instruction}' has multiple destinations.");
         // Ensure the instruction is the correct one.
         match opcode {
+            "ecdsa.verify.p521.sha512" => ensure!(
+                matches!(instruction, Instruction::ECDSAVerifyP521Sha512(..)),
+                "Instruction '{instruction}' is not for opcode '{opcode}'."
+            ),
             "mldsa65.verify" => ensure!(
                 matches!(instruction, Instruction::MLDSA65Verify(..)),
                 "Instruction '{instruction}' is not for opcode '{opcode}'."

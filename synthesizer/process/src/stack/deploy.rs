@@ -18,7 +18,7 @@ use std::collections::HashSet;
 use super::*;
 
 use console::program::LiteralType;
-use snarkvm_synthesizer_program::Command;
+use snarkvm_synthesizer_program::{Command, Opcode};
 
 impl<N: Network> Stack<N> {
     /// Deploys the given program ID, if it does not exist.
@@ -285,30 +285,8 @@ impl<N: Network> Stack<N> {
         let check = |commands: &[Command<N>], types: Option<&FinalizeTypes<N>>| -> Result<()> {
             for command in commands {
                 let Command::Instruction(instruction) = command else { continue };
-                // Other signature verification instructions check their exact operand types in `output_types`.
-                if !matches!(
-                    instruction,
-                    Instruction::ECDSAVerifyDigest(_)
-                        | Instruction::ECDSAVerifyDigestEth(_)
-                        | Instruction::ECDSAVerifyKeccak256(_)
-                        | Instruction::ECDSAVerifyKeccak256Raw(_)
-                        | Instruction::ECDSAVerifyKeccak256Eth(_)
-                        | Instruction::ECDSAVerifyKeccak384(_)
-                        | Instruction::ECDSAVerifyKeccak384Raw(_)
-                        | Instruction::ECDSAVerifyKeccak384Eth(_)
-                        | Instruction::ECDSAVerifyKeccak512(_)
-                        | Instruction::ECDSAVerifyKeccak512Raw(_)
-                        | Instruction::ECDSAVerifyKeccak512Eth(_)
-                        | Instruction::ECDSAVerifySha3_256(_)
-                        | Instruction::ECDSAVerifySha3_256Raw(_)
-                        | Instruction::ECDSAVerifySha3_256Eth(_)
-                        | Instruction::ECDSAVerifySha3_384(_)
-                        | Instruction::ECDSAVerifySha3_384Raw(_)
-                        | Instruction::ECDSAVerifySha3_384Eth(_)
-                        | Instruction::ECDSAVerifySha3_512(_)
-                        | Instruction::ECDSAVerifySha3_512Raw(_)
-                        | Instruction::ECDSAVerifySha3_512Eth(_)
-                ) {
+                // `SignatureVerify` instructions check their exact operand types in `output_types`.
+                if !matches!(instruction.opcode(), Opcode::ECDSA(_)) {
                     continue;
                 }
                 let types = types.ok_or_else(|| anyhow!("Missing register types for '{instruction}'"))?;

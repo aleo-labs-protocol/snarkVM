@@ -714,4 +714,21 @@ mod tests {
             "Update me if the number of instructions changes."
         );
     }
+
+    #[test]
+    fn test_signature_verification_opcode_categories() {
+        // `Opcode::ECDSA` holds exactly the secp256k1 `ecdsa.verify` opcodes, whose operand types a deployment checks
+        // by category. The fixed-size schemes are `Opcode::SignatureVerify`.
+        let opcodes = Instruction::<CurrentNetwork>::OPCODES;
+        let ecdsa = opcodes.iter().filter(|opcode| matches!(opcode, Opcode::ECDSA(_))).collect::<Vec<_>>();
+        assert_eq!(ecdsa.len(), 20);
+        assert!(ecdsa.iter().all(|opcode| opcode.starts_with("ecdsa.verify.") && !opcode.contains("p521")));
+        let fixed_size =
+            opcodes.iter().filter(|opcode| matches!(opcode, Opcode::SignatureVerify(_))).map(|opcode| **opcode);
+        assert_eq!(fixed_size.collect::<Vec<_>>(), [
+            "ecdsa.verify.p521.sha512",
+            "mldsa65.verify",
+            "mldsa65.verify.ctx"
+        ]);
+    }
 }

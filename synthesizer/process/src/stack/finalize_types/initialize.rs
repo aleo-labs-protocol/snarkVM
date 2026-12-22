@@ -1057,7 +1057,6 @@ impl<N: Network> FinalizeTypes<N> {
                 ),
                 _ => bail!("Instruction '{instruction}' is not for opcode '{opcode}'."),
             },
-            Opcode::MLDSA(opcode) => RegisterTypes::check_mldsa_opcode(opcode, instruction)?,
             Opcode::Serialize(opcode) => RegisterTypes::check_serialize_opcode(opcode, instruction)?,
             Opcode::Sign(_) => {
                 // Ensure the instruction has one destination register.
@@ -1066,6 +1065,7 @@ impl<N: Network> FinalizeTypes<N> {
                     "Instruction '{instruction}' has multiple destinations."
                 );
             }
+            Opcode::SignatureVerify(opcode) => RegisterTypes::check_signature_verify_opcode(opcode, instruction)?,
             Opcode::Snark(_) => {
                 // Ensure the instruction has one destination register.
                 ensure!(
