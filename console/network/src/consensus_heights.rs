@@ -101,6 +101,7 @@ pub enum ConsensusVersion {
     ///      every deployment is rejected with its fee charged, without being verified.
     V24 = 24,
     /// V25: Introduces the `ecdsa.verify.p521.sha512` opcode.
+    ///      Puts the root of the record commitments tree in the block header.
     V25 = 25,
 }
 

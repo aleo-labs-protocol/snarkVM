@@ -254,8 +254,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             None => self.get_epoch_hash(latest_block.height())?,
         };
 
-        // Determine the commitments root that the block header must contain. No header contains one.
-        let expected_commitments_root = None;
+        // Determine the commitments root that the block header must contain.
+        let expected_commitments_root = self.next_commitments_root(block.height(), block.transactions())?;
 
         let (expected_existing_solution_ids, expected_existing_transaction_ids) =
             match self.vm.check_block_content_inner(

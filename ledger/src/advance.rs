@@ -593,8 +593,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             None => Field::zero(),
         };
 
-        // Determine the commitments root for the header. No header contains one.
-        let commitments_root = None;
+        // Determine the commitments root for the header.
+        let commitments_root = self.next_commitments_root(next_height, &transactions)?;
 
         // Construct the metadata.
         let metadata = Metadata::new(
