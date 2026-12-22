@@ -14,7 +14,7 @@
 // limitations under the License.
 
 use super::*;
-use console::program::{FinalizeType, Future, Identifier, Register};
+use console::program::{Argument, DynamicFuture, FinalizeType, Future, Identifier, Register};
 use snarkvm_synthesizer_error::{FinalizeError, IndexedFinalizeError, IntoIndexedFinalize, indexed_finalize_bail};
 use snarkvm_synthesizer_program::{Await, FinalizeRegistersState, FinalizeStoreTrait, Operand, RegistersTrait};
 use snarkvm_utilities::try_vm_runtime;
@@ -771,7 +771,7 @@ fn initialize_finalize_state<N: Network>(
     finalize.inputs().iter().map(|i| i.register()).zip_eq(future.arguments().iter()).try_for_each(
         |(register, input)| {
             // Assign the input value to the register.
-            registers.store(stack.deref(), register, Value::from(input))
+            registers.store(stack.deref(), register, Value::from(without_cached_arguments(input)))
         },
     )?;
 
@@ -952,6 +952,28 @@ fn branch_to<N: Network, const VARIANT: u8>(
     }
 }
 
+/// Returns the argument without the cached arguments of the dynamic futures in it, at any depth.
+///
+/// Finalize charges a dynamic future at its encoded size, which excludes the cache, and `await` finds the arguments
+/// of a dynamic future in the execution's transitions, so finalize never reads the cache.
+fn without_cached_arguments<N: Network>(argument: &Argument<N>) -> Argument<N> {
+    match argument {
+        Argument::Plaintext(plaintext) => Argument::Plaintext(plaintext.clone()),
+        Argument::Future(future) => Argument::Future(Future::new(
+            *future.program_id(),
+            *future.function_name(),
+            future.arguments().iter().map(without_cached_arguments).collect(),
+        )),
+        Argument::DynamicFuture(future) => Argument::DynamicFuture(DynamicFuture::new_unchecked(
+            *future.program_name(),
+            *future.program_network(),
+            *future.function_name(),
+            *future.checksum(),
+            None,
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -965,6 +987,40 @@ mod tests {
 
     type CurrentNetwork = console::network::MainnetV0;
     type CurrentAleo = circuit::network::AleoV0;
+
+    #[test]
+    fn test_without_cached_arguments() -> Result<()> {
+        let dynamic = |future: &Future<CurrentNetwork>| -> Result<Argument<CurrentNetwork>> {
+            Ok(Argument::DynamicFuture(DynamicFuture::from_future(future)?))
+        };
+        let leaf =
+            Future::new(ProgramID::from_str("leaf.aleo")?, Identifier::from_str("f")?, vec![Argument::Plaintext(
+                Plaintext::from_str("1u8")?,
+            )]);
+        let middle = Future::new(ProgramID::from_str("middle.aleo")?, Identifier::from_str("g")?, vec![
+            Argument::Plaintext(Plaintext::from_str("2u8")?),
+            dynamic(&leaf)?,
+        ]);
+        let argument =
+            Argument::Future(Future::new(ProgramID::from_str("top.aleo")?, Identifier::from_str("h")?, vec![
+                dynamic(&leaf)?,
+                Argument::Future(middle),
+            ]));
+
+        let stripped = without_cached_arguments(&argument);
+        // The encoding is unchanged, and no dynamic future keeps its cached arguments.
+        assert_eq!(stripped.to_bits_le(), argument.to_bits_le());
+        fn caches(argument: &Argument<CurrentNetwork>) -> usize {
+            match argument {
+                Argument::Plaintext(_) => 0,
+                Argument::Future(future) => future.arguments().iter().map(caches).sum(),
+                Argument::DynamicFuture(future) => usize::from(future.arguments().is_some()),
+            }
+        }
+        assert_eq!(caches(&argument), 2);
+        assert_eq!(caches(&stripped), 0);
+        Ok(())
+    }
 
     #[test]
     fn test_finalize_deployment() {
