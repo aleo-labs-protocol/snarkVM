@@ -256,11 +256,11 @@ mod tests {
         let program = Program::from_str(
             "program big_argument.aleo;
              function run:
-                 input r0 as [field; 2048u32].public;
+                 input r0 as [field; 1772u32].public;
                  async run r0 into r1;
                  output r1 as big_argument.aleo/run.future;
              finalize run:
-                 input r0 as [field; 2048u32].public;
+                 input r0 as [field; 1772u32].public;
                  assert.eq r0 r0;",
         )?;
         let deployment = process.deploy::<CurrentAleo, _>(&program, rng)?;
@@ -268,16 +268,19 @@ mod tests {
         let error = process
             .verify_deployment::<CurrentAleo, _>(ConsensusVersion::V25, &deployment, rng)
             .expect_err("V25 must reject the oversized future argument.");
-        assert!(error.to_string().contains("encodes to 75782 bytes as a future argument"), "{error}");
+        assert!(error.to_string().contains("encodes to 65570 bytes as a future argument"), "{error}");
         Ok(())
     }
 
     #[test]
-    fn test_future_register_size() -> Result<()> {
-        use console::program::{Argument, DynamicFuture, Future};
+    fn test_future_argument_sizes() -> Result<()> {
+        use console::{
+            program::{Argument, DynamicFuture, FinalizeType, Future, Literal, LiteralType},
+            types::{IdentifierLiteral, StringType},
+        };
 
+        let rng = &mut TestRng::default();
         let process = Process::<CurrentNetwork>::load()?;
-        // The future of `f` carries a struct that encodes to 65,535 bits and a dynamic future.
         process.lock().add_program(&Program::from_str(
             "program future_callee.aleo;
              struct s:
@@ -295,71 +298,11 @@ mod tests {
                  input r1 as dynamic.future;
                  await r1;",
         )?)?;
-        // The caller declares its own `s`, of another size.
+        // The future of `f` carries a struct that encodes to 65,535 bits and a dynamic future. The caller declares its
+        // own `s`, of another size.
         let program = Program::from_str(
             "import future_callee.aleo;
              program future_caller.aleo;
-             struct s:
-                 a as u8;
-             function g:
-                 input r0 as future_callee.aleo/s.public;
-                 input r1 as address.public;
-                 call future_callee.aleo/f r0 r1 1u64 into r2;
-                 async g r2 into r3;
-                 output r3 as future_caller.aleo/g.future;
-             finalize g:
-                 input r0 as future_callee.aleo/f.future;
-                 await r0;",
-        )?;
-        let stack = Stack::new(&process, &program)?;
-
-        let argument =
-            Plaintext::<CurrentNetwork>::from_str(&format!("{{ a: [{}], b: [true] }}", vec!["0u8"; 1307].join(", ")))?;
-        assert_eq!(argument.to_bits_le().len(), 65_535);
-        let transfer = Future::new(
-            ProgramID::from_str("credits.aleo")?,
-            Identifier::from_str("transfer_public_as_signer")?,
-            vec![],
-        );
-        let future = Future::new(ProgramID::from_str("future_callee.aleo")?, Identifier::from_str("f")?, vec![
-            Argument::Plaintext(argument),
-            Argument::DynamicFuture(DynamicFuture::from_future(&transfer)?),
-        ]);
-        let types = stack.get_finalize_types(&Identifier::from_str("g")?)?;
-        assert_eq!(types.get_register_bits(0)?, u64::try_from(future.to_bits_le().len())?);
-        Ok(())
-    }
-
-    #[test]
-    fn test_finalize_argument_size_in_bytes() -> Result<()> {
-        use console::{
-            program::{Argument, DynamicFuture, FinalizeType, Future, Literal, LiteralType},
-            types::{IdentifierLiteral, StringType},
-        };
-
-        let rng = &mut TestRng::default();
-        let process = Process::<CurrentNetwork>::load()?;
-        process.lock().add_program(&Program::from_str(
-            "program argument_callee.aleo;
-             struct s:
-                 a as [u8; 1307u32];
-                 b as [boolean; 1u32];
-             function f:
-                 input r0 as s.public;
-                 input r1 as address.public;
-                 input r2 as u64.public;
-                 call.dynamic 'credits' 'aleo' 'transfer_public_as_signer' with r1 r2 (as address.public u64.public) into r3 (as dynamic.future);
-                 async f r0 r3 into r4;
-                 output r4 as argument_callee.aleo/f.future;
-             finalize f:
-                 input r0 as s.public;
-                 input r1 as dynamic.future;
-                 await r1;",
-        )?)?;
-        // The caller declares its own `s`, of another size.
-        let program = Program::from_str(
-            "import argument_callee.aleo;
-             program argument_caller.aleo;
              struct s:
                  a as u8;
              struct boundary_65535:
@@ -372,13 +315,13 @@ mod tests {
                  first as s;
                  second as [[i16; 3u32]; 2u32];
              function g:
-                 input r0 as argument_callee.aleo/s.public;
+                 input r0 as future_callee.aleo/s.public;
                  input r1 as address.public;
-                 call argument_callee.aleo/f r0 r1 1u64 into r2;
+                 call future_callee.aleo/f r0 r1 1u64 into r2;
                  async g r2 into r3;
-                 output r3 as argument_caller.aleo/g.future;
+                 output r3 as future_caller.aleo/g.future;
              finalize g:
-                 input r0 as argument_callee.aleo/f.future;
+                 input r0 as future_callee.aleo/f.future;
                  await r0;",
         )?;
         let stack = Stack::new(&process, &program)?;
@@ -436,7 +379,8 @@ mod tests {
         );
         let callee_s =
             Plaintext::<CurrentNetwork>::from_str(&format!("{{ a: [{}], b: [true] }}", vec!["0u8"; 1307].join(", ")))?;
-        assert_eq!(size("argument_callee.aleo/s.public")?, Argument::Plaintext(callee_s.clone()).to_bytes_le()?.len());
+        assert_eq!(callee_s.to_bits_le().len(), 65_535);
+        assert_eq!(size("future_callee.aleo/s.public")?, Argument::Plaintext(callee_s.clone()).to_bytes_le()?.len());
 
         // A dynamic future, and a static future that carries the callee's `s` and a dynamic future.
         let transfer = Future::new(
@@ -446,11 +390,14 @@ mod tests {
         );
         let dynamic = DynamicFuture::from_future(&transfer)?;
         assert_eq!(size("dynamic.future")?, Argument::DynamicFuture(dynamic.clone()).to_bytes_le()?.len());
-        let future = Future::new(ProgramID::from_str("argument_callee.aleo")?, Identifier::from_str("f")?, vec![
+        let future = Future::new(ProgramID::from_str("future_callee.aleo")?, Identifier::from_str("f")?, vec![
             Argument::Plaintext(callee_s),
             Argument::DynamicFuture(dynamic),
         ]);
-        assert_eq!(size("argument_callee.aleo/f.future")?, Argument::Future(future).to_bytes_le()?.len());
+        assert_eq!(size("future_callee.aleo/f.future")?, Argument::Future(future.clone()).to_bytes_le()?.len());
+        // A future register has the size of the future in bits.
+        let types = stack.get_finalize_types(&Identifier::from_str("g")?)?;
+        assert_eq!(types.get_register_bits(0)?, u64::try_from(future.to_bits_le().len())?);
 
         // A future argument holds at most `u16::MAX` bytes.
         for (name, member, expected) in [
@@ -465,7 +412,7 @@ mod tests {
             assert_eq!(argument.to_bytes_le()?.len(), expected);
             assert_eq!(size(&format!("{name}.public"))?, expected);
             let future =
-                Future::new(ProgramID::from_str("argument_caller.aleo")?, Identifier::from_str("g")?, vec![argument]);
+                Future::new(ProgramID::from_str("future_caller.aleo")?, Identifier::from_str("g")?, vec![argument]);
             assert_eq!(future.to_bytes_le().is_ok(), expected <= u16::MAX as usize);
         }
         Ok(())

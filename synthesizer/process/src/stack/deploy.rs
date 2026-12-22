@@ -204,10 +204,9 @@ impl<N: Network> Stack<N> {
         Ok((size, height))
     }
 
-    /// Returns the `(size, height)` in bytes of `Argument::to_bytes_le` for an argument of the given type, in a
-    /// future at nesting `depth`. String and identifier literals contribute their maximum size. A static future
-    /// argument is resolved in the program that declares its function. `memoized` holds the struct sizes in bytes,
-    /// and `memoized_futures` the future sizes in bytes, already computed.
+    /// Returns the size in bytes of `Argument::to_bytes_le` for an argument of the given type, in a future at nesting
+    /// `depth`, and the nesting of futures in the argument. `memoized` holds the struct sizes in bytes, and
+    /// `memoized_futures` the future sizes in bytes, already computed.
     pub(crate) fn finalize_argument_size_in_bytes(
         &self,
         finalize_type: &FinalizeType<N>,
@@ -218,10 +217,11 @@ impl<N: Network> Stack<N> {
         // The argument starts with a one-byte variant.
         let (payload, height) = match finalize_type {
             FinalizeType::Plaintext(plaintext_type) => {
-                (plaintext_size_in_bytes_raw(self, plaintext_type, 0, memoized)?.0, 0)
+                (plaintext_encoded_size_in_bytes(self, plaintext_type, 0, memoized)?.0, 0)
             }
             FinalizeType::Future(locator) => {
-                self.future_type_size_in_bytes(locator, depth, memoized, memoized_futures)?
+                let (size, height) = self.future_type_size_in_bytes(locator, depth, memoized, memoized_futures)?;
+                (size, height + 1)
             }
             // A dynamic future has a one-byte version and four field elements.
             FinalizeType::DynamicFuture => (1 + 4 * Field::<N>::size_in_bytes(), 0),
@@ -264,17 +264,15 @@ impl<N: Network> Stack<N> {
 
         // The program name, the network and the function name, each with a one-byte length, and a one-byte
         // argument count.
-        let mut size = [locator.name(), locator.network(), locator.resource()]
+        let mut size = 1 + [locator.name(), locator.network(), locator.resource()]
             .into_iter()
-            .try_fold(1usize, |size, identifier| size.checked_add(1 + identifier_size_in_bytes(identifier)))
-            .ok_or_else(|| anyhow!("The size of future '{locator}' overflowed"))?;
+            .map(|identifier| 1 + identifier_size_in_bytes(identifier))
+            .sum::<usize>();
         let mut height = 0;
         for input in finalize.inputs() {
             let (argument, argument_height) =
                 stack.finalize_argument_size_in_bytes(input.finalize_type(), depth + 1, memoized, memoized_futures)?;
-            if let FinalizeType::Future(_) = input.finalize_type() {
-                height = height.max(argument_height + 1);
-            }
+            height = height.max(argument_height);
             // Each argument has a two-byte length.
             size = size
                 .checked_add(2)
@@ -888,7 +886,9 @@ fn identifier_size_in_bytes<N: Network>(identifier: &Identifier<N>) -> usize {
 }
 
 /// Returns the largest length in bytes of `Literal::write_le` for a literal of the given type, without its variant.
-fn literal_size_in_bytes<N: Network>(literal_type: &LiteralType) -> usize {
+/// Unlike `LiteralType::size_in_bytes`, it counts the encoding: a signature is 128 bytes, and string and identifier
+/// literals have their maximum length and their length prefix.
+fn literal_encoded_size_in_bytes<N: Network>(literal_type: &LiteralType) -> usize {
     match literal_type {
         LiteralType::Address => Address::<N>::size_in_bytes(),
         LiteralType::Boolean => Boolean::<N>::size_in_bytes(),
@@ -913,27 +913,22 @@ fn literal_size_in_bytes<N: Network>(literal_type: &LiteralType) -> usize {
     }
 }
 
-/// Returns the `(size, height)` in bytes of `Plaintext::write_le` for a value of the given plaintext type.
-/// String and identifier literals contribute their maximum size.
-///
-/// Each struct reference is resolved against the program that declares it. `memoized` records the result for each
-/// `(program, struct)` pair already sized, so that a struct shared by many members is expanded at most once.
-/// `height` lets a memoized hit at a deeper position re-apply the depth check, as in `plaintext_size_in_bits_raw`.
-fn plaintext_size_in_bytes_raw<N: Network>(
+/// Returns the `(size, height)` in bytes of `Plaintext::write_le` for a value of the given plaintext type, at nesting
+/// `depth`. Each struct is resolved in the program that declares it. `memoized` holds the size and height of each
+/// `(program, struct)` pair already sized.
+fn plaintext_encoded_size_in_bytes<N: Network>(
     stack: &Stack<N>,
     plaintext_type: &PlaintextType<N>,
     depth: usize,
     memoized: &mut HashMap<(ProgramID<N>, Identifier<N>), (usize, usize)>,
 ) -> Result<(usize, usize)> {
-    // Ensure that the depth is within the maximum limit.
     ensure!(depth <= N::MAX_DATA_DEPTH, "Plaintext depth exceeds maximum limit: {}", N::MAX_DATA_DEPTH);
 
-    let overflow = || anyhow!("`plaintext_size_in_bytes_raw` overflowed");
+    let overflow = || anyhow!("`plaintext_encoded_size_in_bytes` overflowed");
     match plaintext_type {
         // A literal has a one-byte plaintext variant and a two-byte literal variant.
-        PlaintextType::Literal(literal_type) => Ok((3 + literal_size_in_bytes::<N>(literal_type), 0)),
+        PlaintextType::Literal(literal_type) => Ok((3 + literal_encoded_size_in_bytes::<N>(literal_type), 0)),
         PlaintextType::Struct(struct_name) => {
-            // If this struct has already been sized in the current traversal, reuse that result.
             let key = (*stack.program_id(), *struct_name);
             if let Some(&(size, height)) = memoized.get(&key) {
                 ensure!(
@@ -951,7 +946,7 @@ fn plaintext_size_in_bytes_raw<N: Network>(
             let mut member_height = 0usize;
             for (member_name, member_type) in members {
                 let (member_size, subtree_height) =
-                    plaintext_size_in_bytes_raw(stack, member_type, depth + 1, memoized)?;
+                    plaintext_encoded_size_in_bytes(stack, member_type, depth + 1, memoized)?;
                 // Each member has its name with a one-byte length, and a two-byte length before its value.
                 total = total
                     .checked_add(3 + identifier_size_in_bytes(member_name))
@@ -971,11 +966,16 @@ fn plaintext_size_in_bytes_raw<N: Network>(
         PlaintextType::ExternalStruct(locator) => {
             // Resolve the struct, and therefore its members, against the external program.
             let external_stack = stack.get_external_stack(locator.program_id())?;
-            plaintext_size_in_bytes_raw(&external_stack, &PlaintextType::Struct(*locator.resource()), depth, memoized)
+            plaintext_encoded_size_in_bytes(
+                &external_stack,
+                &PlaintextType::Struct(*locator.resource()),
+                depth,
+                memoized,
+            )
         }
         PlaintextType::Array(array_type) => {
             let (element_size, element_height) =
-                plaintext_size_in_bytes_raw(stack, array_type.next_element_type(), depth + 1, memoized)?;
+                plaintext_encoded_size_in_bytes(stack, array_type.next_element_type(), depth + 1, memoized)?;
             // An array has a one-byte plaintext variant and a four-byte length. Each element has a two-byte length.
             let total = element_size
                 .checked_add(2)
