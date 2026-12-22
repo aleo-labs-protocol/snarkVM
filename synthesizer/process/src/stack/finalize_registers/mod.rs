@@ -24,6 +24,7 @@ use console::{
 use snarkvm_synthesizer_program::{FinalizeGlobalState, FinalizeRegistersState, Operand, RegistersTrait, StackTrait};
 
 use indexmap::IndexMap;
+use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone)]
 pub struct FinalizeRegisters<N: Network> {
@@ -45,6 +46,8 @@ pub struct FinalizeRegisters<N: Network> {
     nonce: Option<u64>,
     /// The tracker for the last register locator.
     last_register: Option<u64>,
+    /// The total declared size in bits of the values stored so far, shared by every scope of the transaction.
+    stored_bits: Rc<Cell<u64>>,
 }
 
 impl<N: Network> FinalizeRegisters<N> {
@@ -64,6 +67,7 @@ impl<N: Network> FinalizeRegisters<N> {
         function_name: Identifier<N>,
         finalize_types: FinalizeTypes<N>,
         nonce: Option<u64>,
+        stored_bits: Rc<Cell<u64>>,
     ) -> Self {
         // Bound the initial allocation for scopes with large, conditionally executed bodies.
         let capacity = finalize_types.num_registers().min(256);
@@ -75,6 +79,7 @@ impl<N: Network> FinalizeRegisters<N> {
             registers: IndexMap::with_capacity(capacity),
             nonce,
             last_register: None,
+            stored_bits,
         }
     }
 }
@@ -104,5 +109,11 @@ impl<N: Network> FinalizeRegistersState<N> for FinalizeRegisters<N> {
     #[inline]
     fn nonce(&self) -> Option<u64> {
         self.nonce
+    }
+
+    /// Returns the total declared size in bits of the values stored so far, shared by every scope of the transaction.
+    #[inline]
+    fn stored_bits(&self) -> &Rc<Cell<u64>> {
+        &self.stored_bits
     }
 }

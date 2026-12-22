@@ -26,7 +26,7 @@ impl<N: Network> FinalizeTypes<N> {
         constructor: &Constructor<N>,
     ) -> Result<Self> {
         // Initialize a map of registers to their types.
-        let mut finalize_types = Self { inputs: IndexMap::new(), destinations: IndexMap::new() };
+        let mut finalize_types = Self::empty();
 
         // Check the commands are well-formed.
         for command in constructor.commands() {
@@ -54,7 +54,7 @@ impl<N: Network> FinalizeTypes<N> {
         stack: &Stack<N>,
         view: &snarkvm_synthesizer_program::ViewCore<N>,
     ) -> Result<Self> {
-        let mut finalize_types = Self { inputs: IndexMap::new(), destinations: IndexMap::new() };
+        let mut finalize_types = Self::empty();
 
         // Type-check the inputs. View inputs are guaranteed to be plaintext at construction time.
         for input in view.inputs() {
@@ -99,7 +99,7 @@ impl<N: Network> FinalizeTypes<N> {
     #[inline]
     pub(super) fn initialize_finalize_types_from_finalize(stack: &Stack<N>, finalize: &Finalize<N>) -> Result<Self> {
         // Initialize a map of registers to their types.
-        let mut finalize_types = Self { inputs: IndexMap::new(), destinations: IndexMap::new() };
+        let mut finalize_types = Self::empty();
 
         // Initialize a list of input futures.
         let mut input_futures = Vec::new();
@@ -1057,6 +1057,7 @@ impl<N: Network> FinalizeTypes<N> {
                 ),
                 _ => bail!("Instruction '{instruction}' is not for opcode '{opcode}'."),
             },
+            Opcode::MLDSA(opcode) => RegisterTypes::check_mldsa_opcode(opcode, instruction)?,
             Opcode::Serialize(opcode) => RegisterTypes::check_serialize_opcode(opcode, instruction)?,
             Opcode::Sign(_) => {
                 // Ensure the instruction has one destination register.

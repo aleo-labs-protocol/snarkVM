@@ -1304,14 +1304,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             }
         }
 
-        // Abort a transaction that uses the built-in freeze program before the deployment freeze version, or a
-        // deployment that uses syntax its version does not allow yet, as a node without either would.
-        // `check_transaction` rejects both too, but `check_speculate` reconstructs a rejected execution or
-        // deployment without calling it, and a frozen deployment never reaches it. Like `check_transaction`,
-        // this uses the version at the current tip.
+        // Abort a transaction that uses a program, syntax or array size that its consensus version does not allow,
+        // as a node without them would. `check_transaction` rejects such a transaction too, but `check_speculate`
+        // reconstructs a rejected execution or deployment without calling it, and a frozen deployment never
+        // reaches it. Like `check_transaction`, this uses the version at the current tip.
         if let Err(error) = N::CONSENSUS_VERSION(self.block_store().current_block_height()).and_then(|tip_version| {
             Self::ensure_protocol_controls_program_is_active(transaction, tip_version)?;
-            Self::ensure_deployment_syntax_is_active(transaction, tip_version)
+            Self::ensure_deployment_syntax_is_active(transaction, tip_version)?;
+            Self::ensure_transition_arrays_are_active(transaction, tip_version)
         }) {
             return ShouldAbortResult::Abort(error.to_string());
         }

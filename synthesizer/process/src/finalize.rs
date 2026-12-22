@@ -14,12 +14,12 @@
 // limitations under the License.
 
 use super::*;
-use console::program::{FinalizeType, Future, Identifier, Register};
+use console::program::{Argument, DynamicFuture, FinalizeType, Future, Identifier, Register};
 use snarkvm_synthesizer_error::{FinalizeError, IndexedFinalizeError, IntoIndexedFinalize, indexed_finalize_bail};
 use snarkvm_synthesizer_program::{Await, FinalizeRegistersState, FinalizeStoreTrait, Operand, RegistersTrait};
 use snarkvm_utilities::try_vm_runtime;
 
-use std::collections::HashSet;
+use std::{cell::Cell, collections::HashSet, rc::Rc};
 
 type TotalAwaits = usize;
 
@@ -455,7 +455,7 @@ fn finalize_function_scope<N: Network>(
     // Initialize the registers.
     let finalize_types =
         stack.get_finalize_types(function_name).into_indexed(program_id, resource, None::<(usize, Command<N>)>)?;
-    let mut registers = FinalizeRegisters::new(state, None, *function_name, finalize_types, None);
+    let mut registers = FinalizeRegisters::new(state, None, *function_name, finalize_types, None, Default::default());
 
     // Store the inputs. The registers check each argument against the type of its input.
     for (input, argument) in finalize.inputs().iter().zip_eq(arguments) {
@@ -562,8 +562,14 @@ fn finalize_constructor<N: Network, P: FinalizeStorage<N>>(
     };
 
     // Initialize the finalize registers.
-    let mut registers =
-        FinalizeRegisters::new(state, Some(transition_id), *program_id.name(), constructor_types, Some(nonce));
+    let mut registers = FinalizeRegisters::new(
+        state,
+        Some(transition_id),
+        *program_id.name(),
+        constructor_types,
+        Some(nonce),
+        Default::default(),
+    );
 
     // Determine the scope name.
     let scope_name = Identifier::<N>::from_str("constructor")?;
@@ -650,11 +656,16 @@ fn finalize_transition<N: Network, P: FinalizeStorage<N>>(
     let is_dynamic = false;
 
     // Initialize the top-level finalize state.
-    states.push(initialize_finalize_state(state, future, stack, *transition.id(), nonce, is_dynamic).into_indexed(
-        Some((*program_id, *stack.program_edition())),
-        Some(*function_name),
-        None::<(usize, Command<N>)>,
-    )?);
+    // Every `FinalizeState` of the transition shares one total of the declared size of its stored values.
+    let stored_bits = Default::default();
+    states.push(
+        initialize_finalize_state(state, future, stack, *transition.id(), nonce, is_dynamic, stored_bits)
+            .into_indexed(
+                Some((*program_id, *stack.program_edition())),
+                Some(*function_name),
+                None::<(usize, Command<N>)>,
+            )?,
+    );
 
     // Track the total number of `Await` commands evaluated across all `FinalizeState`s.
     let mut total_awaits: TotalAwaits = 0;
@@ -855,6 +866,7 @@ fn initialize_finalize_state<N: Network>(
     transition_id: N::TransitionID,
     nonce: u64,
     is_dynamic: bool,
+    stored_bits: Rc<Cell<u64>>,
 ) -> Result<FinalizeState<N>> {
     // Get the stack.
     let stack = match (stack.program_id() == future.program_id(), is_dynamic) {
@@ -877,6 +889,7 @@ fn initialize_finalize_state<N: Network>(
         *future.function_name(),
         stack.get_finalize_types(future.function_name())?.clone(),
         Some(nonce),
+        stored_bits,
     );
 
     // Store the inputs. The argument count is guaranteed to match the finalize's declared inputs
@@ -884,7 +897,7 @@ fn initialize_finalize_state<N: Network>(
     finalize.inputs().iter().map(|i| i.register()).zip_eq(future.arguments().iter()).try_for_each(
         |(register, input)| {
             // Assign the input value to the register.
-            registers.store(stack.deref(), register, Value::from(input))
+            registers.store(stack.deref(), register, Value::from(without_cached_arguments(input)))
         },
     )?;
 
@@ -1031,7 +1044,7 @@ fn setup_await<N: Network>(
         _ => bail!("The input to 'await' is not a future or dynamic future"),
     };
     // Initialize the state.
-    initialize_finalize_state(state, &future, stack, transition_id, nonce, is_dynamic)
+    initialize_finalize_state(state, &future, stack, transition_id, nonce, is_dynamic, registers.stored_bits().clone())
 }
 
 // A helper function that returns the index to branch to.
@@ -1062,6 +1075,28 @@ fn branch_to<N: Network, const VARIANT: u8>(
         1 if first == second => Ok(counter + 1),
         1 if first != second => get_position_index(branch.position()),
         _ => bail!("Invalid 'branch' variant: {VARIANT}"),
+    }
+}
+
+/// Returns the argument without the cached arguments of the dynamic futures in it, at any depth.
+///
+/// Finalize charges a dynamic future at its encoded size, which excludes the cache, and `await` finds the arguments
+/// of a dynamic future in the execution's transitions, so finalize never reads the cache.
+fn without_cached_arguments<N: Network>(argument: &Argument<N>) -> Argument<N> {
+    match argument {
+        Argument::Plaintext(plaintext) => Argument::Plaintext(plaintext.clone()),
+        Argument::Future(future) => Argument::Future(Future::new(
+            *future.program_id(),
+            *future.function_name(),
+            future.arguments().iter().map(without_cached_arguments).collect(),
+        )),
+        Argument::DynamicFuture(future) => Argument::DynamicFuture(DynamicFuture::new_unchecked(
+            *future.program_name(),
+            *future.program_network(),
+            *future.function_name(),
+            *future.checksum(),
+            None,
+        )),
     }
 }
 
@@ -1308,6 +1343,40 @@ finalize wrap:
         let result = finalize_function_scope(sample_finalize_state(1), &store, &stack, &function_name, vec![]);
         let error = result.unwrap_err().to_string();
         assert!(error.contains("Cannot `await` a Future without a transition"), "{error}");
+    }
+
+    #[test]
+    fn test_without_cached_arguments() -> Result<()> {
+        let dynamic = |future: &Future<CurrentNetwork>| -> Result<Argument<CurrentNetwork>> {
+            Ok(Argument::DynamicFuture(DynamicFuture::from_future(future)?))
+        };
+        let leaf =
+            Future::new(ProgramID::from_str("leaf.aleo")?, Identifier::from_str("f")?, vec![Argument::Plaintext(
+                Plaintext::from_str("1u8")?,
+            )]);
+        let middle = Future::new(ProgramID::from_str("middle.aleo")?, Identifier::from_str("g")?, vec![
+            Argument::Plaintext(Plaintext::from_str("2u8")?),
+            dynamic(&leaf)?,
+        ]);
+        let argument =
+            Argument::Future(Future::new(ProgramID::from_str("top.aleo")?, Identifier::from_str("h")?, vec![
+                dynamic(&leaf)?,
+                Argument::Future(middle),
+            ]));
+
+        let stripped = without_cached_arguments(&argument);
+        // The encoding is unchanged, and no dynamic future keeps its cached arguments.
+        assert_eq!(stripped.to_bits_le(), argument.to_bits_le());
+        fn caches(argument: &Argument<CurrentNetwork>) -> usize {
+            match argument {
+                Argument::Plaintext(_) => 0,
+                Argument::Future(future) => future.arguments().iter().map(caches).sum(),
+                Argument::DynamicFuture(future) => usize::from(future.arguments().is_some()),
+            }
+        }
+        assert_eq!(caches(&argument), 2);
+        assert_eq!(caches(&stripped), 0);
+        Ok(())
     }
 
     #[test]
