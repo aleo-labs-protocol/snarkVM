@@ -17,6 +17,7 @@ mod assert;
 mod commit;
 mod deserialize;
 mod ecdsa;
+mod ecdsa_p521;
 mod hash;
 mod is;
 mod serialize;
