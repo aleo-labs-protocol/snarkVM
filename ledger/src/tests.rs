@@ -987,7 +987,9 @@ mod commitments_build {
 
     /// Ensures a ledger whose record commitments tree is behind adds the last block below
     /// `ConsensusVersion::V25` without a wait, and that the check, the preparation, and the advance of
-    /// the first block of that version wait for the build, and succeed once the tree is ready.
+    /// the first block of that version wait for the build, and succeed once the tree is ready. No function
+    /// holds `advance_lock` while it waits: a writer takes the lock beside the waiting readers, and readers
+    /// take it beside the waiting advance.
     #[test]
     fn test_blocks_from_v25_wait_for_the_commitments_build() -> Result<()> {
         let rng = &mut TestRng::default();
@@ -1031,6 +1033,8 @@ mod commitments_build {
         let finished = || check.is_finished() || prepare.is_finished() || prepare_beacon.is_finished();
         wait_until(|| waits(&ledger) == 3 || finished());
         assert!(!finished());
+        // A wait begins after its function has released `advance_lock`, so a writer can take the lock.
+        assert!(ledger.advance_lock.try_write().is_some(), "A wait for the build holds advance_lock");
         ledger.check_block_subdag(block.clone(), &[]).map_err(|error| error.into_anyhow())?;
         assert_eq!(waits(&ledger), 3);
 
@@ -1052,7 +1056,12 @@ mod commitments_build {
         });
         wait_until(|| waits(&ledger) == 1 || advance.is_finished());
         assert!(!advance.is_finished());
-        assert_eq!(ledger.latest_height(), v25_height - 1);
+        // The advance waits without `advance_lock`, so the calls that read the lock go on.
+        assert!(ledger.advance_lock.try_read().is_some(), "The wait of an advance holds advance_lock");
+        ledger.check_block_subdag(block.clone(), &[]).map_err(|error| error.into_anyhow())?;
+        let error = ledger.check_next_block(chain.blocks.last().unwrap(), rng).unwrap_err();
+        assert!(format!("{error:#}").contains("BlockAlreadyExists"), "{error:#}");
+        assert_eq!((ledger.latest_height(), waits(&ledger)), (v25_height - 1, 1));
         gate.unwrap().open();
         advance.join().unwrap()?;
         assert_eq!(ledger.latest_height(), v25_height);
