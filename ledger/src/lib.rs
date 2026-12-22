@@ -83,7 +83,7 @@ use snarkvm_synthesizer::{
     vm::VM,
 };
 use snarkvm_utilities::{
-    locks::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    locks::{Mutex, RwLock},
     timing_event,
     timing_span,
 };
@@ -945,26 +945,14 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         Ok(())
     }
 
-    /// Takes `advance_lock` for reading, for a check or a preparation of the next block.
+    /// Returns the guard of `advance_lock` that `lock` takes, for a check, a preparation, or an advance of the
+    /// next block.
     ///
     /// If that block needs the record commitments tree and the tree is behind, this first waits for the
     /// tree, without the lock. Fails if the tree stays behind.
-    fn read_advance_lock_for_next_block(&self) -> Result<RwLockReadGuard<'_, ()>> {
+    fn lock_advance_for_next_block<G>(&self, lock: impl Fn() -> G) -> Result<G> {
         loop {
-            let guard = self.advance_lock.read();
-            let Some(height) = self.next_height_without_commitments_tree()? else {
-                return Ok(guard);
-            };
-            drop(guard);
-            self.wait_for_commitments_tree(height)?;
-        }
-    }
-
-    /// Takes `advance_lock` for writing, for an advance to the next block. Waits and fails as
-    /// [`Self::read_advance_lock_for_next_block`] does.
-    fn write_advance_lock_for_next_block(&self) -> Result<RwLockWriteGuard<'_, ()>> {
-        loop {
-            let guard = self.advance_lock.write();
+            let guard = lock();
             let Some(height) = self.next_height_without_commitments_tree()? else {
                 return Ok(guard);
             };
@@ -1096,7 +1084,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     ///
     /// From `ConsensusVersion::V25` on, fails while the record commitments tree of the block store is
     /// behind. The failure says nothing about the block. A caller that took `advance_lock` with
-    /// [`Self::read_advance_lock_for_next_block`] has waited for the tree.
+    /// [`Self::lock_advance_for_next_block`] has waited for the tree.
     fn next_commitments_root(&self, height: u32, transactions: &Transactions<N>) -> Result<Option<Field<N>>> {
         if N::CONSENSUS_VERSION(height)? < ConsensusVersion::V25 {
             return Ok(None);

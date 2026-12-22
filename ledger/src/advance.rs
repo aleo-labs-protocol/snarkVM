@@ -42,7 +42,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         rng: &mut R,
     ) -> Result<Block<N>, CheckBlockError<N>> {
         // Hold this lock while preparing the template, so that the ledger does not advance mid-speculation.
-        let _advance_guard = self.read_advance_lock_for_next_block()?;
+        let _advance_guard = self.lock_advance_for_next_block(|| self.advance_lock.read())?;
         // Retrieve the latest block as the previous block (for the next block).
         let previous_block = self.latest_block_snapshot();
 
@@ -166,7 +166,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         }
 
         // Hold this lock while preparing the template, so that the ledger does not advance mid-speculation.
-        let _advance_guard = self.read_advance_lock_for_next_block()?;
+        let _advance_guard = self.lock_advance_for_next_block(|| self.advance_lock.read())?;
         // Retrieve the latest block as the previous block (for the next block).
         let previous_block = self.latest_block_snapshot();
 
@@ -225,7 +225,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// This function panics if called from an async context.
     pub fn advance_to_next_block(&self, block: &Block<N>) -> Result<()> {
         // Hold this lock until the caches are updated, so that no other advance, check, or preparation runs.
-        let _advance_guard = self.write_advance_lock_for_next_block()?;
+        let _advance_guard = self.lock_advance_for_next_block(|| self.advance_lock.write())?;
         // Only an advance changes the latest block, so it stays the same until the swap below.
         // The genesis check uses `rayon`, so it runs on a snapshot and not under the lock of `current_block`.
         let (current_height, current_is_genesis, current_epoch_hash) = {
