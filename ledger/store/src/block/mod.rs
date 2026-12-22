@@ -136,6 +136,13 @@ pub(crate) const BLOCK_TREE_CACHE_PREFIX: &[u8; 12] = b"aleo.tree.01";
 
 /// Returns the path to the block tree cache file, or `None` if the block tree is not to be cached.
 pub(crate) fn block_tree_cache_path<N: Network, B: BlockStorage<N>>(storage: &B) -> Option<std::path::PathBuf> {
+    tree_cache_path::<N, B>(storage, "block_tree")
+}
+
+/// Returns the path to the cache file `file_name` of a tree, in the ledger directory, or `None` if the
+/// trees are not to be cached.
+#[cfg_attr(not(feature = "rocks"), allow(unused_variables))]
+fn tree_cache_path<N: Network, B: BlockStorage<N>>(storage: &B, file_name: &str) -> Option<std::path::PathBuf> {
     #[cfg(feature = "rocks")]
     {
         // A secondary instance must not touch the primary's cache, and it can't keep one of its own
@@ -145,12 +152,11 @@ pub(crate) fn block_tree_cache_path<N: Network, B: BlockStorage<N>>(storage: &B)
         }
 
         let mut path = aleo_ledger_dir(N::ID, storage.storage_mode());
-        path.push("block_tree");
+        path.push(file_name);
         Some(path)
     }
     #[cfg(not(feature = "rocks"))]
     {
-        let _ = storage;
         None
     }
 }
