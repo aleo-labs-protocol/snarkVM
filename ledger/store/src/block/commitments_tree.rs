@@ -116,10 +116,22 @@ pub(super) const COMMITMENTS_TREE_BEHIND: &str =
 
 /// Returns the first height whose record commitments root is an anchor, or `None` if no root is an anchor.
 ///
-/// No consensus version selects inclusion V2, so no root is an anchor and this returns `None`. The tree,
-/// the leaf map and the count map are kept regardless; only the root maps stay empty.
+/// It is the height below `ConsensusVersion::V25`, whose blocks are the first with the root in their
+/// header: a transaction of the first such block proves against the root after the block below. Without
+/// an anchor height, the tree, the leaf map and the count map are kept regardless; only the root maps stay
+/// empty.
 pub fn commitments_anchor_height<N: Network>() -> Result<Option<u32>> {
-    Ok(None)
+    Ok(anchor_height_below(N::CONSENSUS_HEIGHT(ConsensusVersion::V25)?))
+}
+
+/// Returns the anchor height for a consensus version that starts at `height`: the height below it, `None`
+/// if the version is unscheduled, at `u32::MAX`, and genesis if it starts at genesis, which has no block
+/// below.
+fn anchor_height_below(height: u32) -> Option<u32> {
+    match height {
+        u32::MAX => None,
+        height => Some(height.saturating_sub(1)),
+    }
 }
 
 /// How storing a block changes the maps of the record commitments tree, besides adding the block's
@@ -1369,9 +1381,24 @@ mod tests {
         assert!(!store.contains_commitments_root(&state.root).unwrap());
         let error = store.get_commitment_paths(&leaves_of(&blocks)[..1]).unwrap_err().to_string();
         assert!(error.contains("not an anchor"), "{error}");
+    }
 
-        // No consensus version selects inclusion V2, so no height is an anchor height.
-        assert_eq!(commitments_anchor_height::<CurrentNetwork>().unwrap(), None);
+    /// Ensures the anchor height is the height below `ConsensusVersion::V25`, and that there is none while
+    /// that version is unscheduled.
+    #[test]
+    fn test_commitments_anchor_height() {
+        assert_eq!(anchor_height_below(u32::MAX), None);
+        assert_eq!(anchor_height_below(u32::MAX - 1), Some(u32::MAX - 2));
+        assert_eq!(anchor_height_below(28), Some(27));
+        assert_eq!(anchor_height_below(1), Some(0));
+        // Genesis has no block below.
+        assert_eq!(anchor_height_below(0), Some(0));
+
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap();
+        assert_eq!(commitments_anchor_height::<CurrentNetwork>().unwrap(), anchor_height_below(v25_height));
+        let (version, height) = TEST_CONSENSUS_VERSION_HEIGHTS[ConsensusVersion::V25 as usize - 1];
+        assert_eq!(version, ConsensusVersion::V25);
+        assert_eq!(anchor_height_below(height), Some(height - 1));
     }
 
     /// Ensures the watermark reads back what was written, and that a truncated or extended watermark is
