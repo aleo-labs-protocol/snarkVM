@@ -326,6 +326,16 @@ impl<N: Network> Block<N> {
     ) -> Result<(u128, u128, u64, u64, u64, i64, u64, u64)> {
         let height = self.height();
         let timestamp = self.timestamp();
+        let consensus_version = N::CONSENSUS_VERSION(height)?;
+
+        // From V25, the prover puzzle is retired, so the block must not accept any solutions.
+        if consensus_version >= ConsensusVersion::V25 {
+            ensure!(
+                self.solutions.is_none(),
+                "Block {height} contains solutions, but the prover puzzle is retired from {}",
+                ConsensusVersion::V25
+            );
+        }
 
         // Ensure the number of solutions is within the allowed range.
         // This check is redundant if the block has been created via `Block::from()`.
@@ -387,7 +397,7 @@ impl<N: Network> Block<N> {
             expected_last_coinbase_target,
             expected_last_coinbase_timestamp,
         ) = to_next_targets::<N>(
-            N::CONSENSUS_VERSION(height)?,
+            consensus_version,
             previous_block.cumulative_proof_target(),
             combined_proof_target,
             previous_block.coinbase_target(),
