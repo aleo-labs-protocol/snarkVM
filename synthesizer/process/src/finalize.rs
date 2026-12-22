@@ -19,7 +19,7 @@ use snarkvm_synthesizer_error::{FinalizeError, IndexedFinalizeError, IntoIndexed
 use snarkvm_synthesizer_program::{Await, FinalizeRegistersState, FinalizeStoreTrait, Operand, RegistersTrait};
 use snarkvm_utilities::try_vm_runtime;
 
-use std::collections::HashSet;
+use std::{cell::Cell, collections::HashSet, rc::Rc};
 
 type TotalAwaits = usize;
 
@@ -436,8 +436,14 @@ fn finalize_constructor<N: Network, P: FinalizeStorage<N>>(
     };
 
     // Initialize the finalize registers.
-    let mut registers =
-        FinalizeRegisters::new(state, Some(transition_id), *program_id.name(), constructor_types, Some(nonce));
+    let mut registers = FinalizeRegisters::new(
+        state,
+        Some(transition_id),
+        *program_id.name(),
+        constructor_types,
+        Some(nonce),
+        Default::default(),
+    );
 
     // Determine the scope name.
     let scope_name = Identifier::<N>::from_str("constructor")?;
@@ -524,11 +530,16 @@ fn finalize_transition<N: Network, P: FinalizeStorage<N>>(
     let is_dynamic = false;
 
     // Initialize the top-level finalize state.
-    states.push(initialize_finalize_state(state, future, stack, *transition.id(), nonce, is_dynamic).into_indexed(
-        Some((*program_id, *stack.program_edition())),
-        Some(*function_name),
-        None::<(usize, Command<N>)>,
-    )?);
+    // Every `FinalizeState` of the transition shares one total of the declared size of its stored values.
+    let stored_bits = Default::default();
+    states.push(
+        initialize_finalize_state(state, future, stack, *transition.id(), nonce, is_dynamic, stored_bits)
+            .into_indexed(
+                Some((*program_id, *stack.program_edition())),
+                Some(*function_name),
+                None::<(usize, Command<N>)>,
+            )?,
+    );
 
     // Track the total number of `Await` commands evaluated across all `FinalizeState`s.
     let mut total_awaits: TotalAwaits = 0;
@@ -729,6 +740,7 @@ fn initialize_finalize_state<N: Network>(
     transition_id: N::TransitionID,
     nonce: u64,
     is_dynamic: bool,
+    stored_bits: Rc<Cell<u64>>,
 ) -> Result<FinalizeState<N>> {
     // Get the stack.
     let stack = match (stack.program_id() == future.program_id(), is_dynamic) {
@@ -751,6 +763,7 @@ fn initialize_finalize_state<N: Network>(
         *future.function_name(),
         stack.get_finalize_types(future.function_name())?.clone(),
         Some(nonce),
+        stored_bits,
     );
 
     // Store the inputs. The argument count is guaranteed to match the finalize's declared inputs
@@ -905,7 +918,7 @@ fn setup_await<N: Network>(
         _ => bail!("The input to 'await' is not a future or dynamic future"),
     };
     // Initialize the state.
-    initialize_finalize_state(state, &future, stack, transition_id, nonce, is_dynamic)
+    initialize_finalize_state(state, &future, stack, transition_id, nonce, is_dynamic, registers.stored_bits().clone())
 }
 
 // A helper function that returns the index to branch to.
