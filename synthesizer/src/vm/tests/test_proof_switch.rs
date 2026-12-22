@@ -875,31 +875,34 @@ fn test_protocol_vote_starts_with_the_builtin_version() {
     assert_eq!(env.public_balance(env.address(0)), proved_payer_before);
 }
 
-/// A restriction on `aleo_protocol_controls.aleo` refuses a protocol vote, as it refuses an execution of
-/// the program, and leaves a built-in `transfer_public` alone.
+/// The restrictions list does not apply to a protocol vote. A restriction on `aleo_protocol_controls.aleo`
+/// leaves a vote alone, while a restriction on `credits.aleo/transfer_public` refuses a built-in transfer.
 #[test]
 #[ignore = "slow"]
-fn test_protocol_vote_restricted_with_its_program() {
+fn test_protocol_vote_ignores_restrictions() {
     let rng = &mut TestRng::default();
     let mut env = env_at_activation(rng);
     let restrictions = format!(
         r#"{{
             "restrictions_id": "0field",
             "programs": {{ "{PROTOCOL_CONTROLS_PROGRAM_ID}": {{ "RangeFrom": 0 }} }},
-            "functions": {{}},
+            "functions": {{
+                "{PROTOCOL_CONTROLS_PROGRAM_ID}/protocol_vote": {{ "RangeFrom": 0 }},
+                "credits.aleo/transfer_public": {{ "RangeFrom": 0 }}
+            }},
             "arguments": {{}}
         }}"#
     );
     env.vm.restrictions = Restrictions::from_str(&restrictions).unwrap();
     let vote = submit(&env, &QUORUM, disable(&env), 1, rng);
     let transfer = builtin_transfer(&env, 2, 1, rng);
-    let error = env.vm.check_transaction(&vote, None, rng).unwrap_err().to_string();
+    env.vm.check_transaction(&vote, None, rng).unwrap();
+    let error = env.vm.check_transaction(&transfer, None, rng).unwrap_err().to_string();
     assert!(error.contains("restriction"), "{error}");
-    env.vm.check_transaction(&transfer, None, rng).unwrap();
     let block = env.add_block(&[vote.clone(), transfer.clone()], rng);
-    assert_eq!(outcome(&block, &vote), "aborted");
-    assert_eq!(outcome(&block, &transfer), "accepted");
-    assert_eq!(switch_nonce(&env), 0);
+    assert_eq!(outcome(&block, &vote), "accepted");
+    assert_eq!(outcome(&block, &transfer), "aborted");
+    assert_eq!(switch_nonce(&env), 1);
 }
 
 /// A vote names one proof system, and reads and writes the keys of that system only. Key `0u8`, the

@@ -102,20 +102,18 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             "Built-in '{}' transactions are inactive at height {height}",
             body.function_name()
         );
-        // The restrictions list applies to the call that the action mirrors, as it applies to the transitions
-        // of an execution: at the height of the tip that the block at `height` extends.
-        let (program_id, function_name) =
-            (builtin_program_id(&body.action), Identifier::from_str(body.function_name())?);
-        let tip_height = height.checked_sub(1).ok_or_else(|| anyhow!("Built-in transactions are not in genesis"))?;
-        ensure!(
-            !self.restrictions.is_call_restricted(
-                &program_id,
-                &function_name,
-                &builtin_inputs(&body.action),
-                tip_height
-            ),
-            "Built-in transaction calls '{program_id}/{function_name}' with a restriction at height {tip_height}"
-        );
+        // The restrictions list applies to the `credits.aleo` function that the action mirrors, as it applies to
+        // the transitions of an execution: at the height of the tip that the block at `height` extends. It does
+        // not apply to a protocol vote.
+        if let Some(inputs) = builtin_inputs(&body.action) {
+            let (program_id, function_name) = (ProgramID::credits(), Identifier::from_str(body.function_name())?);
+            let tip_height =
+                height.checked_sub(1).ok_or_else(|| anyhow!("Built-in transactions are not in genesis"))?;
+            ensure!(
+                !self.restrictions.is_call_restricted(&program_id, &function_name, &inputs, tip_height),
+                "Built-in transaction calls '{program_id}/{function_name}' with a restriction at height {tip_height}"
+            );
+        }
         ensure!(
             self.block_store().get_block_hash(0)? == Some(body.genesis),
             "Built-in transaction is for genesis block '{}'",
@@ -512,11 +510,11 @@ fn builtin_program_id<N: Network>(action: &BuiltinAction<N>) -> ProgramID<N> {
     }
 }
 
-/// Returns the inputs of the function that `action` mirrors, in order. The signer is the caller of the
-/// function, and no input. A protocol vote has no inputs: its entries are signatures over the vote.
-fn builtin_inputs<N: Network>(action: &BuiltinAction<N>) -> Vec<Literal<N>> {
+/// Returns the inputs of the `credits.aleo` function that `action` mirrors, in order, or `None` for a
+/// protocol vote. The signer is the caller of the function, and no input.
+fn builtin_inputs<N: Network>(action: &BuiltinAction<N>) -> Option<Vec<Literal<N>>> {
     let amount = |amount: &u64| Literal::U64(U64::new(*amount));
-    match action {
+    let inputs = match action {
         BuiltinAction::BondValidator { withdrawal, amount: microcredits, commission } => {
             vec![Literal::Address(*withdrawal), amount(microcredits), Literal::U8(U8::new(*commission))]
         }
@@ -531,8 +529,9 @@ fn builtin_inputs<N: Network>(action: &BuiltinAction<N>) -> Vec<Literal<N>> {
         BuiltinAction::TransferPublic { recipient, amount: microcredits } => {
             vec![Literal::Address(*recipient), amount(microcredits)]
         }
-        BuiltinAction::ProtocolVote(..) => vec![],
-    }
+        BuiltinAction::ProtocolVote(..) => return None,
+    };
+    Some(inputs)
 }
 
 /// Returns the value for `address`.
