@@ -105,6 +105,7 @@ pub enum ConsensusVersion {
     ///      committed subdag is aborted without being verified.
     ///      Accepts a `credits.aleo/fee_public` transition authorized by the payer's account signature in
     ///      place of a Varuna proof; a proof-authorized one stays valid.
+    ///      Activates built-in transactions.
     V25 = 25,
 }
 
