@@ -108,3 +108,8 @@ pub fn byte_array(bytes: &[u8]) -> Plaintext<CurrentNetwork> {
         Default::default(),
     )
 }
+
+/// Returns `bytes` as a `[[u8; bytes.len() / parts]; parts]` plaintext.
+pub fn nested_byte_array(bytes: &[u8], parts: usize) -> Plaintext<CurrentNetwork> {
+    Plaintext::Array(bytes.chunks(bytes.len() / parts).map(byte_array).collect(), Default::default())
+}
