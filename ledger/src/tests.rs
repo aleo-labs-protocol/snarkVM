@@ -714,7 +714,7 @@ mod commitments_build {
         BlockMetadataKey,
         BlockStorage,
         CommitmentsTreeProgress,
-        helpers::{Map, rocksdb::BlockDB},
+        helpers::{Map, MapRead, rocksdb::BlockDB},
     };
 
     use std::{sync::Arc, thread, time::Instant};
@@ -798,6 +798,21 @@ mod commitments_build {
         ledger.vm().block_store().commitments_progress().unwrap()
     }
 
+    /// Removes the watermark of the record commitments tree from the store of `chain`, which is closed.
+    fn remove_watermark(chain: &Chain) {
+        let storage = BlockDB::<CurrentNetwork>::open(chain.storage_mode.clone()).unwrap();
+        storage.block_metadata_map().remove(&BlockMetadataKey::CommitmentsTree).unwrap();
+    }
+
+    /// Returns the watermark of the record commitments tree in the store of `chain`, which is closed, and the
+    /// numbers of entries of its count map and of its leaf map.
+    fn stored_maps(chain: &Chain) -> (Option<Vec<u8>>, usize, usize) {
+        let storage = BlockDB::<CurrentNetwork>::open(chain.storage_mode.clone()).unwrap();
+        let watermark = storage.block_metadata_map().get_confirmed(&BlockMetadataKey::CommitmentsTree).unwrap();
+        let watermark = watermark.map(|watermark| watermark.into_owned());
+        (watermark, storage.commitment_count_map().len_confirmed(), storage.commitment_leaf_map().len_confirmed())
+    }
+
     /// Closes `ledger`, removes the watermark of its record commitments tree, and loads the ledger again.
     /// Its tree opens behind, as in a store that an earlier version wrote, and its steps clear the maps and
     /// build them from every block. With `hold`, the build waits at the returned gate.
@@ -807,9 +822,7 @@ mod commitments_build {
         hold: bool,
     ) -> (CurrentLedger, Option<Arc<CommitmentsBuildGate>>) {
         drop(ledger);
-        let storage = BlockDB::<CurrentNetwork>::open(chain.storage_mode.clone()).unwrap();
-        storage.block_metadata_map().remove(&BlockMetadataKey::CommitmentsTree).unwrap();
-        drop(storage);
+        remove_watermark(chain);
         let gate = hold.then(CommitmentsBuildGate::hold_next_build);
         let ledger = CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone()).unwrap();
         assert!(ledger.commitments_build.thread.lock().is_some());
@@ -877,6 +890,37 @@ mod commitments_build {
         let ledger = CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone())?;
         assert!(ledger.commitments_build.thread.lock().is_none());
         assert_eq!(snapshot(&ledger), expected);
+        Ok(())
+    }
+
+    /// Ensures a load that fails its integrity checks starts no thread, and leaves the watermark and the
+    /// maps of a behind tree as they were, and that an unchecked load starts the thread.
+    #[test]
+    fn test_failed_load_does_not_start_the_commitments_build() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let tip = 4;
+        let (ledger, chain) = sample_chain(tip, &[], rng);
+        drop(ledger);
+        remove_watermark(&chain);
+        let before = stored_maps(&chain);
+        assert_eq!((before.0.as_ref(), before.1), (None, tip as usize + 1));
+
+        // The store holds another genesis block than the one of the load.
+        let store = ConsensusStore::<CurrentNetwork, LedgerType>::open(StorageMode::new_test(None))?;
+        let other_genesis = VM::from(store)?.genesis_beacon(&PrivateKey::new(rng)?, rng)?;
+        let gate = CommitmentsBuildGate::hold_next_build();
+        let error = CurrentLedger::load(other_genesis, chain.storage_mode.clone()).err().unwrap();
+        assert!(error.to_string().contains("Incorrect genesis block"), "{error}");
+
+        // A thread takes the gate when it starts.
+        assert!(crate::COMMITMENTS_BUILD_GATE.with(|next| next.borrow_mut().take()).is_some());
+        assert_eq!(gate.started.load(SeqCst), 0);
+        assert_eq!(stored_maps(&chain), before);
+
+        let ledger = CurrentLedger::load_unchecked(chain.genesis.clone(), chain.storage_mode.clone())?;
+        assert!(ledger.commitments_build.thread.lock().is_some());
+        wait_for_build(&ledger);
+        assert!(progress(&ledger).ready);
         Ok(())
     }
 

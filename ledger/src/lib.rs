@@ -657,6 +657,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         // Spot check the integrity of random blocks upon bootup.
         ledger.check_random_blocks()?;
 
+        // Build the record commitments tree, if the store holds blocks without it.
+        ledger.start_commitments_build()?;
+
         drop(timer);
         Ok(ledger)
     }
@@ -686,7 +689,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 
     /// Loads the ledger from storage, without performing integrity checks.
     pub fn load_unchecked(genesis_block: Block<N>, storage_mode: StorageMode) -> Result<Self> {
-        Self::load_unchecked_inner(genesis_block, storage_mode, LoadOptions::default())
+        let ledger = Self::load_unchecked_inner(genesis_block, storage_mode, LoadOptions::default())?;
+        ledger.start_commitments_build()?;
+        Ok(ledger)
     }
 
     /// Like [`Self::load`], but installs a dev committee override that is
@@ -712,7 +717,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         dev_committee_opts: DevCommitteeOptions,
     ) -> Result<Self> {
         let options = LoadOptions::default().with_dev_committee(dev_committee_opts);
-        Self::load_unchecked_inner(genesis_block, storage_mode, options)
+        let ledger = Self::load_unchecked_inner(genesis_block, storage_mode, options)?;
+        ledger.start_commitments_build()?;
+        Ok(ledger)
     }
 
     fn load_unchecked_inner(genesis_block: Block<N>, storage_mode: StorageMode, options: LoadOptions) -> Result<Self> {
@@ -835,9 +842,6 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         // Set the epoch prover cache.
         *ledger.epoch_provers_cache.write() = ledger.load_epoch_provers();
 
-        // Build the record commitments tree, if the store holds blocks without it.
-        ledger.start_commitments_build()?;
-
         timing_event!("Initialize ledger");
         drop(timer);
         Ok(ledger)
@@ -845,6 +849,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 
     /// Starts the thread that builds the record commitments tree of the block store, if the tree is behind
     /// and this instance can build it. A secondary instance cannot: its primary builds the tree.
+    ///
+    /// Each public load function calls it as its last step, after its checks of the store, because the
+    /// thread writes to the store.
     ///
     /// A panic on the thread aborts the process.
     fn start_commitments_build(&self) -> Result<()> {
