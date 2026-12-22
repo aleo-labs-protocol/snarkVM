@@ -25,9 +25,6 @@ use snarkvm_synthesizer_process::ProcessExclusiveGuard;
 
 /// The outcome of finalizing a built-in transaction in the block's speculative state.
 pub(super) enum BuiltinOutcome<N: Network> {
-    /// The signer cannot pay the fee, and nothing is written. `atomic_speculate_inner` aborts such a
-    /// transaction before it counts its compute spend, so it does not call `finalize_builtin` for it.
-    UnpayableFee,
     /// The fee is debited and the action is applied. The operations start with the fee debit.
     Accepted(Vec<FinalizeOperation<N>>),
     /// The fee is debited and the action is refused. The operation is the fee debit.
@@ -76,12 +73,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     ///
     /// The transaction ID is unique in the ledger and the transaction is within the size limit;
     /// the callers check both.
-    pub(crate) fn check_builtin_at(
-        &self,
-        transaction: &Transaction<N>,
-        signed: &SignedBuiltin<N>,
-        height: u32,
-    ) -> Result<()> {
+    fn check_builtin_at(&self, transaction: &Transaction<N>, signed: &SignedBuiltin<N>, height: u32) -> Result<()> {
         let body = &signed.body;
         ensure!(
             Self::is_builtin_action_active_at(&body.action, height),
@@ -164,7 +156,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     }
 
     /// Returns the speculative `credits.aleo/account` balance of the address, or zero if it has none.
-    fn builtin_balance(&self, account: Identifier<N>, key: &Plaintext<N>) -> Result<u64> {
+    fn builtin_balance(&self, key: &Plaintext<N>) -> Result<u64> {
+        let account = Identifier::from_str("account")?;
         match self.finalize_store().get_value_speculative(ProgramID::credits(), account, key)? {
             None => Ok(0),
             Some(Value::Plaintext(Plaintext::Literal(Literal::U64(balance), _))) => Ok(*balance),
@@ -176,13 +169,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// transaction, or `None` if the balance cannot pay the fee.
     pub(super) fn builtin_balance_after_fee(&self, signed: &SignedBuiltin<N>) -> Result<Option<u64>> {
         let signer_key = Plaintext::from(Literal::Address(signed.body.signer));
-        let signer_balance = self.builtin_balance(Identifier::from_str("account")?, &signer_key)?;
+        let signer_balance = self.builtin_balance(&signer_key)?;
         Ok(signer_balance.checked_sub(Self::builtin_fee(signed)?))
     }
 
     /// Debits the fee from the signer, then applies the action in a nested checkpoint of the
     /// block's atomic scope. A refused action rewinds to the fee debit. An action that is accepted
-    /// without a write is an error.
+    /// without a write is an error, and so is a signer that cannot pay the fee: `atomic_speculate_inner`
+    /// aborts such a transaction before it counts its compute spend, and does not call this for it.
     ///
     /// The fee debit is in the store before the action runs. The finalize scope of a staking action
     /// reads the signer's balance from the store, so it sees the balance after the fee.
@@ -200,7 +194,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         );
 
         let Some(balance_after_fee) = self.builtin_balance_after_fee(signed)? else {
-            return Ok(BuiltinOutcome::UnpayableFee);
+            bail!("The signer of built-in '{}' cannot pay the fee", body.function_name())
         };
         let account = Identifier::from_str("account")?;
         let signer_key = Plaintext::from(Literal::Address(body.signer));
@@ -266,27 +260,18 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             trace!("Failed to finalize the built-in 'credits.aleo/bond_validator' - {error}");
             return Ok(None);
         }
-        // The arguments are the operands of the `async` instruction in the body of the function.
-        let signer = address_value(signer);
-        let arguments = match action {
-            BuiltinAction::BondValidator { withdrawal, amount, commission } => {
-                let commission = Value::from(Literal::U8(U8::new(*commission)));
-                vec![signer, address_value(*withdrawal), amount_value(*amount), commission]
-            }
-            BuiltinAction::BondPublic { validator, withdrawal, amount } => {
-                vec![signer, address_value(*validator), address_value(*withdrawal), amount_value(*amount)]
-            }
-            BuiltinAction::UnbondPublic { staker, amount } => {
-                vec![signer, address_value(*staker), amount_value(*amount)]
-            }
-            BuiltinAction::ClaimUnbondPublic { staker } => vec![address_value(*staker)],
-            BuiltinAction::SetValidatorState { is_open } => {
-                vec![signer, Value::from(Literal::Boolean(Boolean::new(*is_open)))]
-            }
-            BuiltinAction::TransferPublic { .. } => {
-                bail!("Built-in '{}' is not a staking action", action.function_name())
-            }
+        ensure!(
+            !matches!(action, BuiltinAction::TransferPublic { .. }),
+            "Built-in '{}' is not a staking action",
+            action.function_name()
+        );
+        // The arguments are the operands of the `async` instruction in the body of the function: the signer,
+        // then the inputs of the function. `claim_unbond_public` does not pass its signer.
+        let signer = match action {
+            BuiltinAction::ClaimUnbondPublic { .. } => None,
+            _ => Some(Value::from(Literal::Address(signer))),
         };
+        let arguments: Vec<_> = signer.into_iter().chain(builtin_inputs(action).into_iter().map(Value::from)).collect();
         let function_name = Identifier::from_str(action.function_name())?;
         match process.finalize_credits_function(state, self.finalize_store(), &function_name, arguments) {
             Ok(operations) => Ok(Some(operations)),
@@ -320,7 +305,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let program_id = ProgramID::credits();
         let debit_operation = store.update_key_value(program_id, account, signer_key, amount_value(debit))?;
         let recipient_key = Plaintext::from(Literal::Address(recipient));
-        let recipient_balance = self.builtin_balance(account, &recipient_key)?;
+        let recipient_balance = self.builtin_balance(&recipient_key)?;
         let Some(credit) = recipient_balance.checked_add(amount) else {
             return Ok(None);
         };
@@ -351,12 +336,7 @@ fn builtin_inputs<N: Network>(action: &BuiltinAction<N>) -> Vec<Literal<N>> {
     }
 }
 
-/// Returns the value for `address`.
-fn address_value<N: Network>(address: Address<N>) -> Value<N> {
-    Value::from(Literal::Address(address))
-}
-
 /// Returns the `u64` mapping value for `amount`.
 fn amount_value<N: Network>(amount: u64) -> Value<N> {
-    Value::from(Plaintext::from(Literal::U64(U64::new(amount))))
+    Value::from(Literal::U64(U64::new(amount)))
 }
