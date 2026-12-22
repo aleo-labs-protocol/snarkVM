@@ -364,10 +364,10 @@ impl<N: Network> Process<N> {
             let Input::Public(id, Some(_)) = input else { bail!("The fee inputs must be public plaintexts") };
             message.push(*id);
         }
-        ensure!(signature.verify(&signer, &message), "The fee signature is invalid");
         // The transition public key is `r * G`, which the signature determines as `response * G + challenge * pk_sig`.
-        let tpk =
-            (signature.compute_key().pk_sig() * signature.challenge()) + N::g_scalar_multiply(&signature.response());
+        let Some(tpk) = signature.verify_and_recover_nonce(&signer, &message) else {
+            bail!("The fee signature is invalid")
+        };
         ensure!(*fee.tpk() == tpk, "The fee transition public key does not match the signature");
         timing_event!("Verify the fee signature");
         drop(timer);
