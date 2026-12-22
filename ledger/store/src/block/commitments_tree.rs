@@ -64,6 +64,12 @@
 //! instance writes nothing, and its steps fail: it is *ready* only if it opens over checked maps that
 //! reach the latest block.
 //!
+//! The open takes the latest block from the block tree, which a store may load from a cache file. A
+//! cache file of an earlier height gives a block tree that ends below the stored blocks. If the watermark
+//! is above that tree, and storage holds the watermark's block, the maps are not at fault: the open then
+//! writes nothing, neither the watermark nor its mark, and enters *behind*. The next open, with the block
+//! tree of the stored blocks, judges the same maps.
+//!
 //! Only [`BlockStore::advance_commitments_tree`] moves the tree from *behind* to *ready*, and nothing
 //! moves it back while the store is open. Each call is one step: it clears a chunk of leftover entries,
 //! rebuilds its own tree from the leaf map, or reads a chunk of blocks after the watermark and writes
@@ -434,6 +440,9 @@ pub(super) fn find_commitment_leaf_index<N: Network, B: BlockStorage<N>>(
 /// does not match its stored root, a `writable` store removes the watermark, so that the steps clear the
 /// maps and build them again. If the watermark is checked and below the latest block, a `writable` store
 /// removes its mark.
+///
+/// `latest_height` is the tip of the block tree. If the watermark is above it, and storage holds the
+/// watermark's block, the block tree is not the tree of the stored blocks, and the open writes nothing.
 pub(super) fn open_commitments_tree<N: Network, B: BlockStorage<N>>(
     storage: &B,
     latest_height: Option<u32>,
@@ -451,6 +460,18 @@ pub(super) fn open_commitments_tree<N: Network, B: BlockStorage<N>>(
             None => Ok(Some(N::merkle_tree_bhp(&[])?)),
         };
     };
+    // Storage holds the watermark's block above the block tree, so the block tree is the part that does
+    // not match the stored blocks, as one from a cache file of an earlier height. The maps stay as they are.
+    if latest_height.is_none_or(|latest_height| watermark.height > latest_height)
+        && storage.get_block_hash(watermark.height)? == Some(watermark.block_hash)
+    {
+        warn!(
+            "The block tree ends below block {}, which the storage holds and the record commitments tree's maps \
+             reach: the block tree is not the tree of the stored blocks. The maps are left as they are",
+            watermark.height
+        );
+        return Ok(None);
+    }
     // A watermark that does not match the blocks cannot be trusted: its maps may hold other blocks.
     if !(watermark_matches_blocks(storage, &watermark, latest_height)?
         && root_map_matches_anchor_height(storage, &watermark, anchor_height)?)
@@ -3481,5 +3502,93 @@ mod tests {
     #[test]
     fn test_install_needs_the_built_watermark_rocksdb() {
         check_install_needs_the_built_watermark(open_fresh_rocks, reopen_rocks);
+    }
+
+    /// Ensures a block tree from a cache file of an earlier height, which ends below the stored blocks, does
+    /// not make the open remove the watermark or its mark. The open writes nothing and leaves the tree
+    /// behind, and the next open, with the block tree of the stored blocks, is ready over the same maps.
+    /// A watermark above the block tree whose block the storage does not hold is removed, and a block tree
+    /// that ends above the stored blocks fails the open before it reads the watermark.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_stale_block_tree_cache_keeps_the_commitments_watermark() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let open = |storage_mode: &StorageMode| open_rocks(storage_mode, Some(ANCHOR_HEIGHT));
+        let block_tree_file =
+            |storage_mode: &StorageMode| aleo_ledger_dir(CurrentNetwork::ID, storage_mode).join("block_tree");
+        // Returns a store that cached its block tree with `cached` blocks, and holds `stored` blocks.
+        let store_with = |cached: usize, stored: usize| {
+            let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir().unwrap())));
+            let store = open(&storage_mode).unwrap();
+            for block in &blocks[..cached.min(stored)] {
+                insert(&store, block, true);
+            }
+            if cached <= stored {
+                store.cache_block_tree().unwrap();
+            }
+            for block in &blocks[cached.min(stored)..cached.max(stored)] {
+                insert(&store, block, true);
+            }
+            if cached > stored {
+                store.cache_block_tree().unwrap();
+                store.remove_last_n(u32::try_from(cached - stored).unwrap()).unwrap();
+            }
+            (store, storage_mode)
+        };
+
+        // The blocks above the cached block tree with record commitments, without them, and all of them.
+        for (cached, stored) in [(21, 23), (20, 22), (22, 23), (1, 23), (0, 23), (0, 1)] {
+            let (store, storage_mode) = store_with(cached, stored);
+            let before = snapshot(&store);
+            assert!(before.maps.watermark.unwrap().size_checked);
+            drop(store);
+
+            let store = open(&storage_mode).unwrap();
+            assert_eq!(store.trees.read().block.number_of_leaves(), cached);
+            assert_eq!(store.max_height(), u32::try_from(stored).unwrap().checked_sub(1));
+            assert!(!is_ready(&store));
+            assert_eq!(maps(&store.storage), before.maps, "cached {cached}, stored {stored}");
+            assert!(!block_tree_file(&storage_mode).exists());
+            // A step over the stale block tree writes nothing either.
+            assert!(!store.advance_commitments_tree(STEP_HEIGHTS).unwrap().ready);
+            assert_eq!(maps(&store.storage), before.maps, "cached {cached}, stored {stored}");
+            drop(store);
+
+            // The block tree is built from the stored blocks, and the tree is ready without a step.
+            let store = open(&storage_mode).unwrap();
+            assert!(is_ready(&store));
+            assert_eq!(snapshot(&store), before, "cached {cached}, stored {stored}");
+            assert_tree_holds(&store, &blocks[..stored], Some(ANCHOR_HEIGHT));
+        }
+
+        // The storage does not hold the watermark's block: the watermark is removed, and the steps build
+        // the maps again.
+        let (store, storage_mode) = store_with(21, 23);
+        let before = snapshot(&store);
+        let watermark = before.maps.watermark.unwrap();
+        set_watermark(&store.storage, Some(CommitmentsWatermark { block_hash: rng.random(), ..watermark }));
+        drop(store);
+        let store = open(&storage_mode).unwrap();
+        assert_eq!(store.trees.read().block.number_of_leaves(), 21);
+        assert_eq!(maps(&store.storage).watermark, None);
+        let store = reopen_rocks(store).unwrap();
+        assert!(!is_ready(&store));
+        catch_up(&store, STEP_HEIGHTS).unwrap();
+        assert_eq!(snapshot(&store), before);
+
+        // A block tree that ends above the stored blocks fails the open, which writes nothing. The next
+        // open is ready.
+        for (cached, stored) in [(23, 21), (23, 22), (23, 0)] {
+            let (store, storage_mode) = store_with(cached, stored);
+            let before = snapshot(&store);
+            drop(store);
+            let error = open(&storage_mode).err().unwrap().to_string();
+            assert!(error.contains("exists in tree but not in storage"), "{error}");
+            assert!(!block_tree_file(&storage_mode).exists());
+            let store = open(&storage_mode).unwrap();
+            assert!(is_ready(&store));
+            assert_eq!(snapshot(&store), before, "cached {cached}, stored {stored}");
+        }
     }
 }
