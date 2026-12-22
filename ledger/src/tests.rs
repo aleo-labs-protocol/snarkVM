@@ -3810,6 +3810,7 @@ mod valid_solutions {
             block.header().ratifications_root(),
             solutions.to_accumulator_point()?,
             block.header().subdag_root(),
+            block.header().commitments_root(),
             metadata,
         )?;
         let block_with_solutions = forge_block(header, Solutions::from(Some(solutions)))?;
@@ -3829,6 +3830,7 @@ mod valid_solutions {
             .verify(
                 &previous_block,
                 ledger.latest_state_root(),
+                block.header().commitments_root(),
                 &previous_committee_lookback,
                 &committee_lookback,
                 ledger.puzzle(),
