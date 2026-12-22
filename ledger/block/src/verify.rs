@@ -41,6 +41,15 @@ impl<N: Network> Block<N> {
         current_timestamp: i64,
         ratified_finalize_operations: Vec<FinalizeOperation<N>>,
     ) -> Result<(Vec<SolutionID<N>>, Vec<N::TransactionID>)> {
+        // Ensure the block header has version 1. The block hash, the header root and the expected roots
+        // are defined for a version 1 header only.
+        ensure!(
+            self.header.version() == 1,
+            "Header version {} is not supported in block {}",
+            self.header.version(),
+            previous_block.height().saturating_add(1)
+        );
+
         // Ensure the block hash is correct.
         self.verify_hash(previous_block.height(), previous_block.hash())?;
 
@@ -756,5 +765,96 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_version_2_header_is_rejected() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let (block, _, private_key) = crate::test_helpers::sample_genesis_block_and_components(rng);
+        let header_v2 = crate::header::test_helpers::sample_block_header_v2(rng);
+
+        // Returns the result of `Block::new_beacon` and of `Block::from` for `block` with the given header.
+        let mut build = |header| {
+            let new_beacon = Block::<CurrentNetwork>::new_beacon(
+                &private_key,
+                block.previous_hash(),
+                header,
+                block.ratifications().clone(),
+                block.solutions().clone(),
+                block.aborted_solution_ids().clone(),
+                block.transactions().clone(),
+                block.aborted_transaction_ids().clone(),
+                rng,
+            );
+            let from = Block::<CurrentNetwork>::from(
+                block.previous_hash(),
+                header,
+                block.authority().clone(),
+                block.ratifications().clone(),
+                block.solutions().clone(),
+                block.aborted_solution_ids().clone(),
+                block.transactions().clone(),
+                block.aborted_transaction_ids().clone(),
+            );
+            (new_beacon, from)
+        };
+
+        // The constructors build the block with its own header.
+        let (new_beacon, from) = build(*block.header());
+        assert_eq!(new_beacon?.hash(), block.hash());
+        assert_eq!(from?, block);
+
+        // The constructors reject a version 2 header, which has no header root for the block hash.
+        let (new_beacon, from) = build(header_v2);
+        for error in [new_beacon.unwrap_err(), from.unwrap_err()] {
+            assert_eq!(error.to_string(), "A version 2 block header has no Merkle tree");
+        }
+
+        // Returns a copy of `block` with the given header, built without checks.
+        let with_header = |header| {
+            Block::<CurrentNetwork>::from_unchecked(
+                block.hash(),
+                block.previous_hash(),
+                header,
+                block.authority().clone(),
+                block.ratifications().clone(),
+                block.solutions().clone(),
+                block.aborted_solution_ids().clone(),
+                block.transactions().clone(),
+                block.aborted_transaction_ids().clone(),
+            )
+            .unwrap()
+        };
+
+        // The copy with the block's own header passes, and every reader reads it.
+        let copy = with_header(*block.header());
+        assert!(copy.verify_hash(0, block.previous_hash()).is_ok());
+        let bytes = copy.to_bytes_le()?;
+        assert_eq!(copy, Block::read_le(&bytes[..])?);
+        assert_eq!(copy, Block::read_le_unchecked(&bytes[..])?);
+        assert_eq!(copy, Block::from_str(&copy.to_string())?);
+        assert_eq!(copy, bincode::deserialize(&bincode::serialize(&copy)?)?);
+
+        // `Block::from_unchecked` performs no checks, so it holds a version 2 header.
+        let candidate = with_header(header_v2);
+        assert_eq!(candidate.header().version(), 2);
+
+        // The block hash check rejects the block.
+        let error = candidate.verify_hash(0, block.previous_hash()).unwrap_err();
+        assert_eq!(error.to_string(), "Failed to compute the Merkle root of the block header");
+
+        // Every reader rejects the block.
+        let bytes = candidate.to_bytes_le()?;
+        assert_eq!(bytes.len() - 504, copy.to_bytes_le()?.len() - 280);
+        for unchecked in [false, true] {
+            let error = Block::<CurrentNetwork>::read_le_with_unchecked(&bytes[..], unchecked).unwrap_err();
+            assert_eq!(error.to_string(), "Invalid header version");
+        }
+        assert!(Block::<CurrentNetwork>::from_str(&candidate.to_string()).is_err());
+        assert!(serde_json::from_str::<Block<CurrentNetwork>>(&candidate.to_string()).is_err());
+        let error = bincode::deserialize::<Block<CurrentNetwork>>(&bincode::serialize(&candidate)?).unwrap_err();
+        assert!(error.to_string().contains("Invalid header version"), "{error}");
+        Ok(())
     }
 }

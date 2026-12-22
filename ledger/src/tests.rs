@@ -381,6 +381,54 @@ fn test_check_next_block_rejects_a_beacon_block() {
 }
 
 #[test]
+fn test_check_next_block_rejects_a_version_2_header() -> Result<()> {
+    use snarkvm_ledger_block::Header;
+
+    let rng = &mut TestRng::default();
+    let mut builder = TestChainBuilder::<CurrentNetwork>::new()?;
+    let ledger = builder.instantiate_ledger();
+
+    // The next block is valid.
+    let block = builder.generate_block(rng)?;
+    ledger.check_next_block(&block, rng)?;
+
+    // Returns a copy of `block` with the given header.
+    let with_header = |header| {
+        Block::<CurrentNetwork>::from_unchecked(
+            block.hash(),
+            block.previous_hash(),
+            header,
+            block.authority().clone(),
+            block.ratifications().clone(),
+            block.solutions().clone(),
+            block.aborted_solution_ids().clone(),
+            block.transactions().clone(),
+            block.aborted_transaction_ids().clone(),
+        )
+    };
+
+    // The copy with the block's own header is valid.
+    ledger.check_next_block(&with_header(*block.header())?, rng)?;
+
+    // The copy with a version 2 header that has the same previous state root and metadata is rejected.
+    let header = Header::from_digest_roots(
+        block.previous_state_root(),
+        [1u8; 64],
+        [2u8; 64],
+        [3u8; 64],
+        [4u8; 64],
+        [5u8; 64],
+        [6u8; 64],
+        *block.metadata(),
+    )?;
+    assert_eq!(header.version(), 2);
+    let error = ledger.check_next_block(&with_header(header)?, rng).unwrap_err();
+    assert!(format!("{error:#}").contains("Header version 2 is not supported in block 1"), "{error:#}");
+    assert_eq!(ledger.latest_height(), 0);
+    Ok(())
+}
+
+#[test]
 fn test_prepare_beacon_block_with_timestamp_is_deterministic() -> Result<()> {
     const SEED: u64 = 1_234_567;
     // Block signing draws from the RNG, so both ledgers use RNGs with the same seed.
