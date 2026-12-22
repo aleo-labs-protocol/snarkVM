@@ -2025,13 +2025,14 @@ finalize verify:
         let signed_transaction = Transaction::from_execution(execution.clone(), Some(signature_fee.clone()))?;
         assert_eq!(proof_transaction.id(), signed_transaction.id());
 
-        // Before V25, the signed fee is refused and the proof fee is accepted. The two transactions share an ID,
-        // so the signed one is checked first: a passed check is cached by ID and consensus version.
+        // Before V25, the proof fee is accepted and the signed fee is refused. The two transactions share an ID,
+        // and the proof one is checked first, so the cache holds its check when the signed one is checked.
         vm.check_fee_internal(&proof_fee, execution_id, false)?;
         let error = vm.check_fee_internal(&signature_fee, execution_id, false).unwrap_err();
         assert!(error.to_string().contains("not accepted before consensus version V25"), "{error}");
-        assert!(vm.check_transaction(&signed_transaction, None, rng).is_err());
         vm.check_transaction(&proof_transaction, None, rng)?;
+        let error = vm.check_transaction(&signed_transaction, None, rng).unwrap_err();
+        assert!(error.to_string().contains("not accepted before consensus version V25"), "{error}");
 
         // At V25, both are accepted, and the signed fee is the default.
         test_helpers::advance_vm_to_height(&mut vm, private_key, v25, rng);
