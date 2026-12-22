@@ -102,6 +102,8 @@ pub enum ConsensusVersion {
     V24 = 24,
     /// V25: Introduces the `ecdsa.verify.p521.sha512`, `mldsa65.verify` and `mldsa65.verify.ctx` opcodes.
     ///      Increases the maximum number of array elements to 8192.
+    ///      Retires the prover puzzle: blocks accept no solutions, and every solution that reaches a
+    ///      committed subdag is aborted without being verified.
     V25 = 25,
 }
 
