@@ -445,8 +445,8 @@ pub mod test_helpers {
 
         // Convert the fees.
         // Note: This is a testing-only hack to adhere to Rust's dependency cycle rules.
-        let convert = |fee: Fee<CurrentNetwork>| Fee::from_str(&fee.to_string()).unwrap();
-        (proof_fee.map(convert), convert(signature_fee))
+        let proof_fee = proof_fee.map(|fee| Fee::from_str(&fee.to_string()).unwrap());
+        (proof_fee, Fee::from_str(&signature_fee.to_string()).unwrap())
     }
 }
 
