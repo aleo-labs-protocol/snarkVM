@@ -102,8 +102,19 @@ pub trait FeeStorage<N: Network>: crate::sealed::Sealed + Clone + Send + Sync {
         self.transition_store().finish_atomic()
     }
 
+    /// Marks the storage as one that may hold a fee that a signature authorizes, so that builds which
+    /// cannot read such a fee refuse to open it. Storage without a schema version does nothing.
+    fn allow_signed_fees(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Stores the given `(transaction ID, fee)` pair into storage.
     fn insert(&self, transaction_id: N::TransactionID, fee: &Fee<N>) -> Result<()> {
+        // Mark the storage before it holds the first fee that a signature authorizes.
+        if fee.authorization().is_signature() {
+            self.allow_signed_fees()?;
+        }
+
         atomic_batch_scope!(self, {
             // Store the fee.
             self.fee_map()
