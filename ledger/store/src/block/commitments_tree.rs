@@ -3132,4 +3132,354 @@ mod tests {
     fn test_counter_ignores_later_blocks_rocksdb() {
         check_counter_ignores_later_blocks(open_fresh_rocks());
     }
+
+    /// Runs the steps of `store` until one stops after the count of its size check and before the check
+    /// ends, as a process that exits there. The maps then reach the latest block, and their watermark is not
+    /// checked.
+    fn stop_in_the_size_check<B: BlockStorage<CurrentNetwork>>(store: &BlockStore<CurrentNetwork, B>) {
+        *store.after_commitments_count.lock() = Some(Box::new(|_| panic!("The step stops in its size check")));
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| catch_up(store, STEP_HEIGHTS)));
+        assert!(stopped.is_err());
+        assert_eq!(size_checks(store), 1);
+        assert!(!is_ready(store));
+        let watermark = maps(&store.storage).watermark.unwrap();
+        assert_eq!(watermark.height, store.current_block_height());
+        assert!(!watermark.size_checked);
+    }
+
+    /// Returns the progress of a ready store whose latest block is at `tip`.
+    fn ready_at(tip: u32) -> CommitmentsTreeProgress {
+        CommitmentsTreeProgress { ready: true, watermark_height: Some(tip), tip_height: Some(tip) }
+    }
+
+    /// Checks that a store reopened after the steps' last chunk and before the end of their size check opens
+    /// behind, that its steps then run the size check once and make the tree ready, in one step that writes
+    /// no entry if no block arrived, and that the store then reopens ready without a size check.
+    fn check_reopen_before_the_size_check<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        for arrivals in [0, 1] {
+            let store = reopen_behind(open(), &blocks[..20], &reopen);
+            stop_in_the_size_check(&store);
+            let built = inserted_snapshot(&blocks[..20], Some(ANCHOR_HEIGHT)).maps;
+            assert_eq!(maps(&store.storage), unchecked(built));
+
+            let store = reopen(store).unwrap();
+            assert!(!is_ready(&store));
+            let expected = inserted_snapshot(&blocks[..20 + arrivals], Some(ANCHOR_HEIGHT));
+            match arrivals {
+                // The maps reach the latest block: one step, which has no block to read, makes the tree ready.
+                0 => assert_eq!(store.advance_commitments_tree(1).unwrap(), ready_at(19)),
+                _ => {
+                    store.insert(&blocks[20]).unwrap();
+                    catch_up(&store, STEP_HEIGHTS).unwrap();
+                }
+            }
+            assert_eq!(size_checks(&store), 1, "{arrivals} blocks arrived");
+            assert_eq!(snapshot(&store), expected, "{arrivals} blocks arrived");
+
+            let store = reopen(store).unwrap();
+            assert!(is_ready(&store));
+            assert!(store.advance_commitments_tree(1).unwrap().ready);
+            assert_eq!(size_checks(&store), 0);
+            assert_eq!(snapshot(&store), expected, "{arrivals} blocks arrived");
+        }
+    }
+
+    /// Ensures a store reopened before the end of the steps' size check opens behind and runs the check, with
+    /// in-memory storage.
+    #[test]
+    fn test_reopen_before_the_size_check() {
+        check_reopen_before_the_size_check(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
+    }
+
+    /// Ensures a store reopened before the end of the steps' size check opens behind and runs the check, with
+    /// RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_reopen_before_the_size_check_rocksdb() {
+        check_reopen_before_the_size_check(open_fresh_rocks, reopen_rocks);
+    }
+
+    /// Checks that a store whose chain fails the size check, reopened after the steps' last chunk and before
+    /// the end of the check, opens behind, and that its next step fails the check and removes the watermark.
+    fn check_reopen_before_a_failing_size_check<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        let rng = &mut TestRng::default();
+        let (blocks, _) = sample_chain_with_a_repeated_commitment(rng);
+        let store = reopen_behind(open(), &blocks, &reopen);
+        stop_in_the_size_check(&store);
+
+        let store = reopen(store).unwrap();
+        assert!(!is_ready(&store));
+        let error = store.advance_commitments_tree(STEP_HEIGHTS).unwrap_err().to_string();
+        assert!(error.contains("repeat the commitment of an earlier leaf"), "{error}");
+        assert_eq!(size_checks(&store), 1);
+        assert!(!is_ready(&store));
+        assert_eq!(maps(&store.storage).watermark, None);
+
+        let store = reopen(store).unwrap();
+        assert!(!is_ready(&store));
+    }
+
+    /// Ensures a store reopened before the end of a size check that fails opens behind and fails the check,
+    /// with in-memory storage.
+    #[test]
+    fn test_reopen_before_a_failing_size_check() {
+        check_reopen_before_a_failing_size_check(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
+    }
+
+    /// Ensures a store reopened before the end of a size check that fails opens behind and fails the check,
+    /// with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_reopen_before_a_failing_size_check_rocksdb() {
+        check_reopen_before_a_failing_size_check(open_fresh_rocks, reopen_rocks);
+    }
+
+    /// Checks that a store whose watermark is stored without the checked mark, at the latest block, opens
+    /// behind, that one step runs the size check, stores the mark and makes the tree ready, and that the store
+    /// then reopens ready.
+    fn check_watermark_without_the_mark<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let tip = u32::try_from(blocks.len() - 1).unwrap();
+        let store = open();
+        for block in &blocks {
+            store.insert(block).unwrap();
+        }
+        let expected = snapshot(&store);
+        let stored = |store: &BlockStore<CurrentNetwork, B>| {
+            let metadata = store.storage.block_metadata_map();
+            metadata.get_confirmed(&BlockMetadataKey::CommitmentsTree).unwrap().unwrap().into_owned()
+        };
+        let marked = stored(&store);
+        let unmarked = marked[..marked.len() - 1].to_vec();
+        store.storage.block_metadata_map().insert(BlockMetadataKey::CommitmentsTree, unmarked.clone()).unwrap();
+
+        let store = reopen(store).unwrap();
+        assert!(!is_ready(&store));
+        assert_eq!(stored(&store), unmarked);
+        assert_eq!(store.advance_commitments_tree(1).unwrap(), ready_at(tip));
+        assert_eq!(size_checks(&store), 1);
+        assert_eq!(stored(&store), marked);
+        assert_eq!(snapshot(&store), expected);
+
+        let store = reopen(store).unwrap();
+        assert!(is_ready(&store));
+        assert_eq!(snapshot(&store), expected);
+    }
+
+    /// Ensures a watermark stored without the checked mark is not checked, with in-memory storage.
+    #[test]
+    fn test_watermark_without_the_mark() {
+        check_watermark_without_the_mark(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
+    }
+
+    /// Ensures a watermark stored without the checked mark is not checked, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_watermark_without_the_mark_rocksdb() {
+        check_watermark_without_the_mark(open_fresh_rocks, reopen_rocks);
+    }
+
+    /// Checks that a store synced from nothing by inserts has a checked watermark through inserts, direct
+    /// and deferred, and removals, and reopens ready after them without a size check: after the first block,
+    /// after more blocks, after a removal, and after the removal of every block and a new first block.
+    fn check_ready_store_keeps_the_mark<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        // Reopens `store`, which holds `held`, and checks that it is ready with a checked watermark.
+        let reopen_ready = |store: BlockStore<CurrentNetwork, B>, held: &[Block<CurrentNetwork>]| {
+            assert_tree_holds(&store, held, Some(ANCHOR_HEIGHT));
+            let store = reopen(store).unwrap();
+            assert!(is_ready(&store), "with {} blocks", held.len());
+            assert!(store.advance_commitments_tree(1).unwrap().ready);
+            assert_eq!(size_checks(&store), 0);
+            assert_tree_holds(&store, held, Some(ANCHOR_HEIGHT));
+            store
+        };
+        let store = open();
+        insert(&store, &blocks[0], false);
+        let store = reopen_ready(store, &blocks[..1]);
+        for (height, block) in (1..).zip(&blocks[1..15]) {
+            insert(&store, block, height % 2 == 0);
+        }
+        let store = reopen_ready(store, &blocks[..15]);
+        store.remove_last_n(4).unwrap();
+        let store = reopen_ready(store, &blocks[..11]);
+        for (height, block) in (11..).zip(&blocks[11..]) {
+            insert(&store, block, height % 2 == 0);
+        }
+        let store = reopen_ready(store, &blocks);
+        // A store without blocks has no watermark.
+        store.remove_last_n(u32::try_from(blocks.len()).unwrap()).unwrap();
+        let store = reopen_ready(store, &[]);
+        insert(&store, &blocks[0], true);
+        reopen_ready(store, &blocks[..1]);
+    }
+
+    /// Ensures a store that inserts made ready keeps a checked watermark, with in-memory storage.
+    #[test]
+    fn test_ready_store_keeps_the_mark() {
+        check_ready_store_keeps_the_mark(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
+    }
+
+    /// Ensures a store that inserts made ready keeps a checked watermark, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_ready_store_keeps_the_mark_rocksdb() {
+        check_ready_store_keeps_the_mark(open_fresh_rocks, reopen_rocks);
+    }
+
+    /// Checks that a removal while the tree is behind leaves a watermark that is not checked, whether it stops
+    /// at the watermark or rolls it back: the store, whose maps then reach the latest block, reopens behind,
+    /// and one step runs the size check and makes the tree ready.
+    fn check_removal_while_behind_keeps_the_maps_unchecked<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let tip = u32::try_from(blocks.len() - 1).unwrap();
+        for new_tip in [15, 13] {
+            let store = reopen_behind(open(), &blocks, &reopen);
+            build_up_to(&store, 4, 15);
+            store.remove_last_n(tip - new_tip).unwrap();
+            let expected = inserted_snapshot(&blocks[..=new_tip as usize], Some(ANCHOR_HEIGHT));
+            let watermark = maps(&store.storage).watermark.unwrap();
+            assert_eq!((watermark.height, watermark.size_checked), (new_tip, false));
+
+            let store = reopen(store).unwrap();
+            assert!(!is_ready(&store), "removed down to block {new_tip}");
+            assert_eq!(store.advance_commitments_tree(1).unwrap(), ready_at(new_tip));
+            assert_eq!(size_checks(&store), 1);
+            assert_eq!(snapshot(&store), expected, "removed down to block {new_tip}");
+        }
+    }
+
+    /// Ensures a removal while the tree is behind leaves the maps unchecked, with in-memory storage.
+    #[test]
+    fn test_removal_while_behind_keeps_the_maps_unchecked() {
+        check_removal_while_behind_keeps_the_maps_unchecked(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
+    }
+
+    /// Ensures a removal while the tree is behind leaves the maps unchecked, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_removal_while_behind_keeps_the_maps_unchecked_rocksdb() {
+        check_removal_while_behind_keeps_the_maps_unchecked(open_fresh_rocks, reopen_rocks);
+    }
+
+    /// Checks that a store with a checked watermark below the latest block, as a store whose latest blocks
+    /// were stored without their entries has, opens behind and removes the mark. A removal down to the
+    /// watermark then leaves it unchecked: the store reopens behind, and one step runs the size check.
+    fn check_checked_watermark_below_the_latest_block<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let expected = inserted_snapshot(&blocks[..=15], Some(ANCHOR_HEIGHT));
+        let store = open();
+        for block in &blocks[..=20] {
+            store.insert(block).unwrap();
+        }
+        // Remove the entries of the blocks above 15, and not the blocks.
+        let storage = &store.storage;
+        atomic_batch_scope!(storage, {
+            for height in (16..=20).rev() {
+                remove_block_commitments(storage, height)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(maps(storage), expected.maps);
+
+        let store = reopen(store).unwrap();
+        assert!(!is_ready(&store));
+        assert_eq!(store.current_block_height(), 20);
+        let watermark = maps(&store.storage).watermark.unwrap();
+        assert_eq!((watermark.height, watermark.size_checked), (15, false));
+
+        store.remove_last_n(5).unwrap();
+        let watermark = maps(&store.storage).watermark.unwrap();
+        assert_eq!((watermark.height, watermark.size_checked), (15, false));
+        let store = reopen(store).unwrap();
+        assert!(!is_ready(&store));
+        assert_eq!(store.advance_commitments_tree(1).unwrap(), ready_at(15));
+        assert_eq!(size_checks(&store), 1);
+        assert_eq!(snapshot(&store), expected);
+    }
+
+    /// Ensures a store with a checked watermark below the latest block opens behind and removes the mark,
+    /// with in-memory storage.
+    #[test]
+    fn test_checked_watermark_below_the_latest_block() {
+        check_checked_watermark_below_the_latest_block(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
+    }
+
+    /// Ensures a store with a checked watermark below the latest block opens behind and removes the mark,
+    /// with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_checked_watermark_below_the_latest_block_rocksdb() {
+        check_checked_watermark_below_the_latest_block(open_fresh_rocks, reopen_rocks);
+    }
+
+    /// Checks that a step whose size check passed neither marks the watermark checked nor installs its tree
+    /// if the stored watermark is not the one its tree was built to. The later steps build the maps again.
+    fn check_install_needs_the_built_watermark<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let expected = inserted_snapshot(&blocks, Some(ANCHOR_HEIGHT));
+        let store = reopen_behind(open(), &blocks, &reopen);
+        let leaves = u64::try_from(expected.leaves).unwrap();
+        // Another watermark, written after the first count.
+        let mut written = false;
+        *store.after_commitments_count.lock() = Some(Box::new(move |store| {
+            if !written {
+                written = true;
+                let watermark = maps(&store.storage).watermark.unwrap();
+                set_watermark(&store.storage, Some(CommitmentsWatermark { leaves: leaves + 1, ..watermark }));
+            }
+        }));
+        while size_checks(&store) == 0 {
+            assert!(!store.advance_commitments_tree(STEP_HEIGHTS).unwrap().ready);
+        }
+        assert!(!is_ready(&store));
+        let watermark = maps(&store.storage).watermark.unwrap();
+        assert_eq!((watermark.leaves, watermark.size_checked), (leaves + 1, false));
+
+        catch_up(&store, STEP_HEIGHTS).unwrap();
+        assert_eq!(size_checks(&store), 2);
+        assert_eq!(snapshot(&store), expected);
+    }
+
+    /// Ensures a step installs its tree only over the watermark it was built to, with in-memory storage.
+    #[test]
+    fn test_install_needs_the_built_watermark() {
+        check_install_needs_the_built_watermark(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
+    }
+
+    /// Ensures a step installs its tree only over the watermark it was built to, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_install_needs_the_built_watermark_rocksdb() {
+        check_install_needs_the_built_watermark(open_fresh_rocks, reopen_rocks);
+    }
 }
