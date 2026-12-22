@@ -199,7 +199,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// A block stores the program of a rejected deployment, and a node on a build that predates the syntax
     /// cannot decode that block. So `should_abort_transaction` runs this for every deployment, including one
     /// that is frozen or that a block lists as rejected without `check_transaction`. A gate for syntax that
-    /// released builds cannot decode belongs here, not only in `check_transaction`.
+    /// released builds cannot decode belongs here, not only in `check_transaction`. A gate for retired syntax
+    /// belongs only in `check_transaction`, so that a frozen deployment that uses it is rejected and pays its fee.
     pub(super) fn ensure_deployment_syntax_is_active(
         transaction: &Transaction<N>,
         consensus_version: ConsensusVersion,
@@ -541,6 +542,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     );
                 }
                 Self::ensure_deployment_syntax_is_active(transaction, consensus_version)?;
+                if consensus_version >= ConsensusVersion::V25 {
+                    ensure!(
+                        !deployment.program().contains_snark_verify(),
+                        "Invalid deployment transaction '{id}' - program uses `snark.verify` or `snark.verify.batch`, which are not allowed from `ConsensusVersion::V25`"
+                    );
+                }
 
                 // Checks required for current and future consensus versions (>= V9).
                 //

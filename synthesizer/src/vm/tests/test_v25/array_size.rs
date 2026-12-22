@@ -172,7 +172,7 @@ constructor:
         let authorization = vm.authorize_fee_public(&caller_private_key, 1_000_000, 0, deployment_id, rng).unwrap();
         let fee = vm.execute_fee_authorization(authorization, None, rng).unwrap();
         let transaction = Transaction::from_deployment(owner, deployment, fee).unwrap();
-        assert_speculation_aborts_at_v25(&vm, &transaction, ERROR, &body);
+        assert_speculation_aborts(&vm, &transaction, ERROR, &body);
     }
 }
 
@@ -285,6 +285,6 @@ constructor:
             ]),
         ),
     ] {
-        assert_speculation_aborts_at_v25(&vm, &transaction, EXECUTION_ERROR, case);
+        assert_speculation_aborts(&vm, &transaction, EXECUTION_ERROR, case);
     }
 }

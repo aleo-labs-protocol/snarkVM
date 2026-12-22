@@ -21,6 +21,8 @@ mod finalize_register_cap;
 
 // Tests on the `mldsa65.verify` opcode.
 mod mldsa65_verify;
+// Tests on the `snark.verify` and `snark.verify.batch` opcodes.
+mod snark_verify;
 
 use super::*;
 
@@ -33,19 +35,20 @@ fn byte_array(bytes: &[u8]) -> Value<CurrentNetwork> {
     Value::Plaintext(Plaintext::Array(elements, Default::default()))
 }
 
-/// Checks that speculation of the first V25 block aborts `transaction`, frozen or not, with an error that contains
-/// `expected_error`. The tip of `vm` is the block before V25.
-fn assert_speculation_aborts_at_v25(
+/// Checks that speculation of the block after the tip of `vm` aborts `transaction`, frozen or not, with an error
+/// that contains `expected_error`.
+fn assert_speculation_aborts(
     vm: &VM<CurrentNetwork, LedgerType>,
     transaction: &Transaction<CurrentNetwork>,
     expected_error: &str,
     case: &str,
 ) {
-    let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap();
-    let previous_hash = vm.block_store().get_block_hash(v25_height - 1).unwrap().unwrap();
+    let tip_height = vm.block_store().current_block_height();
+    let previous_hash = vm.block_store().get_block_hash(tip_height).unwrap().unwrap();
     let previous_block = vm.block_store().get_block(&previous_hash).unwrap().unwrap();
     let timestamp = previous_block.timestamp().saturating_add(CurrentNetwork::BLOCK_TIME as i64);
-    let state = FinalizeGlobalState::from(v25_height as u64, v25_height, Some(timestamp), [0u8; 32], None, None);
+    let height = tip_height + 1;
+    let state = FinalizeGlobalState::from(height as u64, height, Some(timestamp), [0u8; 32], None, None);
     for deployments_frozen in [false, true] {
         let (_, confirmed, aborted, _) = vm
             .atomic_speculate(
@@ -85,7 +88,7 @@ fn deploy_across_v25(
     let error = vm.check_transaction(&deployment, None, rng).unwrap_err();
     assert!(error.to_string().contains(expected_error), "Unexpected error: {error}");
     // Speculation without `check_transaction`, as `check_speculate` runs it, aborts it too.
-    assert_speculation_aborts_at_v25(&vm, &deployment, expected_error, "deployment");
+    assert_speculation_aborts(&vm, &deployment, expected_error, "deployment");
     let block = sample_next_block(&vm, &caller_private_key, &[deployment], rng).unwrap();
     assert_eq!(block.transactions().num_accepted(), 0);
     assert_eq!(block.transactions().num_rejected(), 0);
