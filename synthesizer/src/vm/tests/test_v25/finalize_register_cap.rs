@@ -217,6 +217,67 @@ constructor:
 
 #[test]
 #[ignore = "slow"]
+fn finalize_register_total_counts_the_awaited_future() {
+    let rng = &mut TestRng::default();
+    let capacity = capacity();
+    let child = "register_cap_future_child.aleo";
+    let parent = "register_cap_future_parent.aleo";
+    let child_program = program_with_mapping(child, "");
+
+    // The parent holds the child's future, which carries one value, while the child stores the value again.
+    // The child's input and the `count` loads fill `count + 1` values, so the parent's copy decides whether
+    // `capacity - 1` loads fit.
+    let parent_function = |name: &str, count: usize| {
+        format!(
+            r"
+function {name}:
+    input r0 as {VALUE_TYPE}.public;
+    call {child}/store r0 into r1;
+    async {name} r1 into r2;
+    output r2 as {parent}/{name}.future;
+
+finalize {name}:
+    input r0 as {child}/store.future;
+    await r0;
+{}",
+            gets(&format!("{child}/m"), "true", 1, count)
+        )
+    };
+    let parent_program = Program::<CurrentNetwork>::from_str(&format!(
+        r"
+import {child};
+
+program {parent};
+
+function noop:
+    input r0 as boolean.public;
+    output r0 as boolean.public;
+
+constructor:
+    assert.eq true true;
+{}{}",
+        parent_function("fits", capacity - 3),
+        parent_function("over", capacity - 1),
+    ))
+    .unwrap();
+
+    let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap();
+    let vm = sample_vm_at_height(v25_height, rng);
+    assert_eq!(deploy(&vm, &child_program, rng), (1, 0));
+    assert_eq!(deploy(&vm, &parent_program, rng), (1, 0));
+
+    let value = |rng: &mut TestRng| {
+        let elements = (0..2048).map(|_| Plaintext::from(Literal::U8(U8::rand(rng)))).collect();
+        Value::Plaintext(Plaintext::Array(elements, Default::default()))
+    };
+    let fits = value(rng);
+    assert_eq!(execute_on(&vm, parent, "fits", fits, rng), (1, 0));
+    let over = value(rng);
+    assert_eq!(execute_on(&vm, parent, "over", over, rng), (0, 1));
+}
+
+#[test]
+#[ignore = "slow"]
 fn finalize_register_total_is_shared_with_views() {
     let rng = &mut TestRng::default();
     // The view holds 3/5 of the capacity, so one call fits and two do not.

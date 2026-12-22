@@ -124,6 +124,80 @@ impl<N: Network> Stack<N> {
         )
     }
 
+    /// Returns the encoded `(size, height)` in bits of a future of the function at `locator`, as
+    /// `FinalizeType::future_size_in_bits` counts it. Each argument type is resolved in the program that declares
+    /// the function. `height` counts the levels of futures nested below this one, which `N::MAX_DATA_DEPTH`
+    /// bounds. `memoized_futures` holds the futures already sized, so that a future shared by many arguments is
+    /// expanded at most once.
+    pub(crate) fn future_type_size_in_bits(
+        &self,
+        locator: &Locator<N>,
+        depth: usize,
+        memoized: &mut HashMap<PlaintextType<N>, (usize, usize)>,
+        memoized_futures: &mut HashMap<Locator<N>, (usize, usize)>,
+    ) -> Result<(usize, usize)> {
+        let ensure_depth = |height: usize| {
+            ensure!(
+                depth.saturating_add(height) <= N::MAX_DATA_DEPTH,
+                "Finalize type depth exceeds maximum limit: {}",
+                N::MAX_DATA_DEPTH
+            );
+            Ok(())
+        };
+        ensure_depth(0)?;
+        if let Some(&(size, height)) = memoized_futures.get(locator) {
+            ensure_depth(height)?;
+            return Ok((size, height));
+        }
+
+        let stack = match locator.program_id() == self.program_id() {
+            true => StackRef::Internal(self),
+            false => StackRef::External(self.get_external_stack(locator.program_id())?),
+        };
+        let Some(finalize) = stack.program().get_function_ref(locator.resource())?.finalize_logic() else {
+            bail!("'{locator}' does not have a finalize scope")
+        };
+
+        // The program ID and the function name, each with a 16-bit length, and an 8-bit argument count.
+        let mut size = [
+            16,
+            locator.name().size_in_bits() as usize,
+            locator.network().size_in_bits() as usize,
+            16,
+            locator.resource().size_in_bits() as usize,
+            8,
+        ]
+        .into_iter()
+        .try_fold(0usize, |size, bits| size.checked_add(bits))
+        .ok_or_else(|| anyhow!("The size of future '{locator}' overflowed"))?;
+        let mut height = 0;
+        for input in finalize.inputs() {
+            let argument = match input.finalize_type() {
+                FinalizeType::Plaintext(plaintext_type) => {
+                    stack.plaintext_type_size_in_bits(plaintext_type, memoized)?
+                }
+                FinalizeType::Future(inner) => {
+                    let (argument, argument_height) =
+                        stack.future_type_size_in_bits(inner, depth + 1, memoized, memoized_futures)?;
+                    height = height.max(argument_height + 1);
+                    argument
+                }
+                FinalizeType::DynamicFuture => DynamicFuture::<N>::size_in_bits()?,
+            };
+            // A variant bit, and a 16-bit length, or a 32-bit length above `u16::MAX` bits.
+            let header = match argument <= u16::MAX as usize {
+                true => 17,
+                false => 33,
+            };
+            size = size
+                .checked_add(header)
+                .and_then(|size| size.checked_add(argument))
+                .ok_or_else(|| anyhow!("The size of future '{locator}' overflowed"))?;
+        }
+        memoized_futures.insert(*locator, (size, height));
+        Ok((size, height))
+    }
+
     /// Checks that no finalize, constructor or view register is declared larger than
     /// `N::MAX_FINALIZE_REGISTER_BITS`.
     pub(crate) fn check_finalize_register_sizes(&self) -> Result<()> {

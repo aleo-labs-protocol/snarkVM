@@ -23,6 +23,7 @@ use console::{
     program::{
         Access,
         ArrayType,
+        DynamicFuture,
         FinalizeType,
         Identifier,
         LiteralType,
@@ -77,7 +78,7 @@ pub struct FinalizeTypes<N: Network> {
     /// Note that in a finalize context, all registers are finalize types.
     destinations: IndexMap<u64, FinalizeType<N>>,
     /// The declared size in bits of each register, indexed by locator.
-    /// A future register has size zero. A plaintext type whose size cannot be computed has size `u64::MAX`.
+    /// A type whose size cannot be computed has size `u64::MAX`.
     register_bits: Arc<[u64]>,
 }
 
@@ -136,16 +137,13 @@ impl<N: Network> FinalizeTypes<N> {
 
     /// Sets the declared size in bits of each register, indexed by locator.
     ///
-    /// A plaintext type whose size cannot be computed has size `u64::MAX`, so a store into it fails from V25.
+    /// A type whose size cannot be computed has size `u64::MAX`, so a store into it fails from V25.
     ///
-    /// A future register has size zero. A future enters finalize registers only as an input, because `async` and
-    /// calls to functions are rejected in finalize, and a view takes and returns plaintexts only. The arguments of
-    /// the future are charged when the scope that awaits it stores them as its own inputs.
-    ///
-    /// An instruction that outputs a future in finalize would copy futures uncharged.
-    /// It must charge `FinalizeType::future_size_in_bits` instead.
+    /// A future register has the encoded size of the future, arguments included. The scope that awaits the future
+    /// stores the arguments again as its own inputs, and both copies stay live until the `await` returns.
     fn with_register_bits(mut self, stack: &Stack<N>) -> Self {
         let mut memoized = HashMap::new();
+        let mut memoized_futures = HashMap::new();
         self.register_bits = self
             .inputs
             .values()
@@ -156,7 +154,15 @@ impl<N: Network> FinalizeTypes<N> {
                     .ok()
                     .and_then(|bits| u64::try_from(bits).ok())
                     .unwrap_or(u64::MAX),
-                FinalizeType::Future(..) | FinalizeType::DynamicFuture => 0,
+                FinalizeType::Future(locator) => stack
+                    .future_type_size_in_bits(locator, 0, &mut memoized, &mut memoized_futures)
+                    .ok()
+                    .and_then(|(bits, _)| u64::try_from(bits).ok())
+                    .unwrap_or(u64::MAX),
+                FinalizeType::DynamicFuture => DynamicFuture::<N>::size_in_bits()
+                    .ok()
+                    .and_then(|bits| u64::try_from(bits).ok())
+                    .unwrap_or(u64::MAX),
             })
             .collect();
         self

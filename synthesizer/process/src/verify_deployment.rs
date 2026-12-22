@@ -250,6 +250,63 @@ mod tests {
     }
 
     #[test]
+    fn test_future_register_size() -> Result<()> {
+        let process = Process::<CurrentNetwork>::load()?;
+        process.lock().add_program(&Program::from_str(
+            "program future_callee.aleo;
+             struct s:
+                 a as u8;
+             function f:
+                 input r0 as s.public;
+                 input r1 as boolean.public;
+                 async f r0 r1 into r2;
+                 output r2 as future_callee.aleo/f.future;
+             finalize f:
+                 input r0 as s.public;
+                 input r1 as boolean.public;
+                 assert.eq r1 r1;",
+        )?)?;
+        // The caller declares its own `s`, of another size.
+        let program = Program::from_str(
+            "import future_callee.aleo;
+             program future_caller.aleo;
+             struct s:
+                 a as [u8; 100u32];
+             function g:
+                 input r0 as future_callee.aleo/s.public;
+                 call future_callee.aleo/f r0 true into r1;
+                 async g r1 into r2;
+                 output r2 as future_caller.aleo/g.future;
+             finalize g:
+                 input r0 as future_callee.aleo/f.future;
+                 await r0;",
+        )?;
+        let stack = Stack::new(&process, &program)?;
+
+        let callee = process.get_stack("future_callee.aleo")?;
+        let get_struct = |name: &Identifier<CurrentNetwork>| callee.program().get_struct(name).cloned();
+        let get_external_struct = |_: &Locator<CurrentNetwork>| bail!("The callee has no external structs");
+        let get_future = |locator: &Locator<CurrentNetwork>| {
+            callee
+                .program()
+                .get_function_ref(locator.resource())?
+                .finalize_logic()
+                .map(|finalize| finalize.input_types())
+                .ok_or_else(|| anyhow!("'{locator}' has no finalize scope"))
+        };
+        let locator = Locator::from_str("future_callee.aleo/f")?;
+        let expected = console::program::FinalizeType::future_size_in_bits(
+            &locator,
+            &get_struct,
+            &get_external_struct,
+            &get_future,
+        )?;
+        let types = stack.get_finalize_types(&Identifier::from_str("g")?)?;
+        assert_eq!(types.get_register_bits(0)?, u64::try_from(expected)?);
+        Ok(())
+    }
+
+    #[test]
     fn test_deployment_register_size_imports() -> Result<()> {
         let process = Process::<CurrentNetwork>::load()?;
         process.lock().add_program(&Program::from_str(
