@@ -45,15 +45,15 @@ impl<N: Network> FeeAuthorization<N> {
     }
 
     /// Returns the proof, if the authorization is a proof.
-    pub fn proof(&self) -> Option<&Proof<N>> {
+    pub const fn proof(&self) -> Option<&Proof<N>> {
         match self {
-            Self::Proof(proof) => Some(proof),
+            Self::Proof(proof) => Some(&**proof),
             _ => None,
         }
     }
 
     /// Returns the signature and the transition view key, if the authorization is a signature.
-    pub fn signature(&self) -> Option<(&Signature<N>, &Field<N>)> {
+    pub const fn signature(&self) -> Option<(&Signature<N>, &Field<N>)> {
         match self {
             Self::Signature(signature) => Some((&signature.0, &signature.1)),
             _ => None,
@@ -238,12 +238,12 @@ impl<N: Network> Fee<N> {
     }
 
     /// Returns the proof, if the fee is authorized by a proof.
-    pub fn proof(&self) -> Option<&Proof<N>> {
+    pub const fn proof(&self) -> Option<&Proof<N>> {
         self.authorization.proof()
     }
 
     /// Returns the signature and the transition view key, if the fee is authorized by a signature.
-    pub fn signature(&self) -> Option<(&Signature<N>, &Field<N>)> {
+    pub const fn signature(&self) -> Option<(&Signature<N>, &Field<N>)> {
         self.authorization.signature()
     }
 }
