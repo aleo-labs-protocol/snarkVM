@@ -608,6 +608,42 @@ fn test_builtin_restrictions() {
     assert!(env.vm.check_builtins_for_finalize(block.height(), transactions).is_err());
 }
 
+/// A built-in meets a restriction at the height of the tip that its block extends, as an execution does.
+#[test]
+#[ignore = "slow"]
+fn test_builtin_restriction_height() {
+    let rng = &mut TestRng::default();
+    let mut env = env_before_activation(rng);
+    let tip = env.vm.block_store().current_block_height();
+    // Restrict `credits.aleo/transfer_public` from the height of the next block.
+    let restrictions = format!(
+        r#"{{
+            "restrictions_id": "0field",
+            "programs": {{}},
+            "functions": {{ "credits.aleo/transfer_public": {{ "RangeFrom": {} }} }},
+            "arguments": {{}}
+        }}"#,
+        tip + 1
+    );
+    env.vm.restrictions = Restrictions::from_str(&restrictions).unwrap();
+
+    // The next block extends a tip below the range, so the checks at inclusion and the checks of the block
+    // accept a transfer. `add_next_block` runs on a VM that keeps the restrictions it was built with, so the
+    // check that it runs on the built-ins of a block is called here.
+    let first = transfer(&env, 1, fresh_address(rng), 1, 1, rng);
+    env.vm.check_transaction(&first, None, rng).unwrap();
+    let (block, state) = env.next_block(std::slice::from_ref(&first), rng);
+    assert_eq!(block.height(), tip + 1);
+    assert_eq!(outcome(&block, &first), "accepted");
+    env.vm.check_builtins_for_finalize(block.height(), block.transactions()).unwrap();
+    env.add_built_block((block, state), rng);
+
+    // The block after it extends a tip within the range, so a transfer is refused.
+    let second = transfer(&env, 1, fresh_address(rng), 1, 2, rng);
+    let error = env.vm.check_transaction(&second, None, rng).unwrap_err().to_string();
+    assert!(error.contains("restriction"), "{error}");
+}
+
 /// Returns the compute spend of a `transfer_public` built-in in the env's next block.
 fn transfer_spend(env: &Env) -> u64 {
     let action = BuiltinAction::TransferPublic { recipient: env.address(0), amount: 1 };
