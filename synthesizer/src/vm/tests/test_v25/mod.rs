@@ -27,6 +27,12 @@ use super::*;
 /// The error of a deployment before V25 that uses an opcode that V25 introduces.
 const V25_SYNTAX_ERROR: &str = "not allowed before `ConsensusVersion::V25`";
 
+/// Returns an array of `u8` that holds `bytes`.
+fn byte_array(bytes: &[u8]) -> Value<CurrentNetwork> {
+    let elements = bytes.iter().map(|byte| Plaintext::from(Literal::U8(U8::new(*byte)))).collect();
+    Value::Plaintext(Plaintext::Array(elements, Default::default()))
+}
+
 /// Checks that speculation of the first V25 block aborts `transaction`, frozen or not, with an error that contains
 /// `expected_error`. The tip of `vm` is the block before V25.
 fn assert_speculation_aborts_at_v25(

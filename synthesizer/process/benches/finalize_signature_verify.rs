@@ -23,7 +23,7 @@ extern crate criterion;
 use snarkvm_console::{
     algorithms::{ECDSASignature, Keccak256, RecoveryID},
     network::{MainnetV0, prelude::*},
-    program::{Argument, Future, Identifier, Literal, Plaintext, PlaintextType, ProgramID, Register, Value},
+    program::{Argument, Future, Identifier, Literal, Plaintext, ProgramID, Register, Value},
     types::{Boolean, U8},
 };
 use snarkvm_synthesizer_process::{FinalizeRegisters, Process, Stack};
@@ -254,39 +254,10 @@ finalize run:
     bench_last_command(c, name, &process, &parent, &[Value::Future(future)]);
 }
 
-/// Benchmarks the parts of a register load on the three operands of `mldsa65.verify` with a 3310-byte message:
-/// a copy of the values, and the check of each value against its type.
-fn mldsa65_operands(c: &mut Criterion) {
-    let rng = &mut TestRng::default();
-    let process = Process::<CurrentNetwork>::load().unwrap();
-
-    let types = [MLDSA65_SIGNATURE_TYPE, MLDSA65_PUBLIC_KEY_TYPE, LONG_MESSAGE_TYPE];
-    let stack = Stack::new(&process, &program(&types, "", "    mldsa65.verify r0 r1 r2 into r3;")).unwrap();
-    let types = types.map(|plaintext_type| PlaintextType::<CurrentNetwork>::from_str(plaintext_type).unwrap());
-    let inputs = sample_mldsa65(LONG_MESSAGE_SIZE, rng);
-
-    // Each iteration drops its copy, as an instruction does, so the next one reuses its memory.
-    c.bench_function("mldsa65.verify operands | clone and drop", |b| b.iter(|| inputs.clone()));
-
-    // The copy is slower when the values hold the bits that `to_bits_le` caches in them.
-    let cached = inputs.clone();
-    cached.iter().for_each(|input| drop(input.to_bits_le()));
-    c.bench_function("mldsa65.verify operands | clone and drop, with cached bits", |b| b.iter(|| cached.clone()));
-
-    c.bench_function("mldsa65.verify operands | matches_plaintext", |b| {
-        b.iter(|| {
-            for (input, plaintext_type) in inputs.iter().zip_eq(&types) {
-                let Value::Plaintext(plaintext) = input else { unreachable!("The inputs are plaintexts") };
-                stack.matches_plaintext(plaintext, plaintext_type).unwrap();
-            }
-        })
-    });
-}
-
 criterion_group! {
     name = finalize_signature_verify;
     config = Criterion::default().sample_size(100);
-    targets = ecdsa_verify, ecdsa_verify_p521_sha512, mldsa65_verify, mldsa65_operands
+    targets = ecdsa_verify, ecdsa_verify_p521_sha512, mldsa65_verify
 }
 
 criterion_main!(finalize_signature_verify);
