@@ -965,7 +965,16 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
                 .context(no_root()));
         }
         // No thread builds the tree. The tree is ready only if another caller of the steps built it.
-        self.vm.block_store().current_commitments_root().with_context(no_root)?;
+        let store = self.vm.block_store();
+        let root = match aleo_secondary_ledger_dir(N::ID, store.storage_mode()) {
+            // The tree of a secondary instance stays as it was at the open.
+            Some(_) => store.current_commitments_root().context(
+                "This secondary instance cannot build the record commitments tree, and must be reopened after its \
+                 primary has built it",
+            ),
+            None => store.current_commitments_root(),
+        };
+        root.with_context(no_root)?;
         signal.ready.store(true, SeqCst);
         Ok(())
     }

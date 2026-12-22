@@ -1314,7 +1314,7 @@ mod commitments_build {
 
     /// Ensures a ledger on a secondary instance whose record commitments tree is behind starts no thread,
     /// and fails at once to check and to prepare a block from `ConsensusVersion::V25` on, with an error
-    /// that names the tree of this node.
+    /// that names the tree of this node, and says that a secondary instance cannot build it.
     ///
     /// Only one database that is not a test database can be open per process, so the test runs itself as
     /// two child processes: the primary, which writes the blocks and removes the watermark, and the
@@ -1364,7 +1364,11 @@ mod commitments_build {
             for error in errors {
                 let expected = format!("This node cannot compute the commitments root of block {v25_height}");
                 assert!(error.to_string().contains(&expected), "{error}");
-                assert!(format!("{error:#}").contains("The record commitments tree is still being built"), "{error:#}");
+                let chain = format!("{error:#}");
+                assert!(chain.contains("The record commitments tree is still being built"), "{chain}");
+                // The error says that this instance does not build the tree, and what to do.
+                assert!(chain.contains("This secondary instance cannot build the record commitments tree"), "{chain}");
+                assert!(chain.contains("must be reopened after its primary has built it"), "{chain}");
             }
             assert_eq!(waits(&ledger), 0);
             assert!(!ledger.commitments_build.signal.ready.load(SeqCst));
