@@ -27,6 +27,37 @@ use super::*;
 /// The error of a deployment before V25 that uses an opcode that V25 introduces.
 const V25_SYNTAX_ERROR: &str = "not allowed before `ConsensusVersion::V25`";
 
+/// Checks that speculation of the first V25 block aborts `transaction`, frozen or not, with an error that contains
+/// `expected_error`. The tip of `vm` is the block before V25.
+fn assert_speculation_aborts_at_v25(
+    vm: &VM<CurrentNetwork, LedgerType>,
+    transaction: &Transaction<CurrentNetwork>,
+    expected_error: &str,
+    case: &str,
+) {
+    let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap();
+    let previous_hash = vm.block_store().get_block_hash(v25_height - 1).unwrap().unwrap();
+    let previous_block = vm.block_store().get_block(&previous_hash).unwrap().unwrap();
+    let timestamp = previous_block.timestamp().saturating_add(CurrentNetwork::BLOCK_TIME as i64);
+    let state = FinalizeGlobalState::from(v25_height as u64, v25_height, Some(timestamp), [0u8; 32], None, None);
+    for deployments_frozen in [false, true] {
+        let (_, confirmed, aborted, _) = vm
+            .atomic_speculate(
+                state,
+                CurrentNetwork::BLOCK_TIME as i64,
+                None,
+                vec![],
+                None.into(),
+                vec![transaction.clone()],
+                deployments_frozen,
+            )
+            .unwrap();
+        assert!(confirmed.is_empty(), "{case}, deployments_frozen: {deployments_frozen}");
+        assert_eq!(aborted.len(), 1, "{case}, deployments_frozen: {deployments_frozen}");
+        assert!(aborted[0].1.contains(expected_error), "{case}: {}", aborted[0].1);
+    }
+}
+
 /// Returns a VM at the V25 height in which `program` is deployed.
 ///
 /// Checks that the deployment is aborted with an error that contains `expected_error` in the first block of V25,
@@ -48,26 +79,7 @@ fn deploy_across_v25(
     let error = vm.check_transaction(&deployment, None, rng).unwrap_err();
     assert!(error.to_string().contains(expected_error), "Unexpected error: {error}");
     // Speculation without `check_transaction`, as `check_speculate` runs it, aborts it too.
-    let previous_hash = vm.block_store().get_block_hash(v25_height - 1).unwrap().unwrap();
-    let previous_block = vm.block_store().get_block(&previous_hash).unwrap().unwrap();
-    let timestamp = previous_block.timestamp().saturating_add(CurrentNetwork::BLOCK_TIME as i64);
-    let state = FinalizeGlobalState::from(v25_height as u64, v25_height, Some(timestamp), [0u8; 32], None, None);
-    for deployments_frozen in [false, true] {
-        let (_, confirmed, aborted, _) = vm
-            .atomic_speculate(
-                state,
-                CurrentNetwork::BLOCK_TIME as i64,
-                None,
-                vec![],
-                None.into(),
-                vec![deployment.clone()],
-                deployments_frozen,
-            )
-            .unwrap();
-        assert!(confirmed.is_empty(), "deployments_frozen: {deployments_frozen}");
-        assert_eq!(aborted.len(), 1, "deployments_frozen: {deployments_frozen}");
-        assert!(aborted[0].1.contains(expected_error), "{}", aborted[0].1);
-    }
+    assert_speculation_aborts_at_v25(&vm, &deployment, expected_error, "deployment");
     let block = sample_next_block(&vm, &caller_private_key, &[deployment], rng).unwrap();
     assert_eq!(block.transactions().num_accepted(), 0);
     assert_eq!(block.transactions().num_rejected(), 0);

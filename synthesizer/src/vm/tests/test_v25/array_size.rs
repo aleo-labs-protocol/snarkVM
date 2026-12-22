@@ -151,11 +151,6 @@ constructor:
     let valid = vm.deploy(&caller_private_key, &program("add r0 r0 into r1;"), None, 0, None, rng).unwrap();
     let valid = valid.deployment().unwrap();
 
-    let previous_hash = vm.block_store().get_block_hash(v25_height - 1).unwrap().unwrap();
-    let previous_block = vm.block_store().get_block(&previous_hash).unwrap().unwrap();
-    let timestamp = previous_block.timestamp().saturating_add(CurrentNetwork::BLOCK_TIME as i64);
-    let state = FinalizeGlobalState::from(v25_height as u64, v25_height, Some(timestamp), [0u8; 32], None, None);
-
     let cast_operands = vec!["r0"; 2049].join(" ");
     for body in [
         "serialize.bits.raw r0 ([u8; 2049u32]) into r1 ([boolean; 8u32]);".to_string(),
@@ -177,23 +172,7 @@ constructor:
         let authorization = vm.authorize_fee_public(&caller_private_key, 1_000_000, 0, deployment_id, rng).unwrap();
         let fee = vm.execute_fee_authorization(authorization, None, rng).unwrap();
         let transaction = Transaction::from_deployment(owner, deployment, fee).unwrap();
-
-        for deployments_frozen in [false, true] {
-            let (_, confirmed, aborted, _) = vm
-                .atomic_speculate(
-                    state,
-                    CurrentNetwork::BLOCK_TIME as i64,
-                    None,
-                    vec![],
-                    None.into(),
-                    vec![transaction.clone()],
-                    deployments_frozen,
-                )
-                .unwrap();
-            assert!(confirmed.is_empty(), "'{body}', deployments_frozen: {deployments_frozen}");
-            assert_eq!(aborted.len(), 1, "'{body}', deployments_frozen: {deployments_frozen}");
-            assert!(aborted[0].1.contains(ERROR), "'{body}': {}", aborted[0].1);
-        }
+        assert_speculation_aborts_at_v25(&vm, &transaction, ERROR, &body);
     }
 }
 
@@ -306,25 +285,6 @@ constructor:
             ]),
         ),
     ] {
-        let previous_hash = vm.block_store().get_block_hash(v25_height - 1).unwrap().unwrap();
-        let previous_block = vm.block_store().get_block(&previous_hash).unwrap().unwrap();
-        let timestamp = previous_block.timestamp().saturating_add(CurrentNetwork::BLOCK_TIME as i64);
-        let state = FinalizeGlobalState::from(v25_height as u64, v25_height, Some(timestamp), [0u8; 32], None, None);
-        for deployments_frozen in [false, true] {
-            let (_, confirmed, aborted, _) = vm
-                .atomic_speculate(
-                    state,
-                    CurrentNetwork::BLOCK_TIME as i64,
-                    None,
-                    vec![],
-                    None.into(),
-                    vec![transaction.clone()],
-                    deployments_frozen,
-                )
-                .unwrap();
-            assert!(confirmed.is_empty(), "{case}, deployments_frozen: {deployments_frozen}");
-            assert_eq!(aborted.len(), 1, "{case}, deployments_frozen: {deployments_frozen}");
-            assert!(aborted[0].1.contains(EXECUTION_ERROR), "{case}: {}", aborted[0].1);
-        }
+        assert_speculation_aborts_at_v25(&vm, &transaction, EXECUTION_ERROR, case);
     }
 }

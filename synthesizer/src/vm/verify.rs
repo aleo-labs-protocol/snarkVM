@@ -212,11 +212,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 "Invalid deployment transaction '{id}' - program uses syntax that is not allowed before `ConsensusVersion::V25`"
             );
             // `check_transaction` also applies the lower limits of earlier versions.
-            let max_array_elements = Self::max_array_elements_before_v25()?;
-            ensure!(
-                !deployment.program().exceeds_max_array_size(u32::try_from(max_array_elements)?),
-                "Invalid deployment transaction '{id}' - program contains an array that exceeds the maximum allowed size of {max_array_elements} elements",
-            );
+            Self::ensure_program_arrays_fit(id, deployment.program(), Self::max_array_elements_before_v25()?)?;
         }
         Ok(())
     }
@@ -243,6 +239,15 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 transition.id(),
             );
         }
+        Ok(())
+    }
+
+    /// Ensures that no array type declared in the program of deployment `id` has more than `max_array_elements`.
+    fn ensure_program_arrays_fit(id: &N::TransactionID, program: &Program<N>, max_array_elements: usize) -> Result<()> {
+        ensure!(
+            !program.exceeds_max_array_size(u32::try_from(max_array_elements)?),
+            "Invalid deployment transaction '{id}' - program contains an array that exceeds the maximum allowed size of {max_array_elements} elements",
+        );
         Ok(())
     }
 
@@ -620,10 +625,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 {
                     let max_array_elements = consensus_config_value!(N, MAX_ARRAY_ELEMENTS, current_block_height)
                         .ok_or_else(|| anyhow!("Missing consensus config value: MAX_ARRAY_ELEMENTS"))?;
-                    ensure!(
-                        !deployment.program().exceeds_max_array_size(u32::try_from(max_array_elements)?),
-                        "Invalid deployment transaction '{id}' - program contains an array that exceeds the maximum allowed size of {max_array_elements} elements",
-                    );
+                    Self::ensure_program_arrays_fit(id, deployment.program(), max_array_elements)?;
                 }
 
                 // Ensure the program size is bounded properly based on the current block height.
