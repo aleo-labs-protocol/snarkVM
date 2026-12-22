@@ -312,11 +312,26 @@ pub(super) struct CommitmentsWatermark<N: Network> {
 impl<N: Network> CommitmentsWatermark<N> {
     /// Returns the stored form of the watermark.
     fn to_bytes(self) -> Result<Vec<u8>> {
-        let mut bytes = self.height.to_bytes_le()?;
-        self.block_hash.write_le(&mut bytes)?;
-        self.leaves.write_le(&mut bytes)?;
+        let mut bytes = Vec::new();
+        self.write_unmarked(&mut bytes)?;
         self.size_checked.write_le(&mut bytes)?;
         Ok(bytes)
+    }
+
+    /// Writes the stored form of the watermark without the checked mark: the little-endian `height`, the
+    /// byte form of `block_hash`, and the little-endian `leaves`.
+    fn write_unmarked<W: Write>(&self, mut writer: W) -> IoResult<()> {
+        self.height.write_le(&mut writer)?;
+        self.block_hash.write_le(&mut writer)?;
+        self.leaves.write_le(&mut writer)
+    }
+
+    /// Reads what [`Self::write_unmarked`] writes, as a watermark that is not checked.
+    fn read_unmarked<R: Read>(mut reader: R) -> IoResult<Self> {
+        let height = u32::read_le(&mut reader)?;
+        let block_hash = N::BlockHash::read_le(&mut reader)?;
+        let leaves = u64::read_le(&mut reader)?;
+        Ok(Self { height, block_hash, leaves, size_checked: false })
     }
 }
 
@@ -329,15 +344,13 @@ pub(super) fn get_commitments_watermark<N: Network, B: BlockStorage<N>>(
     };
     let malformed = |error: std::io::Error| anyhow!("Malformed record commitments tree watermark: {error}");
     let mut reader = &bytes[..];
-    let height = u32::read_le(&mut reader).map_err(malformed)?;
-    let block_hash = N::BlockHash::read_le(&mut reader).map_err(malformed)?;
-    let leaves = u64::read_le(&mut reader).map_err(malformed)?;
+    let watermark = CommitmentsWatermark::read_unmarked(&mut reader).map_err(malformed)?;
     let size_checked = match reader.is_empty() {
         true => false,
         false => bool::read_le(&mut reader).map_err(malformed)?,
     };
     ensure!(reader.is_empty(), "Malformed record commitments tree watermark: {} trailing bytes", reader.len());
-    Ok(Some(CommitmentsWatermark { height, block_hash, leaves, size_checked }))
+    Ok(Some(CommitmentsWatermark { size_checked, ..watermark }))
 }
 
 /// Sets the watermark, or removes it with `None`. Call it in the batch that writes the maps.
@@ -834,9 +847,7 @@ fn write_commitments_tree_cache<N: Network>(
     // The buffer is above the checksum, so the checksum takes few large writes.
     let checksummed = ChecksumWriter { writer: file, checksum: CacheChecksum::new() };
     let mut writer = BufWriter::with_capacity(COMMITMENTS_CACHE_BUFFER, checksummed);
-    watermark.height.write_le(&mut writer)?;
-    watermark.block_hash.write_le(&mut writer)?;
-    watermark.leaves.write_le(&mut writer)?;
+    watermark.write_unmarked(&mut writer)?;
     bincode::serialize_into(&mut writer, state)?;
     let ChecksumWriter { writer: mut file, checksum } =
         writer.into_inner().map_err(|error| anyhow!("Failed to write the record commitments tree cache: {error}"))?;
@@ -882,11 +893,10 @@ fn load_cached_commitments_tree<N: Network, B: BlockStorage<N>>(
     let checksummed = ChecksumReader { reader: (&mut file).take(checksummed_length), checksum: CacheChecksum::new() };
     let mut reader = std::io::BufReader::with_capacity(COMMITMENTS_CACHE_BUFFER, checksummed);
     let malformed = |error: std::io::Error| anyhow!("Malformed watermark in the cache file: {error}");
-    let height = u32::read_le(&mut reader).map_err(malformed)?;
-    let block_hash = N::BlockHash::read_le(&mut reader).map_err(malformed)?;
-    let leaves = u64::read_le(&mut reader).map_err(malformed)?;
+    let cached = CommitmentsWatermark::<N>::read_unmarked(&mut reader).map_err(malformed)?;
+    let CommitmentsWatermark { height, block_hash, leaves, .. } = cached;
     ensure!(
-        (height, block_hash, leaves) == (watermark.height, watermark.block_hash, watermark.leaves),
+        cached == CommitmentsWatermark { size_checked: false, ..*watermark },
         "The cache file holds the tree of {leaves} leaves up to block {height} ('{block_hash}'), and the maps \
          hold {} leaves up to block {} ('{}')",
         watermark.leaves,
@@ -4137,8 +4147,6 @@ mod tests {
         let rng = &mut TestRng::default();
         let blocks = sample_chain(rng);
         let open = |storage_mode: &StorageMode| open_rocks(storage_mode, Some(ANCHOR_HEIGHT));
-        let block_tree_file =
-            |storage_mode: &StorageMode| aleo_ledger_dir(CurrentNetwork::ID, storage_mode).join("block_tree");
         // Returns a store that cached its block tree with `cached` blocks, and holds `stored` blocks.
         let store_with = |cached: usize, stored: usize| {
             let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir().unwrap())));
@@ -4171,7 +4179,7 @@ mod tests {
             assert_eq!(store.max_height(), u32::try_from(stored).unwrap().checked_sub(1));
             assert!(!is_ready(&store));
             assert_eq!(maps(&store.storage), before.maps, "cached {cached}, stored {stored}");
-            assert!(!block_tree_file(&storage_mode).exists());
+            assert!(!block_tree_cache_file(&storage_mode).exists());
             // A step over the stale block tree writes nothing either.
             assert!(!store.advance_commitments_tree(STEP_HEIGHTS).unwrap().ready);
             assert_eq!(maps(&store.storage), before.maps, "cached {cached}, stored {stored}");
@@ -4207,7 +4215,7 @@ mod tests {
             drop(store);
             let error = open(&storage_mode).err().unwrap().to_string();
             assert!(error.contains("exists in tree but not in storage"), "{error}");
-            assert!(!block_tree_file(&storage_mode).exists());
+            assert!(!block_tree_cache_file(&storage_mode).exists());
             let store = open(&storage_mode).unwrap();
             assert!(is_ready(&store));
             assert_eq!(snapshot(&store), before, "cached {cached}, stored {stored}");
