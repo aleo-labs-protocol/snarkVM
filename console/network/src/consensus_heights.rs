@@ -104,6 +104,8 @@ pub enum ConsensusVersion {
     ///      Increases the maximum number of array elements to 8192.
     ///      Retires the prover puzzle: blocks accept no solutions, and every solution that reaches a
     ///      committed subdag is aborted without being verified.
+    ///      Accepts a `credits.aleo/fee_public` transition authorized by the payer's account signature in
+    ///      place of a Varuna proof; a proof-authorized one stays valid.
     V25 = 25,
 }
 

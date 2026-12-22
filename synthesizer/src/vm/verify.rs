@@ -107,6 +107,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 
     /// Verifies the given fee. The proof is not verified if `verified_fees` holds it.
     /// Returns the cache key of the proof, if this call verified the proof and the proof has a cache key.
+    /// A signature-authorized fee has no proof: it is verified in full on every call, and has no cache key.
     fn verify_fee_with_cache(
         &self,
         consensus_version: ConsensusVersion,
@@ -116,8 +117,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         deployment_or_execution_id: Field<N>,
     ) -> Result<Option<FeeCacheKey>> {
         // Verify the fee transition, and retrieve the verifying key and the public inputs for the fee proof.
-        let (verifying_key, inputs) =
-            self.process.verify_fee_transition(consensus_version, fee, deployment_or_execution_id)?;
+        // A signature-authorized fee is verified in full here, and has no proof to verify or to record.
+        let Some((verifying_key, inputs)) =
+            self.process.verify_fee_transition(consensus_version, fee, deployment_or_execution_id)?
+        else {
+            return Ok(None);
+        };
         // Find the fee proof in the verified-fees cache. A fee proof that has no cache key is verified.
         let cache_key = Self::create_fee_cache_key(fee, &verifying_key, &inputs, consensus_version, inclusion_version)
             .unwrap_or(None);
@@ -905,7 +910,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 
     /// Verifies the `fee` in the given transaction. On failure, returns an error.
     ///
-    /// If `is_partially_verified` is set, the fee transition and the fee proof are not verified. If
+    /// If `is_partially_verified` is set, the fee transition and its proof or signature are not verified. If
     /// `verified_fees` holds the fee, only the fee proof is not verified. Every check that depends on
     /// the ledger still runs.
     #[inline]
@@ -1134,6 +1139,16 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             false => InclusionVersion::V1,
         };
 
+        // Check the kind of the fee authorization for every fee, also for one that is not verified again: a
+        // signature authorizes only a `fee_public` transition, and only from `ConsensusVersion::V25`.
+        if fee.authorization().is_signature() {
+            ensure!(fee.is_fee_public(), "A 'fee_private' transition cannot be authorized by a signature");
+            ensure!(
+                consensus_version >= ConsensusVersion::V25,
+                "A signature-authorized fee is not accepted before consensus version V25"
+            );
+        }
+
         // Verify the fee, if the transaction has not been partially-verified before.
         // `cache_key` is `Some` only if this call verified the fee proof.
         let (verification, cache_key) = match is_partially_verified {
@@ -1267,7 +1282,7 @@ mod tests {
         program::{DynamicFuture, Future},
         types::Field,
     };
-    use snarkvm_ledger_block::{Input, Transaction, Transition};
+    use snarkvm_ledger_block::{FeeAuthorization, Input, Transaction, Transition};
     use snarkvm_synthesizer_snark::Proof;
     use snarkvm_utilities::bytes_from_bits_le;
 
@@ -1759,7 +1774,7 @@ finalize verify:
     ) -> FeeCacheKey {
         let (consensus_version, inclusion_version) = fee_versions_for_test(vm);
         let (verifying_key, inputs) =
-            vm.process().verify_fee_transition(consensus_version, fee, deployment_or_execution_id).unwrap();
+            vm.process().verify_fee_transition(consensus_version, fee, deployment_or_execution_id).unwrap().unwrap();
         VM::<N, C>::create_fee_cache_key(fee, &verifying_key, &inputs, consensus_version, inclusion_version)
             .unwrap()
             .unwrap()
@@ -1781,13 +1796,13 @@ finalize verify:
         }
     }
 
-    /// Returns the given execution transaction with the proof of its fee replaced by `proof`.
-    fn replace_fee_proof(
+    /// Returns the given execution transaction with the authorization of its fee replaced by `authorization`.
+    fn replace_fee_authorization(
         transaction: &Transaction<CurrentNetwork>,
-        proof: Option<Proof<CurrentNetwork>>,
+        authorization: FeeAuthorization<CurrentNetwork>,
     ) -> Transaction<CurrentNetwork> {
         let (_, fee) = execution_id_and_fee(transaction);
-        let fee = Fee::from_unchecked(fee.transition().clone(), fee.global_state_root(), proof);
+        let fee = Fee::from_unchecked(fee.transition().clone(), fee.global_state_root(), authorization);
         Transaction::from_execution(transaction.execution().unwrap().clone(), Some(fee)).unwrap()
     }
 
@@ -1809,7 +1824,7 @@ finalize verify:
             // public inputs of the fee proof.
             let consensus_version = CurrentNetwork::CONSENSUS_VERSION(vm.block_store().current_block_height()).unwrap();
             let (verifying_key, inputs) =
-                vm.process().verify_fee_transition(consensus_version, &fee, execution_id).unwrap();
+                vm.process().verify_fee_transition(consensus_version, &fee, execution_id).unwrap().unwrap();
             assert_eq!(verifying_key, vm.process().get_verifying_key(fee.program_id(), fee.function_name()).unwrap());
             let (tpk_x, tpk_y) = fee.tpk().to_xy_coordinates();
             assert_eq!(inputs[1..3], [*tpk_x, *tpk_y]);
@@ -1859,9 +1874,9 @@ finalize verify:
         // Construct a transaction whose fee carries the proof of another fee.
         let (_, other_fee) =
             execution_id_and_fee(&crate::vm::test_helpers::sample_execution_transaction_with_private_fee(rng));
-        let transaction = replace_fee_proof(
+        let transaction = replace_fee_authorization(
             &crate::vm::test_helpers::sample_execution_transaction_with_public_fee(rng),
-            other_fee.proof().cloned(),
+            other_fee.authorization().clone(),
         );
         let (execution_id, fee) = execution_id_and_fee(&transaction);
         let fee_cache_key = create_fee_cache_key_for_test(&vm, &fee, execution_id);
@@ -1892,7 +1907,7 @@ finalize verify:
         // Construct a transaction with the same ID, whose fee carries the proof of another fee.
         let (_, other_fee) =
             execution_id_and_fee(&crate::vm::test_helpers::sample_execution_transaction_with_private_fee(rng));
-        let mutated = replace_fee_proof(&transaction, other_fee.proof().cloned());
+        let mutated = replace_fee_authorization(&transaction, other_fee.authorization().clone());
         assert_eq!(mutated.id(), transaction.id());
         assert_ne!(mutated, transaction);
 
@@ -1919,7 +1934,7 @@ finalize verify:
 
         // The proof of a private fee binds its global state root. The same fee with the other root
         // misses the record, and fails.
-        let mutated_fee = Fee::from_unchecked(fee.transition().clone(), other_root, fee.proof().cloned());
+        let mutated_fee = Fee::from_unchecked(fee.transition().clone(), other_root, fee.authorization().clone());
         assert!(vm.check_fee_internal(&mutated_fee, execution_id, false).is_err());
         assert_eq!(vm.verified_fees.read().len(), 1);
 
@@ -1932,13 +1947,13 @@ finalize verify:
 
         // The proof of a public fee does not bind its global state root. The same fee with the other
         // root passes, with a record of its own.
-        let mutated_fee = Fee::from_unchecked(fee.transition().clone(), other_root, fee.proof().cloned());
+        let mutated_fee = Fee::from_unchecked(fee.transition().clone(), other_root, fee.authorization().clone());
         vm.check_fee_internal(&mutated_fee, execution_id, false).unwrap();
         assert_eq!(vm.verified_fees.read().len(), 3);
 
         // With a global state root that is not in the ledger, it fails for that root only, and is not recorded.
         let unknown_root = <CurrentNetwork as Network>::StateRoot::from(Field::rand(rng));
-        let mutated_fee = Fee::from_unchecked(fee.transition().clone(), unknown_root, fee.proof().cloned());
+        let mutated_fee = Fee::from_unchecked(fee.transition().clone(), unknown_root, fee.authorization().clone());
         let error = vm.check_fee_internal(&mutated_fee, execution_id, false).unwrap_err();
         assert!(error.to_string().contains("not found"), "{error}");
         assert_eq!(vm.verified_fees.read().len(), 3);
@@ -1991,8 +2006,11 @@ finalize verify:
         let mut varuna_proof = (**fee.proof().unwrap()).clone();
         varuna_proof.third_msg.sums.insert(0, vec![]);
         assert!(varuna_proof.check_batch_sizes().is_err());
-        let mutated_fee =
-            Fee::from_unchecked(fee.transition().clone(), fee.global_state_root(), Some(Proof::new(varuna_proof)));
+        let mutated_fee = Fee::from_unchecked(
+            fee.transition().clone(),
+            fee.global_state_root(),
+            FeeAuthorization::Proof(Box::new(Proof::new(varuna_proof))),
+        );
         assert_eq!(mutated_fee.to_bytes_le().unwrap(), fee.to_bytes_le().unwrap());
 
         // The mutated fee misses the record, and fails.
@@ -2024,7 +2042,7 @@ finalize verify:
             *transition.scm(),
         )
         .unwrap();
-        let mutated_fee = Fee::from_unchecked(transition, fee.global_state_root(), fee.proof().cloned());
+        let mutated_fee = Fee::from_unchecked(transition, fee.global_state_root(), fee.authorization().clone());
         assert_ne!(mutated_fee.tpk().to_y_coordinate(), fee.tpk().to_y_coordinate());
         assert_eq!(mutated_fee.to_bytes_le().unwrap(), fee.to_bytes_le().unwrap());
 
@@ -2033,19 +2051,10 @@ finalize verify:
         assert_eq!(vm.verified_fees.read().len(), 1);
     }
 
-    #[test]
-    fn test_verified_fee_does_not_skip_the_input_checks() {
-        let rng = &mut TestRng::default();
-        let vm = sample_vm_with_empty_caches();
-
-        // Record a public fee.
-        let (execution_id, fee) =
-            execution_id_and_fee(&crate::vm::test_helpers::sample_execution_transaction_with_public_fee(rng));
-        vm.check_fee_internal(&fee, execution_id, false).unwrap();
-        assert_eq!(vm.verified_fees.read().len(), 1);
-
-        // Give the first input a plaintext whose cached bits are the bits of another amount.
-        // `Input::verify` reads the cached bits, and the bytes of a plaintext do not hold them.
+    /// Returns the given public fee, with a first input whose cached bits are the bits of another amount.
+    /// `Input::verify` reads the cached bits, and the bytes of a plaintext do not hold them, so the bytes of
+    /// the fee do not change.
+    fn with_stale_amount_bits(fee: &Fee<CurrentNetwork>) -> Fee<CurrentNetwork> {
         let transition = fee.transition();
         let mut inputs = transition.inputs().to_vec();
         let Input::Public(id, Some(Plaintext::Literal(Literal::U64(amount), _))) = &inputs[0] else {
@@ -2063,13 +2072,28 @@ finalize verify:
             *transition.scm(),
         )
         .unwrap();
-        let mutated_fee = Fee::from_unchecked(transition, fee.global_state_root(), fee.proof().cloned());
+        Fee::from_unchecked(transition, fee.global_state_root(), fee.authorization().clone())
+    }
+
+    #[test]
+    fn test_verified_fee_does_not_skip_the_input_checks() {
+        let rng = &mut TestRng::default();
+        let vm = sample_vm_with_empty_caches();
+
+        // Record a public fee.
+        let (execution_id, fee) =
+            execution_id_and_fee(&crate::vm::test_helpers::sample_execution_transaction_with_public_fee(rng));
+        vm.check_fee_internal(&fee, execution_id, false).unwrap();
+        assert_eq!(vm.verified_fees.read().len(), 1);
+
+        // Give the first input a plaintext whose cached bits are the bits of another amount.
+        let mutated_fee = with_stale_amount_bits(&fee);
         assert_eq!(mutated_fee.to_bytes_le().unwrap(), fee.to_bytes_le().unwrap());
 
         // The mutated fee has the cache key of the record.
         let (consensus_version, inclusion_version) = fee_versions_for_test(&vm);
         let (verifying_key, public_inputs) =
-            vm.process().verify_fee_transition(consensus_version, &fee, execution_id).unwrap();
+            vm.process().verify_fee_transition(consensus_version, &fee, execution_id).unwrap().unwrap();
         type CurrentVM = VM<CurrentNetwork, crate::vm::test_helpers::LedgerType>;
         let mutated_fee_cache_key = CurrentVM::create_fee_cache_key(
             &mutated_fee,
@@ -2112,6 +2136,201 @@ finalize verify:
         vm.check_transaction(&fee_transaction, Some(execution_id), rng).unwrap();
         assert!(vm.check_transaction(&fee_transaction, Some(other_id), rng).is_err());
         assert_eq!(vm.verified_fees.read().len(), 1);
+    }
+
+    /// A signed `fee_public` is refused before V25 and accepted from V25, where it is also the default. A proof
+    /// `fee_public` and a proof `fee_private` are accepted before V25 and from it.
+    #[test]
+    #[ignore = "slow"]
+    fn test_verify_fee_signature_across_versions() -> Result<()> {
+        let rng = &mut TestRng::fixed(2026);
+        let v25 = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+
+        let private_key = test_helpers::sample_genesis_private_key();
+        let address = Address::try_from(&private_key)?;
+        let view_key = ViewKey::try_from(&private_key)?;
+
+        // Two blocks before V25, mint a record for the private fee below.
+        let mut vm = test_helpers::sample_vm_at_height(v25 - 2, rng);
+        let inputs = [Value::from_str(&address.to_string())?, Value::from_str("100000000u64")?];
+        let funding = vm.execute(
+            &private_key,
+            ("credits.aleo", "transfer_public_to_private"),
+            inputs.iter(),
+            None,
+            0,
+            None,
+            rng,
+        )?;
+        let block = test_helpers::sample_next_block(&vm, &private_key, &[funding], rng)?;
+        assert_eq!(block.transactions().num_accepted(), 1);
+        vm.add_next_block(&block)?;
+        assert_eq!(vm.block_store().current_block_height(), v25 - 1);
+        let record = block.records().map(|(_, record)| record.decrypt(&view_key)).next().transpose()?;
+        let Some(record) = record else { bail!("Expected a record") };
+
+        // One block before V25, an execution whose default fee is a proof fee, and one fee authorization executed
+        // both ways: proved and signed. The two fees share a transition.
+        let inputs = [Value::from_str(&address.to_string())?, Value::from_str("1u64")?];
+        let transaction =
+            vm.execute(&private_key, ("credits.aleo", "transfer_public"), inputs.iter(), None, 0, None, rng)?;
+        let Some(execution) = transaction.execution().cloned() else { bail!("Expected an execution") };
+        let execution_id = execution.to_execution_id()?;
+        let Some(default_fee) = transaction.fee_transition() else { bail!("Expected a fee") };
+        assert!(default_fee.proof().is_some());
+        let base_fee = *default_fee.base_amount()?;
+        let authorization = vm.authorize_fee_public(&private_key, base_fee, 0, execution_id, rng)?;
+        let proof_fee = test_helpers::prove_fee_authorization(&vm, authorization.replicate(), rng)?;
+        let signature_fee = test_helpers::sign_fee_authorization(&vm, authorization, rng)?;
+        assert!(proof_fee.proof().is_some());
+        assert!(signature_fee.signature().is_some());
+        assert_eq!(proof_fee.transition(), signature_fee.transition());
+
+        // The transaction ID does not depend on the fee authorization.
+        let proof_transaction = Transaction::from_execution(execution.clone(), Some(proof_fee.clone()))?;
+        let signed_transaction = Transaction::from_execution(execution.clone(), Some(signature_fee.clone()))?;
+        assert_eq!(proof_transaction.id(), signed_transaction.id());
+
+        // Before V25, the proof fee is accepted and the signed fee is refused. The two transactions share an ID,
+        // and the proof one is checked first, so the cache holds its check when the signed one is checked.
+        vm.check_fee_internal(&proof_fee, execution_id, false)?;
+        let error = vm.check_fee_internal(&signature_fee, execution_id, false).unwrap_err();
+        assert!(error.to_string().contains("not accepted before consensus version V25"), "{error}");
+        vm.check_transaction(&proof_transaction, None, rng)?;
+        let error = vm.check_transaction(&signed_transaction, None, rng).unwrap_err();
+        assert!(error.to_string().contains("not accepted before consensus version V25"), "{error}");
+        // A partially-verified fee is not verified again, and its kind is still checked.
+        vm.check_fee_internal(&proof_fee, execution_id, true)?;
+        let error = vm.check_fee_internal(&signature_fee, execution_id, true).unwrap_err();
+        assert!(error.to_string().contains("not accepted before consensus version V25"), "{error}");
+
+        // At V25, both are accepted, and the signed fee is the default.
+        test_helpers::advance_vm_to_height(&mut vm, private_key, v25, rng);
+        vm.check_fee_internal(&proof_fee, execution_id, false)?;
+        vm.check_fee_internal(&signature_fee, execution_id, false)?;
+        vm.check_transaction(&signed_transaction, None, rng)?;
+        let authorization = vm.authorize_fee_public(&private_key, base_fee, 0, execution_id, rng)?;
+        let default_fee = vm.execute_fee_authorization(authorization, None, rng)?;
+        assert!(default_fee.signature().is_some());
+        vm.check_fee_internal(&default_fee, execution_id, false)?;
+        // A fee that round-trips through its string form still verifies.
+        let recovered_fee: Fee<CurrentNetwork> = serde_json::from_str(&default_fee.to_string())?;
+        vm.check_fee_internal(&recovered_fee, execution_id, false)?;
+
+        // A deployment at V25 carries a signed fee.
+        let program = Program::from_str(
+            r"
+program signed_fee.aleo;
+constructor:
+    assert.eq true true;
+function identity:
+    input r0 as field.private;
+    output r0 as field.private;
+",
+        )?;
+        let deployment = vm.deploy(&private_key, &program, None, 0, None, rng)?;
+        let Some(deployment_fee) = deployment.fee_transition() else { bail!("Expected a fee") };
+        assert!(deployment_fee.signature().is_some());
+        vm.check_transaction(&deployment, None, rng)?;
+
+        // The block at V25 accepts the signed execution and the signed deployment.
+        let block = test_helpers::sample_next_block(&vm, &private_key, &[signed_transaction, deployment], rng)?;
+        assert_eq!(block.transactions().num_accepted(), 2);
+        vm.add_next_block(&block)?;
+        assert_eq!(vm.block_store().current_block_height(), v25 + 1);
+
+        // After V25, a proof `fee_public` is still accepted beside a signed one.
+        vm.check_fee_internal(&proof_fee, execution_id, false)?;
+        vm.check_fee_internal(&signature_fee, execution_id, false)?;
+
+        // After V25, a proof `fee_private` still passes, and a `fee_private` authorization cannot be signed.
+        let authorization = vm.authorize_fee_private(&private_key, record, base_fee, 0, execution_id, rng)?;
+        assert!(test_helpers::sign_fee_authorization(&vm, authorization.replicate(), rng).is_err());
+        let private_fee = vm.execute_fee_authorization(authorization, None, rng)?;
+        assert!(private_fee.proof().is_some());
+        vm.check_fee_internal(&private_fee, execution_id, false)?;
+
+        // A whole execution with the default fee, which is signed, is accepted after V25.
+        let inputs = [Value::from_str(&address.to_string())?, Value::from_str("2u64")?];
+        let signed_transaction =
+            vm.execute(&private_key, ("credits.aleo", "transfer_public"), inputs.iter(), None, 0, None, rng)?;
+        let Some(fee) = signed_transaction.fee_transition() else { bail!("Expected a fee") };
+        assert!(fee.signature().is_some());
+        vm.check_transaction(&signed_transaction, None, rng)?;
+
+        // So is a whole execution whose fee is proved after V25.
+        let inputs = [Value::from_str(&address.to_string())?, Value::from_str("3u64")?];
+        let transaction =
+            vm.execute(&private_key, ("credits.aleo", "transfer_public"), inputs.iter(), None, 0, None, rng)?;
+        let Some(execution) = transaction.execution().cloned() else { bail!("Expected an execution") };
+        let authorization = vm.authorize_fee_public(&private_key, base_fee, 0, execution.to_execution_id()?, rng)?;
+        let proved_fee = test_helpers::prove_fee_authorization(&vm, authorization, rng)?;
+        assert!(proved_fee.proof().is_some());
+        let proved_transaction = Transaction::from_execution(execution, Some(proved_fee))?;
+        vm.check_transaction(&proved_transaction, None, rng)?;
+
+        let block = test_helpers::sample_next_block(&vm, &private_key, &[signed_transaction, proved_transaction], rng)?;
+        assert_eq!(block.transactions().num_accepted(), 2);
+        vm.add_next_block(&block)?;
+        Ok(())
+    }
+
+    /// A signature-authorized fee has no proof, so the VM never records it in `verified_fees`. `check_fee_internal`
+    /// checks it in full on every call that is not partially verified, also when `verified_fees` holds the proof
+    /// fee of the same transition. This test does not cover `partially_verified_transactions`: a transaction found
+    /// there, by its ID and its checksum, skips the check of its fee, signed or proved.
+    #[test]
+    #[ignore = "slow"]
+    fn test_signature_fee_is_not_recorded_as_a_verified_fee() -> Result<()> {
+        let rng = &mut TestRng::fixed(2027);
+        let v25 = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        let private_key = test_helpers::sample_genesis_private_key();
+        let vm = test_helpers::sample_vm_at_height(v25, rng);
+        vm.clear_verified_fees();
+
+        // One fee authorization, executed both ways: proved and signed. The two fees share a transition.
+        let execution_id = Field::rand(rng);
+        let authorization = vm.authorize_fee_public(&private_key, 10_000, 0, execution_id, rng)?;
+        let proof_fee = test_helpers::prove_fee_authorization(&vm, authorization.replicate(), rng)?;
+        let signature_fee = test_helpers::sign_fee_authorization(&vm, authorization, rng)?;
+        assert_eq!(proof_fee.transition(), signature_fee.transition());
+
+        // The proof fee is recorded.
+        vm.check_fee_internal(&proof_fee, execution_id, false)?;
+        assert_eq!(vm.verified_fees.read().len(), 1);
+
+        // The signature fee passes on every call, alone and in a fee transaction, and is not recorded.
+        vm.check_fee_internal(&signature_fee, execution_id, false)?;
+        vm.check_fee_internal(&signature_fee, execution_id, false)?;
+        vm.check_transaction(&Transaction::from_fee(signature_fee.clone())?, Some(execution_id), rng)?;
+        assert_eq!(vm.verified_fees.read().len(), 1);
+
+        // A signature fee with the bytes of the passed one and a stale input fails the input check.
+        let mutated_fee = with_stale_amount_bits(&signature_fee);
+        assert_eq!(mutated_fee.to_bytes_le()?, signature_fee.to_bytes_le()?);
+        let error = vm.check_fee_internal(&mutated_fee, execution_id, false).unwrap_err();
+        assert!(error.to_string().contains("Failed to verify a fee input"), "{error}");
+
+        // A signature fee with the signature of another authorization of the same fee fails.
+        let other_authorization = vm.authorize_fee_public(&private_key, 10_000, 0, execution_id, rng)?;
+        let other_fee = test_helpers::sign_fee_authorization(&vm, other_authorization, rng)?;
+        let tampered_fee = Fee::from_unchecked(
+            signature_fee.transition().clone(),
+            signature_fee.global_state_root(),
+            other_fee.authorization().clone(),
+        );
+        let error = vm.check_fee_internal(&tampered_fee, execution_id, false).unwrap_err();
+        assert!(error.to_string().contains("does not match the signature"), "{error}");
+        assert_eq!(vm.verified_fees.read().len(), 1);
+
+        // The proof fee still passes, from the record.
+        vm.check_fee_internal(&proof_fee, execution_id, false)?;
+        assert_eq!(vm.verified_fees.read().len(), 1);
+
+        // The signature fee still passes, and is not recorded.
+        vm.check_fee_internal(&signature_fee, execution_id, false)?;
+        assert_eq!(vm.verified_fees.read().len(), 1);
+        Ok(())
     }
 
     #[test]
