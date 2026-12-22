@@ -138,6 +138,9 @@
 //! Below the anchor height no root is stored, and a file with a valid checksum and the stored watermark
 //! whose tree differs from the leaf map only in leaves outside the sample passes them. The checksum has no
 //! key, so it finds a file that was damaged or cut short, and not one that was written with other content.
+//! For the same reason, a load from the file does not find a leaf of the leaf map outside the sample that
+//! changed since the tree was built, with or without a stored root. A rebuild finds it where a root is
+//! stored, and the tree goes from file to file for as long as the store stops with a write of the file.
 //!
 //! A store writes the file only while the tip leaf of its block tree is the leaf of the stored
 //! watermark's block, and its tree has the stored watermark's number of leaves. The file then holds the
@@ -149,12 +152,12 @@
 //! removes the file, whether it loaded the tree from it or not: a store that stops without writing a file
 //! then has none at its next open. An open that fails earlier leaves the file in place: if the storage
 //! does not open, if the block tree ends above the stored blocks, or if the pruning of authorities fails.
-//! A file that is left is loaded only by an open whose stored watermark is the file's, as any file is. The
-//! file is written without the trees' lock, and in place: a write that is interrupted leaves a file that
-//! fails the checks. The open reads the file once,
-//! through the checksum, into the tree's nodes, so it holds no second copy of the file. It compares the
-//! watermark and the length before it reads the nodes, so a file from another state of the store, or of
-//! another length, costs one read.
+//! A file that is left is loaded only by an open whose stored watermark is the file's, as any file is.
+//!
+//! The file is written without the trees' lock, and in place: a write that is interrupted leaves a file
+//! that fails the checks. The open reads the file once, through the checksum, into the tree's nodes, so
+//! it holds no second copy of the file. It compares the watermark and the length before it reads the
+//! nodes, so a file from another state of the store, or of another length, costs one read.
 //!
 //! A tree without leaves is neither written nor loaded: its rebuild hashes nothing, and a file for it
 //! has no leaf to check against the leaf map. The tree the steps build while the tree is *behind* is not
