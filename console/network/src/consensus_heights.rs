@@ -101,6 +101,8 @@ pub enum ConsensusVersion {
     ///      every deployment is rejected with its fee charged, without being verified.
     V24 = 24,
     /// V25: Introduces the `ecdsa.verify.p521.sha512` opcode.
+    ///      Retires the prover puzzle: blocks accept no solutions, and every solution that reaches a
+    ///      committed subdag is aborted without being verified.
     ///      Puts the root of the record commitments tree in the block header.
     V25 = 25,
 }
