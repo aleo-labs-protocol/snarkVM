@@ -218,6 +218,96 @@ mod tests {
     }
 
     #[test]
+    fn test_finalize_register_sizes() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let process = Process::<CurrentNetwork>::load()?;
+        for (length, fits) in [(700, true), (1000, false)] {
+            let program = Program::from_str(&format!(
+                "program big_register_{length}.aleo;
+                 mapping m:
+                     key as boolean.public;
+                     value as [[boolean; {length}u32]; 1000u32].public;
+                 function run:
+                     input r0 as boolean.public;
+                     async run r0 into r1;
+                     output r1 as big_register_{length}.aleo/run.future;
+                 finalize run:
+                     input r0 as boolean.public;
+                     get m[r0] into r1;"
+            ))?;
+            let deployment = process.deploy::<CurrentAleo, _>(&program, rng)?;
+            process.verify_deployment::<CurrentAleo, _>(ConsensusVersion::V24, &deployment, rng)?;
+            let result = process.verify_deployment::<CurrentAleo, _>(ConsensusVersion::V25, &deployment, rng);
+            match fits {
+                true => result?,
+                false => {
+                    let error = result.expect_err("V25 must reject the oversized register.");
+                    assert!(error.to_string().contains("is declared larger than the limit"), "{error}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_future_register_size() -> Result<()> {
+        use console::program::{Argument, DynamicFuture, Future};
+
+        let process = Process::<CurrentNetwork>::load()?;
+        // The future of `f` carries a struct that encodes to 65,535 bits and a dynamic future.
+        process.lock().add_program(&Program::from_str(
+            "program future_callee.aleo;
+             struct s:
+                 a as [u8; 1307u32];
+                 b as [boolean; 1u32];
+             function f:
+                 input r0 as s.public;
+                 input r1 as address.public;
+                 input r2 as u64.public;
+                 call.dynamic 'credits' 'aleo' 'transfer_public_as_signer' with r1 r2 (as address.public u64.public) into r3 (as dynamic.future);
+                 async f r0 r3 into r4;
+                 output r4 as future_callee.aleo/f.future;
+             finalize f:
+                 input r0 as s.public;
+                 input r1 as dynamic.future;
+                 await r1;",
+        )?)?;
+        // The caller declares its own `s`, of another size.
+        let program = Program::from_str(
+            "import future_callee.aleo;
+             program future_caller.aleo;
+             struct s:
+                 a as u8;
+             function g:
+                 input r0 as future_callee.aleo/s.public;
+                 input r1 as address.public;
+                 call future_callee.aleo/f r0 r1 1u64 into r2;
+                 async g r2 into r3;
+                 output r3 as future_caller.aleo/g.future;
+             finalize g:
+                 input r0 as future_callee.aleo/f.future;
+                 await r0;",
+        )?;
+        let stack = Stack::new(&process, &program)?;
+
+        let argument =
+            Plaintext::<CurrentNetwork>::from_str(&format!("{{ a: [{}], b: [true] }}", vec!["0u8"; 1307].join(", ")))?;
+        assert_eq!(argument.to_bits_le().len(), 65_535);
+        let transfer = Future::new(
+            ProgramID::from_str("credits.aleo")?,
+            Identifier::from_str("transfer_public_as_signer")?,
+            vec![],
+        );
+        let future = Future::new(ProgramID::from_str("future_callee.aleo")?, Identifier::from_str("f")?, vec![
+            Argument::Plaintext(argument),
+            Argument::DynamicFuture(DynamicFuture::from_future(&transfer)?),
+        ]);
+        let types = stack.get_finalize_types(&Identifier::from_str("g")?)?;
+        assert_eq!(types.get_register_bits(0)?, u64::try_from(future.to_bits_le().len())?);
+        Ok(())
+    }
+
+    #[test]
     fn test_deployment_register_size_imports() -> Result<()> {
         let process = Process::<CurrentNetwork>::load()?;
         process.lock().add_program(&Program::from_str(

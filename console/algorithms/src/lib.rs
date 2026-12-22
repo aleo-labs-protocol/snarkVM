@@ -42,6 +42,11 @@ pub use ecdsa_p521::*;
 mod keccak;
 pub use keccak::*;
 
+mod mldsa65;
+pub use mldsa65::MLDSA65;
+#[cfg(feature = "test-helpers")]
+pub use mldsa65::mldsa65_acvp_vector;
+
 mod pedersen;
 pub use pedersen::{Pedersen, Pedersen64, Pedersen128};
 

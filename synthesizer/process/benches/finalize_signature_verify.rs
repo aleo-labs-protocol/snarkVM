@@ -23,7 +23,7 @@ extern crate criterion;
 use snarkvm_console::{
     algorithms::{ECDSASignature, Keccak256, RecoveryID},
     network::{MainnetV0, prelude::*},
-    program::{Identifier, Literal, Plaintext, Register, Value},
+    program::{Argument, Future, Identifier, Literal, Plaintext, ProgramID, Register, Value},
     types::{Boolean, U8},
 };
 use snarkvm_synthesizer_process::{FinalizeRegisters, Process, Stack};
@@ -35,27 +35,20 @@ use k256::{
     ecdsa::{SigningKey, VerifyingKey, signature::hazmat::PrehashSigner},
     elliptic_curve::Generate,
 };
+use ml_dsa::{ExpandedSigningKey, MlDsa65, Seed};
 use p521::ecdsa::{Signature as P521Signature, SigningKey as P521SigningKey, signature::Signer};
 
 type CurrentNetwork = MainnetV0;
 
-/// A single array of `u8`s is too long to pass as an input from 1,311 elements, so the long message is nested.
-const LONG_MESSAGE_TYPE: &str = "[[u8; 662u32]; 5u32]";
+const MLDSA65_SIGNATURE_TYPE: &str = "[u8; 3309u32]";
+const MLDSA65_PUBLIC_KEY_TYPE: &str = "[u8; 1952u32]";
+const LONG_MESSAGE_TYPE: &str = "[u8; 3310u32]";
 const LONG_MESSAGE_SIZE: usize = 3310;
 
 /// Returns `bytes` as a `[u8; bytes.len()]` value.
 fn byte_array(bytes: &[u8]) -> Value<CurrentNetwork> {
     let elements = bytes.iter().map(|byte| Plaintext::from(Literal::U8(U8::new(*byte)))).collect();
     Value::Plaintext(Plaintext::Array(elements, Default::default()))
-}
-
-/// Returns `bytes` as a `[[u8; bytes.len() / parts]; parts]` value.
-fn nested_byte_array(bytes: &[u8], parts: usize) -> Value<CurrentNetwork> {
-    let elements = bytes.chunks(bytes.len() / parts).map(|chunk| match byte_array(chunk) {
-        Value::Plaintext(plaintext) => plaintext,
-        _ => unreachable!("A byte array is a plaintext"),
-    });
-    Value::Plaintext(Plaintext::Array(elements.collect(), Default::default()))
 }
 
 /// Returns `size` random bytes.
@@ -115,6 +108,7 @@ fn bench_last_command(
         function_name,
         stack.get_finalize_types(&function_name).unwrap(),
         Some(0),
+        Default::default(),
     );
     for (index, input) in inputs.iter().enumerate() {
         registers.store(&stack, &Register::Locator(index as u64), input.clone()).unwrap();
@@ -170,7 +164,7 @@ fn ecdsa_verify(c: &mut Criterion) {
     bench_opcode(c, "ecdsa.verify.digest | 32-byte digest", &process, "ecdsa.verify.digest", input_types, &inputs);
 
     // The opcode hashes the raw bits of a long message.
-    let message = nested_byte_array(&random_bytes(LONG_MESSAGE_SIZE, rng), 5);
+    let message = byte_array(&random_bytes(LONG_MESSAGE_SIZE, rng));
     let signature = ECDSASignature::sign(&signing_key, &Keccak256::default(), &message.to_bits_raw_le()).unwrap();
     let input_types = ["[u8; 65u32]", "[u8; 33u32]", LONG_MESSAGE_TYPE];
     let inputs = [byte_array(&signature.to_bytes_le().unwrap()), byte_array(&public_key), message];
@@ -193,10 +187,77 @@ fn ecdsa_verify_p521_sha512(c: &mut Criterion) {
     bench_opcode(c, "ecdsa.verify.p521.sha512 | 32-byte message", &process, opcode, input_types, &inputs);
 }
 
+/// Returns an ML-DSA-65 signature, its public key, and the signed message of `message_size` bytes, as values of
+/// the types that `mldsa65.verify` takes.
+fn sample_mldsa65(message_size: usize, rng: &mut TestRng) -> [Value<CurrentNetwork>; 3] {
+    let message = random_bytes(message_size, rng);
+    let signing_key = ExpandedSigningKey::<MlDsa65>::from_seed(&Seed::from([7u8; 32]));
+    let signature = signing_key.sign_deterministic(&message, &[]).unwrap().encode();
+    [byte_array(&signature), byte_array(&signing_key.verifying_key().encode()), byte_array(&message)]
+}
+
+fn mldsa65_verify(c: &mut Criterion) {
+    let rng = &mut TestRng::default();
+    let process = Process::<CurrentNetwork>::load().unwrap();
+
+    // The operands are the inputs of the finalize scope.
+    let short_types = [MLDSA65_SIGNATURE_TYPE, MLDSA65_PUBLIC_KEY_TYPE, "[u8; 32u32]"];
+    let long_types = [MLDSA65_SIGNATURE_TYPE, MLDSA65_PUBLIC_KEY_TYPE, LONG_MESSAGE_TYPE];
+    let short_inputs = sample_mldsa65(32, rng);
+    let long_inputs = sample_mldsa65(LONG_MESSAGE_SIZE, rng);
+    bench_opcode(c, "mldsa65.verify | 32-byte message", &process, "mldsa65.verify", short_types, &short_inputs);
+    bench_opcode(c, "mldsa65.verify | 3310-byte message", &process, "mldsa65.verify", long_types, &long_inputs);
+
+    // The operands are the members of a struct that the finalize scope builds.
+    let structs = format!(
+        "struct signed:
+    sig as {MLDSA65_SIGNATURE_TYPE};
+    pk as {MLDSA65_PUBLIC_KEY_TYPE};
+    msg as {LONG_MESSAGE_TYPE};"
+    );
+    let commands = "    cast r0 r1 r2 into r3 as signed;
+    mldsa65.verify r3.sig r3.pk r3.msg into r4;";
+    let name = "mldsa65.verify | 3310-byte message | operands are struct members";
+    bench_last_command(c, name, &process, &program(&long_types, &structs, commands), &long_inputs);
+
+    // The operands are the arguments of the future of another program.
+    let child =
+        Program::from_str(&program(&long_types, "", "    assert.eq r0 r0;").to_string().replace("testing", "child"))
+            .unwrap();
+    process.lock().add_program(&child).unwrap();
+    let parent = Program::from_str(&format!(
+        "import child.aleo;
+program testing.aleo;
+function run:
+    input r0 as {MLDSA65_SIGNATURE_TYPE}.public;
+    input r1 as {MLDSA65_PUBLIC_KEY_TYPE}.public;
+    input r2 as {LONG_MESSAGE_TYPE}.public;
+    call child.aleo/run r0 r1 r2 into r3;
+    async run r3 into r4;
+    output r4 as testing.aleo/run.future;
+finalize run:
+    input r0 as child.aleo/run.future;
+    await r0;
+    mldsa65.verify r0[0u32] r0[1u32] r0[2u32] into r1;"
+    ))
+    .unwrap();
+    let arguments = long_inputs.iter().map(|input| match input {
+        Value::Plaintext(plaintext) => Argument::Plaintext(plaintext.clone()),
+        _ => unreachable!("The inputs are plaintexts"),
+    });
+    let future = Future::new(
+        ProgramID::from_str("child.aleo").unwrap(),
+        Identifier::from_str("run").unwrap(),
+        arguments.collect(),
+    );
+    let name = "mldsa65.verify | 3310-byte message | operands are future arguments";
+    bench_last_command(c, name, &process, &parent, &[Value::Future(future)]);
+}
+
 criterion_group! {
     name = finalize_signature_verify;
     config = Criterion::default().sample_size(100);
-    targets = ecdsa_verify, ecdsa_verify_p521_sha512
+    targets = ecdsa_verify, ecdsa_verify_p521_sha512, mldsa65_verify
 }
 
 criterion_main!(finalize_signature_verify);
