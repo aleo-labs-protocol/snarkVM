@@ -218,6 +218,35 @@ mod tests {
     }
 
     #[test]
+    fn test_finalize_register_sizes() -> Result<()> {
+        let process = Process::<CurrentNetwork>::load()?;
+        for (length, fits) in [(700, true), (1000, false)] {
+            let program = Program::from_str(&format!(
+                "program big_register.aleo;
+                 mapping m:
+                     key as boolean.public;
+                     value as [[boolean; {length}u32]; 1000u32].public;
+                 function run:
+                     input r0 as boolean.public;
+                     async run r0 into r1;
+                     output r1 as big_register.aleo/run.future;
+                 finalize run:
+                     input r0 as boolean.public;
+                     get m[r0] into r1;"
+            ))?;
+            let stack = Stack::new(&process, &program)?;
+            match fits {
+                true => stack.check_finalize_register_sizes()?,
+                false => {
+                    let error = stack.check_finalize_register_sizes().expect_err("The register exceeds the limit.");
+                    assert!(error.to_string().contains("is declared larger than the limit"), "{error}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_deployment_register_size_imports() -> Result<()> {
         let process = Process::<CurrentNetwork>::load()?;
         process.lock().add_program(&Program::from_str(

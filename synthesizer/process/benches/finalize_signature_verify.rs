@@ -108,6 +108,7 @@ fn bench_last_command(
         function_name,
         stack.get_finalize_types(&function_name).unwrap(),
         Some(0),
+        Default::default(),
     );
     for (index, input) in inputs.iter().enumerate() {
         registers.store(&stack, &Register::Locator(index as u64), input.clone()).unwrap();

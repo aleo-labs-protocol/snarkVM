@@ -73,6 +73,9 @@ pub struct FinalizeTypes<N: Network> {
     /// The mapping of all destination registers to their defined types.
     /// Note that in a finalize context, all registers are finalize types.
     destinations: IndexMap<u64, FinalizeType<N>>,
+    /// The declared size in bits of each register, indexed by locator.
+    /// A future register has size zero. A plaintext type whose size cannot be computed has size `u64::MAX`.
+    register_bits: Vec<u64>,
 }
 
 impl<N: Network> FinalizeTypes<N> {
@@ -81,25 +84,79 @@ impl<N: Network> FinalizeTypes<N> {
     #[inline]
     pub fn from_constructor(stack: &Stack<N>, constructor: &Constructor<N>) -> Result<Self> {
         Self::initialize_finalize_types_from_constructor(stack, constructor)
+            .map(|types| types.with_register_bits(stack))
     }
 
     /// Initializes a new instance of `FinalizeTypes` for the given finalize.
     /// Checks that the given finalize is well-formed for the given stack.
     #[inline]
     pub fn from_finalize(stack: &Stack<N>, finalize: &Finalize<N>) -> Result<Self> {
-        Self::initialize_finalize_types_from_finalize(stack, finalize)
+        Self::initialize_finalize_types_from_finalize(stack, finalize).map(|types| types.with_register_bits(stack))
     }
 
     /// Initializes a new instance of `FinalizeTypes` for the given view function.
     /// Checks that the given view is well-formed for the given stack.
     #[inline]
     pub fn from_view(stack: &Stack<N>, view: &snarkvm_synthesizer_program::ViewCore<N>) -> Result<Self> {
-        Self::initialize_finalize_types_from_view(stack, view)
+        Self::initialize_finalize_types_from_view(stack, view).map(|types| types.with_register_bits(stack))
+    }
+
+    /// Returns an instance with no registers.
+    fn empty() -> Self {
+        Self { inputs: IndexMap::new(), destinations: IndexMap::new(), register_bits: Vec::new() }
     }
 
     /// Returns the number of declared input and destination registers.
     pub(super) fn num_registers(&self) -> usize {
         self.inputs.len() + self.destinations.len()
+    }
+
+    /// Returns the declared size in bits of the register at the given locator.
+    pub(crate) fn get_register_bits(&self, locator: u64) -> Result<u64> {
+        usize::try_from(locator)
+            .ok()
+            .and_then(|index| self.register_bits.get(index).copied())
+            .ok_or_else(|| anyhow!("Register 'r{locator}' has no declared size"))
+    }
+
+    /// Checks that no register is declared larger than `N::MAX_FINALIZE_REGISTER_BITS`.
+    pub(crate) fn check_register_bits(&self) -> Result<()> {
+        for (locator, bits) in self.register_bits.iter().enumerate() {
+            ensure!(
+                *bits <= N::MAX_FINALIZE_REGISTER_BITS,
+                "Register 'r{locator}' is declared larger than the limit of {} bits in finalize registers",
+                N::MAX_FINALIZE_REGISTER_BITS
+            );
+        }
+        Ok(())
+    }
+
+    /// Sets the declared size in bits of each register, indexed by locator.
+    ///
+    /// A plaintext type whose size cannot be computed has size `u64::MAX`, so a store into it fails from V25.
+    ///
+    /// A future register has size zero. A future enters finalize registers only as an input, because `async` and
+    /// calls to functions are rejected in finalize, and a view takes and returns plaintexts only. The arguments of
+    /// the future are charged when the scope that awaits it stores them as its own inputs.
+    ///
+    /// An instruction that outputs a future in finalize would copy futures uncharged.
+    /// It must charge `FinalizeType::future_size_in_bits` instead.
+    fn with_register_bits(mut self, stack: &Stack<N>) -> Self {
+        let mut memoized = HashMap::new();
+        self.register_bits = self
+            .inputs
+            .values()
+            .chain(self.destinations.values())
+            .map(|finalize_type| match finalize_type {
+                FinalizeType::Plaintext(plaintext_type) => stack
+                    .plaintext_type_size_in_bits(plaintext_type, &mut memoized)
+                    .ok()
+                    .and_then(|bits| u64::try_from(bits).ok())
+                    .unwrap_or(u64::MAX),
+                FinalizeType::Future(..) | FinalizeType::DynamicFuture => 0,
+            })
+            .collect();
+        self
     }
 
     /// Returns `true` if the given register exists.

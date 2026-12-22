@@ -873,16 +873,7 @@ pub fn cost_per_command<N: Network>(
         let FinalizeType::Plaintext(plaintext_type) = finalize_types.get_type_from_operand(stack, input)? else {
             bail!("Expected a plaintext hash input");
         };
-        let encoded_bits = plaintext_type.size_in_bits_with_context(
-            &StackRef::Internal(stack),
-            &|context| *context.program_id(),
-            &|context, name| context.program().get_struct(name).cloned(),
-            &|context, locator| {
-                let external = context.get_external_stack(locator.program_id())?;
-                let definition = external.program().get_struct(locator.resource())?.clone();
-                Ok((StackRef::External(external), definition))
-            },
-        )?;
+        let encoded_bits = stack.plaintext_type_size_in_bits(&plaintext_type, &mut HashMap::new())?;
         let encoded_bytes = u64::try_from(encoded_bits.div_ceil(8))?;
         let input_cost =
             encoded_bytes.checked_mul(byte_multiplier).ok_or_else(|| anyhow!("Hash input cost overflowed"))?;

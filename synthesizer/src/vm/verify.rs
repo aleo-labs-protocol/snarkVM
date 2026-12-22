@@ -1539,6 +1539,7 @@ finalize verify:
                         name,
                         stack.get_finalize_types(&name).expect("valid test fixture"),
                         None,
+                        Default::default(),
                     );
                     let values = [
                         key_value.clone(),

@@ -296,6 +296,9 @@ pub trait Network:
     const MAX_INSTRUCTIONS: usize = u16::MAX as usize;
     /// The maximum number of commands in finalize.
     const MAX_COMMANDS: usize = u16::MAX as usize;
+    /// The maximum total declared size, in bits, of the values that one transaction stores in finalize registers,
+    /// from `ConsensusVersion::V25`.
+    const MAX_FINALIZE_REGISTER_BITS: u64 = 4 * 1024 * 1024 * 8;
     /// The maximum number of `call` commands in a finalize body. Matched to
     /// `Transaction::MAX_TRANSITIONS` so view-call arity in a finalize is bounded analogously
     /// to the static-call bound on transition graphs.
