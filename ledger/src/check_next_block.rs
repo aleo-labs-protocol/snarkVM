@@ -171,6 +171,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     ///
     /// From `ConsensusVersion::V25` on, the content check first waits until the record commitments tree of
     /// the block store is ready, and fails if the tree stays behind. That failure says nothing about the block.
+    /// The check does not wait for a block that is not at the next height.
     ///
     /// # Panics
     /// This function panics if called from an async context.
@@ -195,6 +196,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// - This function holds `advance_lock` for reading, so the ledger does not advance during its execution.
     /// - From `ConsensusVersion::V25` on, this function first waits until the record commitments tree of the block
     ///   store is ready, and fails if the tree stays behind. That failure says nothing about the block.
+    ///   It does not wait for a block that is not at the next height.
     /// - Even though this function may return `Ok(block)`, advancing the ledger to this block may still fail, if there was an update to the ledger
     ///   *between* calling `check_block_content` and `advance_to_next_block`.
     ///   If your implementation requires atomicity across these two steps, you need to implement your own locking mechanism.
@@ -218,7 +220,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         rng: &mut R,
     ) -> Result<(), CheckBlockError<N>> {
         // Hold this lock for the whole check, so that the ledger does not advance during it.
-        let _advance_guard = self.lock_advance_for_next_block(|| self.advance_lock.read())?;
+        let _advance_guard = self.lock_advance_for_next_block(Some(block.height()), || self.advance_lock.read())?;
         let LatestBlock { block: latest_block, epoch_hash: cached_epoch_hash } = self.latest_snapshot();
         let latest_block_timestamp = latest_block.timestamp();
 

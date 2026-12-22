@@ -696,7 +696,7 @@ fn test_ready_commitments_tree_starts_no_thread() -> Result<()> {
     // A ledger that has not seen the tree ready, and has no thread, asks the store.
     build.signal.ready.store(false, SeqCst);
     let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
-    assert_eq!(ledger.next_height_without_commitments_tree()?, None);
+    assert_eq!(ledger.next_height_without_commitments_tree(None)?, None);
     ledger.wait_for_commitments_tree(v25_height)?;
     assert!(build.signal.ready.load(SeqCst));
     assert_eq!(build.signal.waits.load(SeqCst), 0);
@@ -852,6 +852,16 @@ mod commitments_build {
     /// Returns the number of waits for the build of `ledger` that have begun.
     fn waits(ledger: &CurrentLedger) -> usize {
         ledger.commitments_build.signal.waits.load(SeqCst)
+    }
+
+    /// Runs `call` on another thread, and returns its result. Fails as soon as a wait for the build of
+    /// `ledger` begins, so a call that waits for a build that a test holds does not hang the test.
+    fn without_wait<T: Send + 'static>(ledger: &CurrentLedger, call: impl FnOnce() -> T + Send + 'static) -> T {
+        let before = waits(ledger);
+        let call = thread::spawn(call);
+        wait_until(|| call.is_finished() || waits(ledger) > before);
+        assert_eq!(waits(ledger), before, "The call waits for the build of the record commitments tree");
+        call.join().unwrap()
     }
 
     /// Ensures a ledger loaded over a store whose record commitments tree is behind builds the tree without
@@ -1048,6 +1058,69 @@ mod commitments_build {
         assert_eq!(ledger.latest_height(), v25_height);
         assert_eq!(ledger.vm().block_store().current_commitments_root()?, root);
         assert_eq!(ledger.get_header(v25_height)?.commitments_root(), Some(root));
+        Ok(())
+    }
+
+    /// Ensures a block that is not the next block of the ledger does not wait for the build of the record
+    /// commitments tree: the content check and the advance reject it at once, with the errors of a ledger
+    /// whose tree is ready.
+    #[test]
+    fn test_block_at_another_height_does_not_wait_for_the_commitments_build() -> Result<()> {
+        /// Returns the errors of `ledger` for `above` and `stale`, which are not its next block, `next`.
+        fn errors(
+            ledger: &CurrentLedger,
+            next: &Block<CurrentNetwork>,
+            above: &Block<CurrentNetwork>,
+            stale: &Block<CurrentNetwork>,
+        ) -> Vec<String> {
+            let rng = &mut TestRng::default();
+            let pending = ledger.check_block_subdag(next.clone(), &[]).unwrap();
+            let pending = ledger.check_block_subdag(above.clone(), &[pending]).unwrap();
+            vec![
+                format!("{:#}", ledger.check_next_block(above, rng).unwrap_err()),
+                format!("{:#}", ledger.check_next_block(stale, rng).unwrap_err()),
+                format!("{:?}", ledger.check_block_content(pending, rng).unwrap_err()),
+                format!("{:#}", ledger.advance_to_next_block(above).unwrap_err()),
+                format!("{:#}", ledger.advance_to_next_block(stale).unwrap_err()),
+            ]
+        }
+
+        let rng = &mut TestRng::default();
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        let (ledger, chain) = sample_chain(v25_height - 1, &[FIRST_RECORD_HEIGHT], rng);
+        let stale = chain.blocks.last().unwrap().clone();
+
+        // A ledger whose tree is ready prepares the block at V25, and the block above it.
+        let reference = inserted_ledger(&chain, &chain.blocks);
+        let next = prepare_block(&reference, &chain.validators, false, rng)?;
+        reference.advance_to_next_block(&next)?;
+        let above = prepare_block(&reference, &chain.validators, false, rng)?;
+        assert_eq!((stale.height(), next.height(), above.height()), (v25_height - 1, v25_height, v25_height + 1));
+
+        // The errors of a ledger at the same block whose tree is ready.
+        let ready = inserted_ledger(&chain, &chain.blocks);
+        let expected = errors(&ready, &next, &above, &stale);
+        let invalid_height = format!("InvalidHeight {{ expected: {v25_height}, actual: {} }}", v25_height + 1);
+        assert!(expected[0].contains(&invalid_height), "{}", expected[0]);
+        assert!(expected[1].contains("BlockAlreadyExists"), "{}", expected[1]);
+        assert_eq!(expected[2], invalid_height);
+        for error in &expected[3..] {
+            assert!(error.contains("The given block is not the direct successor of the latest block"), "{error}");
+        }
+
+        // The tree is behind and the thread is held, and the errors are the same.
+        let (ledger, gate) = reload_behind(ledger, &chain, true);
+        let found = without_wait(&ledger, {
+            let (ledger, next, above, stale) = (ledger.clone(), next.clone(), above, stale);
+            move || errors(&ledger, &next, &above, &stale)
+        });
+        assert_eq!(found, expected);
+        assert_eq!((ledger.latest_height(), waits(&ledger)), (v25_height - 1, 0));
+        assert!(!progress(&ledger).ready);
+
+        gate.unwrap().open();
+        ledger.check_next_block(&next, rng)?;
+        ledger.advance_to_next_block(&next)?;
         Ok(())
     }
 

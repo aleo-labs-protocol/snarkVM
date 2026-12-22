@@ -922,14 +922,18 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     }
 
     /// Returns the height of the next block if that block needs the record commitments tree and the
-    /// ledger has not seen the tree ready, and `None` otherwise.
+    /// ledger has not seen the tree ready, and `None` otherwise. Also `None` for a call with a block at
+    /// `block_height` that is not the next height: the checks of the call reject that block without the tree.
     ///
     /// The height is that of one block only under `advance_lock`.
-    fn next_height_without_commitments_tree(&self) -> Result<Option<u32>> {
+    fn next_height_without_commitments_tree(&self, block_height: Option<u32>) -> Result<Option<u32>> {
         if self.commitments_build.signal.ready.load(SeqCst) {
             return Ok(None);
         }
         let height = self.latest_height().saturating_add(1);
+        if block_height.is_some_and(|block_height| block_height != height) {
+            return Ok(None);
+        }
         Ok((N::CONSENSUS_VERSION(height)? >= ConsensusVersion::V25).then_some(height))
     }
 
@@ -967,14 +971,15 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     }
 
     /// Returns the guard of `advance_lock` that `lock` takes, for a check, a preparation, or an advance of the
-    /// next block.
+    /// next block. A check or an advance gives the height of its block, `block_height`.
     ///
-    /// If that block needs the record commitments tree and the tree is behind, this first waits for the
-    /// tree, without the lock. Fails if the tree stays behind.
-    fn lock_advance_for_next_block<G>(&self, lock: impl Fn() -> G) -> Result<G> {
+    /// If the next block needs the record commitments tree and the tree is behind, this first waits for the
+    /// tree, without the lock. Fails if the tree stays behind. A call with a block at another height than
+    /// the next does not wait.
+    fn lock_advance_for_next_block<G>(&self, block_height: Option<u32>, lock: impl Fn() -> G) -> Result<G> {
         loop {
             let guard = lock();
-            let Some(height) = self.next_height_without_commitments_tree()? else {
+            let Some(height) = self.next_height_without_commitments_tree(block_height)? else {
                 return Ok(guard);
             };
             drop(guard);

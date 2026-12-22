@@ -42,7 +42,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         rng: &mut R,
     ) -> Result<Block<N>, CheckBlockError<N>> {
         // Hold this lock while preparing the template, so that the ledger does not advance mid-speculation.
-        let _advance_guard = self.lock_advance_for_next_block(|| self.advance_lock.read())?;
+        let _advance_guard = self.lock_advance_for_next_block(None, || self.advance_lock.read())?;
         // Retrieve the latest block as the previous block (for the next block).
         let previous_block = self.latest_block_snapshot();
 
@@ -166,7 +166,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         }
 
         // Hold this lock while preparing the template, so that the ledger does not advance mid-speculation.
-        let _advance_guard = self.lock_advance_for_next_block(|| self.advance_lock.read())?;
+        let _advance_guard = self.lock_advance_for_next_block(None, || self.advance_lock.read())?;
         // Retrieve the latest block as the previous block (for the next block).
         let previous_block = self.latest_block_snapshot();
 
@@ -219,13 +219,14 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     ///
     /// From `ConsensusVersion::V25` on, this function first waits, without `advance_lock`, until the record
     /// commitments tree of the block store is ready, and fails if the tree stays behind.
+    /// It does not wait for a block that is not the direct successor of the latest block.
     /// So the block store checks the commitments root in the header of every block from that version on.
     ///
     /// # Panics
     /// This function panics if called from an async context.
     pub fn advance_to_next_block(&self, block: &Block<N>) -> Result<()> {
         // Hold this lock until the caches are updated, so that no other advance, check, or preparation runs.
-        let _advance_guard = self.lock_advance_for_next_block(|| self.advance_lock.write())?;
+        let _advance_guard = self.lock_advance_for_next_block(Some(block.height()), || self.advance_lock.write())?;
         // Only an advance changes the latest block, so it stays the same until the swap below.
         // The genesis check uses `rayon`, so it runs on a snapshot and not under the lock of `current_block`.
         let (current_height, current_is_genesis, current_epoch_hash) = {
