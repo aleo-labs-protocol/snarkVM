@@ -4410,7 +4410,8 @@ mod tests {
     /// Ensures the cache file is not written while the trees hold another block than the stored watermark's
     /// at its height, as in a paused batch after a removal: with as many record commitments, so that only
     /// the block differs, and with fewer. A file from before stays as it is. It is the tree of the stored
-    /// blocks if the batch is never written, and is not loaded if it is.
+    /// blocks if the batch is never written, and is not loaded if it is. Nor is the file written for a tree
+    /// with another number of leaves than the stored watermark's.
     #[cfg(feature = "rocks")]
     #[test]
     fn test_cache_file_is_not_written_for_another_block_at_the_watermark() {
@@ -4464,6 +4465,15 @@ mod tests {
                 assert_eq!(snapshot(&store), before, "{case}");
             }
         }
+
+        // The writer compares the number of leaves too, which only a tree that is not the store's shows:
+        // the trees are at the watermark's block, and the tree has one leaf less.
+        let (store, storage_mode) = rocks_with(&blocks[..=22], Some(ANCHOR_HEIGHT));
+        let leaves = leaves_of(&blocks[..=22]);
+        store.trees.write().commitments = Some(tree_of(&leaves[..leaves.len() - 1]));
+        store.cache_block_tree().unwrap();
+        assert!(block_tree_cache_file(&storage_mode).exists());
+        assert!(!cache_file(&storage_mode).exists());
     }
 
     /// Ensures a store over in-memory storage that is built with the `rocks` feature leaves the cache file
