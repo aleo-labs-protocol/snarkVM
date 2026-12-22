@@ -201,10 +201,10 @@ mod tests {
     }
 
     /// Checks that the shipped genesis block of `N` re-encodes to its shipped bytes, and that its hash and header
-    /// root are the pinned values. Under `dev-network`, whose genesis targets reject the block, it checks nothing.
+    /// root are the pinned values. If the genesis targets reject the block, as under `dev-network`, it checks
+    /// nothing.
     fn check_shipped_genesis_block<N: Network>(expected_hash: &str, expected_header_root: &str) -> Result<()> {
-        // `dev-network` lowers the consensus heights and the genesis targets together.
-        if N::CONSENSUS_VERSION_HEIGHTS() != &N::_CONSENSUS_VERSION_HEIGHTS {
+        if !crate::test_helpers::has_shipped_genesis_targets::<N>() {
             return Ok(());
         }
         let expected_bytes = N::genesis_bytes();
