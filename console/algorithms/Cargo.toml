@@ -52,9 +52,15 @@ version = "0.4"
 [dependencies.k256]
 workspace = true
 
+[dependencies.p521]
+workspace = true
+
 [dependencies.serde]
 workspace = true
 features = ["rc"]
+
+[dependencies.sha2]
+workspace = true
 
 [dependencies.smallvec]
 workspace = true
