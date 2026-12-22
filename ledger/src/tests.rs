@@ -33,7 +33,7 @@ use console::{
     account::{Address, PrivateKey, ViewKey},
     network::{MainnetV0, prelude::*},
     program::{Entry, Identifier, Literal, Plaintext, ProgramID, Value},
-    types::U16,
+    types::{Field, U16},
 };
 use snarkvm_ledger_authority::Authority;
 use snarkvm_ledger_block::{Block, ConfirmedTransaction, Execution, Ratifications, Ratify, Rejected, Transaction};
@@ -339,6 +339,145 @@ fn test_epoch_boundary_publishes_the_epoch_hash_with_the_block() {
     assert_ne!(epoch_hash, previous_epoch_hash);
     assert_eq!(epoch_hash, ledger.get_epoch_hash(boundary).expect("failed to get the epoch hash"));
     assert_eq!(ledger.latest_proof_target(), boundary_block.proof_target());
+}
+
+/// Advances `ledger` to `block`, while another thread checks that `read` changes together with the latest block.
+///
+/// `read` must return a different value at the height of `block` than at the previous height.
+fn advance_and_check_that_it_changes_with_the_block<T: Clone + PartialEq + std::fmt::Debug + Send + 'static>(
+    ledger: &CurrentLedger,
+    block: &Block<CurrentNetwork>,
+    read: fn(&CurrentLedger) -> T,
+) {
+    let previous = read(ledger);
+    let height = block.height();
+    let advance_ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observer = {
+        let ledger = ledger.clone();
+        let advance_ended = advance_ended.clone();
+        let previous = previous.clone();
+        std::thread::spawn(move || {
+            // Two getter calls can straddle the swap, so each order checks one direction.
+            loop {
+                let ended = advance_ended.load(std::sync::atomic::Ordering::Acquire);
+                // A reader that sees the new block also sees the new value.
+                let latest_height = ledger.latest_height();
+                let value = read(&ledger);
+                if latest_height == height {
+                    assert_ne!(value, previous, "the new block is visible with the previous value");
+                }
+                // A reader that sees the new value also sees the new block.
+                let value = read(&ledger);
+                let latest_height = ledger.latest_height();
+                if value != previous {
+                    assert_eq!(latest_height, height, "the new value is visible before the new block");
+                }
+                if ended {
+                    break;
+                }
+            }
+        })
+    };
+    let result = ledger.advance_to_next_block(block);
+    advance_ended.store(true, std::sync::atomic::Ordering::Release);
+    observer.join().expect("the observer saw the value and the latest block out of step");
+    result.expect("failed to advance to the block");
+    assert_ne!(read(ledger), previous);
+}
+
+/// Asserts that the latest block, committee and epoch hash of `ledger` are those that its stores hold.
+fn assert_latest_block_matches_the_stores(ledger: &CurrentLedger) {
+    let height = ledger.vm().block_store().max_height().expect("the block store is empty");
+    assert_eq!(ledger.latest_block(), ledger.get_block(height).expect("failed to read the latest block"));
+    let committee =
+        ledger.vm().finalize_store().committee_store().current_committee().expect("failed to read the committee");
+    assert_eq!(ledger.latest_committee().expect("failed to get the committee"), committee);
+    let epoch_hash = ledger.get_epoch_hash(height).expect("failed to read the epoch hash");
+    assert_eq!(ledger.latest_epoch_hash().expect("failed to get the epoch hash"), epoch_hash);
+}
+
+#[test]
+fn test_advance_to_genesis_again_fails() {
+    let rng = &mut TestRng::default();
+    let (ledger, genesis, _) = sample_beacon_ledger(rng);
+    assert_latest_block_matches_the_stores(&ledger);
+    let state_root = ledger.latest_state_root();
+
+    let error = ledger.advance_to_next_block(&genesis).expect_err("advanced to the genesis block again");
+    assert!(format!("{error:#}").contains("not the direct successor"), "{error:#}");
+    assert_eq!(ledger.latest_block(), genesis);
+    assert_eq!(ledger.vm().block_store().max_height(), Some(0));
+    assert_eq!(ledger.latest_state_root(), state_root);
+    assert_latest_block_matches_the_stores(&ledger);
+}
+
+/// Returns `block` with `previous_hash` in place of its previous hash.
+fn with_previous_hash(
+    block: &Block<CurrentNetwork>,
+    previous_hash: <CurrentNetwork as Network>::BlockHash,
+) -> Block<CurrentNetwork> {
+    Block::from_unchecked(
+        block.hash(),
+        previous_hash,
+        *block.header(),
+        block.authority().clone(),
+        block.ratifications().clone(),
+        block.solutions().clone(),
+        block.aborted_solution_ids().clone(),
+        block.transactions().clone(),
+        block.aborted_transaction_ids().clone(),
+    )
+    .expect("failed to rebuild the block")
+}
+
+#[test]
+fn test_load_rejects_an_invalid_genesis_block() {
+    let rng = &mut TestRng::default();
+    let (ledger, genesis, private_key) = sample_beacon_ledger(rng);
+
+    // A block at the genesis round with a previous hash fails `Block::is_genesis`.
+    let invalid_genesis = with_previous_hash(&genesis, Field::<CurrentNetwork>::one().into());
+    let error = match CurrentLedger::load(invalid_genesis, StorageMode::new_test(None)) {
+        Ok(_) => panic!("loaded a ledger from an invalid genesis block"),
+        Err(error) => error,
+    };
+    assert!(format!("{error:#}").contains("Invalid previous hash"), "{error:#}");
+
+    // A block that is not at the genesis round is not a genesis block.
+    let next_block = ledger
+        .prepare_advance_to_next_beacon_block(&private_key, vec![], vec![], vec![], rng)
+        .expect("failed to prepare the next block");
+    let error = match CurrentLedger::load(next_block, StorageMode::new_test(None)) {
+        Ok(_) => panic!("loaded a ledger from a block that is not a genesis block"),
+        Err(error) => error,
+    };
+    assert!(format!("{error:#}").contains("is not a genesis block"), "{error:#}");
+}
+
+#[cfg(feature = "rocks")]
+#[test]
+fn test_reload_keeps_the_latest_block() {
+    let rng = &mut TestRng::default();
+    let crate::test_helpers::TestEnv { ledger, validators, .. } = crate::test_helpers::sample_test_env(rng);
+    let genesis = ledger.get_block(0).expect("failed to read the genesis block");
+    let storage_mode = ledger.vm().block_store().storage_mode().clone();
+    for _ in 0..2 {
+        let next_block = prepare_quorum_block(&ledger, &validators, vec![], vec![], rng).expect("failed to prepare");
+        ledger.advance_to_next_block(&next_block).expect("failed to advance to the next block");
+    }
+    assert_latest_block_matches_the_stores(&ledger);
+    let block = ledger.latest_block();
+    let committee = ledger.latest_committee().expect("failed to get the committee");
+    let epoch_hash = ledger.latest_epoch_hash().expect("failed to get the epoch hash");
+    let epoch_provers = ledger.epoch_provers_cache.read().clone();
+    drop(ledger);
+
+    let ledger = CurrentLedger::load(genesis, storage_mode).expect("failed to load the ledger again");
+    assert_eq!(ledger.latest_block(), block);
+    assert_eq!(ledger.latest_committee().expect("failed to get the committee"), committee);
+    assert_eq!(ledger.latest_epoch_hash().expect("failed to get the epoch hash"), epoch_hash);
+    assert_eq!(*ledger.epoch_provers_cache.read(), epoch_provers);
+    assert_latest_block_matches_the_stores(&ledger);
 }
 
 /// Loads a ledger whose genesis state root is `Field::one()`.
@@ -1121,8 +1260,11 @@ fn test_bond_and_unbond_validator() {
     // Check that the next block is valid.
     ledger.check_next_block(&bond_validator_block, rng).unwrap();
 
-    // Add the bond public block to the ledger.
-    ledger.advance_to_next_block(&bond_validator_block).unwrap();
+    // Add the bond public block to the ledger. The new committee is published with the block.
+    advance_and_check_that_it_changes_with_the_block(&ledger, &bond_validator_block, |ledger| {
+        ledger.latest_committee().expect("failed to get the committee")
+    });
+    assert_latest_block_matches_the_stores(&ledger);
 
     // Check that the committee is updated with the new member.
     let committee = ledger.latest_committee().unwrap();
