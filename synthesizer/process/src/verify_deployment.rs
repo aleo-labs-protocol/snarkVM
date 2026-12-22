@@ -219,26 +219,29 @@ mod tests {
 
     #[test]
     fn test_finalize_register_sizes() -> Result<()> {
+        let rng = &mut TestRng::default();
         let process = Process::<CurrentNetwork>::load()?;
         for (length, fits) in [(700, true), (1000, false)] {
             let program = Program::from_str(&format!(
-                "program big_register.aleo;
+                "program big_register_{length}.aleo;
                  mapping m:
                      key as boolean.public;
                      value as [[boolean; {length}u32]; 1000u32].public;
                  function run:
                      input r0 as boolean.public;
                      async run r0 into r1;
-                     output r1 as big_register.aleo/run.future;
+                     output r1 as big_register_{length}.aleo/run.future;
                  finalize run:
                      input r0 as boolean.public;
                      get m[r0] into r1;"
             ))?;
-            let stack = Stack::new(&process, &program)?;
+            let deployment = process.deploy::<CurrentAleo, _>(&program, rng)?;
+            process.verify_deployment::<CurrentAleo, _>(ConsensusVersion::V24, &deployment, rng)?;
+            let result = process.verify_deployment::<CurrentAleo, _>(ConsensusVersion::V25, &deployment, rng);
             match fits {
-                true => stack.check_finalize_register_sizes()?,
+                true => result?,
                 false => {
-                    let error = stack.check_finalize_register_sizes().expect_err("The register exceeds the limit.");
+                    let error = result.expect_err("V25 must reject the oversized register.");
                     assert!(error.to_string().contains("is declared larger than the limit"), "{error}");
                 }
             }
