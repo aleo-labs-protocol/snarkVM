@@ -857,7 +857,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 
     /// Verifies the `fee` in the given transaction. On failure, returns an error.
     ///
-    /// If `is_partially_verified` is set, the fee transition and the fee proof are not verified. If
+    /// If `is_partially_verified` is set, the fee transition and its proof or signature are not verified. If
     /// `verified_fees` holds the fee, only the fee proof is not verified. Every check that depends on
     /// the ledger still runs.
     #[inline]
@@ -2105,8 +2105,10 @@ function identity:
         Ok(())
     }
 
-    /// A signature-authorized fee has no proof. The VM never records it in `verified_fees`, and checks it in full
-    /// on every call, also when `verified_fees` holds the proof fee of the same transition.
+    /// A signature-authorized fee has no proof, so the VM never records it in `verified_fees`. `check_fee_internal`
+    /// checks it in full on every call that is not partially verified, also when `verified_fees` holds the proof
+    /// fee of the same transition. This test does not cover `partially_verified_transactions`: a transaction found
+    /// there, by its ID and its checksum, skips the check of its fee, signed or proved.
     #[test]
     #[ignore = "slow"]
     fn test_signature_fee_is_not_recorded_as_a_verified_fee() -> Result<()> {
