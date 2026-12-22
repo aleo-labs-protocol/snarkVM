@@ -736,8 +736,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         }
     }
 
-    /// Returns how far the record commitments tree is.
-    fn commitments_progress(&self) -> Result<CommitmentsTreeProgress> {
+    /// Returns how far the record commitments tree is, without a step.
+    pub fn commitments_progress(&self) -> Result<CommitmentsTreeProgress> {
         let trees = self.trees.read();
         Ok(CommitmentsTreeProgress {
             ready: trees.commitments.is_some(),
