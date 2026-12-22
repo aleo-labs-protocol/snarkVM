@@ -864,6 +864,28 @@ mod commitments_build {
         call.join().unwrap()
     }
 
+    /// Checks and adds blocks to `ledger` up to `tip`, as [`extend`] adds them, on another thread. Fails as
+    /// soon as one of its calls waits for the build of `ledger`.
+    fn extend_without_wait(ledger: &CurrentLedger, chain: &mut Chain, tip: u32, record_heights: &[u32]) {
+        let blocks = without_wait(ledger, {
+            let (ledger, validators) = (ledger.clone(), chain.validators.clone());
+            let record_heights = record_heights.to_vec();
+            move || {
+                let rng = &mut TestRng::default();
+                let mut blocks = Vec::new();
+                while ledger.latest_height() < tip {
+                    let with_record = record_heights.contains(&(ledger.latest_height() + 1));
+                    let block = prepare_block(&ledger, &validators, with_record, rng).unwrap();
+                    ledger.check_next_block(&block, rng).unwrap();
+                    ledger.advance_to_next_block(&block).unwrap();
+                    blocks.push(block);
+                }
+                blocks
+            }
+        });
+        chain.blocks.extend(blocks);
+    }
+
     /// Ensures a ledger loaded over a store whose record commitments tree is behind builds the tree without
     /// a call from outside, to the root, the number of leaves, and the watermark that inserts gave it, and
     /// that the next load starts no thread.
@@ -998,10 +1020,7 @@ mod commitments_build {
 
         // The block below V25 needs no root, so nothing waits for the tree.
         let (ledger, gate) = reload_behind(ledger, &chain, true);
-        let block = prepare_block(&ledger, &chain.validators, true, rng)?;
-        ledger.check_next_block(&block, rng)?;
-        ledger.advance_to_next_block(&block)?;
-        chain.blocks.push(block);
+        extend_without_wait(&ledger, &mut chain, v25_height - 1, &[v25_height - 1]);
         assert_eq!((ledger.latest_height(), waits(&ledger)), (v25_height - 1, 0));
         assert!(!progress(&ledger).ready);
 
@@ -1147,7 +1166,7 @@ mod commitments_build {
         // Before the first step, between two steps, and while the steps run.
         for (tip, steps) in [(first + 2, 2), (first + 4, 1), (first + 6, 0)] {
             let before = chain.blocks.len();
-            extend(&ledger, &mut chain, tip, &[tip], rng);
+            extend_without_wait(&ledger, &mut chain, tip, &[tip]);
             for block in &chain.blocks[before..] {
                 assert_eq!(ledger.get_block(block.height())?, *block);
             }
@@ -1156,7 +1175,7 @@ mod commitments_build {
                 steps => gate.run(steps),
             }
         }
-        extend(&ledger, &mut chain, first + 8, &[first + 7], rng);
+        extend_without_wait(&ledger, &mut chain, first + 8, &[first + 7]);
         assert_eq!(waits(&ledger), 0);
 
         wait_for_build(&ledger);
@@ -1245,7 +1264,10 @@ mod commitments_build {
         let gate = gate.unwrap();
 
         // The finalize of the next block is held, so the store holds the block without its commit.
-        let block = prepare_block(&ledger, &chain.validators, true, rng)?;
+        let block = without_wait(&ledger, {
+            let (ledger, validators) = (ledger.clone(), chain.validators.clone());
+            move || prepare_block(&ledger, &validators, true, &mut TestRng::default())
+        })?;
         let (paused, resume) = pause_next_finalize(&ledger);
         let advance = spawn_advance(&ledger, &block);
         wait_for_paused_finalize(&ledger, &paused);
