@@ -112,8 +112,9 @@
 //!
 //! A rebuild from the leaf map hashes every leaf and node of the tree again. To save that at the next
 //! open, [`BlockStore::cache_block_tree`] also writes a *ready* tree to the file `commitments_tree` in
-//! the ledger directory, beside the block tree's cache file and independent of it. Only RocksDB storage
-//! keeps the file, and a secondary instance neither writes nor reads it. The file holds, in this order:
+//! the ledger directory, beside the block tree's cache file and independent of it. Only a store over
+//! RocksDB storage, built with the `rocks` feature, keeps the file. A store over other storage, and a
+//! secondary instance, neither read, write nor remove it. The file holds, in this order:
 //! - the prefix `aleo.commitments_tree.01`, which names the format;
 //! - the watermark the tree was at: the little-endian height, the byte form of the block hash, and the
 //!   little-endian number of leaves;
@@ -4467,6 +4468,43 @@ mod tests {
                 assert_eq!(snapshot(&store), before, "{case}");
             }
         }
+    }
+
+    /// Ensures a store over in-memory storage that is built with the `rocks` feature leaves the cache file
+    /// of its ledger directory alone, which may be the directory of a node: its open neither loads nor
+    /// removes a file that a RocksDB store over the same blocks would load, and it writes none.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_memory_store_leaves_the_cache_file_alone() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir().unwrap())));
+        let storage = BlockMemory::open(storage_mode.clone()).unwrap();
+        let store = BlockStore::from_storage(storage, None, Some(ANCHOR_HEIGHT)).unwrap();
+        for block in &blocks {
+            store.insert(block).unwrap();
+        }
+        let before = snapshot(&store);
+        let tree = store.trees.read().commitments.clone().unwrap();
+        let file = cache_bytes(&before.maps.watermark.unwrap(), &tree);
+        std::fs::write(cache_file(&storage_mode), &file).unwrap();
+
+        // An open over the blocks rebuilds the tree, and an open without blocks loads none.
+        let loads_before = COMMITMENTS_TREE_LOADS.with(|loads| loads.get());
+        let store = reopen_memory(store).unwrap();
+        let loads = COMMITMENTS_TREE_LOADS.with(|loads| loads.get());
+        assert_eq!((loads.0 - loads_before.0, loads.1 - loads_before.1), REBUILT);
+        assert_eq!(snapshot(&store), before);
+        let storage = BlockMemory::open(storage_mode.clone()).unwrap();
+        assert!(is_ready(&BlockStore::from_storage(storage, None, Some(ANCHOR_HEIGHT)).unwrap()));
+        assert_eq!(std::fs::read(cache_file(&storage_mode)).unwrap(), file);
+
+        // The store writes neither over the file nor a file of its own.
+        store.cache_block_tree().unwrap();
+        assert_eq!(std::fs::read(cache_file(&storage_mode)).unwrap(), file);
+        std::fs::remove_file(cache_file(&storage_mode)).unwrap();
+        store.cache_block_tree().unwrap();
+        assert!(!cache_file(&storage_mode).exists());
     }
 
     /// Returns the tree over `leaves`.

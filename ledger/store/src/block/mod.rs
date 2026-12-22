@@ -141,8 +141,14 @@ pub(crate) fn block_tree_cache_path<N: Network, B: BlockStorage<N>>(storage: &B)
 
 /// Returns the path to the cache file of the record commitments tree, or `None` if the tree is not to be
 /// cached. The file is beside the block tree cache file, and independent of it.
+///
+/// Only a store whose storage keeps the file has a path, so no other store reads, writes or removes a
+/// file in its ledger directory, which may be the directory of a node.
 fn commitments_tree_cache_path<N: Network, B: BlockStorage<N>>(storage: &B) -> Option<std::path::PathBuf> {
-    tree_cache_path::<N, B>(storage, "commitments_tree")
+    match storage.keeps_commitments_tree_cache() {
+        true => tree_cache_path::<N, B>(storage, "commitments_tree"),
+        false => None,
+    }
 }
 
 /// Returns the path to the cache file `file_name` of a tree, in the ledger directory, or `None` if the
@@ -595,6 +601,14 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
     fn record_commitments_counter(&self) -> Box<dyn FnOnce() -> usize + '_> {
         let num_commitments = self.transition_store().num_commitments();
         Box::new(move || num_commitments)
+    }
+
+    /// Returns `true` if a store over this storage keeps the cache file of the record commitments tree:
+    /// if it loads the file when it opens, and so may write and remove it. Storage that opens without
+    /// blocks has no tree to load, and its store leaves the file of its ledger directory alone.
+    #[doc(hidden)]
+    fn keeps_commitments_tree_cache(&self) -> bool {
+        false
     }
 
     /// Returns the number of background jobs of the storage engine that have failed since it opened.
