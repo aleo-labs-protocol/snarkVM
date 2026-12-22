@@ -376,6 +376,29 @@ jobs:
       - name: Check that the runner has AVX-512 IFMA
         if: matrix.name == 'crates'
         run: grep -qw avx512f /proc/cpuinfo && grep -qw avx512ifma /proc/cpuinfo
+      # TEMPORARY HACK: the parameters server does not host the inclusion V2
+      # proving key yet, so the tests that load it cannot download it. The
+      # loader reads ~/.aleo/resources before it downloads, so this step
+      # generates the key there. Mainnet and testnet share the key. Remove this
+      # step when the key is hosted.
+      - name: Generate the inclusion V2 proving key
+        if: matrix.name == 'synthesizer-process' || matrix.name == 'synthesizer-prerelease'
+        run: |
+          metadata=parameters/src/mainnet/resources/credits/inclusion_v2.metadata
+          checksum=$(sed -n 's/.*"prover_checksum": "\([0-9a-f]*\)".*/\1/p' "$metadata")
+          key="inclusion_v2.prover.${checksum:0:7}"
+          resources="$HOME/.aleo/resources"
+          if echo "$checksum  $resources/$key" | sha256sum -c --status 2> /dev/null; then
+            echo "$key is in $resources"
+            exit 0
+          fi
+          # The example writes the key, its metadata and the verifying key to
+          # the working directory.
+          cargo run -p snarkvm-parameters --profile test --features filesystem --example inclusion mainnet v2
+          echo "$checksum  $key" | sha256sum -c
+          mkdir -p "$resources"
+          mv "$key" "$resources/$key"
+          rm inclusion_v2.metadata inclusion_v2.verifier
       # Each line of `runs` is one cargo command, split on whitespace with no
       # quote handling.
       - name: Test
