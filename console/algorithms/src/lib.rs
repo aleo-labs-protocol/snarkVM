@@ -24,6 +24,9 @@ pub use snarkvm_console_types::prelude::*;
 pub mod bhp;
 pub use bhp::{BHP, BHP256, BHP512, BHP768, BHP1024};
 
+mod blake2b;
+pub use blake2b::Blake2b512;
+
 mod blake2xs;
 pub use blake2xs::Blake2Xs;
 
