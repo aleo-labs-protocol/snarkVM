@@ -1475,6 +1475,16 @@ mod commitments_build {
         ["block_tree", "commitments_tree"].map(|name| directory.join(name))
     }
 
+    /// Returns the stored watermark of the record commitments tree of `chain`, whose ledger is closed.
+    fn stored_watermark(chain: &Chain) -> Option<Vec<u8>> {
+        let storage = BlockDB::<CurrentNetwork>::open(chain.storage_mode.clone()).unwrap();
+        storage
+            .block_metadata_map()
+            .get_confirmed(&BlockMetadataKey::CommitmentsTree)
+            .unwrap()
+            .map(|bytes| bytes.to_vec())
+    }
+
     /// Ensures a ledger caches the block tree and the record commitments tree, each in its own file, on
     /// request and when it is dropped, and that the next load takes both trees from the files, removes
     /// the files, and starts no build.
@@ -1522,6 +1532,53 @@ mod commitments_build {
         assert!(!logged.contains(COMMITMENTS_TREE_CACHED) && logged.contains(COMMITMENTS_TREE_REBUILT), "{logged}");
         assert!(ledger.commitments_build.thread.lock().is_none());
         assert_eq!(snapshot(&ledger), expected);
+        Ok(())
+    }
+
+    /// Ensures cache files of both trees from an earlier height, as a ledger has after it cached its trees,
+    /// added blocks, and stopped without its drop, do not cost the maps of the record commitments tree.
+    /// The load fails on the block tree, as it does without the record commitments tree, and writes nothing
+    /// to the maps or the watermark. The load after it rebuilds the tree from the leaf map, and starts no
+    /// build from the blocks.
+    #[test]
+    fn test_stale_tree_cache_files_keep_the_commitments_maps() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let tip = FIRST_RECORD_HEIGHT + 2;
+        let (ledger, mut chain) = sample_chain(tip, &[FIRST_RECORD_HEIGHT, tip], rng);
+        let files = cache_files(&chain);
+        ledger.cache_block_tree()?;
+        let stale = files.clone().map(|file| std::fs::read(file).unwrap());
+        extend(&ledger, &mut chain, tip + 2, &[tip + 1], rng);
+        let expected = snapshot(&ledger);
+        // The drop writes files of the latest block, which the files from before replace.
+        drop(ledger);
+        for (file, bytes) in files.iter().zip_eq(&stale) {
+            std::fs::write(file, bytes)?;
+        }
+        let watermark = stored_watermark(&chain);
+        assert!(watermark.is_some());
+
+        let (ledger, logged) = with_logs(|| CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone()));
+        let error = ledger.err().expect("The load must fail on the block tree").to_string();
+        assert!(error.contains("delete the 'block_tree' file"), "{error}");
+        assert!(logged.contains(BLOCK_TREE_CACHED), "{logged}");
+        assert!(!logged.contains(COMMITMENTS_TREE_CACHED) && !logged.contains(COMMITMENTS_TREE_REBUILT), "{logged}");
+        // The watermark and its mark are as they were, and the file of the record commitments tree is gone.
+        assert_eq!(stored_watermark(&chain), watermark);
+        assert!(!files[1].exists());
+
+        // The ledger that failed to load caches its block tree again when it is dropped, so the file is
+        // removed, as the error says.
+        let _ = std::fs::remove_file(&files[0]);
+        let (ledger, logged) = with_logs(|| CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone()));
+        let ledger = ledger?;
+        assert!(!logged.contains(COMMITMENTS_TREE_CACHED) && logged.contains(COMMITMENTS_TREE_REBUILT), "{logged}");
+        assert!(ledger.commitments_build.thread.lock().is_none());
+        assert_eq!(snapshot(&ledger), expected);
+
+        // The ledger checks and adds the next block.
+        extend(&ledger, &mut chain, tip + 3, &[tip + 3], rng);
+        assert_eq!(waits(&ledger), 0);
         Ok(())
     }
 }
