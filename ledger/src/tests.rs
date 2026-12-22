@@ -1718,16 +1718,15 @@ mod commitments_build {
 
         let (ledger, logged) = with_logs(|| CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone()));
         let error = ledger.err().expect("The load must fail on the block tree").to_string();
-        assert!(error.contains("delete the 'block_tree' file"), "{error}");
+        assert!(error.contains("remove the `block_tree` file"), "{error}");
         assert!(logged.contains(BLOCK_TREE_CACHED), "{logged}");
         assert!(!logged.contains(COMMITMENTS_TREE_CACHED) && !logged.contains(COMMITMENTS_TREE_REBUILT), "{logged}");
         // The watermark and its mark are as they were, and the file of the record commitments tree is gone.
         assert_eq!(stored_watermark(&chain), watermark);
         assert!(!files[1].exists());
 
-        // The ledger that failed to load caches its block tree again when it is dropped, so the file is
-        // removed, as the error says.
-        let _ = std::fs::remove_file(&files[0]);
+        // The failed load leaves no file of the block tree, so the next load builds that tree from the storage.
+        assert!(!files[0].exists());
         let (ledger, logged) = with_logs(|| CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone()));
         let ledger = ledger?;
         assert!(!logged.contains(COMMITMENTS_TREE_CACHED) && logged.contains(COMMITMENTS_TREE_REBUILT), "{logged}");
