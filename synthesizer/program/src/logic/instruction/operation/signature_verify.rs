@@ -287,6 +287,14 @@ pub fn evaluate_signature_verification<N: Network>(
     evaluate_plaintexts(variant, &operands.iter().map(|operand| plaintext(operand)).collect::<Vec<_>>())
 }
 
+/// Returns the number of elements of `plaintext`, if it is an array.
+fn array_length<N: Network>(plaintext: &Plaintext<N>) -> Option<usize> {
+    match plaintext {
+        Plaintext::Array(elements, _) => Some(elements.len()),
+        Plaintext::Literal(..) | Plaintext::Struct(..) => None,
+    }
+}
+
 /// Evaluates a signature verification of the given variant on operands that are plaintexts.
 /// An operand that is not a plaintext is `None`.
 fn evaluate_plaintexts<N: Network>(
@@ -303,8 +311,8 @@ fn evaluate_plaintexts<N: Network>(
     // An operand of type `[u8; N]` is a plaintext array of exactly N `u8`s.
     let read = |plaintext: Option<&Plaintext<N>>, size_in_bytes: u32, name: &str| {
         plaintext
+            .filter(|plaintext| array_length(plaintext).is_some_and(|length| length == size_in_bytes as usize))
             .and_then(|plaintext| plaintext.as_byte_array().ok())
-            .filter(|bytes| bytes.len() == size_in_bytes as usize)
             .ok_or_else(|| anyhow!("Instruction '{opcode}' expects the {name} to be a '[u8; {size_in_bytes}u32]'"))
     };
     let signature = read(operands[0], variant.signature_size_in_bytes(), "signature")?;
@@ -313,8 +321,8 @@ fn evaluate_plaintexts<N: Network>(
     let message = message_bytes(opcode, message)?;
     let context = match operands.get(3) {
         Some(context) => context
+            .filter(|context| array_length(context).is_some_and(|length| length <= MAX_CONTEXT_SIZE_IN_BYTES))
             .and_then(|context| context.as_byte_array().ok())
-            .filter(|context| context.len() <= MAX_CONTEXT_SIZE_IN_BYTES)
             .ok_or_else(|| {
                 anyhow!(
                     "Instruction '{opcode}' expects the context to be an array of at most {MAX_CONTEXT_SIZE_IN_BYTES} 'u8's"
