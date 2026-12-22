@@ -123,9 +123,10 @@
 //!
 //! The file is never trusted. The open that makes the tree *ready* loads the tree from the file instead of
 //! the leaf map only if all of these hold, and rebuilds it from the leaf map if any does not:
-//! - the prefix and the checksum match, and the tree's nodes decode to a tree of the stored number of
-//!   leaves whose root follows from its top node;
+//! - the prefix matches;
 //! - the watermark in the file is the stored watermark: the same height, block hash and number of leaves;
+//! - the tree's nodes decode, the checksum follows them at once, and it matches;
+//! - the nodes are a tree of the stored number of leaves whose root follows from its top node;
 //! - the tree's root is the root stored for the watermark's height, if that height has one, and the
 //!   commitments root in the latest header, if that header has one;
 //! - for the last leaf and 16 more, evenly spaced from the first, the leaf map's commitment is the tree's
@@ -140,7 +141,9 @@
 //! A file that fails a check is no error of the open. Every open of a store that keeps the file removes
 //! it, whether it loaded the tree from it or not, so a file is used at most once, and a store that stops
 //! without writing a file has none at its next open. The file is written without the trees' lock, and in
-//! place: a write that is interrupted leaves a file that fails the checks.
+//! place: a write that is interrupted leaves a file that fails the checks. The open reads the file once,
+//! through the checksum, into the tree's nodes, so it holds no second copy of the file. It compares the
+//! watermark before it reads the nodes, so a file from another state of the store costs one read.
 //!
 //! The tree the steps build while the tree is *behind* is not cached.
 //!
@@ -202,10 +205,10 @@ const COMMITMENTS_TREE_CACHE_PERSONAL: &[u8; 16] = b"commitments_tree";
 #[cfg(feature = "rocks")]
 const COMMITMENTS_CACHE_SAMPLED_LEAVES: u64 = 16;
 
-/// The size of the buffer through which the cache file is written. Unit tests use a small buffer, so the
-/// checksum of a small tree covers several writes.
+/// The size of the buffer through which the cache file is written and read. Unit tests use a small
+/// buffer, so the checksum of a small tree covers several writes and reads.
 #[cfg(feature = "rocks")]
-const COMMITMENTS_CACHE_WRITE_BUFFER: usize = if cfg!(test) { 96 } else { 1 << 20 };
+const COMMITMENTS_CACHE_BUFFER: usize = if cfg!(test) { 96 } else { 1 << 20 };
 
 #[cfg(test)]
 thread_local! {
@@ -799,6 +802,22 @@ impl<W: Write> Write for ChecksumWriter<W> {
     }
 }
 
+/// A reader that adds the bytes it reads to a checksum.
+#[cfg(feature = "rocks")]
+struct ChecksumReader<R: Read> {
+    reader: R,
+    checksum: CacheChecksum,
+}
+
+#[cfg(feature = "rocks")]
+impl<R: Read> Read for ChecksumReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.reader.read(buffer)?;
+        self.checksum.update(&buffer[..read]);
+        Ok(read)
+    }
+}
+
 /// Writes the cache file at `path`: the tree `state`, which is at `watermark`. See "The cache file" in
 /// the module documentation for the format.
 ///
@@ -814,7 +833,7 @@ fn write_commitments_tree_cache<N: Network>(
     file.write_all(COMMITMENTS_TREE_CACHE_PREFIX)?;
     // The buffer is above the checksum, so the checksum takes few large writes.
     let checksummed = ChecksumWriter { writer: file, checksum: CacheChecksum::new() };
-    let mut writer = BufWriter::with_capacity(COMMITMENTS_CACHE_WRITE_BUFFER, checksummed);
+    let mut writer = BufWriter::with_capacity(COMMITMENTS_CACHE_BUFFER, checksummed);
     watermark.height.write_le(&mut writer)?;
     watermark.block_hash.write_le(&mut writer)?;
     watermark.leaves.write_le(&mut writer)?;
@@ -845,23 +864,24 @@ fn load_cached_commitments_tree<N: Network, B: BlockStorage<N>>(
     path: &Path,
     watermark: &CommitmentsWatermark<N>,
 ) -> Result<Option<CommitmentsTree<N>>> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => bail!("Failed to read '{}': {error}", path.display()),
+        Err(error) => bail!("Failed to open '{}': {error}", path.display()),
     };
-    let Some(checksummed) = bytes.strip_prefix(COMMITMENTS_TREE_CACHE_PREFIX) else {
-        bail!("The cache file has another format");
-    };
-    let Some((body, stored_checksum)) = checksummed.split_last_chunk::<{ CacheChecksum::LENGTH }>() else {
+    // The checksum is the end of the file, and covers the bytes between the prefix and itself.
+    let fixed_length = u64::try_from(COMMITMENTS_TREE_CACHE_PREFIX.len() + CacheChecksum::LENGTH)?;
+    let Some(checksummed_length) = file.metadata()?.len().checked_sub(fixed_length) else {
         bail!("The cache file is cut short");
     };
-    let mut checksum = CacheChecksum::new();
-    checksum.update(body);
-    ensure!(checksum.finish() == *stored_checksum, "The cache file does not match its checksum");
+    let mut prefix = [0; COMMITMENTS_TREE_CACHE_PREFIX.len()];
+    file.read_exact(&mut prefix)?;
+    ensure!(prefix == *COMMITMENTS_TREE_CACHE_PREFIX, "The cache file has another format");
 
+    // The buffer is above the checksum, so the checksum takes few large reads.
+    let checksummed = ChecksumReader { reader: (&mut file).take(checksummed_length), checksum: CacheChecksum::new() };
+    let mut reader = std::io::BufReader::with_capacity(COMMITMENTS_CACHE_BUFFER, checksummed);
     let malformed = |error: std::io::Error| anyhow!("Malformed watermark in the cache file: {error}");
-    let mut reader = body;
     let height = u32::read_le(&mut reader).map_err(malformed)?;
     let block_hash = N::BlockHash::read_le(&mut reader).map_err(malformed)?;
     let leaves = u64::read_le(&mut reader).map_err(malformed)?;
@@ -873,8 +893,17 @@ fn load_cached_commitments_tree<N: Network, B: BlockStorage<N>>(
         watermark.height,
         watermark.block_hash
     );
-    let state: MerkleTreeState<'_, N> = bincode::deserialize(reader)?;
-    drop(bytes);
+    // The state is not used before the checksum of its bytes is known to match.
+    let state: MerkleTreeState<'_, N> = bincode::deserialize_from(&mut reader)?;
+    // The checksum covers what was read, so the state must end where the checksum begins.
+    ensure!(
+        std::io::BufRead::fill_buf(&mut reader)?.is_empty(),
+        "The cache file holds bytes between the tree and the checksum"
+    );
+    let checksum = reader.into_inner().checksum.finish();
+    let mut stored_checksum = [0; CacheChecksum::LENGTH];
+    file.read_exact(&mut stored_checksum)?;
+    ensure!(checksum == stored_checksum, "The cache file does not match its checksum");
     let tree: CommitmentsTree<N> = N::merkle_tree_bhp_from_state(state)?;
     ensure!(
         u64::try_from(tree.number_of_leaves())? == watermark.leaves,
@@ -4263,7 +4292,7 @@ mod tests {
             watermark.leaves.write_le(&mut start).unwrap();
             assert!(file.starts_with(&start));
             let body = &file[24..file.len() - 32];
-            assert!(body.len() > 16 * COMMITMENTS_CACHE_WRITE_BUFFER);
+            assert!(body.len() > 16 * COMMITMENTS_CACHE_BUFFER);
             let checksum = blake2b_simd::Params::new().hash_length(32).personal(b"commitments_tree").hash(body);
             assert_eq!(file[file.len() - 32..], *checksum.as_bytes());
 
@@ -4417,6 +4446,14 @@ mod tests {
             ("cut short in the checksum", valid[..length - 8].to_vec()),
             ("cut short by one byte", valid[..length - 1].to_vec()),
             ("one byte too long", [valid, &[0]].concat()),
+            ("a byte between the tree and its checksum", {
+                let (checksummed, checksum) = valid.split_at(length - CacheChecksum::LENGTH);
+                [checksummed, &[0], checksum].concat()
+            }),
+            ("a byte between the tree and the checksum of both", {
+                let (checksummed, checksum) = valid.split_at(length - CacheChecksum::LENGTH);
+                with_checksum([checksummed, &[0], checksum].concat())
+            }),
             ("garbage after the prefix", garbage),
             ("a changed byte in the watermark", with_byte(prefix, 1)),
             ("a changed byte in the tree", with_byte(length / 2, 0x80)),
