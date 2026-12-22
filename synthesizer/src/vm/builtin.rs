@@ -124,7 +124,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         );
         // The compute spend is within the transaction spend limit, as `check_fee` checks for an execution.
         let consensus_version = N::CONSENSUS_VERSION(height)?;
-        let compute_spend = builtin_compute_spend_in_microcredits(self.process(), &body.action, consensus_version)?;
+        let compute_spend = builtin_compute_spend_in_microcredits(&body.action);
         Self::ensure_within_transaction_spend_limit(
             "Transaction",
             &transaction.id(),

@@ -255,7 +255,6 @@ fn sample_actions(env: &Env, rng: &mut TestRng) -> [CurrentAction; 5] {
 #[test]
 fn test_builtin_staking_compute_spend() {
     let rng = &mut TestRng::default();
-    let process = Process::<CurrentNetwork>::load().unwrap();
     let (_, address) = account(rng);
     let actions = [
         BuiltinAction::BondValidator { withdrawal: address, amount: CREDIT, commission: 0 },
@@ -264,8 +263,7 @@ fn test_builtin_staking_compute_spend() {
         BuiltinAction::ClaimUnbondPublic { staker: address },
         BuiltinAction::SetValidatorState { is_open: true },
     ];
-    let spends = actions
-        .map(|action| builtin_compute_spend_in_microcredits(&process, &action, BUILTIN_CONSENSUS_VERSION).unwrap());
+    let spends = actions.map(|action| builtin_compute_spend_in_microcredits(&action));
     let expected = [
         BOND_VALIDATOR_SPEND,
         BOND_PUBLIC_SPEND,

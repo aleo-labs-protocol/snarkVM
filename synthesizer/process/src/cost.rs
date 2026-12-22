@@ -241,9 +241,7 @@ pub fn transaction_compute_spend_in_microcredits<N: Network>(
             let (_, cost_details) = execution_cost(process, execution, consensus_version)?;
             Ok(execute_compute_cost_in_microcredits(cost_details, consensus_version))
         }
-        Transaction::Builtin(_, signed) => {
-            builtin_compute_spend_in_microcredits(process, &signed.body.action, consensus_version)
-        }
+        Transaction::Builtin(_, signed) => Ok(builtin_compute_spend_in_microcredits(&signed.body.action)),
         Transaction::Fee(id, _) => bail!("Fee transaction '{id}' does not have deployment or execution spend"),
     }
 }
@@ -251,27 +249,14 @@ pub fn transaction_compute_spend_in_microcredits<N: Network>(
 /// Returns the compute spend for a built-in action in microcredits.
 /// Like the compute spend of an execution, this limits the single-threaded compute of a transaction, a batch
 /// and a block. This does NOT represent the fee of a built-in transaction, which is `BuiltinBody::minimum_base_fee`.
-/// That fee includes `BuiltinAction::compute_charge`, which equals this spend.
+/// The spend is `BuiltinAction::compute_charge`, the part of that fee that pays for it.
 ///
 /// A built-in action performs the reads and writes of the finalize scope of the `credits.aleo` function it
-/// mirrors: a staking action runs that scope, and `transfer_public` writes what it writes. The spend is the
-/// finalize cost of that scope, so it equals the compute spend of an execution of one transition of that function
-/// at the same consensus version.
-pub fn builtin_compute_spend_in_microcredits<N: Network>(
-    process: &Process<N>,
-    action: &BuiltinAction<N>,
-    consensus_version: ConsensusVersion,
-) -> Result<u64> {
-    let stack = process.get_stack(ProgramID::<N>::credits())?;
-    let function_name = Identifier::from_str(action.function_name())?;
-    // Built-in transactions exist from `ConsensusVersion::V25`, so the execution cost is `execution_cost_v3`.
-    let finalize_cost = finalize_cost_for_single_function_raw(
-        &stack,
-        &function_name,
-        ConsensusFeeVersion::V3,
-        Some(consensus_version),
-    )?;
-    Ok(finalize_cost / N::ARC_0005_COMPUTE_DISCOUNT)
+/// mirrors: a staking action runs that scope, and `transfer_public` writes what it writes. The charge is the
+/// finalize cost of that scope, so the spend equals the compute spend of an execution of one transition of that
+/// function.
+pub fn builtin_compute_spend_in_microcredits<N: Network>(action: &BuiltinAction<N>) -> u64 {
+    action.compute_charge()
 }
 
 /// Returns the minimum cost in microcredits to publish the given deployment (V5).
@@ -1921,7 +1906,8 @@ finalize verify:
             let function_name = body.function_name();
             for consensus_version in builtin_consensus_versions() {
                 let finalize_cost = credits_execution_finalize_cost(&process, function_name, consensus_version, rng);
-                let spend = builtin_compute_spend_in_microcredits(&process, &body.action, consensus_version).unwrap();
+                assert_eq!(body.action.compute_charge(), finalize_cost, "{function_name} at {consensus_version}");
+                let spend = builtin_compute_spend_in_microcredits(&body.action);
                 assert_eq!(spend, finalize_cost, "{function_name} at {consensus_version}");
                 assert_eq!(
                     body.minimum_base_fee().unwrap(),
