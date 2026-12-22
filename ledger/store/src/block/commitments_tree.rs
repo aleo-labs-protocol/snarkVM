@@ -779,41 +779,25 @@ fn check_stored_commitments_root<N: Network, B: BlockStorage<N>>(
     Ok(())
 }
 
-/// The checksum of the cache file: the BLAKE2b digest of [`Self::LENGTH`] bytes, personalized with
-/// [`COMMITMENTS_TREE_CACHE_PERSONAL`], of the bytes between the prefix and the checksum. It has no key: it
-/// finds a file that was damaged or cut short, not one that was written with other content.
+/// The number of bytes of the checksum of the cache file.
 #[cfg(feature = "rocks")]
-struct CacheChecksum(blake2b_simd::State);
+const COMMITMENTS_TREE_CACHE_CHECKSUM_LENGTH: usize = 32;
 
+/// Returns the hash that gives the checksum of the cache file, before any byte: BLAKE2b with a digest of
+/// [`COMMITMENTS_TREE_CACHE_CHECKSUM_LENGTH`] bytes, personalized with [`COMMITMENTS_TREE_CACHE_PERSONAL`].
+/// The checksum is its digest of the bytes between the prefix and the checksum. It has no key: it finds a
+/// file that was damaged or cut short, not one that was written with other content.
 #[cfg(feature = "rocks")]
-impl CacheChecksum {
-    /// The number of bytes of the checksum.
-    const LENGTH: usize = 32;
-
-    /// Returns the checksum of no bytes.
-    fn new() -> Self {
-        let mut params = blake2b_simd::Params::new();
-        Self(params.hash_length(Self::LENGTH).personal(COMMITMENTS_TREE_CACHE_PERSONAL).to_state())
-    }
-
-    /// Adds `bytes`. The checksum depends on the bytes added, not on how the calls divide them.
-    fn update(&mut self, bytes: &[u8]) {
-        self.0.update(bytes);
-    }
-
-    /// Returns the stored form of the checksum.
-    fn finish(&self) -> [u8; Self::LENGTH] {
-        let mut checksum = [0; Self::LENGTH];
-        checksum.copy_from_slice(self.0.finalize().as_bytes());
-        checksum
-    }
+fn cache_checksum() -> blake2b_simd::State {
+    let mut params = blake2b_simd::Params::new();
+    params.hash_length(COMMITMENTS_TREE_CACHE_CHECKSUM_LENGTH).personal(COMMITMENTS_TREE_CACHE_PERSONAL).to_state()
 }
 
 /// A writer that adds the bytes it writes to a checksum.
 #[cfg(feature = "rocks")]
 struct ChecksumWriter<W: Write> {
     writer: W,
-    checksum: CacheChecksum,
+    checksum: blake2b_simd::State,
 }
 
 #[cfg(feature = "rocks")]
@@ -833,7 +817,7 @@ impl<W: Write> Write for ChecksumWriter<W> {
 #[cfg(feature = "rocks")]
 struct ChecksumReader<R: Read> {
     reader: R,
-    checksum: CacheChecksum,
+    checksum: blake2b_simd::State,
 }
 
 #[cfg(feature = "rocks")]
@@ -859,13 +843,13 @@ fn write_commitments_tree_cache<N: Network>(
     let mut file = fs::File::create(path)?;
     file.write_all(COMMITMENTS_TREE_CACHE_PREFIX)?;
     // The buffer is above the checksum, so the checksum takes few large writes.
-    let checksummed = ChecksumWriter { writer: file, checksum: CacheChecksum::new() };
+    let checksummed = ChecksumWriter { writer: file, checksum: cache_checksum() };
     let mut writer = BufWriter::with_capacity(COMMITMENTS_CACHE_BUFFER, checksummed);
     watermark.write_unmarked(&mut writer)?;
     bincode::serialize_into(&mut writer, state)?;
     let ChecksumWriter { writer: mut file, checksum } =
         writer.into_inner().map_err(|error| anyhow!("Failed to write the record commitments tree cache: {error}"))?;
-    file.write_all(&checksum.finish())?;
+    file.write_all(checksum.finalize().as_bytes())?;
     file.flush()?;
     Ok(())
 }
@@ -888,7 +872,7 @@ fn commitments_tree_cache_length<N: Network>(watermark: &CommitmentsWatermark<N>
     // The `bincode` form of the state: the root, the number of nodes, the nodes, the empty hash, and the
     // number of leaves.
     let state = field + count + nodes * field + field + count;
-    let fixed = COMMITMENTS_TREE_CACHE_PREFIX.len() + unmarked.len() + CacheChecksum::LENGTH;
+    let fixed = COMMITMENTS_TREE_CACHE_PREFIX.len() + unmarked.len() + COMMITMENTS_TREE_CACHE_CHECKSUM_LENGTH;
     Ok(u128::try_from(fixed)? + state)
 }
 
@@ -917,7 +901,7 @@ fn load_cached_commitments_tree<N: Network, B: BlockStorage<N>>(
         Err(error) => bail!("Failed to open '{}': {error}", path.display()),
     };
     // The checksum is the end of the file, and covers the bytes between the prefix and itself.
-    let fixed_length = u64::try_from(COMMITMENTS_TREE_CACHE_PREFIX.len() + CacheChecksum::LENGTH)?;
+    let fixed_length = u64::try_from(COMMITMENTS_TREE_CACHE_PREFIX.len() + COMMITMENTS_TREE_CACHE_CHECKSUM_LENGTH)?;
     let length = file.metadata()?.len();
     let Some(checksummed_length) = length.checked_sub(fixed_length) else {
         bail!("The cache file is cut short");
@@ -927,7 +911,7 @@ fn load_cached_commitments_tree<N: Network, B: BlockStorage<N>>(
     ensure!(prefix == *COMMITMENTS_TREE_CACHE_PREFIX, "The cache file has another format");
 
     // The buffer is above the checksum, so the checksum takes few large reads.
-    let checksummed = ChecksumReader { reader: (&mut file).take(checksummed_length), checksum: CacheChecksum::new() };
+    let checksummed = ChecksumReader { reader: (&mut file).take(checksummed_length), checksum: cache_checksum() };
     let mut reader = std::io::BufReader::with_capacity(COMMITMENTS_CACHE_BUFFER, checksummed);
     let malformed = |error: std::io::Error| anyhow!("Malformed watermark in the cache file: {error}");
     let cached = CommitmentsWatermark::<N>::read_unmarked(&mut reader).map_err(malformed)?;
@@ -950,10 +934,10 @@ fn load_cached_commitments_tree<N: Network, B: BlockStorage<N>>(
     );
     // The state is not used before the checksum of its bytes is known to match.
     let state: MerkleTreeState<'_, N> = bincode::deserialize_from(&mut reader)?;
-    let checksum = reader.into_inner().checksum.finish();
-    let mut stored_checksum = [0; CacheChecksum::LENGTH];
+    let checksum = reader.into_inner().checksum.finalize();
+    let mut stored_checksum = [0; COMMITMENTS_TREE_CACHE_CHECKSUM_LENGTH];
     file.read_exact(&mut stored_checksum)?;
-    ensure!(checksum == stored_checksum, "The cache file does not match its checksum");
+    ensure!(checksum.as_bytes() == stored_checksum, "The cache file does not match its checksum");
     let tree: CommitmentsTree<N> = N::merkle_tree_bhp_from_state(state)?;
     // A tree of the watermark's leaves has the nodes that the length of the file leaves room for, so the
     // decode read, and the checksum covered, every byte between the watermark and the checksum.
@@ -4563,14 +4547,17 @@ mod tests {
         let last = leaves.len() - 1;
         vec![
             ("no bytes", Vec::new()),
-            ("no more than a part of the watermark", valid[..prefix + CacheChecksum::LENGTH + 3].to_vec()),
+            (
+                "no more than a part of the watermark",
+                valid[..prefix + COMMITMENTS_TREE_CACHE_CHECKSUM_LENGTH + 3].to_vec(),
+            ),
             ("cut short in the tree", valid[..length / 2].to_vec()),
             ("cut short by one byte", valid[..length - 1].to_vec()),
             ("one byte too long", [valid, &[0]].concat()),
             ("one byte more in the tree", with_checksum([&valid[..length / 2], &[0], &valid[length / 2..]].concat())),
             ("one byte less in the tree", with_checksum([&valid[..length / 2], &valid[length / 2 + 1..]].concat())),
             ("one byte more between the tree and the checksum", {
-                let (checksummed, checksum) = valid.split_at(length - CacheChecksum::LENGTH);
+                let (checksummed, checksum) = valid.split_at(length - COMMITMENTS_TREE_CACHE_CHECKSUM_LENGTH);
                 with_checksum([checksummed, &[0], checksum].concat())
             }),
             ("garbage after the prefix", garbage),
@@ -4730,10 +4717,10 @@ mod tests {
     /// Returns `bytes`, a cache file, with the checksum of its bytes as they are.
     #[cfg(feature = "rocks")]
     fn with_checksum(mut bytes: Vec<u8>) -> Vec<u8> {
-        let end = bytes.len() - CacheChecksum::LENGTH;
-        let mut checksum = CacheChecksum::new();
+        let end = bytes.len() - COMMITMENTS_TREE_CACHE_CHECKSUM_LENGTH;
+        let mut checksum = cache_checksum();
         checksum.update(&bytes[COMMITMENTS_TREE_CACHE_PREFIX.len()..end]);
-        bytes[end..].copy_from_slice(&checksum.finish());
+        bytes[end..].copy_from_slice(checksum.finalize().as_bytes());
         bytes
     }
 
@@ -4793,7 +4780,7 @@ mod tests {
             let (num_nodes, num_leaves) = (tree.tree().len(), tree.number_of_leaves());
             let nodes_start = COMMITMENTS_TREE_CACHE_PREFIX.len() + (4 + 32 + 8) + 32 + 8;
             let nodes_end = nodes_start + 32 * num_nodes;
-            assert_eq!(valid.len(), nodes_end + 32 + 8 + CacheChecksum::LENGTH);
+            assert_eq!(valid.len(), nodes_end + 32 + 8 + COMMITMENTS_TREE_CACHE_CHECKSUM_LENGTH);
             for (index, node) in tree.tree().iter().enumerate() {
                 assert_eq!(valid[nodes_start + 32 * index..][..32], node.to_bytes_le().unwrap());
             }
@@ -4804,7 +4791,7 @@ mod tests {
             };
 
             // A change of any byte outside the nodes is rejected.
-            for index in (0..nodes_start).chain(nodes_end..valid.len() - CacheChecksum::LENGTH) {
+            for index in (0..nodes_start).chain(nodes_end..valid.len() - COMMITMENTS_TREE_CACHE_CHECKSUM_LENGTH) {
                 assert!(load(with_byte(index)).is_err(), "byte {index}");
             }
 
