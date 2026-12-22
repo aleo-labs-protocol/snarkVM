@@ -242,7 +242,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         #[cfg(debug_assertions)]
         match transaction.to_root() {
             // Ensure the transaction ID is correct.
-            Ok(root) if *transaction.id() != root => bail!("Incorrect transaction ID ({})", transaction.id()),
+            Ok(root) if transaction.id() != N::TransactionID::from_legacy_field(root) => {
+                bail!("Incorrect transaction ID ({})", transaction.id())
+            }
             Ok(_) => (),
             Err(error) => {
                 bail!("Failed to compute the Merkle root of the transaction: {error}\n{transaction}");
@@ -2306,7 +2308,7 @@ function compute:
         assert_eq!(block.transactions().num_rejected(), 1);
         vm.add_next_block(&block)?;
         let rejected = block.transactions().iter().next().expect("The block contains the rejected deployment");
-        let reason = vm.finalize_store().get_rejected_reason(&rejected.id())?;
+        let reason = vm.finalize_store().get_rejected_reason(&rejected.id().to_legacy_field()?)?;
         assert!(
             matches!(reason, Some(RejectedReason::Finalize { ref command, .. })
                 if matches!(command.as_ref(), Command::Instruction(crate::Instruction::ECDSAVerifyDigestEth(_)))),

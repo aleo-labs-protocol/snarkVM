@@ -3141,11 +3141,13 @@ name = "snarkvm-console-network"
 version = "5.1.0"
 dependencies = [
  "anyhow",
+ "bincode",
  "enum-iterator",
  "indexmap 2.14.0",
  "lazy_static",
  "paste",
  "serde",
+ "serde_json",
  "snarkvm-algorithms",
  "snarkvm-console-algorithms",
  "snarkvm-console-collections",

@@ -81,7 +81,7 @@ impl<N: Network> StatePath<N> {
             ),
             "'{}' (a function or transition) does not belong to transaction '{}'",
             self.transaction_leaf.id(),
-            N::TransactionID::from(self.transaction_id)
+            N::TransactionID::from_legacy_field(self.transaction_id)
         );
 
         if is_global {
@@ -95,7 +95,7 @@ impl<N: Network> StatePath<N> {
                     &self.transaction_id.to_bits_le()
                 ),
                 "Transaction '{}' does not belong to '{}' (a header leaf)",
-                N::TransactionID::from(self.transaction_id),
+                N::TransactionID::from_legacy_field(self.transaction_id),
                 self.header_leaf
             );
             // Ensure the header path is valid.
@@ -103,19 +103,19 @@ impl<N: Network> StatePath<N> {
                 N::verify_merkle_path_bhp(&self.header_path, &self.header_root, &self.header_leaf.to_bits_le()),
                 "'{}' (a header leaf) does not belong to '{}' (a block header)",
                 self.header_leaf,
-                N::BlockHash::from(self.block_hash)
+                N::BlockHash::from_legacy_field(self.block_hash)
             );
             // Ensure the block hash is correct.
             ensure!(
                 self.block_hash == N::hash_bhp1024(&to_bits_le![self.previous_block_hash, self.header_root])?,
                 "Block hash '{}' is incorrect. Double-check the previous block hash and block header root.",
-                N::BlockHash::from(self.block_hash)
+                N::BlockHash::from_legacy_field(self.block_hash)
             );
             // Ensure the global state root is correct.
             ensure!(
                 N::verify_merkle_path_bhp(&self.block_path, &self.global_state_root, &self.block_hash.to_bits_le()),
                 "'{}' (a block hash) does not belong to '{}' (a global state root)",
-                N::BlockHash::from(self.block_hash),
+                N::BlockHash::from_legacy_field(self.block_hash),
                 self.global_state_root
             );
         } else {

@@ -75,6 +75,7 @@ pub mod prelude {
     #[cfg(feature = "wasm")]
     pub use crate::get_or_init_consensus_version_heights;
     pub use crate::{
+        Bech32ChainID,
         ConsensusVersion,
         MAINNET_V0_CONSENSUS_VERSION_HEIGHTS,
         MainnetV0,
@@ -328,11 +329,11 @@ pub trait Network:
     /// The state root type.
     type StateRoot: Bech32ID<Field<Self>>;
     /// The block hash type.
-    type BlockHash: Bech32ID<Field<Self>>;
+    type BlockHash: Bech32ChainID<Field<Self>>;
     /// The ratification ID type.
     type RatificationID: Bech32ID<Field<Self>>;
     /// The transaction ID type.
-    type TransactionID: Bech32ID<Field<Self>>;
+    type TransactionID: Bech32ChainID<Field<Self>>;
     /// The transition ID type.
     type TransitionID: Bech32ID<Field<Self>>;
     /// The transmission checksum type.
