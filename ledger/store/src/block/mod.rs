@@ -139,6 +139,12 @@ pub(crate) fn block_tree_cache_path<N: Network, B: BlockStorage<N>>(storage: &B)
     tree_cache_path::<N, B>(storage, "block_tree")
 }
 
+/// Returns the path to the cache file of the record commitments tree, or `None` if the tree is not to be
+/// cached. The file is beside the block tree cache file, and independent of it.
+fn commitments_tree_cache_path<N: Network, B: BlockStorage<N>>(storage: &B) -> Option<std::path::PathBuf> {
+    tree_cache_path::<N, B>(storage, "commitments_tree")
+}
+
 /// Returns the path to the cache file `file_name` of a tree, in the ledger directory, or `None` if the
 /// trees are not to be cached.
 #[cfg_attr(not(feature = "rocks"), allow(unused_variables))]
@@ -2106,9 +2112,19 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         self.storage.catch_up_with_primary()
     }
 
-    /// Serializes and persists the current block tree.
+    /// Serializes and persists the current block tree and, if it is ready, the record commitments tree,
+    /// each in its own cache file. See "The cache file" in the `commitments_tree` module.
     #[cfg(feature = "rocks")]
     pub fn cache_block_tree(&self) -> Result<()> {
+        // The files are independent: a failure to write one does not stop the write of the other.
+        let block_tree = self.write_block_tree_cache();
+        let commitments_tree = self.cache_commitments_tree();
+        block_tree.and(commitments_tree)
+    }
+
+    /// Serializes and persists the current block tree.
+    #[cfg(feature = "rocks")]
+    fn write_block_tree_cache(&self) -> Result<()> {
         // Prepare the path for the target file.
         let Some(path) = block_tree_cache_path::<N, _>(&self.storage) else {
             // The block tree is not cached for this storage.
