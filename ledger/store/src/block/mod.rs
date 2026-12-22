@@ -214,7 +214,8 @@ pub enum BlockMetadataKey {
     AuthorityCompaction,
     /// The watermark the certificate map was last compacted at. Advisory, as `AuthorityCompaction`.
     CertificateCompaction,
-    /// How far the record commitments tree's maps reach. See `commitments_tree::CommitmentsWatermark`.
+    /// How far the record commitments tree's maps reach, and whether they are checked. See
+    /// `commitments_tree::CommitmentsWatermark`.
     CommitmentsTree,
 }
 
@@ -1579,7 +1580,7 @@ struct Trees<N: Network> {
     block: BlockTree<N>,
     /// The record commitments tree: the record commitments of every block, in the order of
     /// `Block::commitments`, block by block from genesis. `None` while the tree is behind: its maps do not
-    /// reach the latest block yet. See the `commitments_tree` module.
+    /// reach the latest block yet, or are not checked yet. See the `commitments_tree` module.
     commitments: Option<CommitmentsTree<N>>,
     /// The number of calls to `remove_last_n`. A step of `advance_commitments_tree` writes what it read only
     /// if no removal ran since it began.
@@ -1656,8 +1657,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     /// describes. The record commitments roots from `commitments_anchor_height` on are anchors.
     ///
     /// Reads the record commitments tree's watermark, but no block: the record commitments tree opens
-    /// behind if its maps do not reach the latest block, and [`Self::advance_commitments_tree`] builds
-    /// them.
+    /// behind if its maps do not reach the latest block or are not checked, and
+    /// [`Self::advance_commitments_tree`] builds and checks them.
     fn from_storage(
         storage: B,
         authority_retention: Option<u32>,
