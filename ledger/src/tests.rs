@@ -976,6 +976,9 @@ mod commitments_build {
         assert!(!stopped_at.ready);
         assert!(stopped_at.watermark_height.is_some_and(|height| height < tip));
         let steps = gate.started.load(SeqCst);
+        // The thread does not pause after a step that cleared entries or moved the watermark.
+        assert!(steps >= 3);
+        assert_eq!(gate.pauses.load(SeqCst), 0);
 
         // The drop returns once the thread has ended, however long the thread takes to stop.
         let signal = ledger.commitments_build.signal.clone();
@@ -1283,6 +1286,7 @@ mod commitments_build {
         assert!(!advance.is_finished());
         // A thread that does not pause runs tens of steps per millisecond.
         assert!((steps as u128) < elapsed, "The thread ran {steps} steps in {elapsed} ms");
+        assert!(gate.pauses.load(SeqCst) > 0);
 
         // The tree is ready once the block is committed.
         drop(resume);

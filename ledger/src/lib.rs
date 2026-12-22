@@ -556,6 +556,10 @@ fn build_commitments_tree<N: Network, B: BlockStorage<N>>(
         // A step that moved the watermark, or that cleared entries of maps without a watermark, has more to do.
         let at_tip = progress.watermark_height.is_some() && progress.watermark_height == progress.tip_height;
         if at_tip && previous == Some(progress) {
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                gate.pauses.fetch_add(1, SeqCst);
+            }
             std::thread::sleep(COMMITMENTS_BUILD_STALL_PAUSE);
         }
         previous = Some(progress);
@@ -578,6 +582,8 @@ struct CommitmentsBuildGate {
     started: std::sync::atomic::AtomicUsize,
     /// The steps the thread has finished without an error.
     finished: std::sync::atomic::AtomicUsize,
+    /// The pauses the thread has made between two steps.
+    pauses: std::sync::atomic::AtomicUsize,
     /// For each step, the name of the thread that ran it, and the number of threads of its `rayon` pool.
     pools: Mutex<Vec<(Option<String>, usize)>>,
     /// The time the thread takes to stop, in milliseconds, as a step in progress takes.
