@@ -35,6 +35,7 @@ use k256::{
     ecdsa::{SigningKey, VerifyingKey, signature::hazmat::PrehashSigner},
     elliptic_curve::Generate,
 };
+use p521::ecdsa::{Signature as P521Signature, SigningKey as P521SigningKey, signature::Signer};
 
 type CurrentNetwork = MainnetV0;
 
@@ -177,10 +178,25 @@ fn ecdsa_verify(c: &mut Criterion) {
     bench_opcode(c, "ecdsa.verify.keccak256.raw | 3310-byte message", &process, opcode, input_types, &inputs);
 }
 
+fn ecdsa_verify_p521_sha512(c: &mut Criterion) {
+    let rng = &mut TestRng::default();
+    let process = Process::<CurrentNetwork>::load().unwrap();
+
+    let message = random_bytes(32, rng);
+    let signing_key = P521SigningKey::generate_from_rng(rng);
+    let signature: P521Signature = signing_key.sign(&message);
+    let public_key = signing_key.verifying_key().to_sec1_point(true).as_bytes().to_vec();
+
+    let input_types = ["[u8; 132u32]", "[u8; 67u32]", "[u8; 32u32]"];
+    let inputs = [byte_array(&signature.to_bytes()), byte_array(&public_key), byte_array(&message)];
+    let opcode = "ecdsa.verify.p521.sha512";
+    bench_opcode(c, "ecdsa.verify.p521.sha512 | 32-byte message", &process, opcode, input_types, &inputs);
+}
+
 criterion_group! {
     name = finalize_signature_verify;
     config = Criterion::default().sample_size(100);
-    targets = ecdsa_verify
+    targets = ecdsa_verify, ecdsa_verify_p521_sha512
 }
 
 criterion_main!(finalize_signature_verify);

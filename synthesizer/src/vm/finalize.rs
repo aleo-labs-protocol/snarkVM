@@ -452,6 +452,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         self.maximum_confirmed_transactions.store(maximum, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Sets a hook that runs once, on the sequential operation thread, when this VM or a clone of it next adds a block.
+    /// The hook runs after the VM inserts the block into the block store, and before it finalizes the block.
+    /// The VM holds the process lock only after the hook returns. So a hook that waits can pause an advance of the ledger.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn set_finalize_entry_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.finalize_entry_hook.lock() = Some(Box::new(hook));
+    }
+
     /// Performs atomic speculation over a list of transactions.
     ///
     /// Returns the ratifications, confirmed transactions, aborted transactions,
@@ -1367,13 +1375,15 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             }
         }
 
-        // Before the deployment freeze version, abort a transaction that uses the built-in freeze program,
-        // as a node without the program would. `check_transaction` refuses it too, but `check_speculate`
-        // reconstructs a rejected execution or deployment without calling it. Like `check_transaction`,
+        // Abort a transaction that uses the built-in freeze program before the deployment freeze version, or a
+        // deployment that uses syntax its version does not allow yet, as a node without either would.
+        // `check_transaction` rejects both too, but `check_speculate` reconstructs a rejected execution or
+        // deployment without calling it, and a frozen deployment never reaches it. Like `check_transaction`,
         // this uses the version at the current tip.
-        if let Err(error) = N::CONSENSUS_VERSION(self.block_store().current_block_height())
-            .and_then(|tip_version| Self::ensure_protocol_controls_program_is_active(transaction, tip_version))
-        {
+        if let Err(error) = N::CONSENSUS_VERSION(self.block_store().current_block_height()).and_then(|tip_version| {
+            Self::ensure_protocol_controls_program_is_active(transaction, tip_version)?;
+            Self::ensure_deployment_syntax_is_active(transaction, tip_version)
+        }) {
             return ShouldAbortResult::Abort(error.to_string());
         }
 

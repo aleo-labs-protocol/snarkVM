@@ -156,7 +156,14 @@ pub struct VM<N: Network, C: ConsensusStorage<N>> {
     /// because the sequential worker speculates on its own clone of the VM.
     #[cfg(test)]
     protocol_vote_committee_builds: Arc<std::sync::atomic::AtomicUsize>,
+    /// Runs once, before the VM finalizes the next block that it adds. Shared with the sequential worker.
+    #[cfg(any(test, feature = "test-helpers"))]
+    finalize_entry_hook: Arc<snarkvm_utilities::locks::Mutex<Option<FinalizeEntryHook>>>,
 }
+
+/// A hook that [`VM::set_finalize_entry_hook`] sets.
+#[cfg(any(test, feature = "test-helpers"))]
+type FinalizeEntryHook = Box<dyn FnOnce() + Send>;
 
 impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// Initializes the VM from storage.
@@ -260,6 +267,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             maximum_confirmed_transactions: Arc::new(Self::MAXIMUM_CONFIRMED_TRANSACTIONS.into()),
             #[cfg(test)]
             protocol_vote_committee_builds: Default::default(),
+            #[cfg(any(test, feature = "test-helpers"))]
+            finalize_entry_hook: Default::default(),
         };
 
         // Spawn a thread for sequential operations.
@@ -575,6 +584,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 
             return Err(insert_error);
         };
+
+        #[cfg(any(test, feature = "test-helpers"))]
+        {
+            let finalize_entry_hook = self.finalize_entry_hook.lock().take();
+            if let Some(finalize_entry_hook) = finalize_entry_hook {
+                finalize_entry_hook();
+            }
+        }
 
         // Next, finalize the transactions.
         let finalize_result =
