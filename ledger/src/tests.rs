@@ -422,9 +422,21 @@ fn test_check_next_block_rejects_a_commitments_root() -> Result<()> {
         *block.header().metadata(),
     )?;
     assert_eq!(header.version(), 2);
-    let error = ledger.check_next_block(&with_header(header)?, rng).unwrap_err();
+    let block_with_root = with_header(header)?;
+    let error = ledger.check_next_block(&block_with_root, rng).unwrap_err();
     assert!(format!("{error:#}").contains("Commitments root is present in block 1"), "{error:#}");
     assert_eq!(ledger.latest_height(), 0);
+
+    // An advance without the check rejects the copy too, and stores nothing.
+    let error = ledger.advance_to_next_block(&block_with_root).unwrap_err();
+    assert!(format!("{error:#}").contains("Commitments root is present in block 1"), "{error:#}");
+    assert_eq!(ledger.latest_height(), 0);
+    assert!(!ledger.contains_block_hash(&block_with_root.hash())?);
+    assert_eq!(ledger.vm().block_store().max_height(), Some(0));
+
+    // The block itself is added.
+    ledger.advance_to_next_block(&block)?;
+    assert_eq!(ledger.latest_height(), 1);
     Ok(())
 }
 
