@@ -61,7 +61,10 @@ use snarkvm_synthesizer_program::{
 };
 
 use indexmap::IndexMap;
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 /// It is public for other snarkVM crates, but it is not part of the API, and semver does not cover it.
 #[doc(hidden)]
@@ -75,7 +78,7 @@ pub struct FinalizeTypes<N: Network> {
     destinations: IndexMap<u64, FinalizeType<N>>,
     /// The declared size in bits of each register, indexed by locator.
     /// A future register has size zero. A plaintext type whose size cannot be computed has size `u64::MAX`.
-    register_bits: Vec<u64>,
+    register_bits: Arc<[u64]>,
 }
 
 impl<N: Network> FinalizeTypes<N> {
@@ -103,7 +106,7 @@ impl<N: Network> FinalizeTypes<N> {
 
     /// Returns an instance with no registers.
     fn empty() -> Self {
-        Self { inputs: IndexMap::new(), destinations: IndexMap::new(), register_bits: Vec::new() }
+        Self { inputs: IndexMap::new(), destinations: IndexMap::new(), register_bits: Arc::default() }
     }
 
     /// Returns the number of declared input and destination registers.
