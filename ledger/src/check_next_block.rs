@@ -60,6 +60,8 @@ pub enum CheckBlockError<N: Network> {
     InvalidPrefix { index: usize, error: Box<CheckBlockError<N>> },
     #[error("The block contains solution '{solution_id}', but it already exists in the ledger")]
     SolutionAlreadyExists { solution_id: SolutionID<N> },
+    #[error("Block {height} contains solutions, but the prover puzzle is retired from {}", ConsensusVersion::V25)]
+    SolutionsAfterPuzzleRetirement { height: u32 },
     #[error("Failed to speculate over unconfirmed transactions - {inner}")]
     SpeculationFailed { inner: anyhow::Error },
     #[error("Failed to verify block - {inner}")]
@@ -232,6 +234,12 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         // Also ensure the round is valid, otherwise speculation on transactions will fail with a cryptic error.
         if block.round() <= latest_block.round() {
             return Err(CheckBlockError::InvalidRound { new: block.round(), previous: latest_block.round() });
+        }
+
+        // From V25, the prover puzzle is retired, so reject a block with solutions before speculating on it.
+        // `Block::verify` repeats this check for callers that do not go through the ledger.
+        if N::CONSENSUS_VERSION(block.height())? >= ConsensusVersion::V25 && block.solutions().is_some() {
+            return Err(CheckBlockError::SolutionsAfterPuzzleRetirement { height: block.height() });
         }
 
         // Ensure the solutions do not already exist.
