@@ -267,11 +267,12 @@ impl<N: Network> RegistersTrait<N> for FinalizeRegisters<N> {
                 // Ensure the register does not already exist.
                 ensure!(!self.registers.contains_key(locator), "Cannot write to occupied register '{register}'");
 
+                let consensus_version = N::CONSENSUS_VERSION(self.state().block_height())?;
                 // Ensure the type of the register is valid.
                 match (self.finalize_types.get_type(stack, register), &stack_value) {
                     // Ensure the plaintext value matches the plaintext type.
                     (Ok(FinalizeType::Plaintext(mut plaintext_type)), Value::Plaintext(plaintext_value)) => {
-                        if N::CONSENSUS_VERSION(self.state().block_height())? < ConsensusVersion::V13 {
+                        if consensus_version < ConsensusVersion::V13 {
                             // Pre-V13, the `ExternalStruct` type did not exist. If the type happens to be qualified in
                             // `get_type` above, we need to unqualify it (i.e. `ExternalStruct` becomes `Struct`) in order
                             // to obtain the same behavior we had pre-V13.
@@ -294,6 +295,23 @@ impl<N: Network> RegistersTrait<N> for FinalizeRegisters<N> {
                     // Ensure the register is defined.
                     (Err(error), _) => bail!("Register '{register}' is missing a type definition: {error}"),
                 };
+
+                // From `ConsensusVersion::V25`, charge the declared size of the register against the budget.
+                if consensus_version >= ConsensusVersion::V25 {
+                    let register_bits = self.finalize_types.get_register_bits(*locator)?;
+                    let stored_bits = self
+                        .stored_bits
+                        .get()
+                        .checked_add(register_bits)
+                        .filter(|stored_bits| *stored_bits <= N::MAX_FINALIZE_REGISTER_BITS)
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "Storing '{register}' exceeds the limit of {} bits in finalize registers",
+                                N::MAX_FINALIZE_REGISTER_BITS
+                            )
+                        })?;
+                    self.stored_bits.set(stored_bits);
+                }
 
                 // Store the plaintext value.
                 match self.registers.insert(*locator, stack_value) {
@@ -424,6 +442,7 @@ mod tests {
             function_name,
             stack.get_finalize_types(&function_name).unwrap(),
             Some(0),
+            Default::default(),
         );
         for (index, input) in inputs.into_iter().enumerate() {
             registers.store(stack, &Register::Locator(index as u64), input).unwrap();
@@ -615,5 +634,62 @@ finalize run:
             let error = check_register(&registers, &stack, operand, Borrows::Neither).unwrap_err();
             assert_eq!(error.to_string(), expected);
         }
+    }
+
+    #[test]
+    fn test_store_charges_the_encoded_size_from_v25() {
+        let program = Program::<CurrentNetwork>::from_str(
+            "program testing.aleo;
+function run:
+    input r0 as [boolean; 2048u32].public;
+    input r1 as boolean.public;
+    async run r0 r1 into r2;
+    output r2 as testing.aleo/run.future;
+finalize run:
+    input r0 as [boolean; 2048u32].public;
+    input r1 as boolean.public;
+    assert.eq r1 r1;",
+        )
+        .unwrap();
+        let stack = Stack::new(&Process::load().unwrap(), &program).unwrap();
+        let function_name = Identifier::from_str("run").unwrap();
+        let array = Value::<CurrentNetwork>::from_str(&format!("[ {} ]", vec!["false"; 2048].join(", "))).unwrap();
+        let boolean = Value::<CurrentNetwork>::from_str("true").unwrap();
+        let registers_at = |height: u32, stored_bits: u64| {
+            FinalizeRegisters::<CurrentNetwork>::new(
+                FinalizeGlobalState::from(u64::from(height), height, None, [0; 32], None, None),
+                Some(<CurrentNetwork as Network>::TransitionID::default()),
+                function_name,
+                stack.get_finalize_types(&function_name).unwrap(),
+                Some(0),
+                Rc::new(Cell::new(stored_bits)),
+            )
+        };
+
+        // An element of a boolean array is charged 16 + 27 bits of its encoding, not its 1 raw bit.
+        let array_bits = 2 + 32 + 2048 * (16 + 2 + 8 + 16 + 1);
+        let boolean_bits = 2 + 8 + 16 + 1;
+        let v25 = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap();
+        let mut registers = registers_at(v25, 0);
+        registers.store(&stack, &Register::Locator(0), array.clone()).unwrap();
+        assert_eq!(registers.stored_bits().get(), array_bits);
+        registers.store(&stack, &Register::Locator(1), boolean.clone()).unwrap();
+        assert_eq!(registers.stored_bits().get(), array_bits + boolean_bits);
+
+        // Before V25, nothing is charged.
+        let mut registers = registers_at(v25 - 1, 0);
+        registers.store(&stack, &Register::Locator(0), array.clone()).unwrap();
+        assert_eq!(registers.stored_bits().get(), 0);
+
+        // A store that reaches the cap succeeds, and a store that goes over it fails and charges nothing.
+        let max = CurrentNetwork::MAX_FINALIZE_REGISTER_BITS;
+        let mut registers = registers_at(v25, max - array_bits);
+        registers.store(&stack, &Register::Locator(0), array.clone()).unwrap();
+        assert_eq!(registers.stored_bits().get(), max);
+        let mut registers = registers_at(v25, max - array_bits + 1);
+        let error = registers.store(&stack, &Register::Locator(0), array).unwrap_err();
+        assert!(error.to_string().contains("exceeds the limit"), "{error}");
+        assert_eq!(registers.stored_bits().get(), max - array_bits + 1);
+        assert!(registers.registers.is_empty());
     }
 }

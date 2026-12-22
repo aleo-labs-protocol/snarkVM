@@ -53,14 +53,33 @@ impl<N: Network> PlaintextType<N> {
         get_struct: &impl Fn(&C, &Identifier<N>) -> Result<StructType<N>>,
         get_external_struct: &impl Fn(&C, &Locator<N>) -> Result<(C, StructType<N>)>,
     ) -> Result<usize> {
-        let mut memoized = HashMap::new();
+        self.size_in_bits_with_context_memoized(
+            context,
+            program_id,
+            get_struct,
+            get_external_struct,
+            &mut HashMap::new(),
+        )
+    }
+
+    /// Returns the encoded bit size, as `size_in_bits_with_context` does, reusing the struct sizes in `memoized`.
+    /// Struct sizes are keyed by their fully qualified name, so one map can serve every type resolved from the
+    /// same set of programs.
+    pub fn size_in_bits_with_context_memoized<C>(
+        &self,
+        context: &C,
+        program_id: &impl Fn(&C) -> ProgramID<N>,
+        get_struct: &impl Fn(&C, &Identifier<N>) -> Result<StructType<N>>,
+        get_external_struct: &impl Fn(&C, &Locator<N>) -> Result<(C, StructType<N>)>,
+        memoized: &mut HashMap<PlaintextType<N>, (usize, usize)>,
+    ) -> Result<usize> {
         let (size, _) = self.size_in_bits_scoped(
             context,
             &|context| Some(program_id(context)),
             get_struct,
             get_external_struct,
             0,
-            &mut memoized,
+            memoized,
         )?;
         Ok(size)
     }

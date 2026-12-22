@@ -13,8 +13,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use console::network::varuna_version_from_consensus;
+use console::{
+    network::varuna_version_from_consensus,
+    program::{Ciphertext, Entry},
+};
 use snarkvm_algorithms::{crypto_hash::Sha256Writer, snark::varuna::VarunaVersion};
+use snarkvm_ledger_block::{Input, Output, Transition};
 use snarkvm_synthesizer_process::aleo_protocol_controls::{
     DEPLOYMENT_FREEZE_CONSENSUS_VERSION,
     PROTOCOL_CONTROLS_PROGRAM_ID,
@@ -207,8 +211,53 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 !deployment.program().contains_v25_syntax(),
                 "Invalid deployment transaction '{id}' - program uses syntax that is not allowed before `ConsensusVersion::V25`"
             );
+            // `check_transaction` also applies the lower limits of earlier versions.
+            Self::ensure_program_arrays_fit(id, deployment.program(), Self::max_array_elements_before_v25()?)?;
         }
         Ok(())
+    }
+
+    /// Ensures that the transitions of a transaction carry no array that the given consensus version does not allow
+    /// yet.
+    ///
+    /// A block stores the transitions of a rejected execution, and a node on a build that predates the larger arrays
+    /// cannot decode that block. `check_speculate` reconstructs a rejected execution without `check_transaction`, so
+    /// `should_abort_transaction` runs this for every transaction.
+    pub(super) fn ensure_transition_arrays_are_active(
+        transaction: &Transaction<N>,
+        consensus_version: ConsensusVersion,
+    ) -> Result<()> {
+        if consensus_version >= ConsensusVersion::V25 {
+            return Ok(());
+        }
+        let max_array_elements = Self::max_array_elements_before_v25()?;
+        for transition in transaction.transitions() {
+            ensure!(
+                !transition_exceeds_max_array_size(transition, max_array_elements),
+                "Invalid transaction '{}' - transition '{}' carries an array that exceeds the maximum allowed size of {max_array_elements} elements",
+                transaction.id(),
+                transition.id(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Ensures that no array type declared in the program of deployment `id` has more than `max_array_elements`.
+    fn ensure_program_arrays_fit(id: &N::TransactionID, program: &Program<N>, max_array_elements: usize) -> Result<()> {
+        ensure!(
+            !program.exceeds_max_array_size(u32::try_from(max_array_elements)?),
+            "Invalid deployment transaction '{id}' - program contains an array that exceeds the maximum allowed size of {max_array_elements} elements",
+        );
+        Ok(())
+    }
+
+    /// Returns the largest number of elements that an array may have before `ConsensusVersion::V25`.
+    ///
+    /// No build released before V25 decodes a larger array, at any consensus version. A lower limit could abort a
+    /// transaction that an existing block lists as rejected.
+    fn max_array_elements_before_v25() -> Result<usize> {
+        consensus_config_value_by_version!(N, MAX_ARRAY_ELEMENTS, ConsensusVersion::V24)
+            .ok_or_else(|| anyhow!("Missing consensus config value: MAX_ARRAY_ELEMENTS"))
     }
 
     /// Verifies the transaction in the VM. On failure, returns an error.
@@ -576,10 +625,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 {
                     let max_array_elements = consensus_config_value!(N, MAX_ARRAY_ELEMENTS, current_block_height)
                         .ok_or_else(|| anyhow!("Missing consensus config value: MAX_ARRAY_ELEMENTS"))?;
-                    ensure!(
-                        !deployment.program().exceeds_max_array_size(u32::try_from(max_array_elements)?),
-                        "Invalid deployment transaction '{id}' - program contains an array that exceeds the maximum allowed size of {max_array_elements} elements",
-                    );
+                    Self::ensure_program_arrays_fit(id, deployment.program(), max_array_elements)?;
                 }
 
                 // Ensure the program size is bounded properly based on the current block height.
@@ -1144,6 +1190,64 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     }
 }
 
+/// Returns `true` if a value of `transition` contains an array of more than `max_array_elements` elements.
+fn transition_exceeds_max_array_size<N: Network>(transition: &Transition<N>, max_array_elements: usize) -> bool {
+    let plaintext = |plaintext: &Plaintext<N>| plaintext_exceeds_max_array_size(plaintext, max_array_elements);
+    let record = |record: &Record<N, Ciphertext<N>>| {
+        record.data().values().any(|entry| match entry {
+            Entry::Constant(value) | Entry::Public(value) => plaintext(value),
+            Entry::Private(_) => false,
+        })
+    };
+    transition.inputs().iter().any(|input| match input {
+        Input::Constant(_, value) | Input::Public(_, value) => value.as_ref().is_some_and(plaintext),
+        Input::Private(..)
+        | Input::Record(..)
+        | Input::ExternalRecord(..)
+        | Input::DynamicRecord(..)
+        | Input::RecordWithDynamicID(..)
+        | Input::ExternalRecordWithDynamicID(..) => false,
+    }) || transition.outputs().iter().any(|output| match output {
+        Output::Constant(_, value) | Output::Public(_, value) => value.as_ref().is_some_and(plaintext),
+        Output::Record(_, _, value, _) | Output::RecordWithDynamicID(_, _, value, _, _) => {
+            value.as_ref().is_some_and(record)
+        }
+        Output::Future(_, value) => {
+            value.as_ref().is_some_and(|future| future_exceeds_max_array_size(future.arguments(), max_array_elements))
+        }
+        Output::Private(..)
+        | Output::ExternalRecord(..)
+        | Output::DynamicRecord(..)
+        | Output::ExternalRecordWithDynamicID(..) => false,
+    })
+}
+
+/// Returns `true` if the arguments of a future contain an array of more than `max_array_elements` elements.
+fn future_exceeds_max_array_size<N: Network>(arguments: &[Argument<N>], max_array_elements: usize) -> bool {
+    arguments.iter().any(|argument| match argument {
+        Argument::Plaintext(value) => plaintext_exceeds_max_array_size(value, max_array_elements),
+        Argument::Future(future) => future_exceeds_max_array_size(future.arguments(), max_array_elements),
+        Argument::DynamicFuture(future) => future
+            .arguments()
+            .as_ref()
+            .is_some_and(|arguments| future_exceeds_max_array_size(arguments, max_array_elements)),
+    })
+}
+
+/// Returns `true` if `plaintext` contains an array of more than `max_array_elements` elements.
+fn plaintext_exceeds_max_array_size<N: Network>(plaintext: &Plaintext<N>, max_array_elements: usize) -> bool {
+    match plaintext {
+        Plaintext::Literal(..) => false,
+        Plaintext::Struct(members, _) => {
+            members.values().any(|member| plaintext_exceeds_max_array_size(member, max_array_elements))
+        }
+        Plaintext::Array(elements, _) => {
+            elements.len() > max_array_elements
+                || elements.iter().any(|element| plaintext_exceeds_max_array_size(element, max_array_elements))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1153,6 +1257,7 @@ mod tests {
     use console::{
         account::Address,
         algorithms::{ECDSASignature, Keccak256},
+        program::{DynamicFuture, Future},
         types::Field,
     };
     use snarkvm_ledger_block::{Input, Transaction, Transition};
@@ -1162,6 +1267,49 @@ mod tests {
     use k256::elliptic_curve::Generate;
 
     type CurrentNetwork = test_helpers::CurrentNetwork;
+
+    #[test]
+    fn test_values_exceed_max_array_size() {
+        let byte = Plaintext::<CurrentNetwork>::from(Literal::U8(U8::new(0)));
+        let array = |elements: Vec<Plaintext<CurrentNetwork>>| Plaintext::Array(elements, Default::default());
+        let structure = |member: Plaintext<CurrentNetwork>| {
+            Plaintext::Struct(
+                [(Identifier::from_str("member").unwrap(), member)].into_iter().collect(),
+                Default::default(),
+            )
+        };
+        let max = 16;
+        // The limit bounds the length of each array, not the number of elements in all of them.
+        for (plaintext, expected) in [
+            (byte.clone(), false),
+            (array(vec![byte.clone(); max]), false),
+            (array(vec![byte.clone(); max + 1]), true),
+            (array(vec![array(vec![byte.clone(); max]); max]), false),
+            (array(vec![structure(array(vec![byte.clone(); max + 1]))]), true),
+            (structure(array(vec![byte.clone(); max])), false),
+        ] {
+            assert_eq!(plaintext_exceeds_max_array_size(&plaintext, max), expected, "{plaintext}");
+            let future =
+                Future::new(ProgramID::from_str("testing.aleo").unwrap(), Identifier::from_str("run").unwrap(), vec![
+                    Argument::Plaintext(plaintext.clone()),
+                ]);
+            let zero = Field::zero();
+            let dynamic = DynamicFuture::new_unchecked(
+                zero,
+                zero,
+                zero,
+                zero,
+                Some(vec![Argument::Plaintext(plaintext.clone())]),
+            );
+            for arguments in
+                [vec![Argument::Plaintext(plaintext.clone())], vec![Argument::Future(future.clone())], vec![
+                    Argument::DynamicFuture(dynamic),
+                ]]
+            {
+                assert_eq!(future_exceeds_max_array_size(&arguments, max), expected, "{plaintext}");
+            }
+        }
+    }
 
     #[test]
     #[ignore = "slow"]
@@ -1393,6 +1541,7 @@ finalize verify:
                         name,
                         stack.get_finalize_types(&name).expect("valid test fixture"),
                         None,
+                        Default::default(),
                     );
                     let values = [
                         key_value.clone(),

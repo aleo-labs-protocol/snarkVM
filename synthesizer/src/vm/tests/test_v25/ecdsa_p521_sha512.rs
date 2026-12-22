@@ -68,7 +68,7 @@ fn byte_array(hex: &str) -> Value<CurrentNetwork> {
 fn test_ecdsa_p521_sha512() {
     let rng = &mut TestRng::default();
     let caller_private_key = sample_genesis_private_key();
-    let vm = deploy_across_v25(&Program::from_str(PROGRAM).unwrap(), rng);
+    let vm = deploy_across_v25(&Program::from_str(PROGRAM).unwrap(), V25_SYNTAX_ERROR, rng);
 
     // Each case is a (key in `results`, signature, message, expected result).
     let cases = [
