@@ -153,7 +153,9 @@
 //! watermark and the length before it reads the nodes, so a file from another state of the store, or of
 //! another length, costs one read.
 //!
-//! The tree the steps build while the tree is *behind* is not cached.
+//! A tree without leaves is neither written nor loaded: its rebuild hashes nothing, and a file for it
+//! has no leaf to check against the leaf map. The tree the steps build while the tree is *behind* is not
+//! cached.
 //!
 //! # Locks
 //!
@@ -934,6 +936,8 @@ fn load_cached_commitments_tree<N: Network, B: BlockStorage<N>>(
         watermark.height,
         watermark.block_hash
     );
+    // No leaf of such a file could be checked against the leaf map.
+    ensure!(leaves > 0, "A tree without leaves is not loaded from a cache file");
     // The watermark fixes the length of the file, so a file of another length is not read further.
     let expected_length = commitments_tree_cache_length(watermark)?;
     ensure!(
@@ -1098,8 +1102,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 
     /// Writes the record commitments tree to its cache file, from which the next open loads it. Writes
     /// nothing, and leaves a file from before in place, if the store keeps no cache file, if the tree is
-    /// behind, or if the trees are not at the stored watermark: while a batch is open, the trees hold
-    /// blocks that the stored watermark does not, or lack blocks that it holds.
+    /// behind or has no leaves, or if the trees are not at the stored watermark: while a batch is open,
+    /// the trees hold blocks that the stored watermark does not, or lack blocks that it holds.
     ///
     /// A file from before is the tree of the watermark it names, and an open loads it only under that
     /// watermark.
@@ -1125,7 +1129,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             let at_watermark = Some(watermark.height) == tip_height(&trees)?
                 && u64::try_from(tree.number_of_leaves())? == watermark.leaves
                 && trees.block.prove(usize::try_from(watermark.height)?, &watermark.block_hash.to_bits_le()).is_ok();
-            if !at_watermark {
+            // A tree without leaves has no leaf for the open to check, and is rebuilt at no cost.
+            if !at_watermark || watermark.leaves == 0 {
                 return Ok(());
             }
             (watermark, tree.to_state().into_owned())
@@ -4664,6 +4669,32 @@ mod tests {
             size_checked: true,
         };
         assert!(commitments_tree_cache_length(&watermark).unwrap() > u128::from(u64::MAX));
+    }
+
+    /// Ensures a tree without leaves is neither written to a cache file nor loaded from one: the loader has
+    /// no leaf of such a file to check, so the file could hold any top node.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_tree_without_leaves_is_not_cached() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let (store, storage_mode) = rocks_with(&blocks, None);
+        let path = cache_file(&storage_mode);
+        let watermark = CommitmentsWatermark { leaves: 0, ..maps(&store.storage).watermark.unwrap() };
+        let empty = tree_of(&[]);
+
+        // The file that the writer would write for the tree loads no tree.
+        std::fs::write(&path, cache_bytes(&watermark, &empty)).unwrap();
+        let error = load_cached_commitments_tree(&store.storage, &path, &watermark).err().unwrap();
+        assert!(error.to_string().contains("without leaves"), "{error}");
+        std::fs::remove_file(&path).unwrap();
+
+        // The store writes no file while its tree has no leaves, at the watermark of the latest block.
+        set_watermark(&store.storage, Some(watermark));
+        store.trees.write().commitments = Some(empty);
+        store.cache_block_tree().unwrap();
+        assert!(block_tree_cache_file(&storage_mode).exists());
+        assert!(!path.exists());
     }
 
     /// Returns the first leaf index of a tree of `leaves` leaves that is not checked against the leaf map.
