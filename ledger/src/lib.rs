@@ -120,6 +120,11 @@ const COMMITMENTS_BUILD_STEP_HEIGHTS: u32 = if cfg!(test) { 4 } else { 1_000 };
 /// The least time between two progress logs of the build of the record commitments tree.
 const COMMITMENTS_BUILD_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
+/// The pause of the build of the record commitments tree before its next step, after a step that changed
+/// nothing with the maps at the latest block. Such a step waits for the block store: the tree becomes ready
+/// only between the commit of one block and the insert of the next.
+const COMMITMENTS_BUILD_STALL_PAUSE: Duration = Duration::from_millis(5);
+
 /// Options describing the deterministic dev committee to install on a [`Ledger`].
 ///
 /// Installs an override that is returned by [`Ledger::get_committee_for_round`]
@@ -473,7 +478,9 @@ impl CommitmentsBuild {
 /// Runs the steps that build the record commitments tree of `store`, until the tree is ready or `signal`
 /// says to stop. Returns whether the tree is ready.
 ///
-/// The steps run on a `rayon` pool of this thread, with as many threads as the global pool has.
+/// The steps run on a `rayon` pool of this thread, with as many threads as the global pool has. One step
+/// follows the other, with a pause of [`COMMITMENTS_BUILD_STALL_PAUSE`] only after a step that left the
+/// tree behind with the maps at the latest block, as the step before it did.
 fn build_commitments_tree<N: Network, B: BlockStorage<N>>(
     store: &BlockStore<N, B>,
     signal: &CommitmentsBuildSignal,
@@ -487,6 +494,7 @@ fn build_commitments_tree<N: Network, B: BlockStorage<N>>(
         .build()?;
     let timer = Instant::now();
     let mut logged = timer;
+    let mut previous = None;
     loop {
         #[cfg(test)]
         if let Some(gate) = gate {
@@ -524,6 +532,12 @@ fn build_commitments_tree<N: Network, B: BlockStorage<N>>(
             );
             logged = Instant::now();
         }
+        // A step that moved the watermark, or that cleared entries of maps without a watermark, has more to do.
+        let at_tip = progress.watermark_height.is_some() && progress.watermark_height == progress.tip_height;
+        if at_tip && previous == Some(progress) {
+            std::thread::sleep(COMMITMENTS_BUILD_STALL_PAUSE);
+        }
+        previous = Some(progress);
     }
 }
 

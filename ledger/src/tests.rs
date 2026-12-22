@@ -1107,6 +1107,46 @@ mod commitments_build {
         Ok(())
     }
 
+    /// Ensures the thread pauses between its steps while the store holds a block between its insert and its
+    /// commit: with the maps at the latest block, no step can make the tree ready before that commit. The tree
+    /// is ready after it.
+    #[test]
+    fn test_commitments_build_pauses_while_a_block_is_added() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let tip = FIRST_RECORD_HEIGHT;
+        let (ledger, mut chain) = sample_chain(tip, &[tip], rng);
+        let (ledger, gate) = reload_behind(ledger, &chain, true);
+        let gate = gate.unwrap();
+
+        // The finalize of the next block is held, so the store holds the block without its commit.
+        let block = prepare_block(&ledger, &chain.validators, true, rng)?;
+        let (paused, resume) = pause_next_finalize(&ledger);
+        let advance = spawn_advance(&ledger, &block);
+        wait_for_paused_finalize(&ledger, &paused);
+
+        // The maps reach the latest block, and the tree stays behind.
+        gate.open();
+        wait_until(|| progress(&ledger).watermark_height == Some(tip));
+        let (steps, timer) = (gate.finished.load(SeqCst), Instant::now());
+        thread::sleep(std::time::Duration::from_millis(500));
+        let steps = gate.finished.load(SeqCst) - steps;
+        let elapsed = timer.elapsed().as_millis();
+        assert!(!progress(&ledger).ready);
+        assert!(!advance.is_finished());
+        // A thread that does not pause runs tens of steps per millisecond.
+        assert!((steps as u128) < elapsed, "The thread ran {steps} steps in {elapsed} ms");
+
+        // The tree is ready once the block is committed.
+        drop(resume);
+        advance.join().unwrap()?;
+        chain.blocks.push(block);
+        wait_for_build(&ledger);
+        let reference = inserted_ledger(&chain, &chain.blocks);
+        assert_eq!(snapshot(&ledger), snapshot(&reference));
+        assert_eq!(progress(&ledger).watermark_height, Some(tip + 1));
+        Ok(())
+    }
+
     /// Ensures removals of blocks from the block store while the thread builds the record commitments tree,
     /// above the watermark, below it, and beside a running step, leave the build to finish, with the tree
     /// that inserts of the remaining blocks give.
