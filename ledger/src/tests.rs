@@ -59,6 +59,7 @@ use snarkvm_utilities::try_vm_runtime;
 use anyhow::Context;
 use indexmap::IndexMap;
 use rand::seq::SliceRandom;
+use std::sync::atomic::Ordering::SeqCst;
 
 use crate::test_helpers::{LedgerType, TestChainBuilder, chain_builder::GenerateBlocksOptions};
 
@@ -597,9 +598,8 @@ fn test_headers_keep_their_commitments_roots_after_a_reload() -> Result<()> {
     Ok(())
 }
 
-/// Ensures a ledger whose record commitments tree is behind fails to prepare and to check a block from
-/// `ConsensusVersion::V25` on, with an error that names the tree of this node, and that it prepares and
-/// checks the block once the steps have built the tree.
+/// Ensures a ledger whose store holds maps of another anchor height builds the record commitments tree
+/// again by itself, and after that checks, prepares, and adds a block from `ConsensusVersion::V25` on.
 ///
 /// The test runs itself as two child processes over one store. The first writes blocks with the default
 /// test heights. The second starts `ConsensusVersion::V25` one block later, so the store's root maps do
@@ -635,24 +635,18 @@ fn test_behind_commitments_tree_from_v25() -> Result<()> {
             return Ok(());
         }
 
-        // The anchor height follows the heights of this process, and the store's maps do not match it.
+        // The anchor height follows the heights of this process, and the store's maps do not match it, so
+        // the ledger builds the tree.
         assert_eq!(v25_height, default_v25_height + 1);
         assert_eq!(store.commitments_anchor_height(), Some(default_v25_height));
         assert_eq!(ledger.latest_height(), tip);
-        assert!(store.current_commitments_root().is_err());
+        assert!(ledger.commitments_build.thread.lock().is_some());
 
+        // The thread holds `running` until it ends.
+        drop(ledger.commitments_build.signal.running.read());
+        assert!(store.commitments_progress()?.ready);
         let block = Block::<CurrentNetwork>::from_bytes_le(&std::fs::read(block_file)?)?;
         assert_eq!(block.height(), tip + 1);
-        for error in [prepare(rng).unwrap_err(), ledger.check_next_block(&block, rng).unwrap_err()] {
-            let expected = format!("This node cannot compute the commitments root of block {}", tip + 1);
-            assert!(error.to_string().contains(&expected), "{error}");
-            assert!(format!("{error:#}").contains("The record commitments tree is still being built"), "{error:#}");
-        }
-        assert_eq!(ledger.latest_height(), tip);
-
-        // The steps build the tree.
-        let ready = (0..1000).any(|_| store.advance_commitments_tree(8).unwrap().ready);
-        assert!(ready, "The record commitments tree is not ready after 1,000 steps");
         ledger.check_next_block(&block, rng)?;
         assert_eq!(prepare(rng)?.header().commitments_root(), block.header().commitments_root());
         ledger.advance_to_next_block(&block)?;
@@ -683,6 +677,324 @@ fn test_behind_commitments_tree_from_v25() -> Result<()> {
         assert!(stdout.contains("1 passed"), "{role} ran no test: {stdout}");
     }
     Ok(())
+}
+
+/// Ensures a ledger over a store whose record commitments tree is ready starts no thread to build it.
+#[test]
+fn test_ready_commitments_tree_starts_no_thread() -> Result<()> {
+    let rng = &mut TestRng::default();
+    let crate::test_helpers::TestEnv { ledger, validators, .. } = crate::test_helpers::sample_test_env(rng);
+    let build = &ledger.commitments_build;
+    assert!(build.thread.lock().is_none());
+    assert_eq!(*build.signal.state.lock(), crate::CommitmentsBuildState::Idle);
+    assert!(build.signal.ready.load(SeqCst));
+    assert!(ledger.vm().block_store().commitments_progress()?.ready);
+
+    crate::test_helpers::advance_to_height(&ledger, &validators, 2, rng);
+    assert!(build.thread.lock().is_none());
+    Ok(())
+}
+
+/// Tests of the thread that builds the record commitments tree.
+/// Only a store that holds blocks opens with the tree behind, so the tests use RocksDB.
+#[cfg(feature = "rocks")]
+mod commitments_build {
+    use super::*;
+    use crate::{CommitmentsBuildGate, CommitmentsBuildState};
+
+    use snarkvm_ledger_store::{
+        BlockMetadataKey,
+        BlockStorage,
+        CommitmentsTreeProgress,
+        helpers::{Map, rocksdb::BlockDB},
+    };
+
+    use std::sync::Arc;
+
+    /// A chain in a RocksDB store: what a test needs to load its ledger again, and to add its blocks to
+    /// another ledger.
+    struct Chain {
+        storage_mode: StorageMode,
+        genesis: Block<CurrentNetwork>,
+        validators: Vec<PrivateKey<CurrentNetwork>>,
+        /// The blocks above genesis.
+        blocks: Vec<Block<CurrentNetwork>>,
+    }
+
+    /// The root of the record commitments tree of a ledger's store, its number of leaves, and its progress.
+    type Snapshot = (Field<CurrentNetwork>, Option<u64>, CommitmentsTreeProgress);
+
+    /// The first height at which a block of the test chain accepts the transaction of [`prepare_block`].
+    const FIRST_RECORD_HEIGHT: u32 = 12;
+
+    /// Returns the next block of `ledger`, with a transaction that creates a record if `with_record`. The
+    /// block must be at [`FIRST_RECORD_HEIGHT`] or above.
+    fn prepare_block(
+        ledger: &CurrentLedger,
+        validators: &[PrivateKey<CurrentNetwork>],
+        with_record: bool,
+        rng: &mut TestRng,
+    ) -> Result<Block<CurrentNetwork>> {
+        let transactions = match with_record {
+            true => vec![sample_transfer_public_to_private(ledger, &validators[0], rng)],
+            false => vec![],
+        };
+        let block = prepare_quorum_block(ledger, validators, vec![], transactions, rng)?;
+        assert_eq!(block.transactions().num_accepted(), usize::from(with_record));
+        Ok(block)
+    }
+
+    /// Adds blocks to `ledger` up to `tip`, and records them in `chain`. The blocks at `record_heights`
+    /// each create a record.
+    fn extend(ledger: &CurrentLedger, chain: &mut Chain, tip: u32, record_heights: &[u32], rng: &mut TestRng) {
+        while ledger.latest_height() < tip {
+            let with_record = record_heights.contains(&(ledger.latest_height() + 1));
+            let block = prepare_block(ledger, &chain.validators, with_record, rng).unwrap();
+            ledger.advance_to_next_block(&block).unwrap();
+            chain.blocks.push(block);
+        }
+    }
+
+    /// Returns a new ledger in RocksDB, with blocks up to `tip`, and its chain. Inserts write the maps of
+    /// its record commitments tree.
+    fn sample_chain(tip: u32, record_heights: &[u32], rng: &mut TestRng) -> (CurrentLedger, Chain) {
+        let (validators, genesis) = crate::test_helpers::sample_genesis_committee();
+        let storage_mode = StorageMode::new_test(None);
+        let ledger = CurrentLedger::load(genesis.clone(), storage_mode.clone()).unwrap();
+        assert!(ledger.commitments_build.thread.lock().is_none());
+        let mut chain = Chain { storage_mode, genesis, validators, blocks: Vec::new() };
+        extend(&ledger, &mut chain, tip, record_heights, rng);
+        (ledger, chain)
+    }
+
+    /// Returns a new ledger in another RocksDB store, to which the genesis block of `chain` and `blocks`
+    /// were added. Inserts write the maps of its record commitments tree.
+    fn inserted_ledger(chain: &Chain, blocks: &[Block<CurrentNetwork>]) -> CurrentLedger {
+        let ledger = CurrentLedger::load(chain.genesis.clone(), StorageMode::new_test(None)).unwrap();
+        for block in blocks {
+            ledger.advance_to_next_block(block).unwrap();
+        }
+        ledger
+    }
+
+    /// Returns the snapshot of the record commitments tree of `ledger`, which is ready.
+    fn snapshot(ledger: &CurrentLedger) -> Snapshot {
+        let store = ledger.vm().block_store();
+        let progress = store.commitments_progress().unwrap();
+        let leaves = store.get_commitment_count(progress.tip_height.unwrap()).unwrap();
+        (store.current_commitments_root().unwrap(), leaves, progress)
+    }
+
+    /// Returns the progress of the record commitments tree of `ledger`.
+    fn progress(ledger: &CurrentLedger) -> CommitmentsTreeProgress {
+        ledger.vm().block_store().commitments_progress().unwrap()
+    }
+
+    /// Closes `ledger`, removes the watermark of its record commitments tree, and loads the ledger again.
+    /// Its tree opens behind, as in a store that an earlier version wrote, and its steps clear the maps and
+    /// build them from every block. With `hold`, the build waits at the returned gate.
+    fn reload_behind(
+        ledger: CurrentLedger,
+        chain: &Chain,
+        hold: bool,
+    ) -> (CurrentLedger, Option<Arc<CommitmentsBuildGate>>) {
+        drop(ledger);
+        let storage = BlockDB::<CurrentNetwork>::open(chain.storage_mode.clone()).unwrap();
+        storage.block_metadata_map().remove(&BlockMetadataKey::CommitmentsTree).unwrap();
+        drop(storage);
+        let gate = hold.then(CommitmentsBuildGate::hold_next_build);
+        let ledger = CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone()).unwrap();
+        assert!(ledger.commitments_build.thread.lock().is_some());
+        if hold {
+            // The thread holds `running` from before the load returns.
+            assert!(ledger.commitments_build.signal.running.try_read().is_none());
+            assert_eq!(*ledger.commitments_build.signal.state.lock(), CommitmentsBuildState::Running);
+            assert!(!progress(&ledger).ready);
+        }
+        (ledger, gate)
+    }
+
+    /// Waits until the thread that builds the record commitments tree of `ledger` ends.
+    fn wait_for_build(ledger: &CurrentLedger) {
+        drop(ledger.commitments_build.signal.running.read());
+    }
+
+    /// Ensures a ledger loaded over a store whose record commitments tree is behind builds the tree without
+    /// a call from outside, to the root, the number of leaves, and the watermark that inserts gave it, and
+    /// that the next load starts no thread.
+    #[test]
+    fn test_load_builds_a_behind_commitments_tree() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        let tip = v25_height + 1;
+        let record_heights = [FIRST_RECORD_HEIGHT, v25_height - 1, v25_height, tip];
+        let (ledger, chain) = sample_chain(tip, &record_heights, rng);
+        let expected = snapshot(&ledger);
+        let ready = CommitmentsTreeProgress { ready: true, watermark_height: Some(tip), tip_height: Some(tip) };
+        assert_eq!(expected.2, ready);
+        let genesis_leaves = ledger.vm().block_store().get_commitment_count(0)?.unwrap();
+        assert_eq!(expected.1, Some(genesis_leaves + 4));
+
+        let (ledger, _) = reload_behind(ledger, &chain, false);
+        wait_for_build(&ledger);
+        assert_eq!(*ledger.commitments_build.signal.state.lock(), CommitmentsBuildState::Idle);
+        assert!(ledger.commitments_build.signal.ready.load(SeqCst));
+        assert_eq!(snapshot(&ledger), expected);
+
+        // The ledger checks and adds the next block.
+        let block = prepare_block(&ledger, &chain.validators, true, rng)?;
+        ledger.check_next_block(&block, rng)?;
+        ledger.advance_to_next_block(&block)?;
+        let store = ledger.vm().block_store();
+        assert_eq!(block.header().commitments_root(), Some(store.current_commitments_root()?));
+        let expected = snapshot(&ledger);
+
+        // The tree is ready at the next load.
+        drop(ledger);
+        let ledger = CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone())?;
+        assert!(ledger.commitments_build.thread.lock().is_none());
+        assert_eq!(snapshot(&ledger), expected);
+        Ok(())
+    }
+
+    /// Ensures a drop of the ledger stops the thread between two steps and joins it, and that the next load
+    /// goes on from the watermark, to the tree that inserts gave.
+    #[test]
+    fn test_drop_stops_the_commitments_build_and_a_reload_resumes_it() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let tip = FIRST_RECORD_HEIGHT + 2;
+        let (ledger, chain) = sample_chain(tip, &[FIRST_RECORD_HEIGHT, tip], rng);
+        let expected = snapshot(&ledger);
+
+        let (ledger, gate) = reload_behind(ledger, &chain, true);
+        let gate = gate.unwrap();
+        assert_eq!(progress(&ledger).watermark_height, None);
+        // The steps clear the maps, then write a few heights each.
+        while progress(&ledger).watermark_height.is_none_or(|height| height < 4) {
+            gate.run(1);
+        }
+        let stopped_at = progress(&ledger);
+        assert!(!stopped_at.ready);
+        assert!(stopped_at.watermark_height.is_some_and(|height| height < tip));
+        let steps = gate.started.load(SeqCst);
+
+        // The drop returns once the thread has ended, however long the thread takes to stop.
+        let signal = ledger.commitments_build.signal.clone();
+        gate.stop_millis.store(500, SeqCst);
+        drop(ledger);
+        assert!(gate.stopped.load(SeqCst));
+        assert_eq!(Arc::strong_count(&signal), 1);
+        assert_eq!(*signal.state.lock(), CommitmentsBuildState::Idle);
+        assert!(!signal.ready.load(SeqCst));
+        assert_eq!(gate.started.load(SeqCst), steps);
+
+        // The next load goes on from the watermark.
+        let gate = CommitmentsBuildGate::hold_next_build();
+        let ledger = CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone())?;
+        assert!(ledger.commitments_build.thread.lock().is_some());
+        assert_eq!(progress(&ledger), stopped_at);
+        gate.run(1);
+        assert!(progress(&ledger).watermark_height > stopped_at.watermark_height);
+
+        // A drop beside the steps that run waits for the step in progress.
+        let signal = ledger.commitments_build.signal.clone();
+        gate.open();
+        drop(ledger);
+        assert_eq!(Arc::strong_count(&signal), 1);
+        assert_eq!(*signal.state.lock(), CommitmentsBuildState::Idle);
+        let ledger = CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone())?;
+        wait_for_build(&ledger);
+        assert_eq!(snapshot(&ledger), expected);
+        Ok(())
+    }
+
+    /// Ensures a ledger below the last block before `ConsensusVersion::V25` checks, prepares, and adds
+    /// blocks while the thread builds the record commitments tree, and that those blocks are in the tree
+    /// when it is ready.
+    #[test]
+    fn test_ledger_advances_below_v25_during_the_commitments_build() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let first = FIRST_RECORD_HEIGHT;
+        let (ledger, mut chain) = sample_chain(first, &[first], rng);
+
+        let (ledger, gate) = reload_behind(ledger, &chain, true);
+        let gate = gate.unwrap();
+        // Before the first step, between two steps, and while the steps run.
+        for (tip, steps) in [(first + 2, 2), (first + 4, 1), (first + 6, 0)] {
+            let before = chain.blocks.len();
+            extend(&ledger, &mut chain, tip, &[tip], rng);
+            for block in &chain.blocks[before..] {
+                assert_eq!(ledger.get_block(block.height())?, *block);
+            }
+            match steps {
+                0 => gate.open(),
+                steps => gate.run(steps),
+            }
+        }
+        extend(&ledger, &mut chain, first + 8, &[first + 7], rng);
+
+        wait_for_build(&ledger);
+        let reference = inserted_ledger(&chain, &chain.blocks);
+        assert_eq!(snapshot(&ledger), snapshot(&reference));
+        assert_eq!(progress(&ledger).watermark_height, Some(first + 8));
+
+        // Each step ran on the pool of the thread, which is as large as the global pool.
+        let pools = gate.pools.lock().clone();
+        assert!(pools.len() >= 4);
+        for (name, num_threads) in pools {
+            assert!(name.is_some_and(|name| name.starts_with("commitments-tree-")));
+            assert_eq!(num_threads, rayon::current_num_threads());
+        }
+        Ok(())
+    }
+
+    /// Ensures removals of blocks from the block store while the thread builds the record commitments tree,
+    /// above the watermark, below it, and beside a running step, leave the build to finish, with the tree
+    /// that inserts of the remaining blocks give.
+    #[test]
+    fn test_block_removal_during_the_commitments_build() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let first = FIRST_RECORD_HEIGHT;
+        let tip = first + 10;
+        let (ledger, chain) = sample_chain(tip, &[first, first + 1, first + 2, first + 3], rng);
+
+        let (ledger, gate) = reload_behind(ledger, &chain, true);
+        let gate = gate.unwrap();
+        let store = ledger.vm().block_store();
+        let watermark = || progress(&ledger).watermark_height;
+        // Runs steps until the watermark is at `height` or above, and returns it.
+        let build_to = |height: u32| {
+            while watermark().is_none_or(|watermark| watermark < height) {
+                gate.run(1);
+            }
+            watermark().unwrap()
+        };
+
+        // Above the watermark, the maps stay.
+        let before = build_to(4);
+        assert!(before < tip - 1);
+        store.remove_last_n(1)?;
+        assert_eq!(watermark(), Some(before));
+
+        // Below the watermark, the removal rolls the maps back.
+        let before = build_to(first + 4);
+        assert!(!progress(&ledger).ready);
+        let remaining = before - 2;
+        store.remove_last_n(store.current_block_height() - remaining)?;
+        assert_eq!((watermark(), store.max_height()), (Some(remaining), Some(remaining)));
+
+        // Beside the steps that run.
+        gate.open();
+        store.remove_last_n(1)?;
+        wait_for_build(&ledger);
+        assert_eq!(*ledger.commitments_build.signal.state.lock(), CommitmentsBuildState::Idle);
+        let remaining = remaining - 1;
+        assert!(remaining >= first + 3);
+        let reference = inserted_ledger(&chain, &chain.blocks[..remaining as usize]);
+        assert_eq!(snapshot(&ledger), snapshot(&reference));
+        assert_eq!(watermark(), Some(remaining));
+        Ok(())
+    }
 }
 
 #[test]

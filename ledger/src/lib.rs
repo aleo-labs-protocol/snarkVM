@@ -69,10 +69,13 @@ use snarkvm_ledger_query::QueryTrait;
 use snarkvm_ledger_store::{
     AUTHORITY_PRUNING_FAILED,
     BlockAuthority,
+    BlockStorage,
+    BlockStore,
     ConsensusStorage,
     ConsensusStore,
     IncompatibleStore,
     StorageMode,
+    aleo_secondary_ledger_dir,
     check_authority_retention_blocks,
 };
 use snarkvm_synthesizer::{
@@ -90,7 +93,16 @@ use core::ops::Range;
 use indexmap::IndexMap;
 use lru::LruCache;
 use rand::prelude::IteratorRandom;
-use std::{borrow::Cow, collections::HashSet, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
 use time::OffsetDateTime;
 
 use rayon::prelude::*;
@@ -99,6 +111,14 @@ pub type RecordMap<N> = IndexMap<Field<N>, Record<N, Plaintext<N>>>;
 
 /// The capacity of the LRU cache holding the recently queried committees.
 const COMMITTEE_CACHE_SIZE: usize = 16;
+
+/// The number of heights that one step of the build of the record commitments tree reads. A step cannot
+/// be interrupted, so a drop of the ledger waits for the step in progress. Unit tests use a few heights,
+/// so a short chain takes several steps.
+const COMMITMENTS_BUILD_STEP_HEIGHTS: u32 = if cfg!(test) { 4 } else { 1_000 };
+
+/// The least time between two progress logs of the build of the record commitments tree.
+const COMMITMENTS_BUILD_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Options describing the deterministic dev committee to install on a [`Ledger`].
 ///
@@ -237,10 +257,29 @@ pub enum RecordsFilter<N: Network> {
 ///
 /// [`Ledger::latest_epoch_hash`] changes with `current_block`. Two separate getter calls can still straddle the swap.
 ///
+/// ## The record commitments tree
+///
+/// The block store holds the record commitments tree, which is *ready* or *behind*:
+/// a store that holds blocks without the tree's maps, as one written by an earlier version, opens *behind*.
+/// If the tree is behind when the ledger loads, and the store is not a secondary instance,
+/// the ledger starts the thread `commitments-tree`. The thread calls
+/// [`BlockStore::advance_commitments_tree`] until the tree is ready, and then ends.
+/// It also ends at the first step that fails, and between two steps when the ledger drops, which joins it.
+/// The steps run on a `rayon` pool that the thread owns, not on the global pool.
+/// The thread holds a clone of the block store, not the ledger, and takes none of the locks above.
+///
+/// `commitments_build` holds the state of the thread:
+/// - `ready`: set once the ledger has seen the tree ready. A ready tree stays ready while its store is open.
+/// - `state`: whether the thread runs, and the error it failed with.
+/// - `running`: the thread holds it for writing while it runs.
+///
 /// ## Lock order
 ///
 /// `advance_lock` comes first. The cache locks are leaf locks: code holds one only to copy or swap a value,
 /// and takes no other lock while it holds it. So no code takes `advance_lock` while it holds `current_block`.
+///
+/// `commitments_build.state` is a leaf lock too. The thread holds `commitments_build.running`, and takes
+/// neither `advance_lock` nor a cache lock.
 ///
 /// ## Hazards
 ///
@@ -258,6 +297,8 @@ pub enum RecordsFilter<N: Network> {
 ///   A task on a separate `rayon` pool that no holder waits for, such as the one of the snarkOS CDN sync, can take it.
 /// - Do not take `advance_lock` for reading on a thread that already holds it.
 ///   If a writer waits between the two reads, the second read waits forever.
+/// - Do not take `advance_lock`, and do not run steps on the global `rayon` pool, on the thread `commitments-tree`.
+///   A holder of `advance_lock` works on the global pool, and the steps mostly wait for disk reads.
 #[derive(Clone)]
 pub struct Ledger<N: Network, C: ConsensusStorage<N>>(Arc<InnerLedger<N, C>>);
 
@@ -327,6 +368,9 @@ pub struct InnerLedger<N: Network, C: ConsensusStorage<N>> {
     /// on-chain `current_committee` continue to read from the finalize store.
     #[cfg(feature = "dev-committee-override")]
     dev_committee: Option<Committee<N>>,
+
+    /// The build of the record commitments tree of the block store. See the locking section of [`Ledger`].
+    commitments_build: CommitmentsBuild,
 }
 
 /// The latest block of the ledger, and the epoch hash that the ledger publishes with it.
@@ -338,6 +382,213 @@ struct LatestBlock<N: Network> {
     /// `None` until the ledger first sets it. If an advance fails to compute it at an epoch boundary,
     /// it keeps the value of the previous block.
     epoch_hash: Option<N::BlockHash>,
+}
+
+/// The state of the thread that builds the record commitments tree of the block store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CommitmentsBuildState {
+    /// No thread runs: none started, or the thread made the tree ready, or the ledger stopped it.
+    Idle,
+    /// The thread runs.
+    Running,
+    /// The thread ended with this error, or failed to start. The ledger starts no other thread.
+    Failed(String),
+}
+
+/// What the ledger shares with the thread that builds the record commitments tree.
+struct CommitmentsBuildSignal {
+    /// `true` once the ledger has seen the tree ready. A ready tree stays ready while its store is open,
+    /// so this is never reset.
+    ready: AtomicBool,
+    /// Set when the ledger drops, so that the thread stops after its current step.
+    stop: AtomicBool,
+    /// A leaf lock. See the locking section of [`Ledger`].
+    state: Mutex<CommitmentsBuildState>,
+    /// The thread holds this lock for writing while it runs, from before `Ledger::start_commitments_build`
+    /// returns. A read of it waits for the thread to end. See the locking section of [`Ledger`].
+    running: RwLock<()>,
+}
+
+/// The build of the record commitments tree of the block store, on a thread of the ledger.
+struct CommitmentsBuild {
+    /// What the thread shares with the ledger.
+    signal: Arc<CommitmentsBuildSignal>,
+    /// The thread, if one started.
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl CommitmentsBuild {
+    /// Returns the build of a ledger that has started no thread.
+    fn new() -> Self {
+        let signal = CommitmentsBuildSignal {
+            ready: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            state: Mutex::new(CommitmentsBuildState::Idle),
+            running: RwLock::new(()),
+        };
+        Self { signal: Arc::new(signal), thread: Mutex::new(None) }
+    }
+
+    /// Stops the thread, if one runs, and waits for it: the step in progress finishes, then the thread is
+    /// joined.
+    fn stop_and_join(&self) {
+        self.signal.stop.store(true, SeqCst);
+        let Some(thread) = self.thread.lock().take() else {
+            return;
+        };
+        let running = !thread.is_finished();
+        if running {
+            info!("Waiting for the build of the record commitments tree to finish its step");
+        }
+        let timer = Instant::now();
+        // A failed join means the thread panicked, and the process is aborting.
+        let _ = thread.join();
+        if running {
+            info!(
+                "Waited {:.1} s for the build of the record commitments tree to finish its step",
+                timer.elapsed().as_secs_f64()
+            );
+        }
+    }
+}
+
+/// Runs the steps that build the record commitments tree of `store`, until the tree is ready or `signal`
+/// says to stop. Returns whether the tree is ready.
+///
+/// The steps run on a `rayon` pool of this thread, with as many threads as the global pool has.
+fn build_commitments_tree<N: Network, B: BlockStorage<N>>(
+    store: &BlockStore<N, B>,
+    signal: &CommitmentsBuildSignal,
+    #[cfg(test)] gate: Option<&CommitmentsBuildGate>,
+) -> Result<bool> {
+    // This thread is in no pool, so this is the size of the global pool.
+    let num_threads = rayon::current_num_threads();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(num_threads)
+        .thread_name(|index| format!("commitments-tree-{index}"))
+        .build()?;
+    let timer = Instant::now();
+    let mut logged = timer;
+    loop {
+        #[cfg(test)]
+        if let Some(gate) = gate {
+            gate.wait(|| signal.stop.load(SeqCst));
+        }
+        if signal.stop.load(SeqCst) {
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                gate.stop();
+            }
+            info!("Stopped the build of the record commitments tree; the next start resumes it");
+            return Ok(false);
+        }
+        let progress = pool.install(|| {
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                gate.record_pool();
+            }
+            store.advance_commitments_tree(COMMITMENTS_BUILD_STEP_HEIGHTS)
+        })?;
+        #[cfg(test)]
+        if let Some(gate) = gate {
+            gate.finished.fetch_add(1, SeqCst);
+        }
+        if progress.ready {
+            info!("Built the record commitments tree in {:.1} s", timer.elapsed().as_secs_f64());
+            return Ok(true);
+        }
+        if logged.elapsed() >= COMMITMENTS_BUILD_LOG_INTERVAL {
+            info!(
+                "Building the record commitments tree: its maps reach block {} of {} after {:.0} s",
+                display_height(progress.watermark_height),
+                display_height(progress.tip_height),
+                timer.elapsed().as_secs_f64()
+            );
+            logged = Instant::now();
+        }
+    }
+}
+
+/// Returns `height` for a log, or `none`.
+fn display_height(height: Option<u32>) -> String {
+    height.map_or_else(|| "none".to_string(), |height| height.to_string())
+}
+
+/// A test's control over the thread that builds the record commitments tree: the thread waits before
+/// each step until the test has released more steps than have started, or until it is stopping.
+#[cfg(test)]
+#[derive(Default)]
+struct CommitmentsBuildGate {
+    /// The steps the test has released.
+    released: std::sync::atomic::AtomicUsize,
+    /// The steps the thread has started.
+    started: std::sync::atomic::AtomicUsize,
+    /// The steps the thread has finished without an error.
+    finished: std::sync::atomic::AtomicUsize,
+    /// For each step, the name of the thread that ran it, and the number of threads of its `rayon` pool.
+    pools: Mutex<Vec<(Option<String>, usize)>>,
+    /// The time the thread takes to stop, in milliseconds, as a step in progress takes.
+    stop_millis: std::sync::atomic::AtomicU64,
+    /// `true` once the thread has stopped.
+    stopped: AtomicBool,
+}
+
+#[cfg(test)]
+impl CommitmentsBuildGate {
+    /// Makes the next ledger that this thread loads hold its build at the returned gate.
+    #[cfg(feature = "rocks")]
+    fn hold_next_build() -> Arc<Self> {
+        let gate = Arc::new(Self::default());
+        COMMITMENTS_BUILD_GATE.with(|next| *next.borrow_mut() = Some(gate.clone()));
+        gate
+    }
+
+    /// Releases `steps` more steps, and waits until the thread has finished them.
+    #[cfg(feature = "rocks")]
+    fn run(&self, steps: usize) {
+        let target = self.released.fetch_add(steps, SeqCst) + steps;
+        let timer = Instant::now();
+        while self.finished.load(SeqCst) < target {
+            assert!(timer.elapsed() < Duration::from_secs(120), "The build did not finish {target} steps");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Records the thread that runs a step, and its `rayon` pool.
+    fn record_pool(&self) {
+        let name = std::thread::current().name().map(str::to_string);
+        self.pools.lock().push((name, rayon::current_num_threads()));
+    }
+
+    /// Stops the thread, after the time a test set for it.
+    fn stop(&self) {
+        std::thread::sleep(Duration::from_millis(self.stop_millis.load(SeqCst)));
+        self.stopped.store(true, SeqCst);
+    }
+
+    /// Releases every step.
+    #[cfg(feature = "rocks")]
+    fn open(&self) {
+        self.released.store(usize::MAX, SeqCst);
+    }
+
+    /// Waits for a released step, or for `stopping`.
+    fn wait(&self, stopping: impl Fn() -> bool) {
+        while self.released.load(SeqCst) <= self.started.load(SeqCst) {
+            if stopping() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.started.fetch_add(1, SeqCst);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The gate of the build of the next ledger that this thread loads, if a test holds that build.
+    static COMMITMENTS_BUILD_GATE: std::cell::RefCell<Option<Arc<CommitmentsBuildGate>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Wraps a failure to open the consensus store. The `snarkos clean` advice is left out for an
@@ -499,6 +750,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             epoch_provers_cache: Default::default(),
             #[cfg(feature = "dev-committee-override")]
             dev_committee,
+            commitments_build: CommitmentsBuild::new(),
         }));
 
         // Attempt to obtain the maximum height from the storage.
@@ -551,9 +803,83 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         // Set the epoch prover cache.
         *ledger.epoch_provers_cache.write() = ledger.load_epoch_provers();
 
+        // Build the record commitments tree, if the store holds blocks without it.
+        ledger.start_commitments_build()?;
+
         timing_event!("Initialize ledger");
         drop(timer);
         Ok(ledger)
+    }
+
+    /// Starts the thread that builds the record commitments tree of the block store, if the tree is behind
+    /// and this instance can build it. A secondary instance cannot: its primary builds the tree.
+    ///
+    /// A panic on the thread aborts the process.
+    fn start_commitments_build(&self) -> Result<()> {
+        let store = self.vm.block_store();
+        let signal = &self.commitments_build.signal;
+        let progress = store.commitments_progress()?;
+        if progress.ready {
+            signal.ready.store(true, SeqCst);
+            return Ok(());
+        }
+        if aleo_secondary_ledger_dir(N::ID, store.storage_mode()).is_some() {
+            return Ok(());
+        }
+        info!(
+            "Building the record commitments tree: its maps reach block {} of {}; this can take a while",
+            display_height(progress.watermark_height),
+            display_height(progress.tip_height)
+        );
+        #[cfg(test)]
+        let gate = COMMITMENTS_BUILD_GATE.with(|gate| gate.borrow_mut().take());
+        let (started, has_started) = std::sync::mpsc::channel();
+        let (store, signal) = (store.clone(), signal.clone());
+        let build = move || {
+            let _running = signal.running.write();
+            // The receiver waits for this message, so it is still there.
+            let _ = started.send(());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                build_commitments_tree(
+                    &store,
+                    &signal,
+                    #[cfg(test)]
+                    gate.as_deref(),
+                )
+            }));
+            let state = match result {
+                Ok(Ok(ready)) => {
+                    if ready {
+                        signal.ready.store(true, SeqCst);
+                    }
+                    CommitmentsBuildState::Idle
+                }
+                Ok(Err(error)) => {
+                    error!("Failed to build the record commitments tree: {error:#}");
+                    CommitmentsBuildState::Failed(format!("{error:#}"))
+                }
+                Err(_) => {
+                    error!("The build of the record commitments tree panicked");
+                    std::process::abort();
+                }
+            };
+            // The state is set before `running` is released.
+            *signal.state.lock() = state;
+        };
+        let build_state = &self.commitments_build.signal.state;
+        *build_state.lock() = CommitmentsBuildState::Running;
+        match std::thread::Builder::new().name("commitments-tree".into()).spawn(build) {
+            Ok(thread) => {
+                // Wait until the thread holds `running`.
+                let _ = has_started.recv();
+                *self.commitments_build.thread.lock() = Some(thread);
+            }
+            Err(error) => {
+                error!("Failed to start the build of the record commitments tree: {error}");
+                *build_state.lock() = CommitmentsBuildState::Failed(format!("Failed to start its thread: {error}"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -851,14 +1177,17 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     }
 }
 
-#[cfg(feature = "rocks")]
 impl<N: Network, C: ConsensusStorage<N>> Drop for InnerLedger<N, C> {
     fn drop(&mut self) {
+        // The thread holds a clone of the block store, so it ends before the store is used below.
+        self.commitments_build.stop_and_join();
+
         // Cache the block tree in order to speed up the next startup; this operation
         // is guaranteed to conclude as long as the destructors are allowed to run
         // (a clean shutdown, panic = "unwind", an explicit call to `drop`, etc.).
         // At the moment this code is executed, the Ledger is guaranteed to be owned
         // exclusively by this method, so no other activity may interrupt it.
+        #[cfg(feature = "rocks")]
         if let Err(e) = self.vm.block_store().cache_block_tree() {
             error!("Couldn't cache the block tree: {e}");
         }
