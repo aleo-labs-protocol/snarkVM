@@ -51,7 +51,8 @@ constructor:
 }
 
 /// Checks that a deployment of a program that uses `opcode` is accepted while the tip is before V25, and that a
-/// deployment that passed `check_transaction` then is aborted once the tip is at V25, frozen or not.
+/// deployment that passed `check_transaction` then is aborted once the tip is at V25. Speculation rejects it if it is
+/// frozen, so it pays its fee.
 fn check_deployment_across_v25(opcode: &str) {
     let rng = &mut TestRng::default();
     let caller_private_key = sample_genesis_private_key();
@@ -78,8 +79,18 @@ fn check_deployment_across_v25(opcode: &str) {
     // Once the tip is at V25, `check_transaction` rejects the second deployment.
     let error = vm.check_transaction(&held, None, rng).unwrap_err();
     assert!(error.to_string().contains(DEPLOYMENT_ERROR), "Unexpected error: {error}");
-    // Speculation without `check_transaction`, as `check_speculate` runs it, aborts it too.
-    assert_speculation_aborts(&vm, &held, DEPLOYMENT_ERROR, opcode);
+    // A frozen deployment skips `check_transaction`, and speculation rejects it.
+    let tip_height = vm.block_store().current_block_height();
+    let previous_hash = vm.block_store().get_block_hash(tip_height).unwrap().unwrap();
+    let previous_block = vm.block_store().get_block(&previous_hash).unwrap().unwrap();
+    let timestamp = previous_block.timestamp().saturating_add(CurrentNetwork::BLOCK_TIME as i64);
+    let state =
+        FinalizeGlobalState::from(tip_height as u64 + 1, tip_height + 1, Some(timestamp), [0u8; 32], None, None);
+    let (_, confirmed, aborted, _) = vm
+        .atomic_speculate(state, CurrentNetwork::BLOCK_TIME as i64, None, vec![], None.into(), vec![held.clone()], true)
+        .unwrap();
+    assert!(aborted.is_empty(), "{aborted:?}");
+    assert!(matches!(confirmed.as_slice(), [ConfirmedTransaction::RejectedDeploy(..)]));
     let block = sample_next_block(&vm, &caller_private_key, &[held], rng).unwrap();
     assert_eq!(block.transactions().num_accepted(), 0);
     assert_eq!(block.transactions().num_rejected(), 0);
