@@ -398,7 +398,7 @@ struct LatestBlock<N: Network> {
 }
 
 /// The state of the thread that builds the record commitments tree of the block store.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum CommitmentsBuildState {
     /// No thread runs: none started, or the thread made the tree ready, or the ledger stopped it.
     Idle,
@@ -919,8 +919,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     fn wait_for_commitments_tree(&self, height: u32) -> Result<()> {
         let signal = &self.commitments_build.signal;
         let no_root = || format!("This node cannot compute the commitments root of block {height}");
-        let state = signal.state.lock().clone();
-        if state == CommitmentsBuildState::Running {
+        if *signal.state.lock() == CommitmentsBuildState::Running {
             warn!("Block {height} waits for the build of the record commitments tree");
             let timer = Instant::now();
             #[cfg(test)]
@@ -935,9 +934,10 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         if signal.ready.load(SeqCst) {
             return Ok(());
         }
-        let state = signal.state.lock().clone();
-        if let CommitmentsBuildState::Failed(error) = state {
-            return Err(anyhow!(error).context("The build of the record commitments tree failed").context(no_root()));
+        if let CommitmentsBuildState::Failed(error) = &*signal.state.lock() {
+            return Err(anyhow!("{error}")
+                .context("The build of the record commitments tree failed")
+                .context(no_root()));
         }
         // No thread builds the tree. The tree is ready only if another caller of the steps built it.
         self.vm.block_store().current_commitments_root().with_context(no_root)?;
