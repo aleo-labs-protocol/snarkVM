@@ -33,6 +33,9 @@ pub use elligator2::Elligator2;
 mod ecdsa;
 pub use ecdsa::*;
 
+mod ecdsa_p521;
+pub use ecdsa_p521::*;
+
 mod keccak;
 pub use keccak::*;
 
