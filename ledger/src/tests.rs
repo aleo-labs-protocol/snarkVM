@@ -381,6 +381,55 @@ fn test_check_next_block_rejects_a_beacon_block() {
 }
 
 #[test]
+fn test_check_next_block_rejects_a_commitments_root() -> Result<()> {
+    use snarkvm_ledger_block::Header;
+
+    let rng = &mut TestRng::default();
+    let mut builder = TestChainBuilder::<CurrentNetwork>::new()?;
+    let ledger = builder.instantiate_ledger();
+
+    // The next block is valid.
+    let block = builder.generate_block(rng)?;
+    ledger.check_next_block(&block, rng)?;
+
+    // Returns a copy of `block` with the given header and the block hash of that header.
+    let with_header = |header: Header<CurrentNetwork>| {
+        let block_hash = CurrentNetwork::hash_bhp1024(&to_bits_le![block.previous_hash(), header.to_root()?])?;
+        Block::<CurrentNetwork>::from_unchecked(
+            block_hash.into(),
+            block.previous_hash(),
+            header,
+            block.authority().clone(),
+            block.ratifications().clone(),
+            block.solutions().clone(),
+            block.aborted_solution_ids().clone(),
+            block.transactions().clone(),
+            block.aborted_transaction_ids().clone(),
+        )
+    };
+
+    // The copy with the block's own header is the block.
+    assert_eq!(with_header(*block.header())?, block);
+
+    // The copy with a version 2 header that differs only in its commitments root is rejected.
+    let header = Header::from(
+        block.header().previous_state_root(),
+        block.header().transactions_root(),
+        block.header().finalize_root(),
+        block.header().ratifications_root(),
+        block.header().solutions_root(),
+        block.header().subdag_root(),
+        Some(console::types::Field::from_u64(1)),
+        *block.header().metadata(),
+    )?;
+    assert_eq!(header.version(), 2);
+    let error = ledger.check_next_block(&with_header(header)?, rng).unwrap_err();
+    assert!(format!("{error:#}").contains("Commitments root is present in block 1"), "{error:#}");
+    assert_eq!(ledger.latest_height(), 0);
+    Ok(())
+}
+
+#[test]
 fn test_prepare_beacon_block_with_timestamp_is_deterministic() -> Result<()> {
     const SEED: u64 = 1_234_567;
     // Block signing draws from the RNG, so both ledgers use RNGs with the same seed.
