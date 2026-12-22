@@ -283,7 +283,7 @@ fn confirmed_builtin_round_trips() -> Result<()> {
     assert_eq!(ConfirmedTransaction::from_str(&accepted.to_string())?, accepted);
     assert_eq!(accepted.to_unconfirmed_transaction_id()?, transaction.id());
     assert_eq!(accepted.to_unconfirmed_transaction()?, transaction);
-    for count in [0, 1, 2, 4] {
+    for count in [0, 1] {
         assert!(ConfirmedTransaction::accepted_builtin(2, transaction.clone(), vec![write; count]).is_err(), "{count}");
     }
 
@@ -330,16 +330,27 @@ fn bad_frames_are_rejected() -> Result<()> {
     reject(&mutate(OFFSET_VARIANT, 4), "variant 4");
     reject(&mutate(OFFSET_CALL_VERSION, 2), "call version 2");
     reject(&wire[..wire.len() - 1], "a truncated frame");
-    // A changed ID.
+    // A changed ID. An unchecked read trusts the ID.
     let mut bad_id = wire.clone();
     bad_id[OFFSET_ID] ^= 1;
-    reject(&bad_id, "a changed ID");
+    assert!(CurrentTransaction::from_bytes_le(&bad_id).is_err(), "Accepted a changed ID");
+    assert_ne!(CurrentTransaction::from_bytes_le_unchecked(&bad_id)?.id(), transaction.id());
     // The network.
     reject(&mutate(OFFSET_NETWORK, CurrentNetwork::ID as u8 + 1), "another network");
-    // The reserved function tags, and the tags of the staking functions, whose arguments have other layouts.
-    // Tag 12 is `protocol_vote`, whose arguments have another layout too.
+    // The reserved function tags, and the tags of the staking functions. The arguments of `unbond_public`
+    // (tag 5) have the layout of a transfer, so an unchecked read, which trusts the ID and the signature, reads
+    // that frame as an unbond. The arguments of the other functions have other layouts. Tag 12 is
+    // `protocol_vote`, whose arguments have another layout too.
     for tag in (0..=10).chain([13, 255]) {
-        reject(&mutate(OFFSET_FUNCTION_TAG, tag), &format!("function tag {tag}"));
+        let bad = mutate(OFFSET_FUNCTION_TAG, tag);
+        match tag {
+            5 => {
+                assert!(CurrentTransaction::from_bytes_le(&bad).is_err(), "Accepted function tag {tag}");
+                let unchecked = CurrentTransaction::from_bytes_le_unchecked(&bad)?;
+                assert!(unchecked.builtin().unwrap().verify().is_err());
+            }
+            _ => reject(&bad, &format!("function tag {tag}")),
+        }
     }
     // The reserved address kinds, signer kinds and authorization tags.
     for kind in [1, 2, 255] {
@@ -348,9 +359,15 @@ fn bad_frames_are_rejected() -> Result<()> {
         reject(&mutate(OFFSET_AUTHORIZATION_TAG, kind), &format!("authorization tag {kind}"));
     }
     // A signature from another key, or over another body.
+    // An unchecked read trusts the signature, if it decodes.
     let mut bad_signature = wire.clone();
     bad_signature[OFFSET_SIGNATURE] ^= 1;
-    reject(&bad_signature, "a changed signature");
+    assert!(CurrentTransaction::from_bytes_le(&bad_signature).is_err(), "Accepted a changed signature");
+    if let Ok(unchecked) = CurrentTransaction::from_bytes_le_unchecked(&bad_signature) {
+        assert_eq!(unchecked.id(), transaction.id());
+        assert_ne!(unchecked, transaction);
+        assert!(unchecked.builtin().unwrap().verify().is_err());
+    }
     let other_key = PrivateKey::<CurrentNetwork>::new(&mut rng)?;
     let mut other_address = wire.clone();
     other_address[OFFSET_AUTHORIZATION_ADDRESS..OFFSET_SIGNATURE]

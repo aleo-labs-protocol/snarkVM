@@ -1115,7 +1115,7 @@ fn test_protocol_vote_compute_spend() {
     let spend = |entries: usize| {
         let vote = ProtocolVote::new(message, vec![entry; entries]).unwrap();
         let action = BuiltinAction::ProtocolVote(Box::new(vote));
-        let spend = builtin_compute_spend_in_microcredits(&process, &action, consensus_version).unwrap();
+        let spend = builtin_compute_spend_in_microcredits(&action);
         assert_eq!(action.compute_charge(), spend);
         spend
     };

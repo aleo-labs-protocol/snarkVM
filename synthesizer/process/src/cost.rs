@@ -25,7 +25,7 @@ use console::{
 };
 use indexmap::IndexMap;
 use snarkvm_algorithms::snark::varuna::VarunaVersion;
-use snarkvm_ledger_block::{BuiltinAction, Deployment, Execution, ProofSwitchVote, Transaction};
+use snarkvm_ledger_block::{BuiltinAction, Deployment, Execution, Transaction};
 use snarkvm_synthesizer_program::{
     CallDynamic,
     CastType,
@@ -241,9 +241,7 @@ pub fn transaction_compute_spend_in_microcredits<N: Network>(
             let (_, cost_details) = execution_cost(process, execution, consensus_version)?;
             Ok(execute_compute_cost_in_microcredits(cost_details, consensus_version))
         }
-        Transaction::Builtin(_, signed) => {
-            builtin_compute_spend_in_microcredits(process, &signed.body.action, consensus_version)
-        }
+        Transaction::Builtin(_, signed) => Ok(builtin_compute_spend_in_microcredits(&signed.body.action)),
         Transaction::Fee(id, _) => bail!("Fee transaction '{id}' does not have deployment or execution spend"),
     }
 }
@@ -251,64 +249,19 @@ pub fn transaction_compute_spend_in_microcredits<N: Network>(
 /// Returns the compute spend for a built-in action in microcredits.
 /// Like the compute spend of an execution, this limits the single-threaded compute of a transaction, a batch
 /// and a block. This does NOT represent the fee of a built-in transaction, which is `BuiltinBody::minimum_base_fee`.
-/// That fee includes `BuiltinAction::compute_charge`, which equals this spend.
+/// The spend is `BuiltinAction::compute_charge`, the part of that fee that pays for it.
 ///
-/// A staking or transfer action performs the reads and writes of the finalize scope of the `credits.aleo` function it
-/// mirrors: a staking action runs that scope, and `transfer_public` writes what it writes. The spend is the
-/// finalize cost of that scope, so it equals the compute spend of an execution of one transition of that function
-/// at the same consensus version.
+/// A staking or transfer action performs the reads and writes of the finalize scope of the `credits.aleo` function
+/// it mirrors: a staking action runs that scope, and `transfer_public` writes what it writes. Its charge is the
+/// finalize cost of that scope, so the spend equals the compute spend of an execution of one transition of that
+/// function.
 ///
-/// A `protocol_vote` action has no finalize scope, so its spend is the cost that `cost_per_command` assigns to
-/// the commands of an equivalent scope, divided by `N::ARC_0005_COMPUTE_DISCOUNT` like an execution's:
-///
-/// ```text
-/// spend     = (fixed + entries * per_entry) / ARC_0005_COMPUTE_DISCOUNT
-/// per_entry = sign.verify + 2 * get(address)
-/// fixed     = 2 * get(u8) + set(u8, 2 * u32) + set(u8, u64)
-///
-/// sign.verify = HASH_PSD_BASE_COST + HASH_PSD_PER_BYTE_COST * (message + signature + address)
-/// get(key)    = MAPPING_BASE_COST_V2 + MAPPING_PER_BYTE_COST * key
-/// set(key, v) = SET_BASE_COST + SET_PER_BYTE_COST * (key + v)
-/// ```
-///
-/// The operands are sizes in bytes, and `message` is the size of the fields that the entries sign. Each entry
-/// is priced as one signature verification and the reads of its `credits.aleo/committee` and `delegated`
-/// values. The fixed part is the reads of the switch nonce and state, and the writes of both.
-pub fn builtin_compute_spend_in_microcredits<N: Network>(
-    process: &Process<N>,
-    action: &BuiltinAction<N>,
-    consensus_version: ConsensusVersion,
-) -> Result<u64> {
-    if let BuiltinAction::ProtocolVote(vote) = action {
-        let size = |literal_type: LiteralType| literal_type.size_in_bytes::<N>() as u64;
-        let (address, key) = (size(LiteralType::Address), size(LiteralType::U8));
-        let get = |key: u64| MAPPING_BASE_COST_V2.saturating_add(MAPPING_PER_BYTE_COST.saturating_mul(key));
-        let set = |bytes: u64| SET_BASE_COST.saturating_add(SET_PER_BYTE_COST.saturating_mul(bytes));
-
-        let message = (ProofSwitchVote::NUM_FIELDS as u64).saturating_mul(size(LiteralType::Field));
-        let signed_bytes = message.saturating_add(size(LiteralType::Signature)).saturating_add(address);
-        let sign_verify = HASH_PSD_BASE_COST.saturating_add(HASH_PSD_PER_BYTE_COST.saturating_mul(signed_bytes));
-        let per_entry = sign_verify.saturating_add(get(address).saturating_mul(2));
-
-        let window = size(LiteralType::U32).saturating_mul(2);
-        let fixed = get(key)
-            .saturating_mul(2)
-            .saturating_add(set(key.saturating_add(window)))
-            .saturating_add(set(key.saturating_add(size(LiteralType::U64))));
-
-        let cost = fixed.saturating_add(per_entry.saturating_mul(vote.entries.len() as u64));
-        return Ok(cost / N::ARC_0005_COMPUTE_DISCOUNT);
-    }
-    let stack = process.get_stack(ProgramID::<N>::credits())?;
-    let function_name = Identifier::from_str(action.function_name())?;
-    // Built-in transactions exist from `ConsensusVersion::V25`, so the execution cost is `execution_cost_v3`.
-    let finalize_cost = finalize_cost_for_single_function_raw(
-        &stack,
-        &function_name,
-        ConsensusFeeVersion::V3,
-        Some(consensus_version),
-    )?;
-    Ok(finalize_cost / N::ARC_0005_COMPUTE_DISCOUNT)
+/// A `protocol_vote` action has no finalize scope. Its charge is the cost that `cost_per_command` assigns to the
+/// commands of an equivalent scope, divided by `N::ARC_0005_COMPUTE_DISCOUNT` like an execution's: each entry is
+/// priced as one signature verification and the reads of its `credits.aleo/committee` and `delegated` values, and
+/// the fixed part is the reads of the switch nonce and state, and the writes of both.
+pub fn builtin_compute_spend_in_microcredits<N: Network>(action: &BuiltinAction<N>) -> u64 {
+    action.compute_charge()
 }
 
 /// Returns the minimum cost in microcredits to publish the given deployment (V5).
@@ -1649,6 +1602,7 @@ mod tests {
     use snarkvm_ledger_block::{
         BUILTIN_CONSENSUS_VERSION,
         MAX_PROTOCOL_VOTE_ENTRIES,
+        ProofSwitchVote,
         ProofSystem,
         ProtocolVote,
         Transition,
@@ -1947,6 +1901,35 @@ finalize verify:
         finalize_cost
     }
 
+    /// Returns the cost that `cost_per_command` assigns to the commands of a finalize scope that does what a
+    /// protocol vote with `entries` entries does, divided by `ARC_0005_COMPUTE_DISCOUNT` like an execution's:
+    ///
+    /// ```text
+    /// cost      = (fixed + entries * per_entry) / ARC_0005_COMPUTE_DISCOUNT
+    /// per_entry = sign.verify + 2 * get(address)
+    /// fixed     = 2 * get(u8) + set(u8, 2 * u32) + set(u8, u64)
+    ///
+    /// sign.verify = HASH_PSD_BASE_COST + HASH_PSD_PER_BYTE_COST * (message + signature + address)
+    /// get(key)    = MAPPING_BASE_COST_V2 + MAPPING_PER_BYTE_COST * key
+    /// set(key, v) = SET_BASE_COST + SET_PER_BYTE_COST * (key + v)
+    /// ```
+    ///
+    /// The operands are sizes in bytes, and `message` is the size of the fields that the entries sign.
+    fn protocol_vote_cost_from_commands(entries: u64) -> u64 {
+        let size = |literal_type: LiteralType| literal_type.size_in_bytes::<MainnetV0>() as u64;
+        let (address, key) = (size(LiteralType::Address), size(LiteralType::U8));
+        let get = |key: u64| MAPPING_BASE_COST_V2 + MAPPING_PER_BYTE_COST * key;
+        let set = |bytes: u64| SET_BASE_COST + SET_PER_BYTE_COST * bytes;
+
+        let message = ProofSwitchVote::NUM_FIELDS as u64 * size(LiteralType::Field);
+        let sign_verify =
+            HASH_PSD_BASE_COST + HASH_PSD_PER_BYTE_COST * (message + size(LiteralType::Signature) + address);
+        let per_entry = sign_verify + 2 * get(address);
+
+        let fixed = 2 * get(key) + set(key + 2 * size(LiteralType::U32)) + set(key + size(LiteralType::U64));
+        (fixed + per_entry * entries) / MainnetV0::ARC_0005_COMPUTE_DISCOUNT
+    }
+
     /// Returns a protocol vote with `entries` copies of one entry.
     fn sample_protocol_vote(entries: usize, rng: &mut TestRng) -> BuiltinAction<MainnetV0> {
         let key = PrivateKey::<MainnetV0>::new(rng).unwrap();
@@ -1982,11 +1965,17 @@ finalize verify:
             let function_name = body.function_name();
             let versions = builtin_consensus_versions().into_iter().filter(|v| *v >= body.action.consensus_version());
             for consensus_version in versions {
-                let spend = builtin_compute_spend_in_microcredits(&process, &body.action, consensus_version).unwrap();
-                if !body.action.is_protocol_vote() {
-                    let finalize_cost =
-                        credits_execution_finalize_cost(&process, function_name, consensus_version, rng);
-                    assert_eq!(spend, finalize_cost, "{function_name} at {consensus_version}");
+                let spend = builtin_compute_spend_in_microcredits(&body.action);
+                assert_eq!(spend, body.action.compute_charge(), "{function_name} at {consensus_version}");
+                match &body.action {
+                    BuiltinAction::ProtocolVote(vote) => {
+                        assert_eq!(spend, protocol_vote_cost_from_commands(vote.entries.len() as u64));
+                    }
+                    _ => {
+                        let finalize_cost =
+                            credits_execution_finalize_cost(&process, function_name, consensus_version, rng);
+                        assert_eq!(spend, finalize_cost, "{function_name} at {consensus_version}");
+                    }
                 }
                 assert_eq!(
                     body.minimum_base_fee().unwrap(),
@@ -2000,20 +1989,16 @@ finalize verify:
         assert!(sizes.iter().any(|size| *size > MainnetV0::EXECUTION_STORAGE_PENALTY_THRESHOLD));
     }
 
-    /// The compute charge of a protocol vote is its compute spend for every number of entries, at every consensus
-    /// version from the proof switch version.
+    /// The compute charge of a protocol vote, which is its compute spend, is the cost of the commands of an
+    /// equivalent finalize scope, for every number of entries.
     #[test]
-    fn test_protocol_vote_compute_charge_matches_spend() {
+    fn test_protocol_vote_compute_charge_matches_the_cost_of_its_commands() {
         let rng = &mut TestRng::default();
-        let process = Process::<MainnetV0>::load().unwrap();
         for entries in 0..=MAX_PROTOCOL_VOTE_ENTRIES {
             let action = sample_protocol_vote(entries, rng);
-            for consensus_version in builtin_consensus_versions() {
-                if consensus_version >= action.consensus_version() {
-                    let spend = builtin_compute_spend_in_microcredits(&process, &action, consensus_version).unwrap();
-                    assert_eq!(action.compute_charge(), spend, "{entries} entries at {consensus_version}");
-                }
-            }
+            let cost = protocol_vote_cost_from_commands(entries as u64);
+            assert_eq!(action.compute_charge(), cost, "{entries} entries");
+            assert_eq!(builtin_compute_spend_in_microcredits(&action), cost, "{entries} entries");
         }
     }
 

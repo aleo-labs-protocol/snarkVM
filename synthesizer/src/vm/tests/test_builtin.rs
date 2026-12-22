@@ -644,11 +644,9 @@ fn test_builtin_restriction_height() {
     assert!(error.contains("restriction"), "{error}");
 }
 
-/// Returns the compute spend of a `transfer_public` built-in in the env's next block.
+/// Returns the compute spend of a `transfer_public` built-in.
 fn transfer_spend(env: &Env) -> u64 {
-    let action = BuiltinAction::TransferPublic { recipient: env.address(0), amount: 1 };
-    let consensus_version = CurrentNetwork::CONSENSUS_VERSION(env.height() + 1).unwrap();
-    builtin_compute_spend_in_microcredits(env.vm.process(), &action, consensus_version).unwrap()
+    builtin_compute_spend_in_microcredits(&BuiltinAction::TransferPublic { recipient: env.address(0), amount: 1 })
 }
 
 /// Returns the finalize state of the env's next block with the given block spend limit.

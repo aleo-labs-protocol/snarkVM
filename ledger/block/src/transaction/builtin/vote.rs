@@ -595,8 +595,8 @@ mod tests {
         assert!(ProtocolVote::new(vote, entries).is_err());
     }
 
-    /// An accepted `protocol_vote` holds exactly three finalize operations: the fee debit and the
-    /// writes of the window and the nonce. A rejected one holds the fee debit.
+    /// An accepted `protocol_vote` holds the fee debit and at least one more finalize operation; the VM
+    /// writes the window and the nonce. A rejected one holds the fee debit alone.
     #[test]
     fn test_confirmed_protocol_vote_operation_count() {
         let rng = &mut TestRng::default();
@@ -608,9 +608,10 @@ mod tests {
                 Uniform::rand(rng),
             )
         };
-        for count in [0, 1, 2, 4] {
+        for (count, is_valid) in [(0, false), (1, false), (2, true), (4, true)] {
             let operations = (0..count).map(|_| write(rng)).collect();
-            assert!(ConfirmedTransaction::accepted_builtin(0, transaction.clone(), operations).is_err(), "{count}");
+            let confirmed = ConfirmedTransaction::accepted_builtin(0, transaction.clone(), operations);
+            assert_eq!(confirmed.is_ok(), is_valid, "{count}");
         }
         let operations: Vec<_> = (0..3).map(|_| write(rng)).collect();
         let accepted = ConfirmedTransaction::accepted_builtin(0, transaction.clone(), operations).unwrap();
