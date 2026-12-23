@@ -33,6 +33,7 @@ use snarkvm_ledger_block::{
     Transaction,
 };
 use snarkvm_synthesizer_program::FinalizeOperation;
+use snarkvm_utilities::bytes::unchecked_deserialize;
 
 use serde_json::{Value, json};
 
@@ -167,6 +168,25 @@ fn vector_protocol_vote() -> Result<()> {
     assert_eq!(transaction.to_bytes_le()?, wire);
     assert_eq!(CurrentTransaction::from_bytes_le(&wire)?, transaction);
     assert_eq!(CurrentTransaction::from_bytes_le_unchecked(&wire)?, transaction);
+    // A read from a stream leaves trailing bytes in the stream. A decode of a whole built-in transaction
+    // refuses them, as a transaction or alone, and so does a length-delimited payload.
+    let extra_byte = [&wire[..], &[0]].concat();
+    for unchecked in [false, true] {
+        let mut stream = extra_byte.as_slice();
+        assert_eq!(CurrentTransaction::read_le_with_unchecked(&mut stream, unchecked)?, transaction);
+        assert_eq!(stream, &[0]);
+    }
+    let trailing = "Trailing bytes in built-in transaction";
+    assert!(CurrentTransaction::from_bytes_le(&extra_byte).unwrap_err().to_string().contains(trailing));
+    assert!(CurrentTransaction::from_bytes_le_unchecked(&extra_byte).unwrap_err().to_string().contains(trailing));
+    assert!(SignedBuiltin::<CurrentNetwork>::from_bytes_le(&extra_byte[OFFSET_BODY..]).is_err());
+    let delimited = [&(extra_byte.len() as u64).to_le_bytes()[..], &extra_byte].concat();
+    for result in [
+        bincode::deserialize::<CurrentTransaction>(&delimited),
+        unchecked_deserialize::<CurrentTransaction>(&delimited),
+    ] {
+        assert!(result.unwrap_err().to_string().contains(trailing));
+    }
     assert_eq!(bincode::deserialize::<CurrentTransaction>(&bincode::serialize(&transaction)?)?, transaction);
     assert_eq!(CurrentTransaction::from_str(&transaction.to_string())?, transaction);
     assert_eq!(serde_json::from_value::<CurrentTransaction>(serde_json::to_value(&transaction)?)?, transaction);

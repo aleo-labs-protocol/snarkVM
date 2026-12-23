@@ -241,19 +241,29 @@ mod tests {
             assert_eq!(expected, unchecked_deserialize(&bytes[..])?);
         }
 
-        // A proof-less execution does not, checked or not.
-        let expected = crate::transaction::test_helpers::sample_proofless_execution_transaction(rng);
-        let exact = bincode::serialize(&expected)?;
-        assert_eq!(expected, bincode::deserialize(&exact[..])?);
-        assert_eq!(expected, unchecked_deserialize(&exact[..])?);
-        let bytes = with_trailing_byte(&expected)?;
-        assert_eq!(bytes[8..bytes.len() - 1], exact[8..]);
-        for result in [
-            bincode::deserialize::<Transaction<CurrentNetwork>>(&bytes[..]),
-            unchecked_deserialize::<Transaction<CurrentNetwork>>(&bytes[..]),
+        // A built-in transaction and a proof-less execution do not, checked or not.
+        for (expected, trailing) in [
+            (
+                crate::transaction::test_helpers::sample_builtin_transaction(rng),
+                "Trailing bytes in built-in transaction",
+            ),
+            (
+                crate::transaction::test_helpers::sample_proofless_execution_transaction(rng),
+                "Trailing bytes in proof-less execution transaction",
+            ),
         ] {
-            let error = result.unwrap_err().to_string();
-            assert!(error.contains("Trailing bytes in proof-less execution transaction"), "{error}");
+            let exact = bincode::serialize(&expected)?;
+            assert_eq!(expected, bincode::deserialize(&exact[..])?);
+            assert_eq!(expected, unchecked_deserialize(&exact[..])?);
+            let bytes = with_trailing_byte(&expected)?;
+            assert_eq!(bytes[8..bytes.len() - 1], exact[8..]);
+            for result in [
+                bincode::deserialize::<Transaction<CurrentNetwork>>(&bytes[..]),
+                unchecked_deserialize::<Transaction<CurrentNetwork>>(&bytes[..]),
+            ] {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(trailing), "{error}");
+            }
         }
         Ok(())
     }

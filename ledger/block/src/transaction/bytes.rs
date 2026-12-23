@@ -159,8 +159,8 @@ impl<N: Network> FromBytes for Transaction<N> {
         Self::read_le_with_unchecked(reader, true)
     }
 
-    /// Returns the transaction that `bytes` hold. Bytes after a proof-less execution are an error. Bytes
-    /// after a deployment, an execution or a fee transaction are ignored.
+    /// Returns the transaction that `bytes` hold. Bytes after a built-in transaction or a proof-less
+    /// execution are an error. Bytes after a deployment, an execution or a fee transaction are ignored.
     fn from_bytes_le(mut bytes: &[u8]) -> Result<Self> {
         let transaction = Self::read_le(&mut bytes)?;
         transaction.ensure_no_trailing_bytes(bytes)?;
@@ -178,8 +178,9 @@ impl<N: Network> FromBytes for Transaction<N> {
 
 impl<N: Network> Transaction<N> {
     /// Ensures that `remaining`, the bytes after this transaction in a buffer, are empty if this is a
-    /// proof-less execution.
+    /// built-in transaction or a proof-less execution.
     fn ensure_no_trailing_bytes(&self, remaining: &[u8]) -> Result<()> {
+        ensure!(!self.is_builtin() || remaining.is_empty(), "Trailing bytes in built-in transaction");
         ensure!(
             !self.is_proofless_execution() || remaining.is_empty(),
             "Trailing bytes in proof-less execution transaction"
@@ -306,18 +307,34 @@ mod tests {
             assert_eq!(expected, Transaction::from_bytes_le_unchecked(&bytes)?);
         }
 
-        // A proof-less execution does not. A read from a stream leaves the bytes in the stream.
-        let expected = crate::transaction::test_helpers::sample_proofless_execution_transaction(rng);
-        let mut bytes = expected.to_bytes_le()?;
-        assert_eq!(expected, Transaction::from_bytes_le(&bytes)?);
-        assert_eq!(expected, Transaction::from_bytes_le_unchecked(&bytes)?);
-        bytes.extend_from_slice(&[0, 1]);
-        assert!(Transaction::<CurrentNetwork>::from_bytes_le(&bytes).is_err());
-        assert!(Transaction::<CurrentNetwork>::from_bytes_le_unchecked(&bytes).is_err());
-        for unchecked in [false, true] {
-            let mut stream = bytes.as_slice();
-            assert_eq!(expected, Transaction::read_le_with_unchecked(&mut stream, unchecked)?);
-            assert_eq!(stream, &[0, 1]);
+        // A built-in transaction and a proof-less execution do not. A read from a stream leaves the bytes in
+        // the stream.
+        for (expected, trailing) in [
+            (
+                crate::transaction::test_helpers::sample_builtin_transaction(rng),
+                "Trailing bytes in built-in transaction",
+            ),
+            (
+                crate::transaction::test_helpers::sample_proofless_execution_transaction(rng),
+                "Trailing bytes in proof-less execution transaction",
+            ),
+        ] {
+            let mut bytes = expected.to_bytes_le()?;
+            assert_eq!(expected, Transaction::from_bytes_le(&bytes)?);
+            assert_eq!(expected, Transaction::from_bytes_le_unchecked(&bytes)?);
+            bytes.extend_from_slice(&[0, 1]);
+            for result in [
+                Transaction::<CurrentNetwork>::from_bytes_le(&bytes),
+                Transaction::<CurrentNetwork>::from_bytes_le_unchecked(&bytes),
+            ] {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(trailing), "{error}");
+            }
+            for unchecked in [false, true] {
+                let mut stream = bytes.as_slice();
+                assert_eq!(expected, Transaction::read_le_with_unchecked(&mut stream, unchecked)?);
+                assert_eq!(stream, &[0, 1]);
+            }
         }
         Ok(())
     }
