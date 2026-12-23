@@ -1203,8 +1203,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         match self.finalize_proofless_execution(&process, signed, state).map_err(|e| e.to_string())? {
                             // Ensure the finalize operations match the expected.
                             IntentOutcome::Rejected(operation) if std::slice::from_ref(&operation) == finalize => {
-                                let reason =
-                                    self.proofless_execution_rejection_reason(signed).map_err(|e| e.to_string())?;
+                                let reason = self.proofless_execution_rejection_reason(signed);
                                 store.insert_rejected_reason(**id, reason).map_err(|_| {
                                     "Couldn't store the reason behind a rejected proof-less execution".to_string()
                                 })?;
@@ -1281,6 +1280,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// - The transaction is another deployment in the block from the same public fee payer.
     /// - The transaction contains a transition that has been deployed or upgraded in this block.
     /// - The transaction is a proof-less execution before the proof-less execution version.
+    /// - The transaction is a proof-less execution of a function that a proof-less execution may not call, of
+    ///   another edition of its program, or with inputs that the function refuses.
     /// - The transaction is a proof-less execution whose ID is already in this block or in the ledger.
     /// - The transaction surpasses the spend limits.
     ///
@@ -1304,14 +1305,28 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         }
 
         if let Transaction::ProoflessExecution(id, signed) = transaction {
-            // Before the version of its action, abort a proof-less execution. It adds no compute spend.
-            if consensus_version < signed.body.action.consensus_version() {
+            let body = &signed.body;
+            // Abort a proof-less execution of a function that a proof-less execution may not call, and one before
+            // the version of its function. It adds no compute spend.
+            let function = match body.call.function() {
+                Ok(function) => function,
+                Err(error) => return ShouldAbortResult::Abort(format!("Invalid proof-less execution - {error}")),
+            };
+            if consensus_version < function.consensus_version() {
                 return ShouldAbortResult::Abort("Proof-less executions are inactive".to_string());
             }
-            // Abort a proof-less execution whose body fails the checks that need no ledger state. For a staking
-            // action, these are the assertions in the body of its `credits.aleo` function, which finalize does
-            // not run.
-            if let Err(error) = signed.body.validate() {
+            // Abort a proof-less execution whose program was deployed or upgraded in this block, as for the
+            // transitions of an execution.
+            if candidate_transaction_details.deployments.contains(&body.call.program_id) {
+                return ShouldAbortResult::Abort(format!(
+                    "Proof-less execution calls '{}', which was deployed or upgraded in this block",
+                    body.call.program_id
+                ));
+            }
+            // Abort a proof-less execution whose body fails the checks that need no ledger state, or whose call
+            // is not for the edition of the program. The checks of the call are the inputs of the function and
+            // the assertions in the body of the function, which finalize does not run.
+            if let Err(error) = body.validate().and_then(|()| self.ensure_proofless_call_edition(&body.call)) {
                 return ShouldAbortResult::Abort(format!("Invalid proof-less execution - {error}"));
             }
             // Abort a proof-less execution whose ID is already in this block or in the ledger. It adds no compute

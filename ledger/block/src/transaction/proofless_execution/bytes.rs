@@ -15,13 +15,39 @@
 
 use super::*;
 
+impl<N: Network> ToBytes for ProoflessCall<N> {
+    fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
+        if self.inputs.len() > N::MAX_INPUTS {
+            return Err(error(format!("A proof-less call holds at most {} inputs", N::MAX_INPUTS)));
+        }
+        self.program_id.write_le(&mut writer)?;
+        self.edition.write_le(&mut writer)?;
+        self.function_name.write_le(&mut writer)?;
+        u8::try_from(self.inputs.len()).map_err(error)?.write_le(&mut writer)?;
+        self.inputs.iter().try_for_each(|input| input.write_le(&mut writer))
+    }
+}
+
+impl<N: Network> FromBytes for ProoflessCall<N> {
+    fn read_le<R: Read>(mut reader: R) -> IoResult<Self> {
+        let program_id = ProgramID::read_le(&mut reader)?;
+        let edition = u16::read_le(&mut reader)?;
+        let function_name = Identifier::read_le(&mut reader)?;
+        let num_inputs = u8::read_le(&mut reader)?;
+        if usize::from(num_inputs) > N::MAX_INPUTS {
+            return Err(error(format!("A proof-less call holds at most {} inputs", N::MAX_INPUTS)));
+        }
+        let inputs = (0..num_inputs).map(|_| Plaintext::read_le(&mut reader)).collect::<IoResult<Vec<_>>>()?;
+        Ok(Self { program_id, edition, function_name, inputs })
+    }
+}
+
 impl<N: Network> ToBytes for ProoflessBody<N> {
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
-        CALL_VERSION.write_le(&mut writer)?;
+        BODY_VERSION.write_le(&mut writer)?;
         self.network.write_le(&mut writer)?;
         self.genesis.write_le(&mut writer)?;
-        self.action.tag().write_le(&mut writer)?;
-        self.action.write_arguments(&mut writer)?;
+        self.call.write_le(&mut writer)?;
         self.salt.write_le(&mut writer)?;
         self.state_root.write_le(&mut writer)?;
         self.expires_at.write_le(&mut writer)?;
@@ -34,13 +60,12 @@ impl<N: Network> ToBytes for ProoflessBody<N> {
 
 impl<N: Network> FromBytes for ProoflessBody<N> {
     fn read_le<R: Read>(mut reader: R) -> IoResult<Self> {
-        if u8::read_le(&mut reader)? != CALL_VERSION {
+        if u8::read_le(&mut reader)? != BODY_VERSION {
             return Err(error("Invalid proof-less execution version"));
         }
         let network = u16::read_le(&mut reader)?;
         let genesis = N::BlockHash::read_le(&mut reader)?;
-        let tag = u8::read_le(&mut reader)?;
-        let action = ProoflessCall::read_arguments(tag, &mut reader)?;
+        let call = ProoflessCall::read_le(&mut reader)?;
         let salt = <[u8; 32]>::read_le(&mut reader)?;
         let state_root = N::StateRoot::read_le(&mut reader)?;
         let expires_at = u32::read_le(&mut reader)?;
@@ -50,7 +75,7 @@ impl<N: Network> FromBytes for ProoflessBody<N> {
             return Err(error("Invalid proof-less execution signer kind"));
         }
         let signer = Address::read_le(reader)?;
-        Ok(Self { network, genesis, state_root, expires_at, base_fee, priority_fee, salt, signer, action })
+        Ok(Self { network, genesis, state_root, expires_at, base_fee, priority_fee, salt, signer, call })
     }
 
     fn from_bytes_le(mut bytes: &[u8]) -> Result<Self> {
@@ -62,71 +87,6 @@ impl<N: Network> FromBytes for ProoflessBody<N> {
     fn from_bytes_le_unchecked(bytes: &[u8]) -> Result<Self> {
         Self::from_bytes_le(bytes)
     }
-}
-
-impl<N: Network> ProoflessCall<N> {
-    fn write_arguments<W: Write>(&self, mut writer: W) -> IoResult<()> {
-        match self {
-            Self::BondValidator { withdrawal, amount, commission } => {
-                write_address(withdrawal, &mut writer)?;
-                amount.write_le(&mut writer)?;
-                commission.write_le(writer)
-            }
-            Self::BondPublic { validator, withdrawal, amount } => {
-                write_address(validator, &mut writer)?;
-                write_address(withdrawal, &mut writer)?;
-                amount.write_le(writer)
-            }
-            Self::UnbondPublic { staker, amount } => {
-                write_address(staker, &mut writer)?;
-                amount.write_le(writer)
-            }
-            Self::ClaimUnbondPublic { staker } => write_address(staker, writer),
-            Self::SetValidatorState { is_open } => is_open.write_le(writer),
-            Self::TransferPublic { recipient, amount } => {
-                write_address(recipient, &mut writer)?;
-                amount.write_le(writer)
-            }
-        }
-    }
-
-    fn read_arguments<R: Read>(tag: u8, mut reader: R) -> IoResult<Self> {
-        match tag {
-            BOND_VALIDATOR_TAG => Ok(Self::BondValidator {
-                withdrawal: read_address(&mut reader)?,
-                amount: u64::read_le(&mut reader)?,
-                commission: u8::read_le(reader)?,
-            }),
-            BOND_PUBLIC_TAG => Ok(Self::BondPublic {
-                validator: read_address(&mut reader)?,
-                withdrawal: read_address(&mut reader)?,
-                amount: u64::read_le(reader)?,
-            }),
-            UNBOND_PUBLIC_TAG => {
-                Ok(Self::UnbondPublic { staker: read_address(&mut reader)?, amount: u64::read_le(reader)? })
-            }
-            CLAIM_UNBOND_PUBLIC_TAG => Ok(Self::ClaimUnbondPublic { staker: read_address(reader)? }),
-            SET_VALIDATOR_STATE_TAG => Ok(Self::SetValidatorState { is_open: bool::read_le(reader)? }),
-            TRANSFER_PUBLIC_TAG => {
-                Ok(Self::TransferPublic { recipient: read_address(&mut reader)?, amount: u64::read_le(reader)? })
-            }
-            _ => Err(error("Invalid proof-less execution function tag")),
-        }
-    }
-}
-
-/// Writes an address argument: the kind byte of an account address, then the address.
-fn write_address<N: Network, W: Write>(address: &Address<N>, mut writer: W) -> IoResult<()> {
-    LEGACY_SIGNER_KIND.write_le(&mut writer)?;
-    address.write_le(writer)
-}
-
-/// Reads an address argument, and refuses a kind byte other than that of an account address.
-fn read_address<N: Network, R: Read>(mut reader: R) -> IoResult<Address<N>> {
-    if u8::read_le(&mut reader)? != LEGACY_SIGNER_KIND {
-        return Err(error("Invalid proof-less execution address kind"));
-    }
-    Address::read_le(reader)
 }
 
 impl<N: Network> IntentAuthorization<N> {
@@ -161,9 +121,11 @@ impl<N: Network> ProoflessExecution<N> {
 }
 
 impl<N: Network> FromBytes for ProoflessExecution<N> {
+    /// Reads the body and its authorization, and checks the authorization. The call is not checked: a
+    /// proof-less execution of a function outside the allowed set has an encoding.
     fn read_le<R: Read>(reader: R) -> IoResult<Self> {
         let signed = Self::read_unverified(reader)?;
-        signed.verify().map_err(|e| error(e.to_string()))?;
+        signed.verify_authorization().map_err(|e| error(e.to_string()))?;
         Ok(signed)
     }
 

@@ -23,7 +23,9 @@ use super::{
 };
 use crate::vm::PROOFLESS_EXECUTION_CONSENSUS_VERSION;
 
+use console::account::{ProoflessDomain, Signature};
 use snarkvm_ledger_block::{ProoflessBody, ProoflessCall, ProoflessExecution, Transactions};
+use snarkvm_ledger_test_helpers::sample_credits_call;
 
 /// The priority fee of every proof-less execution in these tests.
 pub(super) const PRIORITY_FEE: u64 = 5;
@@ -53,15 +55,69 @@ fn body(
     blocks_valid: u32,
     salt: u8,
 ) -> ProoflessBody<CurrentNetwork> {
-    action_body(env, signer, ProoflessCall::TransferPublic { recipient, amount }, blocks_valid, salt)
+    call_body(env, signer, CreditsCall::TransferPublic { recipient, amount }, blocks_valid, salt)
 }
 
-/// Returns an unsigned proof-less execution of `action` from `signer` for the env's next block, at the minimum
+/// A call of a `credits.aleo` function that a proof-less execution may make, with its inputs by name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CreditsCall {
+    BondValidator { withdrawal: Address<CurrentNetwork>, amount: u64, commission: u8 },
+    BondPublic { validator: Address<CurrentNetwork>, withdrawal: Address<CurrentNetwork>, amount: u64 },
+    UnbondPublic { staker: Address<CurrentNetwork>, amount: u64 },
+    ClaimUnbondPublic { staker: Address<CurrentNetwork> },
+    SetValidatorState { is_open: bool },
+    TransferPublic { recipient: Address<CurrentNetwork>, amount: u64 },
+}
+
+impl CreditsCall {
+    /// Returns the name of the function in `credits.aleo`.
+    pub(super) fn function_name(&self) -> &'static str {
+        match self {
+            Self::BondValidator { .. } => "bond_validator",
+            Self::BondPublic { .. } => "bond_public",
+            Self::UnbondPublic { .. } => "unbond_public",
+            Self::ClaimUnbondPublic { .. } => "claim_unbond_public",
+            Self::SetValidatorState { .. } => "set_validator_state",
+            Self::TransferPublic { .. } => "transfer_public",
+        }
+    }
+
+    /// Returns the inputs of the function, in order.
+    pub(super) fn inputs(&self) -> Vec<Literal<CurrentNetwork>> {
+        let amount = |amount: u64| Literal::U64(U64::new(amount));
+        match *self {
+            Self::BondValidator { withdrawal, amount: microcredits, commission } => {
+                vec![Literal::Address(withdrawal), amount(microcredits), Literal::U8(U8::new(commission))]
+            }
+            Self::BondPublic { validator, withdrawal, amount: microcredits } => {
+                vec![Literal::Address(validator), Literal::Address(withdrawal), amount(microcredits)]
+            }
+            Self::UnbondPublic { staker, amount: microcredits } => vec![Literal::Address(staker), amount(microcredits)],
+            Self::ClaimUnbondPublic { staker } => vec![Literal::Address(staker)],
+            Self::SetValidatorState { is_open } => vec![Literal::Boolean(console::types::Boolean::new(is_open))],
+            Self::TransferPublic { recipient, amount: microcredits } => {
+                vec![Literal::Address(recipient), amount(microcredits)]
+            }
+        }
+    }
+
+    /// Returns the proof-less call of the function with these inputs.
+    pub(super) fn to_call(self) -> ProoflessCall<CurrentNetwork> {
+        sample_credits_call(self.function_name(), self.inputs())
+    }
+
+    /// Returns the compute spend of a proof-less execution of the function.
+    pub(super) fn compute_spend(&self) -> u64 {
+        proofless_execution_compute_spend_in_microcredits(self.to_call().function().unwrap())
+    }
+}
+
+/// Returns an unsigned proof-less execution of `call` from `signer` for the env's next block, at the minimum
 /// base fee, which expires `blocks_valid` blocks after that block.
-pub(super) fn action_body(
+pub(super) fn call_body(
     env: &Env,
     signer: Address<CurrentNetwork>,
-    action: ProoflessCall<CurrentNetwork>,
+    call: CreditsCall,
     blocks_valid: u32,
     salt: u8,
 ) -> ProoflessBody<CurrentNetwork> {
@@ -73,7 +129,7 @@ pub(super) fn action_body(
         PRIORITY_FEE,
         [salt; 32],
         signer,
-        action,
+        call.to_call(),
     )
     .unwrap()
 }
@@ -85,6 +141,19 @@ pub(super) fn sign(
     rng: &mut TestRng,
 ) -> Transaction<CurrentNetwork> {
     Transaction::from_proofless_execution(ProoflessExecution::sign_legacy(body, key, rng).unwrap()).unwrap()
+}
+
+/// Signs `body` with `key` and wraps it in a transaction, without the checks of
+/// `ProoflessExecution::sign_legacy` on the call.
+pub(super) fn sign_unchecked(
+    body: &ProoflessBody<CurrentNetwork>,
+    key: &PrivateKey<CurrentNetwork>,
+    rng: &mut TestRng,
+) -> Transaction<CurrentNetwork> {
+    let unsigned = body.to_bytes_le().unwrap();
+    let signature = Signature::sign_proofless(key, ProoflessDomain::Execution, &unsigned, rng).unwrap();
+    let signed = [&unsigned[..], &[0], &body.signer.to_bytes_le().unwrap(), &signature.to_bytes_le().unwrap()].concat();
+    Transaction::from_proofless_execution(ProoflessExecution::from_bytes_le(&signed).unwrap()).unwrap()
 }
 
 /// Returns a signed `transfer_public` of `amount` from validator `signer` to `recipient`, valid for
@@ -186,7 +255,7 @@ fn test_proofless_execution_transfer_public_accepted() {
     let amount = 123_456_789;
     let transaction = transfer(&env, 1, recipient, amount, 1, rng);
     let fee = total_fee(&transaction);
-    assert_eq!(fee, 1_000 + 389 + TRANSFER_PUBLIC_SPEND + PRIORITY_FEE);
+    assert_eq!(fee, 1_000 + 425 + TRANSFER_PUBLIC_SPEND + PRIORITY_FEE);
     let signer_before = env.public_balance(signer);
 
     let block = env.add_block(std::slice::from_ref(&transaction), rng);
@@ -628,7 +697,7 @@ fn test_proofless_execution_restrictions() {
         }}"#
     );
     env.vm.restrictions = Restrictions::from_str(&restrictions).unwrap();
-    let claim_body = action_body(&env, env.address(1), ProoflessCall::ClaimUnbondPublic { staker: other }, 10, 1);
+    let claim_body = call_body(&env, env.address(1), CreditsCall::ClaimUnbondPublic { staker: other }, 10, 1);
     let claim = sign(claim_body, &env.keys[1], rng);
     let to_restricted = transfer(&env, 1, restricted, 1, 2, rng);
     let to_other = transfer(&env, 1, other, 1, 3, rng);
@@ -641,9 +710,9 @@ fn test_proofless_execution_restrictions() {
     }
     env.vm.check_transaction(&to_other, None, rng).unwrap();
     // The argument restriction is on `transfer_public` alone.
-    let unbond = ProoflessCall::UnbondPublic { staker: restricted, amount: 1 };
+    let unbond = CreditsCall::UnbondPublic { staker: restricted, amount: 1 };
     env.vm
-        .check_transaction(&sign(action_body(&env, env.address(1), unbond, 10, 5), &env.keys[1], rng), None, rng)
+        .check_transaction(&sign(call_body(&env, env.address(1), unbond, 10, 5), &env.keys[1], rng), None, rng)
         .unwrap();
     let block = env.add_block(&[claim.clone(), to_restricted.clone(), to_other.clone()], rng);
     assert_eq!(outcome(&block, &claim), "aborted");
@@ -701,12 +770,172 @@ fn test_proofless_execution_restriction_height() {
     assert!(error.contains("restriction"), "{error}");
 }
 
+/// Asserts that the checks at inclusion refuse `transaction` with an error that holds `expected`, that a block
+/// aborts it and accepts `valid` beside it, and that a block which lists it as accepted, with the finalize
+/// operations of `twin` in a block of its own, is refused.
+fn assert_refused_and_aborted(
+    env: &Env,
+    transaction: &Transaction<CurrentNetwork>,
+    twin: &Transaction<CurrentNetwork>,
+    valid: &Transaction<CurrentNetwork>,
+    expected: &str,
+    rng: &mut TestRng,
+) {
+    // The transaction has an encoding: its bytes and its JSON form read back.
+    let bytes = transaction.to_bytes_le().unwrap();
+    assert_eq!(&Transaction::<CurrentNetwork>::from_bytes_le(&bytes).unwrap(), transaction);
+    assert_eq!(&Transaction::<CurrentNetwork>::from_str(&transaction.to_string()).unwrap(), transaction);
+
+    // The checks at inclusion refuse it.
+    let error = env.vm.check_transaction(transaction, None, rng).unwrap_err().to_string();
+    assert!(error.contains(expected), "{expected}: {error}");
+    // Speculation aborts it, with and without the checks at inclusion.
+    let (_, confirmed, aborted) = speculate_with_spend_limit(env, std::slice::from_ref(transaction), u64::MAX);
+    assert!(confirmed.is_empty(), "{expected}");
+    assert_eq!(aborted.len(), 1, "{expected}");
+    assert!(aborted[0].1.contains(expected), "{expected}: {}", aborted[0].1);
+    // A block that lists it as accepted is refused, by `check_speculate` and by `add_next_block` alone.
+    let (block, _) = env.next_block(std::slice::from_ref(twin), rng);
+    assert_eq!(outcome(&block, twin), "accepted");
+    let operations = confirmed_operations(&block, twin);
+    let confirmed = ConfirmedTransaction::accepted_proofless_execution(0, transaction.clone(), operations).unwrap();
+    for error in assert_block_refused(env, vec![confirmed], rng) {
+        assert!(!error.is_empty());
+    }
+    // A block aborts it, and accepts the valid transaction beside it.
+    let block = env.add_block(&[transaction.clone(), valid.clone()], rng);
+    assert_eq!(outcome(&block, transaction), "aborted", "{expected}");
+    assert_eq!(outcome(&block, valid), "accepted", "{expected}");
+}
+
+/// A proof-less execution names any program function. The VM accepts the six functions of `credits.aleo`
+/// and refuses every other call, although it has an encoding.
+#[test]
+#[ignore = "slow"]
+fn test_proofless_execution_outside_the_allowed_set_refused() {
+    let rng = &mut TestRng::default();
+    let env = env_before_activation(rng);
+    let recipient = fresh_address(rng);
+    let inputs = [Literal::Address(recipient), Literal::U64(U64::new(1))];
+    let template = body(&env, env.address(1), recipient, 1, 10, 0);
+
+    for (salt, (program, function)) in [
+        // A function of `credits.aleo` with the inputs and the finalize scope of a transfer, a function of
+        // `credits.aleo` with other inputs, a function of the other built-in program, and a program that the
+        // ledger does not hold.
+        ("credits.aleo", "transfer_public_as_signer"),
+        ("credits.aleo", "fee_public"),
+        ("aleo_protocol_controls.aleo", "submit_votes"),
+        ("token.aleo", "transfer_public"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let salt = u8::try_from(salt).unwrap() + 1;
+        let call = ProoflessCall::new(
+            ProgramID::from_str(program).unwrap(),
+            0,
+            Identifier::from_str(function).unwrap(),
+            inputs.iter().cloned().map(Plaintext::from).collect(),
+        )
+        .unwrap();
+        // The body pays more than the minimum base fee of any allowed call. A call outside the set has none.
+        let body = ProoflessBody { call, salt: [salt; 32], base_fee: 100_000, ..template.clone() };
+        assert!(body.minimum_base_fee().is_err());
+        let transaction = sign_unchecked(&body, &env.keys[1], rng);
+        assert!(
+            transaction_compute_spend_in_microcredits(env.vm.process(), &transaction, ConsensusVersion::latest())
+                .is_err()
+        );
+
+        let twin = transfer(&env, 1, recipient, 1, salt, rng);
+        let valid = transfer(&env, 2, recipient, 1, salt, rng);
+        let expected = format!("may not call '{program}/{function}'");
+        assert_refused_and_aborted(&env, &transaction, &twin, &valid, &expected, rng);
+    }
+    // Only the valid transfers moved credits.
+    assert_eq!(env.public_balance(recipient), 4);
+}
+
+/// A proof-less execution names the edition of its program. The VM refuses a call for another edition.
+#[test]
+#[ignore = "slow"]
+fn test_proofless_execution_of_another_edition_refused() {
+    let rng = &mut TestRng::default();
+    let env = env_before_activation(rng);
+    let recipient = fresh_address(rng);
+    let edition = env.vm.process().get_latest_edition_for_program(&ProgramID::credits());
+    assert_eq!(edition, 0);
+
+    for (salt, wrong_edition) in [1u16, 2, u16::MAX].into_iter().enumerate() {
+        let salt = u8::try_from(salt).unwrap() + 1;
+        let mut body = body(&env, env.address(1), recipient, 1, 10, salt);
+        assert_eq!(body.call.edition, edition);
+        body.call.edition = wrong_edition;
+        // The edition has a fixed size in the encoding, so the minimum base fee does not depend on it.
+        assert_eq!(body.base_fee, body.minimum_base_fee().unwrap());
+        let transaction = sign_unchecked(&body, &env.keys[1], rng);
+
+        let twin = transfer(&env, 1, recipient, 1, salt, rng);
+        let valid = transfer(&env, 2, recipient, 1, salt, rng);
+        let expected = format!("at edition {wrong_edition}, but the program is at edition 0");
+        assert_refused_and_aborted(&env, &transaction, &twin, &valid, &expected, rng);
+    }
+    assert_eq!(env.public_balance(recipient), 3);
+}
+
+/// The inputs of a proof-less execution are the inputs of its function, in number, order and type. The VM
+/// refuses a call with other inputs, although it has an encoding.
+#[test]
+#[ignore = "slow"]
+fn test_proofless_execution_with_wrong_inputs_refused() {
+    let rng = &mut TestRng::default();
+    let env = env_before_activation(rng);
+    let recipient = fresh_address(rng);
+    let (address, amount) = (Plaintext::from(Literal::Address(recipient)), Plaintext::from(Literal::U64(U64::new(1))));
+    let other_type = Plaintext::from(Literal::U32(console::types::U32::new(1)));
+    let structure = Plaintext::<CurrentNetwork>::from_str("{ amount: 1u64 }").unwrap();
+    let array = Plaintext::<CurrentNetwork>::from_str("[1u64, 2u64]").unwrap();
+
+    for (salt, inputs) in [
+        // No input, a missing input, an input too many, the inputs in another order, and an input of another type.
+        vec![],
+        vec![address.clone()],
+        vec![address.clone(), amount.clone(), amount.clone()],
+        vec![amount.clone(), address.clone()],
+        vec![address.clone(), other_type],
+        vec![address.clone(), structure],
+        vec![address.clone(), array],
+        vec![address.clone(), address.clone()],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let salt = u8::try_from(salt).unwrap() + 1;
+        let template = body(&env, env.address(1), recipient, 1, 10, salt);
+        let call = ProoflessCall { inputs, ..template.call.clone() };
+        let body = ProoflessBody::new(
+            template.genesis,
+            template.state_root,
+            template.expires_at,
+            PRIORITY_FEE,
+            template.salt,
+            template.signer,
+            call,
+        )
+        .unwrap();
+        let transaction = sign_unchecked(&body, &env.keys[1], rng);
+
+        let twin = transfer(&env, 1, recipient, 1, salt, rng);
+        let valid = transfer(&env, 2, recipient, 1, salt, rng);
+        assert_refused_and_aborted(&env, &transaction, &twin, &valid, "input", rng);
+    }
+    assert_eq!(env.public_balance(recipient), 8);
+}
+
 /// Returns the compute spend of a `transfer_public` proof-less execution.
 fn transfer_spend(env: &Env) -> u64 {
-    proofless_execution_compute_spend_in_microcredits(&ProoflessCall::TransferPublic {
-        recipient: env.address(0),
-        amount: 1,
-    })
+    CreditsCall::TransferPublic { recipient: env.address(0), amount: 1 }.compute_spend()
 }
 
 /// Returns the finalize state of the env's next block with the given block spend limit.
@@ -785,7 +1014,7 @@ fn test_proofless_execution_compute_spend_matches_execution() {
     assert_eq!(proofless_execution_spend, TRANSFER_PUBLIC_SPEND);
 
     // The base fee of the proof-less execution charges its compute spend, as the base fee of the execution does.
-    assert_eq!(total_fee(&proofless_execution), 1_000 + 389 + proofless_execution_spend + PRIORITY_FEE);
+    assert_eq!(total_fee(&proofless_execution), 1_000 + 425 + proofless_execution_spend + PRIORITY_FEE);
 }
 
 #[test]

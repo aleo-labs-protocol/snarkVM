@@ -101,12 +101,14 @@ impl<N: Network> FromBytes for Transaction<N> {
                 // the ID and the proofs of the other transactions. The VM checks both for every proof-less execution
                 // that it admits or finds in a block.
                 //
-                // Hazard: `ProoflessBody::validate` runs on every read, with no block height, including reads
-                // of stored blocks. So its rules, such as the minimum bond, the commission limit and
-                // `N::MAX_FEE`, are part of the stored format. A rule may be loosened, but a tightened rule
-                // would stop stored blocks from decoding.
+                // Hazard: `ProoflessBody::validate_header` runs on every read, with no block height, including
+                // reads of stored blocks. So its rules (the network ID, the nonzero expiry height and
+                // `N::MAX_FEE`) and the limit of `N::MAX_INPUTS` inputs are part of the stored format. A rule may
+                // be loosened, but a tightened rule would stop stored blocks from decoding. A read does not check
+                // the call: which functions a proof-less execution may call is a rule of the VM, at the height of
+                // the block.
                 let transaction = match unchecked {
-                    true => signed.body.validate().map(|()| Self::ProoflessExecution(id, Box::new(signed))),
+                    true => signed.body.validate_header().map(|()| Self::ProoflessExecution(id, Box::new(signed))),
                     false => Self::from_proofless_execution(signed),
                 }
                 .map_err(|e| error(e.to_string()))?;

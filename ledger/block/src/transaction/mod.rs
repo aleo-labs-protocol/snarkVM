@@ -113,9 +113,10 @@ impl<N: Network> Transaction<N> {
         Ok(Self::Fee(id.into(), fee))
     }
 
-    /// Initializes a new proof-less execution from a signed intent, verifying its signature.
+    /// Initializes a new proof-less execution from a signed intent, verifying its signature. This does not
+    /// check the call (see `ProoflessExecution::verify_authorization`); `VM::check_transaction` does.
     pub fn from_proofless_execution(signed: ProoflessExecution<N>) -> Result<Self> {
-        signed.verify()?;
+        signed.verify_authorization()?;
         // Compute the transaction ID.
         let id = *Self::proofless_execution_tree(&signed.body)?.root();
         // Construct the proof-less execution.
@@ -502,7 +503,12 @@ impl<N: Network> Transaction<N> {
 #[cfg(test)]
 pub mod test_helpers {
     use super::*;
-    use console::{account::PrivateKey, network::MainnetV0, program::ProgramOwner, types::Address};
+    use console::{
+        account::PrivateKey,
+        network::MainnetV0,
+        program::{Identifier, Literal, Plaintext, ProgramID, ProgramOwner},
+        types::Address,
+    };
 
     pub(crate) use super::execution::test_helpers::sample_execution;
 
@@ -648,9 +654,15 @@ pub mod test_helpers {
         Transaction::from_fee(fee).unwrap()
     }
 
-    /// Samples a proof-less execution of `transfer_public` from a random signer to a random recipient.
+    /// Samples a proof-less execution of `credits.aleo/transfer_public` from a random signer to a random
+    /// recipient.
     pub fn sample_proofless_execution_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
         let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+        let inputs = vec![
+            Plaintext::from(Literal::Address(Uniform::rand(rng))),
+            Plaintext::from(Literal::U64(U64::new(rng.random()))),
+        ];
+        let function_name = Identifier::from_str("transfer_public").unwrap();
         let body = ProoflessBody::new(
             Field::<CurrentNetwork>::rand(rng).into(),
             Field::<CurrentNetwork>::rand(rng).into(),
@@ -658,7 +670,7 @@ pub mod test_helpers {
             rng.random_range(0..1_000_000),
             rng.random(),
             Address::try_from(&key).unwrap(),
-            ProoflessCall::TransferPublic { recipient: Uniform::rand(rng), amount: rng.random() },
+            ProoflessCall::new(ProgramID::credits(), 0, function_name, inputs).unwrap(),
         )
         .unwrap();
         Transaction::from_proofless_execution(ProoflessExecution::sign_legacy(body, &key, rng).unwrap()).unwrap()

@@ -14,27 +14,26 @@
 // limitations under the License.
 
 //! The VM side of proof-less executions: the checks a proof-less execution must pass to enter a
-//! block, and its finalization. An action runs the finalize scope of the `credits.aleo` function of
-//! the same name.
+//! block, and its finalization. A proof-less execution runs the finalize scope of the program
+//! function that it calls.
 
 use super::*;
 
-use console::types::Boolean;
-use snarkvm_ledger_block::{ProoflessCall, ProoflessExecution};
+use snarkvm_ledger_block::{ProoflessBody, ProoflessCall, ProoflessExecution, ProoflessFunction};
 use snarkvm_synthesizer_process::ProcessExclusiveGuard;
 
 /// The outcome of finalizing a proof-less execution in the block's speculative state.
 pub(super) enum IntentOutcome<N: Network> {
-    /// The fee is debited and the action is applied. The operations start with the fee debit.
+    /// The fee is debited and the call is applied. The operations start with the fee debit.
     Accepted(Vec<FinalizeOperation<N>>),
-    /// The fee is debited and the action is refused. The operation is the fee debit.
+    /// The fee is debited and the call is refused. The operation is the fee debit.
     Rejected(FinalizeOperation<N>),
 }
 
 impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
-    /// Returns `true` if the block at `block_height` may contain a proof-less execution with `action`.
-    fn is_proofless_call_active_at(action: &ProoflessCall<N>, block_height: u32) -> bool {
-        N::CONSENSUS_VERSION(block_height).is_ok_and(|version| version >= action.consensus_version())
+    /// Returns `true` if the block at `block_height` may contain a proof-less execution of `function`.
+    fn is_proofless_function_active_at(function: ProoflessFunction, block_height: u32) -> bool {
+        N::CONSENSUS_VERSION(block_height).is_ok_and(|version| version >= function.consensus_version())
     }
 
     /// Checks the proof-less executions of a block at `height` against the ledger, before the block
@@ -88,23 +87,22 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         height: u32,
     ) -> Result<()> {
         let body = &signed.body;
+        let call = &body.call;
+        // A proof-less execution may call the function, from the consensus version of the function.
+        let function = call.function()?;
         ensure!(
-            Self::is_proofless_call_active_at(&body.action, height),
+            Self::is_proofless_function_active_at(function, height),
             "Proof-less executions are inactive at height {height}"
         );
-        // The restrictions list applies to the call that the action mirrors, as it applies to the transitions
-        // of an execution: at the height of the tip that the block at `height` extends.
-        let (program_id, function_name) = (ProgramID::credits(), Identifier::from_str(body.function_name())?);
+        // The restrictions list applies to the call as it applies to the transitions of an execution: at the
+        // height of the tip that the block at `height` extends.
+        let (program_id, function_name) = (&call.program_id, &call.function_name);
         let tip_height = height.checked_sub(1).ok_or_else(|| anyhow!("Proof-less executions are not in genesis"))?;
         ensure!(
-            !self.restrictions.is_call_restricted(
-                &program_id,
-                &function_name,
-                &proofless_call_inputs(&body.action),
-                tip_height
-            ),
+            !self.restrictions.is_call_restricted(program_id, function_name, &call.inputs, tip_height),
             "Proof-less execution calls '{program_id}/{function_name}' with a restriction at height {tip_height}"
         );
+        self.ensure_proofless_call_edition(call)?;
         ensure!(
             self.block_store().get_block_hash(0)? == Some(body.genesis),
             "Proof-less execution is for genesis block '{}'",
@@ -137,15 +135,29 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         );
         // The compute spend is within the transaction spend limit, as `check_fee` checks for an execution.
         let consensus_version = N::CONSENSUS_VERSION(height)?;
-        let compute_spend = proofless_execution_compute_spend_in_microcredits(&body.action);
+        let compute_spend = proofless_execution_compute_spend_in_microcredits(function);
         Self::ensure_within_transaction_spend_limit(
             "Transaction",
             &transaction.id(),
             compute_spend,
             consensus_version,
         )?;
-        // `ProoflessExecution::verify` checks the network, the nonzero expiry height, the fee sum and the signature.
+        // `ProoflessExecution::verify` checks the network, the nonzero expiry height, the fee sum, the inputs of
+        // the call and the signature.
         signed.verify()
+    }
+
+    /// Ensures that the call is for the edition of its program that the process holds, which is the
+    /// edition whose finalize scope the VM runs.
+    pub(super) fn ensure_proofless_call_edition(&self, call: &ProoflessCall<N>) -> Result<()> {
+        let edition = *self.process().get_stack(call.program_id)?.program_edition();
+        ensure!(
+            call.edition == edition,
+            "Proof-less execution calls '{}' at edition {}, but the program is at edition {edition}",
+            call.program_id,
+            call.edition
+        );
+        Ok(())
     }
 
     /// Returns the total fee of the signed proof-less execution, after checking its base fee
@@ -161,14 +173,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         body.total_fee()
     }
 
-    /// Returns the rejected reason stored for a rejected proof-less execution.
-    pub(super) fn proofless_execution_rejection_reason(
-        &self,
-        signed: &ProoflessExecution<N>,
-    ) -> Result<RejectedReason<N>> {
-        let program_id = ProgramID::credits();
-        let edition = self.process().get_latest_edition_for_program(&program_id);
-        Ok(RejectedReason::VM(Some((program_id, edition)), Some(signed.body.function_name().parse()?)))
+    /// Returns the rejected reason stored for a rejected proof-less execution: the program of the call,
+    /// at its latest edition, and the function.
+    pub(super) fn proofless_execution_rejection_reason(&self, signed: &ProoflessExecution<N>) -> RejectedReason<N> {
+        let call = &signed.body.call;
+        let edition = self.process().get_latest_edition_for_program(&call.program_id);
+        RejectedReason::VM(Some((call.program_id, edition)), Some(call.function_name))
     }
 
     /// Returns the speculative `credits.aleo/account` balance of the address, or zero if it has none.
@@ -181,20 +191,20 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         }
     }
 
-    /// Returns the speculative public balance of the signer after the fee of the signed proof-less execution
-    /// transaction, or `None` if the balance cannot pay the fee.
+    /// Returns the speculative public balance of the signer after the fee of the signed proof-less
+    /// execution, or `None` if the balance cannot pay the fee.
     pub(super) fn proofless_execution_balance_after_fee(&self, signed: &ProoflessExecution<N>) -> Result<Option<u64>> {
         let signer_key = Plaintext::from(Literal::Address(signed.body.signer));
         let signer_balance = self.proofless_execution_balance(&signer_key)?;
         Ok(signer_balance.checked_sub(Self::proofless_execution_fee(signed)?))
     }
 
-    /// Debits the fee from the signer, then applies the action in a nested checkpoint of the
-    /// block's atomic scope. A refused action rewinds to the fee debit. An action that is accepted
-    /// without a write is an error, and so is a signer that cannot pay the fee: `atomic_speculate_inner`
-    /// aborts such a transaction before it counts its compute spend, and does not call this for it.
+    /// Debits the fee from the signer, then applies the call in a nested checkpoint of the block's
+    /// atomic scope. A refused call rewinds to the fee debit. A call that is accepted without a
+    /// write is an error, and so is a signer that cannot pay the fee: `atomic_speculate_inner` aborts
+    /// such a transaction before it counts its compute spend, and does not call this for it.
     ///
-    /// The fee debit is in the store before the action runs. The finalize scope of the action reads the
+    /// The fee debit is in the store before the call runs. The finalize scope of the call reads the
     /// signer's balance from the store, so it sees the balance after the fee.
     pub(super) fn finalize_proofless_execution(
         &self,
@@ -204,13 +214,16 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     ) -> Result<IntentOutcome<N>> {
         let height = state.block_height();
         let body = &signed.body;
+        let (program_id, function_name) = (&body.call.program_id, &body.call.function_name);
+        let function = body.call.function()?;
         ensure!(
-            Self::is_proofless_call_active_at(&body.action, height),
+            Self::is_proofless_function_active_at(function, height),
             "Proof-less executions are inactive at height {height}"
         );
+        self.ensure_proofless_call_edition(&body.call)?;
 
         let Some(balance_after_fee) = self.proofless_execution_balance_after_fee(signed)? else {
-            bail!("The signer of proof-less execution '{}' cannot pay the fee", body.function_name())
+            bail!("The signer of the proof-less execution of '{program_id}/{function_name}' cannot pay the fee")
         };
         let account = Identifier::from_str("account")?;
         let signer_key = Plaintext::from(Literal::Address(body.signer));
@@ -221,18 +234,18 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             store.update_key_value(ProgramID::credits(), account, signer_key, amount_value(balance_after_fee))?;
 
         store.atomic_checkpoint();
-        match self.finalize_proofless_execution_credits_function(process, state, body.signer, &body.action) {
-            // An accepted action must write. An accepted and a rejected proof-less execution keep the same ID, so only
-            // their finalize operations tell them apart.
-            Ok(Some(action_operations)) if action_operations.is_empty() => {
+        match self.finalize_proofless_call(process, state, body, function) {
+            // An accepted call must write. An accepted and a rejected proof-less execution keep the same ID, so
+            // only their finalize operations tell them apart.
+            Ok(Some(call_operations)) if call_operations.is_empty() => {
                 store.atomic_rewind();
-                bail!("Proof-less execution '{}' was accepted without a write", body.function_name())
+                bail!("The proof-less execution of '{program_id}/{function_name}' was accepted without a write")
             }
-            Ok(Some(action_operations)) => {
+            Ok(Some(call_operations)) => {
                 store.clear_latest_checkpoint();
-                let mut operations = Vec::with_capacity(1 + action_operations.len());
+                let mut operations = Vec::with_capacity(1 + call_operations.len());
                 operations.push(fee_operation);
-                operations.extend(action_operations);
+                operations.extend(call_operations);
                 Ok(IntentOutcome::Accepted(operations))
             }
             Ok(None) => {
@@ -246,63 +259,41 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         }
     }
 
-    /// Runs the finalize scope of the `credits.aleo` function that the action mirrors, for a
-    /// call by `signer`. Returns `None` if the scope fails; the scope then leaves no write.
+    /// Runs the finalize scope of the `credits.aleo` function that the body calls, for a call by the
+    /// signer of the body. Returns `None` if the scope fails; the scope then leaves no write.
     ///
     /// The body of the function does not run. `ProoflessExecution::verify` checks its assertions.
     /// A `bond_validator` that would grow the committee past its maximum size also returns `None`, as
     /// `prepare_for_execution` rejects its execution.
-    fn finalize_proofless_execution_credits_function(
+    fn finalize_proofless_call(
         &self,
         process: &ProcessExclusiveGuard<'_, N>,
         state: FinalizeGlobalState,
-        signer: Address<N>,
-        action: &ProoflessCall<N>,
+        body: &ProoflessBody<N>,
+        function: ProoflessFunction,
     ) -> Result<Option<Vec<FinalizeOperation<N>>>> {
-        if let ProoflessCall::BondValidator { .. } = action
+        let (program_id, function_name) = (&body.call.program_id, &body.call.function_name);
+        if function == ProoflessFunction::BondValidator
             && let Err(error) =
-                self.ensure_committee_size_after_bonds(state, self.finalize_store(), HashSet::from([signer]))
+                self.ensure_committee_size_after_bonds(state, self.finalize_store(), HashSet::from([body.signer]))
         {
-            trace!("Failed to finalize the proof-less execution 'credits.aleo/bond_validator' - {error}");
+            trace!("Failed to finalize the proof-less execution of '{program_id}/{function_name}' - {error}");
             return Ok(None);
         }
         // The arguments are the operands of the `async` instruction in the body of the function: the signer,
         // then the inputs of the function. `claim_unbond_public` does not pass its signer.
-        let signer = match action {
-            ProoflessCall::ClaimUnbondPublic { .. } => None,
-            _ => Some(Value::from(Literal::Address(signer))),
+        let signer = match function {
+            ProoflessFunction::ClaimUnbondPublic => None,
+            _ => Some(Value::from(Literal::Address(body.signer))),
         };
         let arguments: Vec<_> =
-            signer.into_iter().chain(proofless_call_inputs(action).into_iter().map(Value::from)).collect();
-        let function_name = Identifier::from_str(action.function_name())?;
-        match process.finalize_credits_function(state, self.finalize_store(), &function_name, arguments) {
+            signer.into_iter().chain(body.call.inputs.iter().cloned().map(Value::Plaintext)).collect();
+        match process.finalize_credits_function(state, self.finalize_store(), function_name, arguments) {
             Ok(operations) => Ok(Some(operations)),
             Err(error) => {
-                trace!("Failed to finalize the proof-less execution 'credits.aleo/{function_name}' - {error}");
+                trace!("Failed to finalize the proof-less execution of '{program_id}/{function_name}' - {error}");
                 Ok(None)
             }
-        }
-    }
-}
-
-/// Returns the inputs of the `credits.aleo` function that `action` mirrors, in order. The signer is the
-/// caller of the function, and no input.
-fn proofless_call_inputs<N: Network>(action: &ProoflessCall<N>) -> Vec<Literal<N>> {
-    let amount = |amount: &u64| Literal::U64(U64::new(*amount));
-    match action {
-        ProoflessCall::BondValidator { withdrawal, amount: microcredits, commission } => {
-            vec![Literal::Address(*withdrawal), amount(microcredits), Literal::U8(U8::new(*commission))]
-        }
-        ProoflessCall::BondPublic { validator, withdrawal, amount: microcredits } => {
-            vec![Literal::Address(*validator), Literal::Address(*withdrawal), amount(microcredits)]
-        }
-        ProoflessCall::UnbondPublic { staker, amount: microcredits } => {
-            vec![Literal::Address(*staker), amount(microcredits)]
-        }
-        ProoflessCall::ClaimUnbondPublic { staker } => vec![Literal::Address(*staker)],
-        ProoflessCall::SetValidatorState { is_open } => vec![Literal::Boolean(Boolean::new(*is_open))],
-        ProoflessCall::TransferPublic { recipient, amount: microcredits } => {
-            vec![Literal::Address(*recipient), amount(microcredits)]
         }
     }
 }

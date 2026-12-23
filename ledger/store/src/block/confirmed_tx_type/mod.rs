@@ -31,7 +31,7 @@ pub enum ConfirmedTxType<N: Network> {
     RejectedExecute(u32, Rejected<N>),
     /// A proof-less execution that was accepted.
     AcceptedProoflessExecution(u32),
-    /// A proof-less execution whose action was rejected after its fee debit.
+    /// A proof-less execution whose call was rejected after its fee debit.
     RejectedProoflessExecution(u32),
 }
 
