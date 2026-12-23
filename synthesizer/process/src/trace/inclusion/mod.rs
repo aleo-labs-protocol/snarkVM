@@ -1302,6 +1302,91 @@ mod tests {
         Ok(())
     }
 
+    /// In an execution of a `credits.aleo` and a `token.aleo` transition, in either order, each record input takes the
+    /// upgrade check and the local commitments root of its own transition. The first transition spends a global
+    /// record, and the second the record output by the first. The circuit accepts each record with those inputs.
+    #[test]
+    fn test_mixed_credits_and_token_verifier_inputs() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let upgrade_leaf_index = 7;
+        let global_commitment = Field::rand(rng);
+        let (global_path, root) = sample_commitments_path(global_commitment, upgrade_leaf_index + 2, rng)?;
+        let (global_gamma, global_serial_number) = sample_serial_number(global_commitment, rng)?;
+        let local_commitment = Field::rand(rng);
+        let (local_gamma, local_serial_number) = sample_serial_number(local_commitment, rng)?;
+        let local_leaf = local_commitment.to_bits_le();
+        let local_tree = CurrentNetwork::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(std::slice::from_ref(&local_leaf))?;
+        let empty_root = empty_local_commitments_root::<CurrentNetwork>()?;
+        assert_ne!(*local_tree.root(), empty_root);
+
+        let transition = |(program, function): (&str, &str), serial_number, outputs, rng: &mut TestRng| {
+            Transition::new_unchecked(
+                Field::<CurrentNetwork>::rand(rng).into(),
+                ProgramID::from_str(program).unwrap(),
+                Identifier::from_str(function).unwrap(),
+                vec![Input::Record(serial_number, Field::rand(rng))],
+                outputs,
+                Group::rand(rng),
+                Field::rand(rng),
+                Field::rand(rng),
+            )
+        };
+        let (credits, token) = (("credits.aleo", "transfer_private"), ("token.aleo", "transfer"));
+        for (first_function, second_function) in [(credits, token), (token, credits)] {
+            let output = Output::Record(local_commitment, Field::rand(rng), None, Some(Field::rand(rng)));
+            let first = transition(first_function, global_serial_number, vec![output], rng);
+            let second = transition(second_function, local_serial_number, vec![], rng);
+            let verifier_inputs = Inclusion::prepare_verifier_inputs(
+                root.into(),
+                InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) },
+                [&first, &second].into_iter(),
+            )?;
+
+            // A `credits.aleo` record takes the upgrade leaf index as its threshold, and a `token.aleo` record zero.
+            let threshold = |function| if function == credits { upgrade_leaf_index } else { 0 };
+            let (first_threshold, second_threshold) = (threshold(first_function), threshold(second_function));
+            let row = |local_root: Field<CurrentNetwork>, serial_number: Field<CurrentNetwork>, threshold| {
+                vec![
+                    <CurrentNetwork as Environment>::Field::one(),
+                    *root,
+                    *local_root,
+                    *serial_number,
+                    <CurrentNetwork as Environment>::Field::one(),
+                    *Field::<CurrentNetwork>::from_u32(threshold),
+                ]
+            };
+            let expected = vec![
+                row(empty_root, global_serial_number, first_threshold),
+                row(*local_tree.root(), local_serial_number, second_threshold),
+            ];
+            assert_eq!(verifier_inputs, expected, "{first_function:?} then {second_function:?}");
+
+            let global = InclusionV2Assignment::new_global(
+                global_path.clone(),
+                global_commitment,
+                global_gamma,
+                global_serial_number,
+                root,
+                empty_root,
+                true,
+                first_threshold,
+            );
+            assert_eq!(synthesize(&global)?, (expected[0].clone(), true));
+            let local = InclusionV2Assignment::new_local(
+                &local_tree.prove(0, &local_leaf)?,
+                local_commitment,
+                local_gamma,
+                local_serial_number,
+                root,
+                *local_tree.root(),
+                true,
+                second_threshold,
+            )?;
+            assert_eq!(synthesize(&local)?, (expected[1].clone(), true));
+        }
+        Ok(())
+    }
+
     /// The local commitments root of a transition is the root of a tree over the record outputs of the transitions
     /// before it, and the verifier uses it for each record input of that transition. The tree is appended to across
     /// transitions, and its roots are those of trees built from scratch.
