@@ -1062,12 +1062,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             let Some(root) = building.as_ref().map(|built| *built.tree.root()) else {
                 bail!("The record commitments tree's step has no tree")
             };
-            let header = match height {
-                Some(height) => Some(get_header_at(&self.storage, height)?),
-                None => None,
-            };
-            if let Some(header) = &header
-                && let Err(error) = check_header_commitments_root(header, root)
+            if let Some(height) = height
+                && let Err(error) = check_header_commitments_root(&get_header_at(&self.storage, height)?, root)
             {
                 *building = None;
                 // The trees' write lock, which this step holds, keeps removals, which write the watermark, out.
