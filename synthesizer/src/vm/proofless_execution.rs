@@ -112,7 +112,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // The body of the function accepts the call. No proof shows it, so the VM evaluates the body.
         self.evaluate_proofless_call(body)?;
         let compute_spend = proofless_execution_compute_spend_in_microcredits(function);
-        self.check_intent_at(transaction, &body.header, body.minimum_base_fee()?, compute_spend, height)?;
+        self.check_intent_at(transaction, &body.header, signed.minimum_base_fee()?, compute_spend, height)?;
         // `ProoflessExecution::verify` checks the network, the nonzero expiry height, the fee sum and the signature.
         signed.verify()
     }
@@ -147,12 +147,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // The confirmed public balance of the signer covers the fee, as `check_fee` requires of the payer of a
         // public fee. Speculation aborts the transaction if the speculative balance falls short of the fee, and
         // otherwise finalize debits the fee from it.
-        let Some(Value::Plaintext(Plaintext::Literal(Literal::U64(balance), _))) =
-            self.finalize_store().get_value_confirmed(
-                ProgramID::credits(),
-                Identifier::from_str("account")?,
-                &Plaintext::from(Literal::Address(header.signer)),
-            )?
+        let Some(Value::Plaintext(Plaintext::Literal(Literal::U64(balance), _))) = self
+            .finalize_store()
+            .get_value_confirmed(ProgramID::credits(), Identifier::from_str("account")?, &header.signer.plaintext())?
         else {
             bail!("Proof-less transaction signer '{}' has no public balance", header.signer)
         };
@@ -178,13 +175,17 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// `Stack::evaluate_function_without_request` refuses.
     pub(super) fn evaluate_proofless_call(&self, body: &ProoflessBody<N>) -> Result<Vec<Value<N>>> {
         let call = &body.call;
-        call.function()?;
+        if call.function()? != ProoflessFunction::TransferPublic {
+            body.header.signer.legacy()?;
+            ensure!(!call.inputs.iter().any(Plaintext::contains_identity), "Staking requires legacy addresses");
+        }
 
         macro_rules! logic {
             ($process:expr, $network:path, $aleo:path) => {{
                 let program_id = cast_ref!((call.program_id) as ProgramID<$network>);
                 let function_name = cast_ref!((call.function_name) as Identifier<$network>);
-                let signer = cast_ref!((body.header.signer) as Address<$network>);
+                let signer = body.header.signer.plaintext();
+                let signer = cast_ref!(signer as Plaintext<$network>);
                 let inputs = cast_ref!((call.inputs) as Vec<Plaintext<$network>>);
 
                 let stack = $process.get_stack(program_id)?;
@@ -194,9 +195,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     "Proof-less execution calls '{program_id}' at edition {}, but the program is at edition {edition}",
                     call.edition
                 );
-                let future = stack.evaluate_function_without_request::<$aleo>(function_name, *signer, inputs).map_err(
-                    |error| anyhow!("Proof-less execution of '{program_id}/{function_name}' failed - {error}"),
-                )?;
+                let future =
+                    stack.evaluate_function_without_request::<$aleo>(function_name, signer.clone(), inputs).map_err(
+                        |error| anyhow!("Proof-less execution of '{program_id}/{function_name}' failed - {error}"),
+                    )?;
                 let future = cast_ref!(future as Future<N>);
                 Ok(future.arguments().iter().map(Value::from).collect())
             }};
@@ -236,7 +238,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// Returns the speculative public balance of the signer after the fee of the signed proof-less
     /// execution, or `None` if the balance cannot pay the fee.
     pub(super) fn proofless_execution_balance_after_fee(&self, signed: &ProoflessExecution<N>) -> Result<Option<u64>> {
-        self.intent_balance_after_fee(&signed.body.header, signed.body.minimum_base_fee()?)
+        self.intent_balance_after_fee(&signed.body.header, signed.minimum_base_fee()?)
     }
 
     /// Returns the speculative public balance of the signer of `header` after the fee of its proof-less
@@ -247,7 +249,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         header: &IntentHeader<N>,
         minimum_base_fee: u64,
     ) -> Result<Option<u64>> {
-        let signer_key = Plaintext::from(Literal::Address(header.signer));
+        let signer_key = header.signer.plaintext();
         let signer_balance = self.intent_balance(&signer_key)?;
         Ok(signer_balance.checked_sub(Self::intent_fee(header, minimum_base_fee)?))
     }
@@ -255,11 +257,15 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// Evaluates the body of the function that the proof-less execution calls, then debits the fee from
     /// the signer and runs the finalize scope of the function, as `finalize_intent` describes. A call that
     /// its body refuses is an error, and pays no fee.
+    ///
+    /// `balance_after_fee` is the result of `proofless_execution_balance_after_fee` for `signed`, if the
+    /// caller read it with no write to the finalize store since. `None` reads it here.
     pub(super) fn finalize_proofless_execution(
         &self,
         process: &ProcessExclusiveGuard<'_, N>,
         signed: &ProoflessExecution<N>,
         state: FinalizeGlobalState,
+        balance_after_fee: Option<u64>,
     ) -> Result<IntentOutcome<N>> {
         let height = state.block_height();
         let body = &signed.body;
@@ -273,7 +279,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let arguments = self.evaluate_proofless_call(body)?;
 
         let description = format!("proof-less execution of '{program_id}/{function_name}'");
-        self.finalize_intent(&body.header, body.minimum_base_fee()?, &description, || {
+        self.finalize_intent(&body.header, signed.minimum_base_fee()?, &description, balance_after_fee, || {
             self.finalize_proofless_call(process, state, body, function, arguments)
         })
     }
@@ -289,19 +295,26 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// signer's balance from the store, so it sees the balance after the fee.
     ///
     /// `minimum_base_fee` is the minimum for the payload. `description` names the transaction in an
-    /// error.
+    /// error. `balance_after_fee` is the result of `intent_balance_after_fee` for `header` and
+    /// `minimum_base_fee`, if the caller read it with no write to the finalize store since. `None` reads
+    /// it here.
     pub(super) fn finalize_intent(
         &self,
         header: &IntentHeader<N>,
         minimum_base_fee: u64,
         description: &str,
+        balance_after_fee: Option<u64>,
         apply: impl FnOnce() -> Result<Option<Vec<FinalizeOperation<N>>>>,
     ) -> Result<IntentOutcome<N>> {
-        let Some(balance_after_fee) = self.intent_balance_after_fee(header, minimum_base_fee)? else {
-            bail!("The signer of the {description} cannot pay the fee")
+        let balance_after_fee = match balance_after_fee {
+            Some(balance_after_fee) => balance_after_fee,
+            None => match self.intent_balance_after_fee(header, minimum_base_fee)? {
+                Some(balance_after_fee) => balance_after_fee,
+                None => bail!("The signer of the {description} cannot pay the fee"),
+            },
         };
         let account = Identifier::from_str("account")?;
-        let signer_key = Plaintext::from(Literal::Address(header.signer));
+        let signer_key = header.signer.plaintext();
 
         let store = self.finalize_store();
         ensure!(store.is_atomic_in_progress(), "The finalization of the {description} requires an atomic block scope");
@@ -353,7 +366,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             && let Err(error) = self.ensure_committee_size_after_bonds(
                 state,
                 self.finalize_store(),
-                HashSet::from([body.header.signer]),
+                HashSet::from([body.header.signer.legacy()?]),
             )
         {
             trace!("Failed to finalize the proof-less execution of '{program_id}/{function_name}' - {error}");

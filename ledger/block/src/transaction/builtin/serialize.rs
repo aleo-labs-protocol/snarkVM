@@ -17,6 +17,7 @@ use super::{
     intent::serialize::{canonical, ensure_consumed, take},
     *,
 };
+use console::account::{ValidatorIdentity, ValidatorSignature};
 use serde_json::{Value, json};
 
 impl<N: Network> SignedBuiltin<N> {
@@ -59,8 +60,11 @@ impl<N: Network> SignedBuiltin<N> {
                 fields["signatures"] = vote
                     .entries
                     .iter()
-                    .map(|(address, signature)| {
-                        json!({ "kind": LEGACY_SIGNER_KIND, "address": address, "signature": signature })
+                    .map(|(address, sig)| match sig {
+                        ValidatorSignature::Legacy(s) => json!({"kind":0,"address":address,"signature":s}),
+                        ValidatorSignature::Transparent(s) => {
+                            json!({"kind":1,"address":address,"signature":s.to_string()})
+                        }
                     })
                     .collect();
             }
@@ -109,19 +113,26 @@ impl<N: Network> BuiltinAction<N> {
                 };
                 ensure_consumed::<D::Error>(&vote)?;
                 let signatures: Vec<Value> = take::<D, _>(fields, "signatures")?;
-                let entries = signatures
-                    .into_iter()
-                    .map(|mut entry| {
-                        let kind: u8 = take::<D, _>(&mut entry, "kind")?;
-                        if kind != LEGACY_SIGNER_KIND {
-                            return Err(de::Error::custom("Invalid protocol vote signer kind"));
-                        }
-                        let address = canonical::<D, Address<N>>(&mut entry, "address")?;
-                        let signature: Signature<N> = take::<D, _>(&mut entry, "signature")?;
-                        ensure_consumed::<D::Error>(&entry)?;
-                        Ok((address, signature))
-                    })
-                    .collect::<Result<Vec<_>, D::Error>>()?;
+                if signatures.len() > MAX_PROTOCOL_VOTE_ENTRIES {
+                    return Err(de::Error::custom("Too many vote entries"));
+                }
+                let mut entries = Vec::with_capacity(signatures.len());
+                for mut entry in signatures {
+                    let kind: u8 = take::<D, _>(&mut entry, "kind")?;
+                    let address = canonical::<D, BuiltinAddress<N>>(&mut entry, "address")?;
+                    entries.push(match (kind, address) {
+                        (0, BuiltinAddress::Legacy(a)) => (
+                            ValidatorIdentity::Legacy(a),
+                            ValidatorSignature::Legacy(canonical::<D, _>(&mut entry, "signature")?),
+                        ),
+                        (1, BuiltinAddress::Transparent(a)) => (
+                            ValidatorIdentity::Transparent(a),
+                            ValidatorSignature::Transparent(canonical::<D, _>(&mut entry, "signature")?),
+                        ),
+                        _ => return Err(de::Error::custom("Invalid protocol vote signer kind")),
+                    });
+                    ensure_consumed::<D::Error>(&entry)?;
+                }
                 let vote = ProtocolVote::new(message, entries).map_err(de::Error::custom)?;
                 Ok(Self::ProtocolVote(Box::new(vote)))
             }

@@ -18,18 +18,25 @@ pub(super) mod serialize;
 
 use super::*;
 use console::{
-    account::{PrivateKey, ProoflessDomain, Signature},
-    types::Address,
+    account::{
+        IdentitySignature,
+        KemBinding,
+        MlDsa65SigningKey,
+        P521SigningKey,
+        PrivateKey,
+        ProoflessDomain,
+        Signature,
+        TAddress,
+        ZSigningKey,
+    },
+    program::{Identifier, Literal, Plaintext, ProgramID},
+    types::{Address, Boolean, U8, U64},
 };
 
 /// The version byte that starts the body of every proof-less transaction.
 const BODY_VERSION: u8 = 1;
 /// The fixed part of the minimum base fee, in microcredits.
 pub(super) const OPERATION_COST: u64 = 1_000;
-/// The kind byte of an Aleo account address. It precedes the signer in the body and every address in
-/// the payload of a built-in transaction, and it is the tag of the authorization.
-/// Kinds `1` and `2` are reserved for addresses that are not Aleo accounts.
-pub(super) const LEGACY_SIGNER_KIND: u8 = 0;
 /// The byte size of an account signature: two scalars and a compute key.
 pub(super) const LEGACY_SIGNATURE_SIZE: usize = 128;
 /// The byte size of the authorization envelope: the kind byte, the address and the signature.
@@ -56,7 +63,7 @@ pub struct IntentHeader<N: Network> {
     pub base_fee: u64,
     pub priority_fee: u64,
     pub salt: [u8; 32],
-    pub signer: Address<N>,
+    pub signer: BuiltinAddress<N>,
 }
 
 impl<N: Network> IntentHeader<N> {
@@ -67,9 +74,9 @@ impl<N: Network> IntentHeader<N> {
         expires_at: u32,
         priority_fee: u64,
         salt: [u8; 32],
-        signer: Address<N>,
+        signer: impl Into<BuiltinAddress<N>>,
     ) -> Self {
-        Self { network: N::ID, genesis, state_root, expires_at, base_fee: 0, priority_fee, salt, signer }
+        Self { network: N::ID, genesis, state_root, expires_at, base_fee: 0, priority_fee, salt, signer: signer.into() }
     }
 
     /// Returns the checked sum of the base and priority fees in microcredits.
@@ -92,19 +99,28 @@ impl<N: Network> IntentHeader<N> {
     }
 }
 
-/// Returns the minimum base fee of a proof-less transaction whose body is `body_size` bytes:
-/// `OPERATION_COST`, plus the storage charge of the wire encoding of the transaction under the execution
-/// storage schedule, plus `compute_charge`, the compute charge of the payload.
-///
-/// The base fee has a fixed size in the body, so `body_size` does not depend on it.
-pub(super) fn intent_minimum_base_fee<N: Network>(body_size: usize, compute_charge: u64) -> Result<u64> {
-    let size = u64::try_from(TRANSACTION_PREFIX_SIZE + body_size + LEGACY_AUTHORIZATION_SIZE)?;
+fn intent_storage_cost<N: Network>(body_size: usize, scheme: BuiltinScheme) -> Result<u64> {
+    let size = u64::try_from(TRANSACTION_PREFIX_SIZE + body_size + scheme.authorization_size())?;
     let storage_cost = if size <= N::EXECUTION_STORAGE_PENALTY_THRESHOLD {
         size
     } else {
         size.checked_mul(size).ok_or_else(|| anyhow!("Proof-less transaction storage charge overflow"))?
             / N::EXECUTION_STORAGE_FEE_SCALING_FACTOR
     };
+    Ok(storage_cost)
+}
+
+/// Returns the minimum base fee of a proof-less transaction whose body is `body_size` bytes:
+/// `OPERATION_COST`, plus the storage charge of the wire encoding of the transaction under the execution
+/// storage schedule, plus `compute_charge`, the compute charge of the payload.
+///
+/// The base fee has a fixed size in the body, so `body_size` does not depend on it.
+pub(super) fn intent_minimum_base_fee<N: Network>(
+    body_size: usize,
+    compute_charge: u64,
+    scheme: BuiltinScheme,
+) -> Result<u64> {
+    let storage_cost = intent_storage_cost::<N>(body_size, scheme)?;
     OPERATION_COST
         .checked_add(storage_cost)
         .and_then(|fee| fee.checked_add(compute_charge))
@@ -118,12 +134,13 @@ pub(super) fn intent_field<N: Network>(intent_domain: &[u8], body: &[u8]) -> Res
     N::hash_bhp1024(&to_bits_le![intent_domain, body])
 }
 
-/// The authorization of a proof-less transaction. Only Aleo account signatures exist today.
+/// The authorization of a proof-less transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum IntentAuthorization<N: Network> {
     /// A signature of the signer over `Signature::proofless_message` of the body bytes, under the
     /// signature domain of the transaction variant.
     Legacy(Signature<N>),
+    Transparent(IdentitySignature),
 }
 
 impl<N: Network> IntentAuthorization<N> {
@@ -132,23 +149,324 @@ impl<N: Network> IntentAuthorization<N> {
     /// `Signature::sign`, `sign_bytes` or `sign_bits` starts with.
     pub(super) fn sign_legacy<R: Rng + CryptoRng>(
         domain: ProoflessDomain,
-        signer: &Address<N>,
+        signer: &BuiltinAddress<N>,
         body: &[u8],
         key: &PrivateKey<N>,
         rng: &mut R,
     ) -> Result<Self> {
-        ensure!(*signer == Address::try_from(key)?, "Legacy key does not match the signer");
+        ensure!(*signer == BuiltinAddress::Legacy(Address::try_from(key)?), "Legacy key does not match the signer");
         Ok(Self::Legacy(Signature::sign_proofless(key, domain, body, rng)?))
     }
 
     /// Verifies the authorization of the body bytes `body` by `signer`, under `domain`.
-    pub(super) fn verify(&self, domain: ProoflessDomain, signer: &Address<N>, body: &[u8]) -> Result<()> {
-        match self {
-            Self::Legacy(signature) => {
-                let message = Signature::proofless_message(domain, body)?;
-                ensure!(signature.verify(signer, &message), "Invalid legacy proof-less transaction signature");
+    pub(super) fn verify(&self, domain: ProoflessDomain, signer: &BuiltinAddress<N>, body: &[u8]) -> Result<()> {
+        match (self, signer) {
+            (Self::Legacy(signature), BuiltinAddress::Legacy(address)) => {
+                let valid = match domain {
+                    ProoflessDomain::Builtin => signature.verify_builtin(address, body)?,
+                    ProoflessDomain::Execution => {
+                        signature.verify(address, &Signature::proofless_message(domain, body)?)
+                    }
+                };
+                ensure!(valid, "Invalid legacy proof-less transaction signature");
                 Ok(())
             }
+            (Self::Transparent(signature), BuiltinAddress::Transparent(address)) => match domain {
+                ProoflessDomain::Builtin => signature.verify_builtin(*address, body),
+                ProoflessDomain::Execution => signature.verify_proofless_execution(*address, body),
+            },
+            _ => bail!("Authorization kind does not match the signer"),
+        }
+    }
+
+    pub(super) fn scheme(&self) -> BuiltinScheme {
+        match self {
+            Self::Legacy(_) => BuiltinScheme::Legacy,
+            Self::Transparent(s) if s.is_ml_dsa_65() => BuiltinScheme::MlDsa65,
+            Self::Transparent(_) => BuiltinScheme::P521,
+        }
+    }
+}
+
+/// The authorization scheme is revealed by the signature, independently of the identity version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltinScheme {
+    Legacy,
+    MlDsa65,
+    P521,
+}
+
+impl BuiltinScheme {
+    fn authorization_size(self) -> usize {
+        match self {
+            Self::Legacy => LEGACY_AUTHORIZATION_SIZE,
+            Self::MlDsa65 => 1 + TAddress::SIZE_IN_BYTES + IdentitySignature::ML_DSA_SIZE,
+            Self::P521 => 1 + TAddress::SIZE_IN_BYTES + IdentitySignature::P521_SIZE,
+        }
+    }
+}
+
+/// An account in a proof-less transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BuiltinAddress<N: Network> {
+    Legacy(Address<N>),
+    Transparent(TAddress),
+}
+
+/// The payload of a signed intent determines both its transaction variant and signing domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IntentAction<N: Network> {
+    ProtocolVote(Box<ProtocolVote<N>>),
+    Call(ProoflessCall<N>),
+}
+
+impl<N: Network> BuiltinAddress<N> {
+    pub fn legacy(self) -> Result<Address<N>> {
+        match self {
+            Self::Legacy(a) => Ok(a),
+            Self::Transparent(_) => bail!("Expected an account address"),
+        }
+    }
+
+    pub fn plaintext(self) -> Plaintext<N> {
+        match self {
+            Self::Legacy(a) => Plaintext::from(Literal::Address(a)),
+            Self::Transparent(a) => Plaintext::from(Literal::Transparent(a)),
+        }
+    }
+}
+
+impl<N: Network> IntentAction<N> {
+    fn credits(function: ProoflessFunction, inputs: Vec<Plaintext<N>>) -> Self {
+        let function_name =
+            Identifier::from_str(function.name()).expect("The six credits function names are valid identifiers");
+        Self::Call(ProoflessCall { program_id: ProgramID::credits(), edition: 0, function_name, inputs })
+    }
+
+    pub fn transfer_public(recipient: BuiltinAddress<N>, amount: u64) -> Self {
+        Self::credits(ProoflessFunction::TransferPublic, vec![
+            recipient.plaintext(),
+            Plaintext::from(Literal::U64(U64::new(amount))),
+        ])
+    }
+
+    pub fn bond_validator(withdrawal: BuiltinAddress<N>, amount: u64, commission: u8) -> Self {
+        Self::credits(ProoflessFunction::BondValidator, vec![
+            withdrawal.plaintext(),
+            Plaintext::from(Literal::U64(U64::new(amount))),
+            Plaintext::from(Literal::U8(U8::new(commission))),
+        ])
+    }
+
+    pub fn bond_public(validator: BuiltinAddress<N>, withdrawal: BuiltinAddress<N>, amount: u64) -> Self {
+        Self::credits(ProoflessFunction::BondPublic, vec![
+            validator.plaintext(),
+            withdrawal.plaintext(),
+            Plaintext::from(Literal::U64(U64::new(amount))),
+        ])
+    }
+
+    pub fn unbond_public(staker: BuiltinAddress<N>, amount: u64) -> Self {
+        Self::credits(ProoflessFunction::UnbondPublic, vec![
+            staker.plaintext(),
+            Plaintext::from(Literal::U64(U64::new(amount))),
+        ])
+    }
+
+    pub fn claim_unbond_public(staker: BuiltinAddress<N>) -> Self {
+        Self::credits(ProoflessFunction::ClaimUnbondPublic, vec![staker.plaintext()])
+    }
+
+    pub fn set_validator_state(is_open: bool) -> Self {
+        Self::credits(ProoflessFunction::SetValidatorState, vec![Plaintext::from(Literal::Boolean(Boolean::new(
+            is_open,
+        )))])
+    }
+}
+
+/// The canonical unsigned intent for a proof-less transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntentBody<N: Network> {
+    pub network: u16,
+    pub genesis: N::BlockHash,
+    pub state_root: N::StateRoot,
+    pub expires_at: u32,
+    pub base_fee: u64,
+    pub priority_fee: u64,
+    pub salt: [u8; 32],
+    pub signer: BuiltinAddress<N>,
+    pub action: IntentAction<N>,
+}
+
+impl<N: Network> IntentBody<N> {
+    /// Quotes the higher of the two transparent fees when only the short identity is known.
+    pub fn minimum_base_fee(&self) -> Result<u64> {
+        match self.signer {
+            BuiltinAddress::Legacy(_) => self.minimum_base_fee_for(BuiltinScheme::Legacy),
+            BuiltinAddress::Transparent(_) => Ok(self
+                .minimum_base_fee_for(BuiltinScheme::P521)?
+                .max(self.minimum_base_fee_for(BuiltinScheme::MlDsa65)?)),
+        }
+    }
+
+    /// Returns the storage charge for the transaction with this authorization.
+    pub fn storage_cost(&self, scheme: BuiltinScheme) -> Result<u64> {
+        intent_storage_cost::<N>(self.to_bytes_le()?.len(), scheme)
+    }
+
+    /// Quotes the exact minimum for the authorization the wallet will attach.
+    pub fn minimum_base_fee_for(&self, scheme: BuiltinScheme) -> Result<u64> {
+        ensure!(
+            matches!(self.signer, BuiltinAddress::Legacy(_)) == (scheme == BuiltinScheme::Legacy),
+            "Signer and signature scheme disagree"
+        );
+        intent_minimum_base_fee::<N>(self.to_bytes_le()?.len(), self.finalize_cost()?, scheme)
+    }
+
+    pub(super) fn header(&self) -> IntentHeader<N> {
+        IntentHeader {
+            network: self.network,
+            genesis: self.genesis,
+            state_root: self.state_root,
+            expires_at: self.expires_at,
+            base_fee: self.base_fee,
+            priority_fee: self.priority_fee,
+            salt: self.salt,
+            signer: self.signer,
+        }
+    }
+
+    pub fn finalize_cost(&self) -> Result<u64> {
+        match &self.action {
+            IntentAction::Call(call) => Ok(call.function()?.compute_charge()),
+            IntentAction::ProtocolVote(vote) => {
+                vote.check_entries()?;
+                Ok(vote.compute_charge())
+            }
+        }
+    }
+
+    pub fn total_fee(&self) -> Result<u64> {
+        self.header().total_fee()
+    }
+
+    /// Returns the commitment to the unsigned intent stored in the transaction leaf.
+    pub fn intent_field(&self) -> Result<Field<N>> {
+        let domain: &[u8] = match self.domain() {
+            ProoflessDomain::Builtin => b"aleo/builtin/intent/v1",
+            ProoflessDomain::Execution => b"aleo/proofless/intent/v1",
+        };
+        N::hash_bhp1024(&to_bits_le![domain, self.to_bytes_le()?])
+    }
+
+    pub const fn domain(&self) -> ProoflessDomain {
+        match self.action {
+            IntentAction::ProtocolVote(_) => ProoflessDomain::Builtin,
+            IntentAction::Call(_) => ProoflessDomain::Execution,
+        }
+    }
+
+    pub fn function_name(&self) -> Result<&'static str> {
+        match &self.action {
+            IntentAction::ProtocolVote(vote) => {
+                vote.check_entries()?;
+                Ok("protocol_vote")
+            }
+            IntentAction::Call(call) => Ok(call.function()?.name()),
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.function_name()?;
+        self.header().validate()
+    }
+}
+
+/// A proof-less transaction with authorization for the action and its fees.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedIntent<N: Network> {
+    pub body: IntentBody<N>,
+    pub(super) authorization: IntentAuthorization<N>,
+}
+
+impl<N: Network> SignedIntent<N> {
+    /// Signs a public call from a legacy Aleo account.
+    pub fn sign_legacy<R: Rng + CryptoRng>(body: IntentBody<N>, key: &PrivateKey<N>, rng: &mut R) -> Result<Self> {
+        body.validate()?;
+        ensure!(body.signer == BuiltinAddress::Legacy(Address::try_from(key)?), "Legacy key does not match the signer");
+        let signature = Signature::sign_proofless(key, body.domain(), &body.to_bytes_le()?, rng)?;
+        Ok(Self { body, authorization: IntentAuthorization::Legacy(signature) })
+    }
+
+    /// Signs a public call from a P-521 transparent account.
+    pub fn sign_p521(body: IntentBody<N>, key: &P521SigningKey) -> Result<Self> {
+        Self::sign_p521_with_binding(body, key, KemBinding::NONE)
+    }
+
+    /// Signs for the identity selected by the key and receiving commitment.
+    pub fn sign_p521_with_binding(body: IntentBody<N>, key: &P521SigningKey, binding: KemBinding) -> Result<Self> {
+        Self::sign_identity(body, ZSigningKey::P521(key), binding)
+    }
+
+    pub fn sign_ml_dsa_65(body: IntentBody<N>, key: &MlDsa65SigningKey) -> Result<Self> {
+        Self::sign_ml_dsa_65_with_binding(body, key, KemBinding::NONE)
+    }
+
+    /// Signs for the identity selected by the key and receiving commitment.
+    pub fn sign_ml_dsa_65_with_binding(
+        body: IntentBody<N>,
+        key: &MlDsa65SigningKey,
+        binding: KemBinding,
+    ) -> Result<Self> {
+        Self::sign_identity(body, ZSigningKey::MlDsa65(key), binding)
+    }
+
+    /// The wallet needs only the public KEM commitment when signing.
+    pub fn sign_identity(body: IntentBody<N>, key: ZSigningKey<'_>, kem: KemBinding) -> Result<Self> {
+        body.validate()?;
+        ensure!(
+            body.signer == BuiltinAddress::Transparent(TAddress::from_signer(key, kem)),
+            "Key does not match signer"
+        );
+        let bytes = body.to_bytes_le()?;
+        let signature = match body.domain() {
+            ProoflessDomain::Builtin => IdentitySignature::sign_builtin(key, kem, &bytes)?,
+            ProoflessDomain::Execution => IdentitySignature::sign_proofless_execution(key, kem, &bytes)?,
+        };
+        Ok(Self { body, authorization: IntentAuthorization::Transparent(signature) })
+    }
+
+    pub fn scheme(&self) -> BuiltinScheme {
+        self.authorization.scheme()
+    }
+
+    pub fn verify(&self) -> Result<()> {
+        self.body.validate()?;
+        self.authorization.verify(self.body.domain(), &self.body.signer, &self.body.to_bytes_le()?)
+    }
+}
+
+impl<N: Network> From<Address<N>> for BuiltinAddress<N> {
+    fn from(address: Address<N>) -> Self {
+        Self::Legacy(address)
+    }
+}
+impl<N: Network> Display for BuiltinAddress<N> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Legacy(a) => Display::fmt(a, f),
+            Self::Transparent(a) => Display::fmt(a, f),
+        }
+    }
+}
+impl<N: Network> FromStr for BuiltinAddress<N> {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        if text.len() == TAddress::TEXT_LENGTH {
+            Ok(Self::Transparent(text.parse()?))
+        } else {
+            Ok(Self::Legacy(text.parse()?))
         }
     }
 }
@@ -215,8 +533,8 @@ mod tests {
     fn test_authorization_is_bound_to_the_domain_the_signer_and_the_body() {
         let rng = &mut TestRng::default();
         let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
-        let signer = Address::try_from(&key).unwrap();
-        let other = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap();
+        let signer = BuiltinAddress::Legacy(Address::try_from(&key).unwrap());
+        let other = BuiltinAddress::Legacy(Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap());
         let body: Vec<u8> = (0..100).map(|_| rng.random()).collect();
 
         for (domain, other_domain) in [
@@ -243,8 +561,11 @@ mod tests {
     #[test]
     fn test_minimum_base_fee_is_the_operation_cost_the_size_and_the_compute_charge() {
         // The transaction holds 34 bytes before the body and 161 bytes of authorization after it.
-        assert_eq!(intent_minimum_base_fee::<CurrentNetwork>(0, 0).unwrap(), 1_000 + 34 + 161);
-        assert_eq!(intent_minimum_base_fee::<CurrentNetwork>(230, 1_305).unwrap(), 1_000 + 425 + 1_305);
-        assert!(intent_minimum_base_fee::<CurrentNetwork>(230, u64::MAX).is_err());
+        assert_eq!(intent_minimum_base_fee::<CurrentNetwork>(0, 0, BuiltinScheme::Legacy).unwrap(), 1_000 + 34 + 161);
+        assert_eq!(
+            intent_minimum_base_fee::<CurrentNetwork>(230, 1_305, BuiltinScheme::Legacy).unwrap(),
+            1_000 + 425 + 1_305
+        );
+        assert!(intent_minimum_base_fee::<CurrentNetwork>(230, u64::MAX, BuiltinScheme::Legacy).is_err());
     }
 }

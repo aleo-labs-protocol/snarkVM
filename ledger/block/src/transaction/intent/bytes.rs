@@ -29,8 +29,8 @@ impl<N: Network> IntentHeader<N> {
         self.expires_at.write_le(&mut writer)?;
         self.base_fee.write_le(&mut writer)?;
         self.priority_fee.write_le(&mut writer)?;
-        LEGACY_SIGNER_KIND.write_le(&mut writer)?;
-        self.signer.write_le(writer)
+        self.signer.kind().write_le(&mut writer)?;
+        self.signer.write_identity(writer)
     }
 
     /// Reads the body of a proof-less transaction, as `write_body` writes it, and returns the header
@@ -47,34 +47,108 @@ impl<N: Network> IntentHeader<N> {
         let expires_at = u32::read_le(&mut reader)?;
         let base_fee = u64::read_le(&mut reader)?;
         let priority_fee = u64::read_le(&mut reader)?;
-        if u8::read_le(&mut reader)? != LEGACY_SIGNER_KIND {
-            return Err(error("Invalid proof-less transaction signer kind"));
-        }
-        let signer = Address::read_le(reader)?;
+        let signer = BuiltinAddress::read_identity(u8::read_le(&mut reader)?, reader)?;
         Ok((Self { network, genesis, state_root, expires_at, base_fee, priority_fee, salt, signer }, payload))
     }
 }
 
-impl<N: Network> IntentAuthorization<N> {
-    /// Reads the authorization that follows the body of `signer`.
-    pub(in crate::transaction) fn read_le<R: Read>(signer: &Address<N>, mut reader: R) -> IoResult<Self> {
-        if u8::read_le(&mut reader)? != LEGACY_SIGNER_KIND {
-            return Err(error("Invalid proof-less transaction authorization tag"));
+impl<N: Network> BuiltinAddress<N> {
+    fn read_identity<R: Read>(kind: u8, reader: R) -> IoResult<Self> {
+        match kind {
+            0 => Ok(Self::Legacy(Address::read_le(reader)?)),
+            1 => Ok(Self::Transparent(TAddress::read_le(reader)?)),
+            _ => Err(error("Invalid built-in address kind")),
         }
-        if Address::read_le(&mut reader)? != *signer {
-            return Err(error("Legacy authorization address does not match the signer"));
-        }
-        Ok(Self::Legacy(Signature::read_le(reader)?))
     }
 
-    /// Writes the authorization that follows the body of `signer`.
-    pub(in crate::transaction) fn write_le<W: Write>(&self, signer: &Address<N>, mut writer: W) -> IoResult<()> {
+    fn write_identity<W: Write>(&self, writer: W) -> IoResult<()> {
         match self {
-            Self::Legacy(signature) => {
-                LEGACY_SIGNER_KIND.write_le(&mut writer)?;
-                signer.write_le(&mut writer)?;
+            Self::Legacy(address) => address.write_le(writer),
+            Self::Transparent(address) => address.write_le(writer),
+        }
+    }
+
+    const fn kind(self) -> u8 {
+        match self {
+            Self::Legacy(_) => 0,
+            Self::Transparent(_) => 1,
+        }
+    }
+}
+
+impl<N: Network> IntentAuthorization<N> {
+    pub(in crate::transaction) fn read_le<R: Read>(signer: &BuiltinAddress<N>, mut reader: R) -> IoResult<Self> {
+        let tag = u8::read_le(&mut reader)?;
+        match (tag, *signer) {
+            (0, BuiltinAddress::Legacy(address)) => {
+                if Address::read_le(&mut reader)? != address {
+                    return Err(error("Legacy authorization address does not match the signer"));
+                }
+                Ok(Self::Legacy(Signature::read_le(reader)?))
+            }
+            (1, BuiltinAddress::Transparent(address)) => {
+                if TAddress::read_le(&mut reader)? != address {
+                    return Err(error("New authorization address does not match the signer"));
+                }
+                Ok(Self::Transparent(IdentitySignature::read_le(reader)?))
+            }
+            _ => Err(error("Invalid built-in authorization tag for the signer")),
+        }
+    }
+
+    pub(in crate::transaction) fn write_le<W: Write>(&self, signer: &BuiltinAddress<N>, mut writer: W) -> IoResult<()> {
+        match (self, signer) {
+            (Self::Legacy(signature), BuiltinAddress::Legacy(address)) => {
+                0u8.write_le(&mut writer)?;
+                address.write_le(&mut writer)?;
                 signature.write_le(writer)
             }
+            (Self::Transparent(sig), BuiltinAddress::Transparent(address)) => {
+                1u8.write_le(&mut writer)?;
+                address.write_le(&mut writer)?;
+                sig.write_le(writer)
+            }
+            _ => Err(error("Built-in authorization does not match the signer")),
         }
+    }
+}
+
+impl<N: Network> ToBytes for IntentAction<N> {
+    fn write_le<W: Write>(&self, writer: W) -> IoResult<()> {
+        match self {
+            Self::Call(call) => call.write_le(writer),
+            Self::ProtocolVote(vote) => vote.write_action(writer),
+        }
+    }
+}
+
+impl<N: Network> ToBytes for IntentBody<N> {
+    fn write_le<W: Write>(&self, writer: W) -> IoResult<()> {
+        self.header().write_body(&self.action, writer)
+    }
+}
+
+impl<N: Network> IntentBody<N> {
+    pub fn from_body_bytes(domain: ProoflessDomain, bytes: &[u8]) -> Result<Self> {
+        let (header, action) = match domain {
+            ProoflessDomain::Execution => {
+                let body = ProoflessBody::from_bytes_le(bytes)?;
+                (body.header, IntentAction::Call(body.call))
+            }
+            ProoflessDomain::Builtin => {
+                let body = BuiltinBody::from_bytes_le(bytes)?;
+                let BuiltinAction::ProtocolVote(vote) = body.action;
+                (body.header, IntentAction::ProtocolVote(vote))
+            }
+        };
+        let IntentHeader { network, genesis, state_root, expires_at, base_fee, priority_fee, salt, signer } = header;
+        Ok(Self { network, genesis, state_root, expires_at, base_fee, priority_fee, salt, signer, action })
+    }
+}
+
+impl<N: Network> ToBytes for SignedIntent<N> {
+    fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
+        self.body.write_le(&mut writer)?;
+        self.authorization.write_le(&self.body.signer, writer)
     }
 }

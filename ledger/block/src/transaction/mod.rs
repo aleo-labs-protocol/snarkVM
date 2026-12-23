@@ -26,7 +26,8 @@ mod builtin;
 pub use builtin::*;
 
 mod intent;
-pub use intent::IntentHeader;
+pub(crate) use intent::serialize::{TransactionJson, check_fields};
+pub use intent::{BuiltinAddress, BuiltinScheme, IntentAction, IntentBody, IntentHeader, SignedIntent};
 
 mod proofless_execution;
 pub use proofless_execution::*;
@@ -120,6 +121,25 @@ impl<N: Network> Transaction<N> {
         let id = *Self::fee_tree(&fee)?.root();
         // Construct the execution transaction.
         Ok(Self::Fee(id.into(), fee))
+    }
+
+    /// Converts a signed wallet intent into its typed transaction.
+    pub fn from_intent(signed: SignedIntent<N>) -> Result<Self> {
+        let header = signed.body.header();
+        match signed.body.action {
+            IntentAction::Call(call) => Self::from_proofless_execution(ProoflessExecution {
+                body: ProoflessBody { header, call },
+                authorization: signed.authorization,
+            }),
+            IntentAction::ProtocolVote(vote) => Self::from_builtin(SignedBuiltin {
+                body: BuiltinBody { header, action: BuiltinAction::ProtocolVote(vote) },
+                authorization: signed.authorization,
+            }),
+        }
+    }
+
+    pub const fn is_proofless(&self) -> bool {
+        self.is_builtin() || self.is_proofless_execution()
     }
 
     /// Initializes a new built-in transaction from a signed intent, verifying it and its signature.
@@ -738,7 +758,7 @@ pub mod test_helpers {
             rng.random_range(0..1_000_000),
             rng.random(),
             Address::try_from(&key).unwrap(),
-            BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(vote, entries).unwrap())),
+            BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new_legacy(vote, entries).unwrap())),
         )
         .unwrap();
         Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, rng).unwrap()).unwrap()

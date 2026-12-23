@@ -445,7 +445,7 @@ impl Env {
         salt: u8,
         rng: &mut TestRng,
     ) -> Transaction<CurrentNetwork> {
-        let vote = ProtocolVote::new(vote, entries).unwrap();
+        let vote = ProtocolVote::new_legacy(vote, entries).unwrap();
         let body = self.vote_body(Address::try_from(submitter).unwrap(), vote, salt);
         Transaction::from_builtin(SignedBuiltin::sign_legacy(body, submitter, rng).unwrap()).unwrap()
     }

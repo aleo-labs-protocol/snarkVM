@@ -884,7 +884,7 @@ pub fn sample_builtin_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwo
         .collect();
     let genesis = Field::<CurrentNetwork>::rand(rng).into();
     let state_root = Field::<CurrentNetwork>::rand(rng).into();
-    let action = BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(vote, entries).unwrap()));
+    let action = BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new_legacy(vote, entries).unwrap()));
     crate::sample_builtin_transaction_of(genesis, state_root, action, rng)
 }
 

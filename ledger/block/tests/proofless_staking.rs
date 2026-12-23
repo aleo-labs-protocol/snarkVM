@@ -109,7 +109,7 @@ fn cases() -> Result<Vec<Case>> {
             inputs: vec![Literal::Address(withdrawal), amount(microcredits), Literal::U8(U8::new(15))],
             input_bytes: [address_bytes(&withdrawal)?, amount_bytes.clone(), vec![0, 9, 0, 15]].concat(),
             size: 428,
-            compute: 4_702,
+            compute: 5_943,
         },
         Case {
             function: ProoflessFunction::BondPublic,
@@ -117,7 +117,7 @@ fn cases() -> Result<Vec<Case>> {
             inputs: vec![Literal::Address(validator), Literal::Address(withdrawal), amount(microcredits)],
             input_bytes: [address_bytes(&validator)?, address_bytes(&withdrawal)?, amount_bytes.clone()].concat(),
             size: 456,
-            compute: 4_102,
+            compute: 5_211,
         },
         Case {
             function: ProoflessFunction::UnbondPublic,
@@ -125,7 +125,7 @@ fn cases() -> Result<Vec<Case>> {
             inputs: vec![Literal::Address(staker), amount(microcredits)],
             input_bytes: [address_bytes(&staker)?, amount_bytes.clone()].concat(),
             size: 423,
-            compute: 9_397,
+            compute: 11_245,
         },
         Case {
             function: ProoflessFunction::ClaimUnbondPublic,
@@ -133,7 +133,7 @@ fn cases() -> Result<Vec<Case>> {
             inputs: vec![Literal::Address(staker)],
             input_bytes: address_bytes(&staker)?,
             size: 418,
-            compute: 1_735,
+            compute: 1_920,
         },
         Case {
             function: ProoflessFunction::SetValidatorState,
@@ -141,7 +141,7 @@ fn cases() -> Result<Vec<Case>> {
             inputs: vec![Literal::Boolean(Boolean::new(true))],
             input_bytes: vec![0, 1, 0, 1],
             size: 387,
-            compute: 714,
+            compute: 859,
         },
         Case {
             function: ProoflessFunction::TransferPublic,
@@ -149,7 +149,7 @@ fn cases() -> Result<Vec<Case>> {
             inputs: vec![Literal::Address(recipient), amount(microcredits)],
             input_bytes: [address_bytes(&recipient)?, amount_bytes].concat(),
             size: 425,
-            compute: 1_305,
+            compute: 1_596,
         },
     ])
 }
@@ -178,7 +178,7 @@ fn sign_unchecked(body: &CurrentBody) -> Result<Vec<u8>> {
     let unsigned = body.to_bytes_le()?;
     let (key, domain) = (key(SIGNER_KEY_SEED), ProoflessDomain::Execution);
     let signature = Signature::sign_proofless(&key, domain, &unsigned, &mut TestRng::from_seed(1))?;
-    Ok([&unsigned[..], &[0], &body.header.signer.to_bytes_le()?, &signature.to_bytes_le()?].concat())
+    Ok([&unsigned[..], &[0], &body.header.signer.legacy()?.to_bytes_le()?, &signature.to_bytes_le()?].concat())
 }
 
 /// Returns the bytes of a transaction for the proof-less execution `signed`, whose body bytes are `unsigned`.
@@ -223,7 +223,7 @@ fn calls_round_trip() -> Result<()> {
             &body.header.base_fee.to_le_bytes(),
             &7u64.to_le_bytes(),
             &[0],
-            &body.header.signer.to_bytes_le()?,
+            &body.header.signer.legacy()?.to_bytes_le()?,
         ]
         .concat();
         let call_size = PROGRAM_AND_EDITION_SIZE + 1 + case.name.len() + 1 + case.input_bytes.len();
@@ -267,7 +267,7 @@ fn calls_round_trip() -> Result<()> {
             "base_fee": body.header.base_fee,
             "priority_fee": 7,
             "salt": body.header.salt,
-            "signer": body.header.signer,
+            "signer": body.header.signer.to_string(),
         });
         let json = serde_json::to_value(&transaction)?;
         assert_eq!(json["type"], "proofless_execution");
@@ -299,15 +299,14 @@ fn unknown_signer_kinds_are_refused() -> Result<()> {
         let unsigned = body(case.call())?.to_bytes_le()?;
         let offset = unsigned.len() - 33;
         assert_eq!(unsigned[offset], 0, "No kind byte at {offset} in {}", case.name);
-        for kind in [1, 2, 255] {
+        let mut short = unsigned.clone();
+        short[offset] = 1;
+        assert!(ProoflessBody::<CurrentNetwork>::from_bytes_le(&short).is_err());
+        for kind in [2, 255] {
             let mut bad = unsigned.clone();
             bad[offset] = kind;
             let error = ProoflessBody::<CurrentNetwork>::from_bytes_le(&bad).unwrap_err().to_string();
-            assert!(
-                error.contains("Invalid proof-less transaction signer kind"),
-                "{}: kind {kind}: {error}",
-                case.name
-            );
+            assert!(error.contains("Invalid built-in address kind"), "{}: kind {kind}: {error}", case.name);
         }
     }
     Ok(())
@@ -393,9 +392,15 @@ fn accepted_proofless_executions_hold_more_than_the_fee_debit() -> Result<()> {
     for case in cases()? {
         let transaction = transaction(case.call())?;
         ConfirmedTransaction::rejected_proofless_execution(0, transaction.clone(), vec![fee_debit])?;
-        // An accepted proof-less execution holds the fee debit and at least one write, up to the limit of commands.
-        let max = CurrentNetwork::MAX_COMMANDS;
-        for (count, is_valid) in [(0, false), (1, false), (2, true), (3, true), (max, true), (max + 1, false)] {
+        for count in (0..=11).chain([CurrentNetwork::MAX_COMMANDS, CurrentNetwork::MAX_COMMANDS + 1]) {
+            let is_valid = match case.function {
+                ProoflessFunction::TransferPublic => count == 3,
+                ProoflessFunction::BondValidator => matches!(count, 5 | 7),
+                ProoflessFunction::BondPublic => matches!(count, 4 | 6),
+                ProoflessFunction::UnbondPublic => (4..=10).contains(&count),
+                ProoflessFunction::ClaimUnbondPublic => matches!(count, 3 | 4),
+                ProoflessFunction::SetValidatorState => count == 2,
+            };
             let accepted =
                 ConfirmedTransaction::accepted_proofless_execution(0, transaction.clone(), vec![fee_debit; count]);
             assert_eq!(accepted.is_ok(), is_valid, "{}: {count} operations", case.name);

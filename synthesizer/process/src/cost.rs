@@ -1994,6 +1994,98 @@ finalize verify:
     }
 
     #[test]
+    fn test_builtin_costs_match_credits_and_opcodes() -> Result<()> {
+        use console::account::{MlDsa65SigningKey, P521SigningKey, PrivateKey, TAddress, p521_builtin_public_key};
+        use snarkvm_ledger_block::{
+            BuiltinAddress::{self, Legacy, Transparent},
+            IntentAction,
+            IntentBody,
+            SignedIntent,
+        };
+
+        type N = MainnetV0;
+        let rng = &mut TestRng::default();
+        let legacy_key = PrivateKey::<N>::new(rng)?;
+        let legacy = Address::try_from(&legacy_key)?;
+        let ml_dsa_key = MlDsa65SigningKey::from_seed(&[7; 32]);
+        let ml_dsa = TAddress::from_ml_dsa_65_public_key(&ml_dsa_key.public_key())?;
+        let mut scalar = [0; 66];
+        scalar[65] = 1;
+        let p521_key = P521SigningKey::from_slice(&scalar)?;
+        let p521 = TAddress::from_p521_public_key(&p521_builtin_public_key(&p521_key))?;
+
+        let mut cases: Vec<(BuiltinAddress<N>, IntentAction<N>, &str)> = vec![
+            (Legacy(legacy), IntentAction::transfer_public(Legacy(legacy), 1), "transfer_public"),
+            (Legacy(legacy), IntentAction::transfer_public(Transparent(ml_dsa), 1), "transfer_public"),
+            (Transparent(ml_dsa), IntentAction::transfer_public(Transparent(p521), 1), "transfer_public"),
+            (Transparent(p521), IntentAction::transfer_public(Legacy(legacy), 1), "transfer_public"),
+            (Transparent(ml_dsa), IntentAction::bond_validator(Transparent(p521), 1, 0), "bond_validator"),
+            (Transparent(p521), IntentAction::bond_public(Transparent(ml_dsa), Transparent(p521), 1), "bond_public"),
+            (Transparent(p521), IntentAction::unbond_public(Transparent(p521), 1), "unbond_public"),
+            (Transparent(p521), IntentAction::claim_unbond_public(Transparent(p521)), "claim_unbond_public"),
+            (Transparent(ml_dsa), IntentAction::set_validator_state(false), "set_validator_state"),
+        ];
+        cases.extend([
+            (Legacy(legacy), IntentAction::bond_public(Transparent(ml_dsa), Legacy(legacy), 1), "bond_public"),
+            (Transparent(p521), IntentAction::unbond_public(Legacy(legacy), 1), "unbond_public"),
+            (Legacy(legacy), IntentAction::claim_unbond_public(Legacy(legacy)), "claim_unbond_public"),
+        ]);
+
+        let process = Process::<N>::load()?;
+        let credits = process.get_stack(ProgramID::<N>::from_str("credits.aleo")?)?;
+        let version = ConsensusVersion::latest();
+        let mut mismatches = Vec::new();
+        for (signer, action, function) in cases {
+            let mut body = IntentBody {
+                network: N::ID,
+                genesis: Default::default(),
+                state_root: Default::default(),
+                expires_at: 1,
+                base_fee: 0,
+                priority_fee: 0,
+                salt: [0; 32],
+                signer,
+                action,
+            };
+            let scheme = match signer {
+                Legacy(_) => snarkvm_ledger_block::BuiltinScheme::Legacy,
+                Transparent(address) if address == ml_dsa => snarkvm_ledger_block::BuiltinScheme::MlDsa65,
+                Transparent(_) => snarkvm_ledger_block::BuiltinScheme::P521,
+            };
+            body.base_fee = body.minimum_base_fee_for(scheme)?;
+            let name = body.function_name()?;
+
+            let key_pricing = ConsensusVersion::V25;
+            let credits_cost =
+                minimum_cost_in_microcredits_v3(&credits, &Identifier::from_str(function)?, Some(key_pricing))?;
+            if body.finalize_cost()? != credits_cost {
+                mismatches.push(format!("{name}: finalize {} != {function} {credits_cost}", body.finalize_cost()?));
+            }
+
+            let signed = match signer {
+                Legacy(_) => SignedIntent::sign_legacy(body.clone(), &legacy_key, rng)?,
+                Transparent(address) if address == ml_dsa => SignedIntent::sign_ml_dsa_65(body.clone(), &ml_dsa_key)?,
+                Transparent(_) => SignedIntent::sign_p521(body.clone(), &p521_key)?,
+            };
+            let transaction = Transaction::from_intent(signed)?;
+            let n = transaction.to_bytes_le()?.len() as u64;
+            assert_eq!(body.storage_cost(scheme)?, if n > 5000 { n * n / 5000 } else { n }, "{name}");
+            assert_eq!(
+                body.minimum_base_fee_for(scheme)?,
+                body.storage_cost(scheme)? + body.finalize_cost()? + 1_000,
+                "{name}"
+            );
+            assert_eq!(
+                transaction_compute_spend_in_microcredits(&process, &transaction, version)?,
+                body.finalize_cost()?,
+                "{name}"
+            );
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+        Ok(())
+    }
+
+    #[test]
     fn test_storage_cost_bounds_for_all_networks() {
         test_storage_cost_bounds::<MainnetV0>();
         test_storage_cost_bounds::<TestnetV0>();
@@ -2084,7 +2176,7 @@ finalize verify:
             nonce: 0,
             expires: 10,
         };
-        BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(vote, vec![entry; entries]).unwrap()))
+        BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new_legacy(vote, vec![entry; entries]).unwrap()))
     }
 
     /// The minimum base fee of a proof-less execution is `1_000` microcredits, plus the execution storage cost of

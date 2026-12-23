@@ -555,9 +555,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             block_synthesis_limit,
         )?;
 
-        // Check the built-in transactions and the proof-less executions while their IDs are not yet in the ledger.
         self.check_builtins_for_finalize(block.height(), block.transactions())?;
         self.check_proofless_executions_for_finalize(block.height(), block.transactions())?;
+        let expected_finalize_root = (N::identities_active(block.height())
+            && !N::identities_active(block.height().saturating_sub(1))
+            || block.transactions().iter().any(|tx| tx.is_proofless()))
+        .then(|| block.finalize_root());
 
         // While proofs are disabled, refuse a block that confirms a transaction on the strength of a proof.
         if self.are_proofs_disabled_at(block.height())? {
@@ -597,8 +600,15 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         }
 
         // Next, finalize the transactions.
-        let finalize_result =
-            self.finalize(state, block.ratifications(), block.solutions(), block.transactions()).and_then(|_| {
+        let finalize_result = self
+            .atomic_finalize(
+                state,
+                block.ratifications(),
+                block.solutions(),
+                block.transactions(),
+                expected_finalize_root,
+            )
+            .and_then(|_| {
                 // If the block advances to `ConsensusVersion::V8`, updated the VKs used for the credits program.
                 if N::CONSENSUS_HEIGHT(ConsensusVersion::V8).unwrap_or_default() == block.height() {
                     self.process.lock().update_credits_verifying_keys()?;

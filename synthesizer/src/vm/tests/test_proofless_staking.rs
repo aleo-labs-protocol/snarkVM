@@ -56,11 +56,11 @@ const COMMITTEE_SIZE_KEY: &str = "aleo1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq
 const DELEGATORS_KEY: &str = "aleo1qgqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqanmpl0";
 
 /// The compute spend of each proof-less staking call at the proof-less execution version.
-const BOND_VALIDATOR_SPEND: u64 = 4_702;
-const BOND_PUBLIC_SPEND: u64 = 4_102;
-const UNBOND_PUBLIC_SPEND: u64 = 9_397;
-const CLAIM_UNBOND_PUBLIC_SPEND: u64 = 1_735;
-const SET_VALIDATOR_STATE_SPEND: u64 = 714;
+const BOND_VALIDATOR_SPEND: u64 = 5_943;
+const BOND_PUBLIC_SPEND: u64 = 5_211;
+const UNBOND_PUBLIC_SPEND: u64 = 11_245;
+const CLAIM_UNBOND_PUBLIC_SPEND: u64 = 1_920;
+const SET_VALIDATOR_STATE_SPEND: u64 = 859;
 
 /// Returns a new account: its key and its address.
 fn account(rng: &mut TestRng) -> (CurrentKey, CurrentAddress) {

@@ -98,7 +98,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             body.function_name()
         );
         let compute_spend = builtin_compute_spend_in_microcredits(&body.action);
-        self.check_intent_at(transaction, &body.header, body.minimum_base_fee()?, compute_spend, height)?;
+        self.check_intent_at(transaction, &body.header, signed.minimum_base_fee()?, compute_spend, height)?;
         // `SignedBuiltin::verify` checks the network, the nonzero expiry height, the fee sum, the action and the
         // signature.
         signed.verify()
@@ -117,7 +117,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// Returns the speculative public balance of the signer after the fee of the signed built-in
     /// transaction, or `None` if the balance cannot pay the fee.
     pub(super) fn builtin_balance_after_fee(&self, signed: &SignedBuiltin<N>) -> Result<Option<u64>> {
-        self.intent_balance_after_fee(&signed.body.header, signed.body.minimum_base_fee()?)
+        self.intent_balance_after_fee(&signed.body.header, signed.minimum_base_fee()?)
     }
 
     /// Debits the fee from the signer, then applies the action, as `finalize_intent` describes.
@@ -130,6 +130,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         signed: &SignedBuiltin<N>,
         state: FinalizeGlobalState,
         committee: &mut Option<Committee<N>>,
+        balance_after_fee: Option<u64>,
     ) -> Result<IntentOutcome<N>> {
         let height = state.block_height();
         let body = &signed.body;
@@ -139,7 +140,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             body.function_name()
         );
         let description = format!("built-in '{}'", body.function_name());
-        self.finalize_intent(&body.header, body.minimum_base_fee()?, &description, || match &body.action {
+        self.finalize_intent(&body.header, signed.minimum_base_fee()?, &description, balance_after_fee, || match &body
+            .action
+        {
             BuiltinAction::ProtocolVote(vote) => self.finalize_builtin_protocol_vote(vote, state, committee),
         })
     }
@@ -159,8 +162,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         if !N::CONSENSUS_VERSION(height).is_ok_and(|version| version >= vote.vote.consensus_version()) {
             return Ok(false);
         }
-        // The round is the starting round of the tallied committee, which the tally does not read.
-        Ok(self.tally_protocol_vote(vote, height, 0, false, &mut None)?.is_some())
+        // The tally uses only stakes and membership. Round zero is reserved for the legacy genesis committee.
+        Ok(self.tally_protocol_vote(vote, height, 1, false, &mut None)?.is_some())
     }
 
     /// Tallies a protocol vote in the block at `state`, and applies it if it passes. Returns `None`
@@ -195,7 +198,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 key.clone(),
                 window.to_value()?,
             )?,
-            store.update_key_value(program_id, Identifier::from_str(NONCE_MAPPING)?, key, amount_value(next_nonce))?,
+            store.update_key_value(
+                program_id,
+                Identifier::from_str(NONCE_MAPPING)?,
+                key,
+                control_amount_value(next_nonce),
+            )?,
         ]))
     }
 
@@ -244,13 +252,15 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             Some(committee) => committee,
             None => committee.insert(self.committed_committee(round)?),
         };
+        let Some(signers) = signers.into_iter().map(|id| id.legacy().ok()).collect::<Option<HashSet<_>>>() else {
+            return Ok(None);
+        };
         if !signers.iter().all(|address| committee.is_committee_member(*address))
             || !committee.is_quorum_threshold_reached(&signers)
         {
             return Ok(None);
         }
-        let fields = vote.vote.to_fields::<N>()?;
-        if !cfg_iter!(vote.entries).all(|(address, signature)| signature.verify(address, &fields)) {
+        if !vote.verify_signatures()? {
             return Ok(None);
         }
         Ok(Some(writes))
@@ -354,6 +364,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 }
 
 /// Returns the `u64` mapping value for `amount`.
-fn amount_value<N: Network>(amount: u64) -> Value<N> {
+fn control_amount_value<N: Network>(amount: u64) -> Value<N> {
     Value::from(Literal::U64(U64::new(amount)))
 }

@@ -144,13 +144,13 @@ impl<N: Network> Stack<N> {
     pub fn evaluate_function_without_request<A: circuit::Aleo<Network = N>>(
         &self,
         function_name: &Identifier<N>,
-        signer: Address<N>,
+        signer: Plaintext<N>,
         inputs: &[Plaintext<N>],
     ) -> Result<Future<N>, StackEvalError> {
         let timer = timing_span!("Stack::evaluate_function_without_request").entered();
 
         let program_id = self.program.id();
-        let function = self.get_function(function_name)?;
+        let function = self.get_function_ref(function_name)?;
 
         // Ensure the function has a finalize scope: the effect of a call without a transition is its finalize.
         if function.finalize_logic().is_none() {
@@ -211,8 +211,8 @@ impl<N: Network> Stack<N> {
         // Initialize the registers. No instruction of a function without a call reads the call stack.
         let call_stack = CallStack::Evaluate(Authorization::try_from((vec![], vec![]))?);
         let mut registers = Registers::<N, A>::new(call_stack, self.get_register_types(function.name())?.clone());
-        registers.set_signer(signer);
-        registers.set_caller(signer);
+        self.matches_plaintext(&signer, &PlaintextType::Literal(console::program::LiteralType::Address))?;
+        registers.public_signer = Some(signer);
 
         // Store the inputs.
         function
@@ -661,7 +661,11 @@ finalize with_call:
         let evaluate = |stack: &Stack<CurrentNetwork>, function: &str, inputs: &[Plaintext<CurrentNetwork>]| {
             let function_name = Identifier::from_str(function).unwrap();
             stack
-                .evaluate_function_without_request::<CurrentAleo>(&function_name, signer, inputs)
+                .evaluate_function_without_request::<CurrentAleo>(
+                    &function_name,
+                    Plaintext::from(Literal::Address(signer)),
+                    inputs,
+                )
                 .map_err(|error| error.to_string())
         };
         let refuse =

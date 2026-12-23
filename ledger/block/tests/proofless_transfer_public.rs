@@ -102,7 +102,7 @@ fn vector_body() -> Result<(ProoflessBody<CurrentNetwork>, PrivateKey<CurrentNet
         base_fee: BASE_FEE,
         priority_fee: 7,
         salt: std::array::from_fn(|index| u8::try_from(index).expect("Salt has 32 bytes")),
-        signer: Address::try_from(&key)?,
+        signer: Address::try_from(&key)?.into(),
     };
     let body = ProoflessBody { header, call: call("credits.aleo", 0, "transfer_public", inputs) };
     Ok((body, key))
@@ -125,7 +125,7 @@ fn sign_unchecked(
 ) -> Result<Vec<u8>> {
     let unsigned = body.to_bytes_le()?;
     let signature = Signature::sign_proofless(key, domain, &unsigned, &mut TestRng::from_seed(SIGNATURE_RNG_SEED))?;
-    Ok([&unsigned[..], &[0], &body.header.signer.to_bytes_le()?, &signature.to_bytes_le()?].concat())
+    Ok([&unsigned[..], &[0], &body.header.signer.legacy()?.to_bytes_le()?, &signature.to_bytes_le()?].concat())
 }
 
 /// Returns the bytes of a transaction for the proof-less execution `signed`, whose body bytes are `unsigned`.
@@ -140,7 +140,7 @@ fn frame(unsigned: &[u8], signed: &[u8]) -> Result<Vec<u8>> {
 #[test]
 fn vector_transfer_public() -> Result<()> {
     let (body, key) = vector_body()?;
-    let signer = body.header.signer;
+    let signer = body.header.signer.legacy()?;
     let recipient =
         Address::try_from(PrivateKey::<CurrentNetwork>::try_from(CurrentField::from_u64(RECIPIENT_KEY_SEED))?)?;
     let signer_bytes = signer.to_bytes_le()?;
@@ -239,7 +239,8 @@ fn vector_transfer_public() -> Result<()> {
     assert_eq!(body.to_bytes_le()?, unsigned);
     assert_eq!(ProoflessBody::from_bytes_le(&unsigned)?, body);
     assert_eq!(body.intent_field()?, intent);
-    assert_eq!(body.minimum_base_fee()?, BASE_FEE);
+    // The ARC-53 vector fixes the old quote. ARC-54 prices address slots at 65 bytes.
+    assert_eq!(body.minimum_base_fee()?, 3_021);
     assert_eq!(BASE_FEE, 2_730);
     assert_eq!(body.total_fee()?, 2_737);
     assert_eq!(body.call.function()?, ProoflessFunction::TransferPublic);
@@ -325,7 +326,8 @@ fn byte_signatures_are_not_authorizations() -> Result<()> {
     let unsigned = body.to_bytes_le()?;
     for message in [[b"aleo/proofless/v1".as_slice(), &unsigned].concat(), unsigned.clone()] {
         let signature = key.sign_bytes(&message, &mut TestRng::from_seed(SIGNATURE_RNG_SEED))?;
-        let signed = [&unsigned[..], &[0], &body.header.signer.to_bytes_le()?, &signature.to_bytes_le()?].concat();
+        let signed =
+            [&unsigned[..], &[0], &body.header.signer.legacy()?.to_bytes_le()?, &signature.to_bytes_le()?].concat();
         let error = ProoflessExecution::<CurrentNetwork>::from_bytes_le(&signed).unwrap_err();
         assert!(error.to_string().contains("Invalid legacy proof-less transaction signature"), "{error}");
     }
@@ -353,7 +355,7 @@ fn builtin_domain_signatures_are_not_authorizations() -> Result<()> {
 #[test]
 fn calls_outside_the_allowed_set_have_an_encoding() -> Result<()> {
     let (vector, key) = vector_body()?;
-    let (recipient, amount) = (Literal::Address(vector.header.signer), Literal::U64(U64::new(1)));
+    let (recipient, amount) = (Literal::Address(vector.header.signer.legacy()?), Literal::U64(U64::new(1)));
     for (program, edition, function) in [
         // Another function of `credits.aleo`, another program, and a program with a longer name.
         ("credits.aleo", 0, "transfer_public_as_signer"),
@@ -405,7 +407,7 @@ fn calls_outside_the_allowed_set_have_an_encoding() -> Result<()> {
 #[test]
 fn wrong_inputs_have_an_encoding() -> Result<()> {
     let (vector, key) = vector_body()?;
-    let (recipient, amount) = (Literal::Address(vector.header.signer), Literal::U64(U64::new(1)));
+    let (recipient, amount) = (Literal::Address(vector.header.signer.legacy()?), Literal::U64(U64::new(1)));
     let struct_input = Plaintext::<CurrentNetwork>::from_str("{ amount: 1u64 }")?;
     let array_input = Plaintext::<CurrentNetwork>::from_str("[1u64, 2u64]")?;
     for inputs in [
@@ -492,7 +494,7 @@ fn confirmed_proofless_execution_round_trips() -> Result<()> {
     assert_eq!(ConfirmedTransaction::from_str(&accepted.to_string())?, accepted);
     assert_eq!(accepted.to_unconfirmed_transaction_id()?, transaction.id());
     assert_eq!(accepted.to_unconfirmed_transaction()?, transaction);
-    for count in [0, 1] {
+    for count in [0, 1, 2, 4] {
         assert!(
             ConfirmedTransaction::accepted_proofless_execution(2, transaction.clone(), vec![write; count]).is_err(),
             "{count}"
@@ -514,15 +516,48 @@ fn confirmed_proofless_execution_round_trips() -> Result<()> {
     assert_eq!(rejected.to_rejected_id()?, None);
     assert!(ConfirmedTransaction::rejected_proofless_execution(2, transaction, vec![write; 2]).is_err());
 
-    // A rejected proof-less execution with two operations is refused on the wire as well.
+    // A read refuses `bad` with an error that holds `text`, checked or not.
+    let refuse = |bad: &[u8], text: &str| {
+        for unchecked in [false, true] {
+            let error = ConfirmedTransaction::<CurrentNetwork>::read_le_with_unchecked(bad, unchecked).unwrap_err();
+            assert!(error.to_string().contains(text), "Expected '{text}' (unchecked: {unchecked}), found '{error}'");
+        }
+    };
+    // The layout of a confirmed proof-less execution: the tag, the index, the transaction, the count of
+    // operations as two bytes, then the operations.
+    const OFFSET_OPERATION_COUNT: usize = 1 + 4 + WIRE_SIZE;
+    let operation = write.to_bytes_le()?;
+    assert_eq!(bytes.len(), OFFSET_OPERATION_COUNT + 2 + operation.len());
+    assert_eq!(bytes[OFFSET_OPERATION_COUNT..OFFSET_OPERATION_COUNT + 2], [1, 0]);
+    assert_eq!(bytes[OFFSET_OPERATION_COUNT + 2..], operation);
+
+    // A rejected proof-less execution with two operations is refused on the wire as well, by the bound on the
+    // count. The frame holds both operations, so it is whole.
     let mut two_operations = bytes.clone();
-    two_operations[WIRE_SIZE + 5] = 2;
-    assert!(ConfirmedTransaction::<CurrentNetwork>::read_le(&two_operations[..]).is_err());
-    // The confirmed tags of a built-in, `4` and `5`, and the tags after `7` have no encoding.
-    for tag in [4, 5, 8, 255] {
+    two_operations[OFFSET_OPERATION_COUNT] = 2;
+    two_operations.extend_from_slice(&operation);
+    refuse(&two_operations, "has too many finalize operations (2 > 1)");
+    // So is a rejected frame that holds the three operations of an accepted one.
+    let mut rejected_with_three = accepted.to_bytes_le()?;
+    rejected_with_three[0] = 7;
+    refuse(&rejected_with_three, "has too many finalize operations (3 > 1)");
+    // So is one with no operation: the frame ends after the count.
+    let mut no_operation = bytes[..OFFSET_OPERATION_COUNT + 2].to_vec();
+    no_operation[OFFSET_OPERATION_COUNT] = 0;
+    refuse(&no_operation, "must contain one fee debit");
+    // An accepted frame that holds the one operation of a rejected one is refused.
+    let mut accepted_with_one = bytes.clone();
+    accepted_with_one[0] = 6;
+    refuse(&accepted_with_one, "Invalid number of built-in finalize operations");
+    // A built-in receipt must carry a built-in transaction, even with a valid operation count.
+    for (tag, mut frame) in [(4, accepted.to_bytes_le()?), (5, bytes.clone())] {
+        frame[0] = tag;
+        refuse(&frame, "is not a built-in transaction");
+    }
+    for tag in [8, 255] {
         let mut bad = bytes.clone();
         bad[0] = tag;
-        assert!(ConfirmedTransaction::<CurrentNetwork>::read_le(&bad[..]).is_err(), "Accepted the confirmed tag {tag}");
+        refuse(&bad, &format!("Failed to decode confirmed transaction variant {tag}"));
     }
     Ok(())
 }
@@ -578,7 +613,7 @@ fn bad_frames_are_rejected() -> Result<()> {
     reject(&mutate(OFFSET_INPUT_COUNT, 17), "a count of seventeen inputs");
     // An input that is no plaintext: the variants of a plaintext are `0`, `1` and `2`.
     reject(&mutate(OFFSET_INPUTS, 3), "plaintext variant 3");
-    // The reserved signer kinds and authorization tags.
+    // A short identity cannot use a legacy frame. Higher kinds are reserved.
     for kind in [1, 2, 255] {
         reject(&mutate(OFFSET_SIGNER_KIND, kind), &format!("signer kind {kind}"));
         reject(&mutate(OFFSET_AUTHORIZATION_TAG, kind), &format!("authorization tag {kind}"));
@@ -598,12 +633,20 @@ fn bad_frames_are_rejected() -> Result<()> {
     other_address[OFFSET_AUTHORIZATION_ADDRESS..OFFSET_SIGNATURE]
         .copy_from_slice(&Address::try_from(&other_key)?.to_bytes_le()?);
     reject(&other_address, "another claimed address");
-    // Trailing bytes stay in the stream, and the proof-less execution refuses them.
+    // A read from a stream leaves trailing bytes in the stream. A decode of a whole proof-less execution
+    // refuses them, as a transaction or alone.
     let mut extra_byte = wire.clone();
     extra_byte.push(0);
-    let mut stream = extra_byte.as_slice();
-    assert_eq!(CurrentTransaction::read_le(&mut stream)?, transaction);
-    assert_eq!(stream, &[0]);
+    for unchecked in [false, true] {
+        let mut stream = extra_byte.as_slice();
+        assert_eq!(CurrentTransaction::read_le_with_unchecked(&mut stream, unchecked)?, transaction);
+        assert_eq!(stream, &[0]);
+    }
+    assert_eq!(CurrentTransaction::from_bytes_le(&wire)?, transaction);
+    assert_eq!(CurrentTransaction::from_bytes_le_unchecked(&wire)?, transaction);
+    let trailing = "Trailing bytes in proof-less execution transaction";
+    assert!(CurrentTransaction::from_bytes_le(&extra_byte).unwrap_err().to_string().contains(trailing));
+    assert!(CurrentTransaction::from_bytes_le_unchecked(&extra_byte).unwrap_err().to_string().contains(trailing));
     assert!(ProoflessExecution::<CurrentNetwork>::from_bytes_le(&extra_byte[OFFSET_BODY_VERSION..]).is_err());
     Ok(())
 }

@@ -236,6 +236,15 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             .filter(|tx| tx.transaction().intent_header().is_some())
             .map(|tx| tx.id())
             .collect();
+        // A later abort can coexist with a confirmation. An ID that has only been aborted has
+        // a single reverse index, which must keep pointing to its first block across rollback.
+        for id in &aborted_intent_ids {
+            if self.block_store().contains_rejected_or_aborted_transaction_id(id)?
+                && !self.transaction_store().contains_transaction_id(id)?
+            {
+                listed_intent_ids.insert(*id);
+            }
+        }
         // Filter and order the aborted transaction ids according to candidate_transactions
         let aborted_transaction_ids: Vec<_> = candidate_transaction_ids
             .into_iter()
@@ -438,7 +447,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let timer = timing_span!("VM::finalize").entered();
 
         // Performs a **real-run** of finalize over the list of ratifications, solutions, and transactions.
-        let ratified_finalize_operations = self.atomic_finalize(state, ratifications, solutions, transactions)?;
+        let ratified_finalize_operations = self.atomic_finalize(state, ratifications, solutions, transactions, None)?;
 
         timing_event!("Finished real-run of finalize");
         drop(timer);
@@ -656,6 +665,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     continue 'outer;
                 }
 
+                // The speculative balance of the signer of a call or vote after its fee.
+                let mut proofless_balance_after_fee = None;
                 // Determine whether to skip this transaction.
                 let is_unverified = match self.should_abort_transaction(
                     &transaction,
@@ -676,30 +687,26 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         continue 'outer;
                     }
                     ShouldAbortResult::Finalize(compute_spend) => {
-                        // Abort a built-in transaction whose signer cannot pay the fee from the speculative
-                        // balance, before its compute spend is counted. `finalize_builtin` reads the same balance.
-                        if let Transaction::Builtin(_, signed) = &transaction
-                            && self.builtin_balance_after_fee(signed).map_err(|e| e.to_string())?.is_none()
-                        {
-                            aborted.push((
-                                transaction.clone(),
-                                "Insufficient public balance for the built-in fee".to_string(),
-                            ));
-                            // Continue to the next transaction.
-                            continue 'outer;
-                        }
-                        // Abort a proof-less execution whose signer cannot pay the fee from the speculative
-                        // balance, before its compute spend is counted. `finalize_proofless_execution` reads the
-                        // same balance.
-                        if let Transaction::ProoflessExecution(_, signed) = &transaction
-                            && self.proofless_execution_balance_after_fee(signed).map_err(|e| e.to_string())?.is_none()
-                        {
-                            aborted.push((
-                                transaction.clone(),
-                                "Insufficient public balance for the proof-less execution fee".to_string(),
-                            ));
-                            // Continue to the next transaction.
-                            continue 'outer;
+                        // Read the speculative balance before counting the compute spend of a signed intent.
+                        // A write to the finalize store before the fee debit would make this balance stale.
+                        let balance = match &transaction {
+                            Transaction::Builtin(_, signed) => {
+                                Some((self.builtin_balance_after_fee(signed), "built-in"))
+                            }
+                            Transaction::ProoflessExecution(_, signed) => {
+                                Some((self.proofless_execution_balance_after_fee(signed), "proof-less execution"))
+                            }
+                            _ => None,
+                        };
+                        if let Some((balance, kind)) = balance {
+                            proofless_balance_after_fee = balance.map_err(|e| e.to_string())?;
+                            if proofless_balance_after_fee.is_none() {
+                                aborted.push((
+                                    transaction.clone(),
+                                    format!("Insufficient public balance for the {kind} fee"),
+                                ));
+                                continue 'outer;
+                            }
                         }
                         // If the consensus version is >= V16, ensure that the
                         // transaction is not exceeding block spend limits.
@@ -905,7 +912,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     Transaction::Builtin(_, signed) => {
                         // Finalize the built-in transaction in a nested checkpoint.
                         let confirmed = match self
-                            .finalize_builtin(signed, state, &mut vote_committee)
+                            .finalize_builtin(signed, state, &mut vote_committee, proofless_balance_after_fee)
                             .map_err(|e| e.to_string())?
                         {
                             IntentOutcome::Accepted(operations) => {
@@ -922,7 +929,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     Transaction::ProoflessExecution(_, signed) => {
                         // Finalize the proof-less execution in a nested checkpoint.
                         let confirmed = match self
-                            .finalize_proofless_execution(&process, signed, state)
+                            .finalize_proofless_execution(&process, signed, state, proofless_balance_after_fee)
                             .map_err(|e| e.to_string())?
                         {
                             IntentOutcome::Accepted(operations) => ConfirmedTransaction::accepted_proofless_execution(
@@ -1040,12 +1047,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     ///
     /// Returns the finalize operations from pre-ratify and post-ratify.
     #[inline]
-    fn atomic_finalize(
+    pub(super) fn atomic_finalize(
         &self,
         state: FinalizeGlobalState,
         ratifications: &Ratifications<N>,
         solutions: &Solutions<N>,
         transactions: &Transactions<N>,
+        expected_finalize_root: Option<Field<N>>,
     ) -> Result<Vec<FinalizeOperation<N>>> {
         // The tests may run this method ad-hoc, outside of the context of add_next_block.
         #[cfg(not(test))]
@@ -1155,6 +1163,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             // Note: This will abort the entire atomic batch.
                             _ => return Err("Expected execute transaction".to_string()),
                         };
+                        if N::identities_active(state.block_height()) {
+                            self.prepare_for_execution(state, store, execution).map_err(|error| error.to_string())?;
+                        }
                         // The finalize operation here involves calling 'update_key_value',
                         // and update the respective leaves of the finalize tree.
                         match process.finalize_execution(state, store, execution, fee.as_ref()) {
@@ -1265,7 +1276,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         Ok(())
                     }
                     ConfirmedTransaction::AcceptedBuiltin(_, Transaction::Builtin(_, signed), finalize) => {
-                        match self.finalize_builtin(signed, state, &mut vote_committee).map_err(|e| e.to_string())? {
+                        match self
+                            .finalize_builtin(signed, state, &mut vote_committee, None)
+                            .map_err(|e| e.to_string())?
+                        {
                             // Ensure the finalize operations match the expected.
                             IntentOutcome::Accepted(operations) if &operations == finalize => Ok(()),
                             // Note: This will abort the entire atomic batch.
@@ -1273,7 +1287,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         }
                     }
                     ConfirmedTransaction::RejectedBuiltin(_, Transaction::Builtin(id, signed), finalize) => {
-                        match self.finalize_builtin(signed, state, &mut vote_committee).map_err(|e| e.to_string())? {
+                        match self
+                            .finalize_builtin(signed, state, &mut vote_committee, None)
+                            .map_err(|e| e.to_string())?
+                        {
                             // Ensure the finalize operations match the expected.
                             IntentOutcome::Rejected(operation) if std::slice::from_ref(&operation) == finalize => {
                                 let reason = self.builtin_rejection_reason(signed).map_err(|e| e.to_string())?;
@@ -1291,7 +1308,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         Transaction::ProoflessExecution(_, signed),
                         finalize,
                     ) => {
-                        match self.finalize_proofless_execution(&process, signed, state).map_err(|e| e.to_string())? {
+                        match self
+                            .finalize_proofless_execution(&process, signed, state, None)
+                            .map_err(|e| e.to_string())?
+                        {
                             // Ensure the finalize operations match the expected.
                             IntentOutcome::Accepted(operations) if &operations == finalize => Ok(()),
                             // Note: This will abort the entire atomic batch.
@@ -1304,7 +1324,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         Transaction::ProoflessExecution(id, signed),
                         finalize,
                     ) => {
-                        match self.finalize_proofless_execution(&process, signed, state).map_err(|e| e.to_string())? {
+                        match self
+                            .finalize_proofless_execution(&process, signed, state, None)
+                            .map_err(|e| e.to_string())?
+                        {
                             // Ensure the finalize operations match the expected.
                             IntentOutcome::Rejected(operation) if std::slice::from_ref(&operation) == finalize => {
                                 let reason = self.proofless_execution_rejection_reason(signed);
@@ -1349,6 +1372,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 Ok(operations) => ratified_finalize_operations.extend(operations),
                 // Note: This will abort the entire atomic batch.
                 Err(e) => return Err(format!("Failed to post-ratify - {e}")),
+            }
+
+            if let Some(expected) = expected_finalize_root {
+                let actual =
+                    transactions.to_finalize_root(ratified_finalize_operations.clone()).map_err(|e| e.to_string())?;
+                if actual != expected {
+                    return Err("Mismatch in the native transparent credits block finalize root".to_string());
+                }
             }
 
             /* Start the commit process. */
@@ -1471,6 +1502,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             }
         }
 
+        if let Err(error) =
+            Self::check_identity_deployment(transaction, self.block_store().current_block_height().saturating_add(1))
+        {
+            return ShouldAbortResult::Abort(error.to_string());
+        }
         // Abort a transaction that uses a program, syntax or array size that its consensus version does not allow,
         // as a node without them would. `check_transaction` rejects such a transaction too, but `check_speculate`
         // reconstructs a rejected execution or deployment without calling it, and a frozen deployment never

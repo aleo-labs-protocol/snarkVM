@@ -1034,13 +1034,22 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
 
     /// Returns `true` if the given transaction ID exists.
     fn contains_transaction_id(&self, transaction_id: &N::TransactionID) -> Result<bool> {
+        // The transaction store holds every confirmed transaction, a rejected proof-less execution included,
+        // so the index of rejected and aborted IDs answers for the other IDs.
         Ok(self.transaction_store().contains_transaction_id(transaction_id)?
-            || self.contains_rejected_or_aborted_transaction_id(transaction_id)?)
+            || self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)?)
     }
 
     /// Returns `true` if the given rejected transaction ID or aborted transaction ID exists.
     fn contains_rejected_or_aborted_transaction_id(&self, transaction_id: &N::TransactionID) -> Result<bool> {
-        self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)
+        if self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)? {
+            return Ok(true);
+        }
+        // Rejected calls and votes keep their original IDs in the confirmed transaction map.
+        Ok(matches!(
+            self.confirmed_transactions_map().get_confirmed(transaction_id)?.as_deref(),
+            Some((_, ConfirmedTxType::RejectedProoflessExecution(_) | ConfirmedTxType::RejectedBuiltin(_), _))
+        ))
     }
 
     /// Returns `true` if the given rejected deployment or execution ID.
@@ -1351,10 +1360,16 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
 
     /// Returns the transaction for the given `TransactionID`, or `None` if no transaction of this ID exists.
     fn get_transaction(&self, transaction_id: &N::TransactionID) -> Result<Option<Transaction<N>>> {
+        // Retrieve the transaction that a block confirms under this ID. The transaction store answers before
+        // the index of rejected and aborted IDs: a later block may abort the ID of a confirmed transaction, and
+        // the index then names that block.
+        if let Some(transaction) = self.transaction_store().get_transaction(transaction_id)? {
+            return Ok(Some(transaction));
+        }
         // Check if the transaction was rejected or aborted.
         // Note: We can only retrieve accepted or rejected transactions. We cannot retrieve aborted transactions.
         let Some(block_hash) = self.rejected_or_aborted_transaction_id_map().get_confirmed(transaction_id)? else {
-            return self.transaction_store().get_transaction(transaction_id);
+            return Ok(None);
         };
         let Some(transactions) = self.get_block_transactions(&block_hash)? else {
             bail!("Missing transactions for block '{block_hash}' in block storage")
@@ -1402,44 +1417,42 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
     /// - `Ok(None)` if no such unconfirmed transaction exist
     /// - `Err(_)` if any other error occured (most likely a storage corruption)
     fn get_unconfirmed_transaction(&self, transaction_id: &N::TransactionID) -> Result<Option<Transaction<N>>> {
+        // Retrieve the transaction that a block confirms under this ID. The transaction store answers before
+        // the index of rejected and aborted IDs, as in `get_transaction`.
+        if let Some(txn) = self.transaction_store().get_transaction(transaction_id)? {
+            // If the transaction is a fee transaction, return the original execution/deployment instead.
+            let Transaction::Fee(_, fee) = txn else {
+                return Ok(Some(txn));
+            };
+            // Look up the original transaction in its block.
+            let Some(block_hash) = self.find_block_hash(transaction_id)? else {
+                // This is an error, because a fee transaction must always have an original transaction associated with it.
+                bail!("Transaction {transaction_id} is a fee transaction with no associated block");
+            };
+            return match self.get_block_transactions(&block_hash)? {
+                Some(transactions) => transactions.find_unconfirmed_transaction_for_transition_id(fee.id()),
+                None => bail!(
+                    "Transaction {transaction_id} is associated with block '{block_hash}' but no transactions entry exists for it"
+                ),
+            };
+        }
+
         // Check if the transaction was rejected or aborted.
         // Note: We can only retrieve accepted or rejected transactions. We cannot retrieve aborted transactions.
-        match self.rejected_or_aborted_transaction_id_map().get_confirmed(transaction_id)? {
-            Some(block_hash) => match self.get_block_transactions(&block_hash)? {
-                Some(transactions) => {
-                    match transactions.find_confirmed_transaction_for_unconfirmed_transaction_id(transaction_id) {
-                        Some(confirmed) => Ok(Some(confirmed.to_unconfirmed_transaction()?)),
-                        None => Ok(None),
-                    }
-                }
-                // This is an error, because there must always be a transactions entry for a known block hash.
-                None => bail!(
-                    "Transaction '{transaction_id}' is associated with a block '{block_hash}', but no transactions entry exists for it"
-                ),
-            },
-            None => {
-                let Some(txn) = self.transaction_store().get_transaction(transaction_id)? else {
-                    return Ok(None);
-                };
-
-                // If the transaction is a fee transaction, return the original execution/deployment instead.
-                if let Transaction::Fee(_, fee) = txn {
-                    // Look up the original transaction in its block.
-                    let Some(block_hash) = self.find_block_hash(transaction_id)? else {
-                        // This is an error, because a fee transaction must always have an original transaction associated with it.
-                        bail!("Transaction {transaction_id} is a fee transaction with no associated block");
-                    };
-
-                    match self.get_block_transactions(&block_hash)? {
-                        Some(transactions) => transactions.find_unconfirmed_transaction_for_transition_id(fee.id()),
-                        None => bail!(
-                            "Transaction {transaction_id} is associated with block '{block_hash}' but no transacitons entry exists for it"
-                        ),
-                    }
-                } else {
-                    Ok(Some(txn))
+        let Some(block_hash) = self.rejected_or_aborted_transaction_id_map().get_confirmed(transaction_id)? else {
+            return Ok(None);
+        };
+        match self.get_block_transactions(&block_hash)? {
+            Some(transactions) => {
+                match transactions.find_confirmed_transaction_for_unconfirmed_transaction_id(transaction_id) {
+                    Some(confirmed) => Ok(Some(confirmed.to_unconfirmed_transaction()?)),
+                    None => Ok(None),
                 }
             }
+            // This is an error, because there must always be a transactions entry for a known block hash.
+            None => bail!(
+                "Transaction '{transaction_id}' is associated with a block '{block_hash}', but no transactions entry exists for it"
+            ),
         }
     }
 
@@ -2123,6 +2136,20 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 
     /// Returns the batch certificate for the given `certificate ID`.
     pub fn get_batch_certificate(&self, certificate_id: &Field<N>) -> Result<Option<BatchCertificate<N>>> {
+        // The confirmed index excludes pruned authorities, even if the block is still cached.
+        let Some((height, round)) = self.storage.get_certificate_index(certificate_id)? else {
+            return Ok(None);
+        };
+        let hash = self.storage.get_block_hash(height)?;
+        if let Some(cache) = self.get_block_cache()
+            && let Some(block) = cache.get_block(height)
+            && Some(block.hash()) == hash
+            && let Authority::Quorum(subdag) = block.authority()
+            && let Some(certificate) =
+                subdag.get(&round).and_then(|certs| certs.iter().find(|c| &c.id() == certificate_id))
+        {
+            return Ok(Some(certificate.clone()));
+        }
         self.storage.get_batch_certificate(certificate_id)
     }
 }

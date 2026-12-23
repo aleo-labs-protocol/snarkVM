@@ -225,8 +225,12 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
                 }
                 Transaction::ProoflessExecution(id, _) => {
                     // A proof-less execution keeps its ID when it is rejected, so a second insert of the same ID is
-                    // a bug.
-                    ensure!(!self.id_map().contains_key_speculative(id)?, "Proof-less execution '{id}' already stored");
+                    // a bug. The committed map answers with one lookup: `Transactions` holds an ID once, and a
+                    // batch inserts the transactions of one block.
+                    //
+                    // Hazard: this does not see the pending batch. A batch that inserts two blocks would hide a
+                    // duplicate, and a batch that removes an ID and inserts it again would be refused.
+                    ensure!(!self.id_map().contains_key_confirmed(id)?, "Proof-less execution '{id}' already stored");
                     // Store the transaction type.
                     self.id_map().insert(*id, TransactionType::ProoflessExecution)?;
                     // Store the proof-less execution.
@@ -817,6 +821,109 @@ mod tests {
     use crate::helpers::memory::{TransactionMemory, TransitionMemory};
     use snarkvm_ledger_test_helpers::{sample_builtin_transaction, sample_proofless_execution_transaction};
 
+    fn builtin_transfer() -> Result<Transaction<console::network::TestnetV0>> {
+        use console::{
+            account::{Address, PrivateKey},
+            network::TestnetV0,
+            types::Field,
+        };
+        use snarkvm_ledger_block::{BuiltinAddress, IntentAction, IntentBody, SignedIntent};
+
+        let rng = &mut TestRng::default();
+        let key = PrivateKey::<TestnetV0>::new(rng)?;
+        let body = IntentBody::<TestnetV0> {
+            network: TestnetV0::ID,
+            genesis: Field::<TestnetV0>::from_u64(1).into(),
+            state_root: Field::<TestnetV0>::from_u64(2).into(),
+            salt: [7; 32],
+            expires_at: 200,
+            base_fee: 2_000,
+            priority_fee: 0,
+            signer: BuiltinAddress::Legacy(Address::try_from(&key)?),
+            action: IntentAction::transfer_public(BuiltinAddress::Transparent(
+                    "aleo1q9axpncljesh6n5wqgulrv6cf0exsvfd6wn2qkzgwwwx3z4xpn57027eu2dnvxuh5z99fgp2727nuw0vssm39xhpl4lhtxckn8h26tlz6h9tpa".parse()?,
+                ), 100_000_000),
+        };
+        Transaction::from_intent(SignedIntent::sign_legacy(body, &key, rng)?)
+    }
+
+    #[test]
+    fn builtin_confirmation_preserves_intent() -> Result<()> {
+        use console::{network::TestnetV0, types::Field};
+        use snarkvm_ledger_block::ConfirmedTransaction;
+        use snarkvm_synthesizer_program::FinalizeOperation;
+
+        let transaction = builtin_transfer()?;
+        let write =
+            FinalizeOperation::UpdateKeyValue(Field::<TestnetV0>::from_u64(1), Field::from_u64(2), Field::from_u64(3));
+        let accepted = ConfirmedTransaction::accepted_proofless_execution(5, transaction.clone(), vec![write; 3])?;
+        let rejected = ConfirmedTransaction::rejected_proofless_execution(5, transaction.clone(), vec![write])?;
+        for (tag, confirmed) in [(6, accepted), (7, rejected)] {
+            let bytes = confirmed.to_bytes_le()?;
+            assert_eq!(bytes[0], tag);
+            assert_eq!(confirmed.is_accepted(), tag == 6);
+            assert_eq!(ConfirmedTransaction::from_bytes_le(&bytes)?, confirmed);
+            assert_eq!(
+                serde_json::from_slice::<ConfirmedTransaction<TestnetV0>>(&serde_json::to_vec(&confirmed)?)?,
+                confirmed
+            );
+            assert_eq!(confirmed.to_unconfirmed_transaction_id()?, transaction.id());
+            assert_eq!(confirmed.to_unconfirmed_transaction()?, transaction);
+        }
+        assert!(
+            ConfirmedTransaction::rejected_proofless_execution(0, transaction.clone(), vec![write, write]).is_err()
+        );
+        assert!(
+            ConfirmedTransaction::accepted_proofless_execution(0, transaction, vec![
+                FinalizeOperation::InitializeMapping(Field::zero())
+            ])
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn builtin_store_rollback_and_reinsert() -> Result<()> {
+        let transaction = builtin_transfer()?;
+        let id = transaction.id();
+        let transitions = TransitionStore::<_, TransitionMemory<_>>::open(StorageMode::new_test(None))?;
+        let store = TransactionStore::<_, TransactionMemory<_>>::open(transitions)?;
+        store.start_atomic();
+        store.insert(&transaction)?;
+        store.abort_atomic();
+        assert!(!store.contains_transaction_id(&id)?);
+        assert!(store.get_transaction(&id)?.is_none());
+        store.insert(&transaction)?;
+        assert!(store.insert(&transaction).is_err());
+        assert_eq!(store.get_transaction(&id)?, Some(transaction.clone()));
+        store.remove(&id)?;
+        assert!(store.get_transaction(&id)?.is_none());
+        store.insert(&transaction)?;
+        assert_eq!(store.get_transaction(&id)?, Some(transaction));
+        Ok(())
+    }
+
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn builtin_store_reopen() -> Result<()> {
+        use crate::helpers::rocksdb::{TransactionDB, TransitionDB};
+        use std::sync::Arc;
+
+        let transaction = builtin_transfer()?;
+        let mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir()?)));
+        let open = || {
+            let transitions = TransitionStore::<_, TransitionDB<_>>::open(mode.clone())?;
+            TransactionStore::<_, TransactionDB<_>>::open(transitions)
+        };
+        open()?.insert(&transaction)?;
+        let store = open()?;
+        assert_eq!(store.get_transaction(&transaction.id())?, Some(transaction.clone()));
+        store.remove(&transaction.id())?;
+        drop(store);
+        assert!(open()?.get_transaction(&transaction.id())?.is_none());
+        Ok(())
+    }
+
     #[test]
     fn test_proofless_execution_insert_rollback_reinsert() {
         let rng = &mut TestRng::default();
@@ -874,7 +981,8 @@ mod tests {
 
         // Insert, refuse a duplicate, get, remove, and insert again.
         store.insert(&transaction).unwrap();
-        assert!(store.insert(&transaction).is_err());
+        let error = store.insert(&transaction).unwrap_err().to_string();
+        assert!(error.contains("already stored"), "{error}");
         assert!(store.contains_transaction_id(&id).unwrap());
         assert_eq!(store.get_transaction(&id).unwrap(), Some(transaction.clone()));
         assert_eq!(store.get_edition(&id).unwrap(), None);
