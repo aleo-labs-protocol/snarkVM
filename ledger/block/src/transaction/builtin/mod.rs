@@ -23,7 +23,7 @@ use super::{
     *,
 };
 use console::{
-    account::{PrivateKey, ProoflessDomain, Signature},
+    account::{IntentDomain, PrivateKey, Signature},
     types::Address,
 };
 
@@ -37,7 +37,7 @@ const PROTOCOL_VOTE_ENTRY_COST: u64 = 67_490;
 const PROTOCOL_VOTE_TAG: u8 = 12;
 
 /// The action of a built-in transaction. The node runs an action in its own code: no program function
-/// defines it, and a proof-less execution cannot make it.
+/// defines it, and a signed execution cannot make it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BuiltinAction<N: Network> {
     /// Submits validators' signatures over a proof switch vote, tallied against the committee.
@@ -94,7 +94,7 @@ impl<N: Network> BuiltinAction<N> {
     }
 }
 
-/// The canonical unsigned intent for a built-in transaction: the header of a proof-less transaction and
+/// The canonical unsigned intent for a built-in transaction: the header of a signed transaction and
 /// the action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuiltinBody<N: Network> {
@@ -157,11 +157,11 @@ pub struct SignedBuiltin<N: Network> {
 
 impl<N: Network> SignedBuiltin<N> {
     /// Signs a built-in transaction with the Aleo account key of the body's signer, under
-    /// `ProoflessDomain::Builtin` (see `IntentAuthorization::sign_legacy`).
+    /// `IntentDomain::Builtin` (see `IntentAuthorization::sign_legacy`).
     pub fn sign_legacy<R: Rng + CryptoRng>(body: BuiltinBody<N>, key: &PrivateKey<N>, rng: &mut R) -> Result<Self> {
         body.validate()?;
         let authorization = IntentAuthorization::sign_legacy(
-            ProoflessDomain::Builtin,
+            IntentDomain::Builtin,
             &body.header.signer,
             &body.to_bytes_le()?,
             key,
@@ -174,6 +174,6 @@ impl<N: Network> SignedBuiltin<N> {
     pub fn verify(&self) -> Result<()> {
         let body = &self.body;
         body.validate()?;
-        self.authorization.verify(ProoflessDomain::Builtin, &body.header.signer, &body.to_bytes_le()?)
+        self.authorization.verify(IntentDomain::Builtin, &body.header.signer, &body.to_bytes_le()?)
     }
 }

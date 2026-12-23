@@ -14,10 +14,10 @@
 // limitations under the License.
 
 //! The wire contract of a built-in transaction, on a `protocol_vote`: a fixed vector, the tags and domains
-//! that keep it apart from a proof-less execution, and the frames that a reader must refuse.
+//! that keep it apart from a signed execution, and the frames that a reader must refuse.
 
 use snarkvm_console::{
-    account::{PrivateKey, ProoflessDomain, Signature},
+    account::{IntentDomain, PrivateKey, Signature},
     network::{MainnetV0, prelude::*},
     program::{TRANSACTION_DEPTH, TransactionLeaf},
     types::{Address, Field},
@@ -131,13 +131,9 @@ fn vector_protocol_vote() -> Result<()> {
     let length = CurrentField::from_u64(u64::try_from(unsigned.len())?);
     let packed = unsigned.to_bits_le().chunks(252).map(CurrentField::from_bits_le).collect::<Result<Vec<_>>>()?;
     let message = [vec![domain, length], packed].concat();
-    assert_eq!(Signature::proofless_message(ProoflessDomain::Builtin, &unsigned)?, message);
-    let signature = Signature::sign_proofless(
-        &key,
-        ProoflessDomain::Builtin,
-        &unsigned,
-        &mut TestRng::from_seed(SIGNATURE_RNG_SEED),
-    )?;
+    assert_eq!(Signature::intent_message(IntentDomain::Builtin, &unsigned)?, message);
+    let signature =
+        Signature::sign_intent(&key, IntentDomain::Builtin, &unsigned, &mut TestRng::from_seed(SIGNATURE_RNG_SEED))?;
     assert!(signature.verify(&signer, &message));
     let signature_bytes = signature.to_bytes_le()?;
 
@@ -256,12 +252,8 @@ fn other_tags_have_no_encoding() -> Result<()> {
         changed[tag_offset] = tag;
         assert!(BuiltinBody::<CurrentNetwork>::from_bytes_le(&changed).is_err(), "tag {tag}");
         // A signature of the signer over the changed body does not give it an encoding.
-        let signature = Signature::sign_proofless(
-            &key,
-            ProoflessDomain::Builtin,
-            &changed,
-            &mut TestRng::from_seed(SIGNATURE_RNG_SEED),
-        )?;
+        let signature =
+            Signature::sign_intent(&key, IntentDomain::Builtin, &changed, &mut TestRng::from_seed(SIGNATURE_RNG_SEED))?;
         let wire = frame(3, b"aleo/builtin/intent/v1", &changed, &body.header.signer, &signature)?;
         assert!(CurrentTransaction::from_bytes_le(&wire).is_err(), "tag {tag}");
         assert!(CurrentTransaction::from_bytes_le_unchecked(&wire).is_err(), "tag {tag}");
@@ -284,7 +276,7 @@ fn other_tags_have_no_encoding() -> Result<()> {
     Ok(())
 }
 
-/// A signature over the same body under the domain of a proof-less execution, or a signature of the body
+/// A signature over the same body under the domain of a signed execution, or a signature of the body
 /// bytes as a wallet signs a message, is not an authorization of a built-in transaction.
 #[test]
 fn other_domain_signatures_are_not_authorizations() -> Result<()> {
@@ -293,41 +285,41 @@ fn other_domain_signatures_are_not_authorizations() -> Result<()> {
     let unsigned = body.to_bytes_le()?;
     let rng = &mut TestRng::from_seed(SIGNATURE_RNG_SEED);
     let signatures = [
-        Signature::sign_proofless(&key, ProoflessDomain::Execution, &unsigned, rng)?,
+        Signature::sign_intent(&key, IntentDomain::Execution, &unsigned, rng)?,
         key.sign_bytes(&unsigned, rng)?,
         key.sign_bytes(&[b"aleo/builtin/v1".as_slice(), &unsigned].concat(), rng)?,
     ];
     for signature in &signatures {
         let signed = [&unsigned[..], &[0], &signer.to_bytes_le()?, &signature.to_bytes_le()?].concat();
         let error = SignedBuiltin::<CurrentNetwork>::from_bytes_le(&signed).unwrap_err();
-        assert!(error.to_string().contains("Invalid legacy proof-less transaction signature"), "{error}");
+        assert!(error.to_string().contains("Invalid legacy signed transaction signature"), "{error}");
         let wire = frame(3, b"aleo/builtin/intent/v1", &unsigned, &signer, signature)?;
         assert!(CurrentTransaction::from_bytes_le(&wire).is_err());
     }
     // The same key and body under the domain of a built-in transaction give an authorization.
-    let signature = Signature::sign_proofless(&key, ProoflessDomain::Builtin, &unsigned, rng)?;
+    let signature = Signature::sign_intent(&key, IntentDomain::Builtin, &unsigned, rng)?;
     let wire = frame(3, b"aleo/builtin/intent/v1", &unsigned, &signer, &signature)?;
     assert!(CurrentTransaction::from_bytes_le(&wire)?.is_builtin());
     Ok(())
 }
 
-/// The body of a built-in transaction is not the body of a proof-less execution: under variant 4, with the
-/// intent domain and the signature domain of a proof-less execution, it has no encoding. Under variant 3, the
-/// intent domain of a proof-less execution gives another ID, which the reader refuses.
+/// The body of a built-in transaction is not the body of a signed execution: under variant 4, with the
+/// intent domain and the signature domain of a signed execution, it has no encoding. Under variant 3, the
+/// intent domain of a signed execution gives another ID, which the reader refuses.
 #[test]
-fn a_vote_is_not_a_proofless_execution() -> Result<()> {
+fn a_vote_is_not_a_signed_execution() -> Result<()> {
     let (body, key) = vector_body()?;
     let signer = body.header.signer;
     let unsigned = body.to_bytes_le()?;
     let rng = &mut TestRng::from_seed(SIGNATURE_RNG_SEED);
 
-    let signature = Signature::sign_proofless(&key, ProoflessDomain::Execution, &unsigned, rng)?;
-    let wire = frame(4, b"aleo/proofless/intent/v1", &unsigned, &signer, &signature)?;
+    let signature = Signature::sign_intent(&key, IntentDomain::Execution, &unsigned, rng)?;
+    let wire = frame(4, b"aleo/signed_execution/intent/v1", &unsigned, &signer, &signature)?;
     assert!(CurrentTransaction::from_bytes_le(&wire).is_err());
     assert!(CurrentTransaction::from_bytes_le_unchecked(&wire).is_err());
 
-    let signature = Signature::sign_proofless(&key, ProoflessDomain::Builtin, &unsigned, rng)?;
-    let wire = frame(3, b"aleo/proofless/intent/v1", &unsigned, &signer, &signature)?;
+    let signature = Signature::sign_intent(&key, IntentDomain::Builtin, &unsigned, rng)?;
+    let wire = frame(3, b"aleo/signed_execution/intent/v1", &unsigned, &signer, &signature)?;
     assert!(CurrentTransaction::from_bytes_le(&wire).is_err());
     let wire = frame(3, b"aleo/builtin/intent/v1", &unsigned, &signer, &signature)?;
     assert!(CurrentTransaction::from_bytes_le(&wire)?.is_builtin());

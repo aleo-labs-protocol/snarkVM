@@ -55,12 +55,11 @@ impl<N: Network> Serialize for Transaction<N> {
                     transaction.serialize_field("builtin", &signed.to_json().map_err(ser::Error::custom)?)?;
                     transaction.end()
                 }
-                Self::ProoflessExecution(id, signed) => {
+                Self::SignedExecution(id, signed) => {
                     let mut transaction = serializer.serialize_struct("Transaction", 3)?;
-                    transaction.serialize_field("type", "proofless_execution")?;
+                    transaction.serialize_field("type", "signed_execution")?;
                     transaction.serialize_field("id", &id)?;
-                    transaction
-                        .serialize_field("proofless_execution", &signed.to_json().map_err(ser::Error::custom)?)?;
+                    transaction.serialize_field("signed_execution", &signed.to_json().map_err(ser::Error::custom)?)?;
                     transaction.end()
                 }
             },
@@ -123,18 +122,18 @@ impl<'de, N: Network> Deserialize<'de> for Transaction<N> {
                     // Construct the transaction.
                     Transaction::from_builtin(signed).map_err(de::Error::custom)?
                 }
-                Some("proofless_execution") => {
-                    // Refuse fields that the proof-less execution encoding does not define.
+                Some("signed_execution") => {
+                    // Refuse fields that the signed execution encoding does not define.
                     check_fields::<D::Error>(&transaction, |field| {
-                        matches!(field, "type" | "id" | "proofless_execution")
+                        matches!(field, "type" | "id" | "signed_execution")
                     })?;
-                    // Retrieve the proof-less execution.
-                    let signed = ProoflessExecution::from_json::<D>(DeserializeExt::take_from_value::<D>(
+                    // Retrieve the signed execution.
+                    let signed = SignedExecution::from_json::<D>(DeserializeExt::take_from_value::<D>(
                         &mut transaction,
-                        "proofless_execution",
+                        "signed_execution",
                     )?)?;
                     // Construct the transaction.
-                    Transaction::from_proofless_execution(signed).map_err(de::Error::custom)?
+                    Transaction::from_signed_execution(signed).map_err(de::Error::custom)?
                 }
                 _ => return Err(de::Error::custom("Invalid transaction type")),
             };
@@ -170,7 +169,7 @@ mod tests {
             crate::transaction::test_helpers::sample_execution_transaction_with_fee(true, rng, 0),
             crate::transaction::test_helpers::sample_execution_transaction_with_fee(false, rng, 0),
             crate::transaction::test_helpers::sample_builtin_transaction(rng),
-            crate::transaction::test_helpers::sample_proofless_execution_transaction(rng),
+            crate::transaction::test_helpers::sample_signed_execution_transaction(rng),
         ]
         .into_iter()
         {
@@ -199,7 +198,7 @@ mod tests {
             crate::transaction::test_helpers::sample_execution_transaction_with_fee(true, rng, 0),
             crate::transaction::test_helpers::sample_execution_transaction_with_fee(false, rng, 0),
             crate::transaction::test_helpers::sample_builtin_transaction(rng),
-            crate::transaction::test_helpers::sample_proofless_execution_transaction(rng),
+            crate::transaction::test_helpers::sample_signed_execution_transaction(rng),
         ]
         .into_iter()
         {
@@ -241,15 +240,15 @@ mod tests {
             assert_eq!(expected, unchecked_deserialize(&bytes[..])?);
         }
 
-        // A built-in transaction and a proof-less execution do not, checked or not.
+        // A built-in transaction and a signed execution do not, checked or not.
         for (expected, trailing) in [
             (
                 crate::transaction::test_helpers::sample_builtin_transaction(rng),
                 "Trailing bytes in built-in transaction",
             ),
             (
-                crate::transaction::test_helpers::sample_proofless_execution_transaction(rng),
-                "Trailing bytes in proof-less execution transaction",
+                crate::transaction::test_helpers::sample_signed_execution_transaction(rng),
+                "Trailing bytes in signed execution transaction",
             ),
         ] {
             let exact = bincode::serialize(&expected)?;

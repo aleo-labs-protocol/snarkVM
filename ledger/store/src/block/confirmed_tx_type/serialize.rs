@@ -58,15 +58,15 @@ impl<N: Network> Serialize for ConfirmedTxType<N> {
                     confirmed_tx_type.serialize_field("index", index)?;
                     confirmed_tx_type.end()
                 }
-                Self::AcceptedProoflessExecution(index) => {
+                Self::AcceptedSignedExecution(index) => {
                     let mut confirmed_tx_type = serializer.serialize_struct("ConfirmedTxType", 2)?;
-                    confirmed_tx_type.serialize_field("type", "AcceptedProoflessExecution")?;
+                    confirmed_tx_type.serialize_field("type", "AcceptedSignedExecution")?;
                     confirmed_tx_type.serialize_field("index", index)?;
                     confirmed_tx_type.end()
                 }
-                Self::RejectedProoflessExecution(index) => {
+                Self::RejectedSignedExecution(index) => {
                     let mut confirmed_tx_type = serializer.serialize_struct("ConfirmedTxType", 2)?;
-                    confirmed_tx_type.serialize_field("type", "RejectedProoflessExecution")?;
+                    confirmed_tx_type.serialize_field("type", "RejectedSignedExecution")?;
                     confirmed_tx_type.serialize_field("index", index)?;
                     confirmed_tx_type.end()
                 }
@@ -116,11 +116,11 @@ impl<'de, N: Network> Deserialize<'de> for ConfirmedTxType<N> {
                         DeserializeExt::take_from_value::<D>(&mut confirmed_tx_type, "index")
                             .map_err(de::Error::custom)?,
                     )),
-                    "AcceptedProoflessExecution" => Ok(Self::AcceptedProoflessExecution(
+                    "AcceptedSignedExecution" => Ok(Self::AcceptedSignedExecution(
                         DeserializeExt::take_from_value::<D>(&mut confirmed_tx_type, "index")
                             .map_err(de::Error::custom)?,
                     )),
-                    "RejectedProoflessExecution" => Ok(Self::RejectedProoflessExecution(
+                    "RejectedSignedExecution" => Ok(Self::RejectedSignedExecution(
                         DeserializeExt::take_from_value::<D>(&mut confirmed_tx_type, "index")
                             .map_err(de::Error::custom)?,
                     )),

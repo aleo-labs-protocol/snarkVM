@@ -19,11 +19,11 @@
 //! `aleo_protocol_controls.aleo/freeze[k]` and `nonce[k]`, where `k` is the control key of the proof
 //! system that the vote names.
 //!
-//! A built-in transaction is a proof-less transaction. The checks of the header of its body, its fee
-//! and the frame of its finalization are those of every proof-less transaction (see the methods named
-//! for the intent in `proofless_execution.rs`).
+//! A built-in transaction is a signed transaction. The checks of the header of its body, its fee
+//! and the frame of its finalization are those of every signed transaction (see the methods named
+//! for the intent in `signed_execution.rs`).
 
-use super::{proofless_execution::IntentOutcome, *};
+use super::{signed_execution::IntentOutcome, *};
 
 use snarkvm_ledger_block::{BuiltinAction, ProtocolVote, SignedBuiltin};
 use snarkvm_synthesizer_process::aleo_protocol_controls::{

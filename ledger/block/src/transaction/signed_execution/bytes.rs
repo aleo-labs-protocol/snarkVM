@@ -15,10 +15,10 @@
 
 use super::*;
 
-impl<N: Network> ToBytes for ProoflessCall<N> {
+impl<N: Network> ToBytes for SignedCall<N> {
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         if self.inputs.len() > N::MAX_INPUTS {
-            return Err(error(format!("A proof-less call holds at most {} inputs", N::MAX_INPUTS)));
+            return Err(error(format!("A signed call holds at most {} inputs", N::MAX_INPUTS)));
         }
         self.program_id.write_le(&mut writer)?;
         self.edition.write_le(&mut writer)?;
@@ -28,27 +28,27 @@ impl<N: Network> ToBytes for ProoflessCall<N> {
     }
 }
 
-impl<N: Network> FromBytes for ProoflessCall<N> {
+impl<N: Network> FromBytes for SignedCall<N> {
     fn read_le<R: Read>(mut reader: R) -> IoResult<Self> {
         let program_id = ProgramID::read_le(&mut reader)?;
         let edition = u16::read_le(&mut reader)?;
         let function_name = Identifier::read_le(&mut reader)?;
         let num_inputs = u8::read_le(&mut reader)?;
         if usize::from(num_inputs) > N::MAX_INPUTS {
-            return Err(error(format!("A proof-less call holds at most {} inputs", N::MAX_INPUTS)));
+            return Err(error(format!("A signed call holds at most {} inputs", N::MAX_INPUTS)));
         }
         let inputs = (0..num_inputs).map(|_| Plaintext::read_le(&mut reader)).collect::<IoResult<Vec<_>>>()?;
         Ok(Self { program_id, edition, function_name, inputs })
     }
 }
 
-impl<N: Network> ToBytes for ProoflessBody<N> {
+impl<N: Network> ToBytes for SignedExecutionBody<N> {
     fn write_le<W: Write>(&self, writer: W) -> IoResult<()> {
         self.header.write_body(&self.call, writer)
     }
 }
 
-impl<N: Network> FromBytes for ProoflessBody<N> {
+impl<N: Network> FromBytes for SignedExecutionBody<N> {
     fn read_le<R: Read>(reader: R) -> IoResult<Self> {
         let (header, call) = IntentHeader::read_body(reader)?;
         Ok(Self { header, call })
@@ -56,7 +56,7 @@ impl<N: Network> FromBytes for ProoflessBody<N> {
 
     fn from_bytes_le(mut bytes: &[u8]) -> Result<Self> {
         let body = Self::read_le(&mut bytes)?;
-        ensure!(bytes.is_empty(), "Trailing bytes in proof-less execution body");
+        ensure!(bytes.is_empty(), "Trailing bytes in signed execution body");
         Ok(body)
     }
 
@@ -65,18 +65,18 @@ impl<N: Network> FromBytes for ProoflessBody<N> {
     }
 }
 
-impl<N: Network> ProoflessExecution<N> {
+impl<N: Network> SignedExecution<N> {
     /// Reads the body and authorization without checking the signature.
     pub(in crate::transaction) fn read_unverified<R: Read>(mut reader: R) -> IoResult<Self> {
-        let body = ProoflessBody::read_le(&mut reader)?;
+        let body = SignedExecutionBody::read_le(&mut reader)?;
         let authorization = IntentAuthorization::read_le(&body.header.signer, reader)?;
         Ok(Self { body, authorization })
     }
 }
 
-impl<N: Network> FromBytes for ProoflessExecution<N> {
+impl<N: Network> FromBytes for SignedExecution<N> {
     /// Reads the body and its authorization, and checks the authorization. The call is not checked: a
-    /// proof-less execution of a function outside the allowed set has an encoding.
+    /// signed execution of a function outside the allowed set has an encoding.
     fn read_le<R: Read>(reader: R) -> IoResult<Self> {
         let signed = Self::read_unverified(reader)?;
         signed.verify_authorization().map_err(|e| error(e.to_string()))?;
@@ -85,7 +85,7 @@ impl<N: Network> FromBytes for ProoflessExecution<N> {
 
     fn from_bytes_le(mut bytes: &[u8]) -> Result<Self> {
         let signed = Self::read_le(&mut bytes)?;
-        ensure!(bytes.is_empty(), "Trailing bytes in proof-less execution");
+        ensure!(bytes.is_empty(), "Trailing bytes in signed execution");
         Ok(signed)
     }
 
@@ -94,7 +94,7 @@ impl<N: Network> FromBytes for ProoflessExecution<N> {
     }
 }
 
-impl<N: Network> ToBytes for ProoflessExecution<N> {
+impl<N: Network> ToBytes for SignedExecution<N> {
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         self.body.write_le(&mut writer)?;
         self.authorization.write_le(&self.body.header.signer, writer)

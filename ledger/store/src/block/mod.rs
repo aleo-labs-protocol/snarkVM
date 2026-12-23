@@ -95,13 +95,13 @@ fn to_confirmed_tuple<N: Network>(
             // Return the confirmed tuple.
             Ok((ConfirmedTxType::RejectedBuiltin(index), tx, finalize_operations))
         }
-        ConfirmedTransaction::AcceptedProoflessExecution(index, tx, finalize_operations) => {
+        ConfirmedTransaction::AcceptedSignedExecution(index, tx, finalize_operations) => {
             // Return the confirmed tuple.
-            Ok((ConfirmedTxType::AcceptedProoflessExecution(index), tx, finalize_operations))
+            Ok((ConfirmedTxType::AcceptedSignedExecution(index), tx, finalize_operations))
         }
-        ConfirmedTransaction::RejectedProoflessExecution(index, tx, finalize_operations) => {
+        ConfirmedTransaction::RejectedSignedExecution(index, tx, finalize_operations) => {
             // Return the confirmed tuple.
-            Ok((ConfirmedTxType::RejectedProoflessExecution(index), tx, finalize_operations))
+            Ok((ConfirmedTxType::RejectedSignedExecution(index), tx, finalize_operations))
         }
     }
 }
@@ -136,13 +136,13 @@ fn to_confirmed_transaction<N: Network>(
             // Return the confirmed transaction.
             ConfirmedTransaction::rejected_builtin(index, transaction, finalize_operations)
         }
-        ConfirmedTxType::AcceptedProoflessExecution(index) => {
+        ConfirmedTxType::AcceptedSignedExecution(index) => {
             // Return the confirmed transaction.
-            ConfirmedTransaction::accepted_proofless_execution(index, transaction, finalize_operations)
+            ConfirmedTransaction::accepted_signed_execution(index, transaction, finalize_operations)
         }
-        ConfirmedTxType::RejectedProoflessExecution(index) => {
+        ConfirmedTxType::RejectedSignedExecution(index) => {
             // Return the confirmed transaction.
-            ConfirmedTransaction::rejected_proofless_execution(index, transaction, finalize_operations)
+            ConfirmedTransaction::rejected_signed_execution(index, transaction, finalize_operations)
         }
     }
 }
@@ -817,7 +817,7 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         };
 
         // Prepare the rejected transaction IDs and their corresponding unconfirmed transaction IDs.
-        // A rejected built-in transaction or proof-less execution has no rejected object: it keeps its ID, which the
+        // A rejected built-in transaction or signed execution has no rejected object: it keeps its ID, which the
         // confirmed transactions map indexes.
         let rejected_transaction_ids: Vec<_> = block
             .transactions()
@@ -939,7 +939,7 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         let aborted_transaction_ids = self.get_block_aborted_transaction_ids(block_hash)?.unwrap_or_default();
 
         // Retrieve the rejected transaction IDs, and the deployment or execution ID.
-        // A rejected built-in transaction or proof-less execution has no rejected object: it keeps its ID, which the
+        // A rejected built-in transaction or signed execution has no rejected object: it keeps its ID, which the
         // confirmed transactions map indexes.
         let rejected_transaction_ids_and_deployment_or_execution_id = match self.get_block_transactions(block_hash)? {
             Some(transactions) => transactions
@@ -1046,7 +1046,7 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
     /// Returns `true` if the given transaction ID exists.
     fn contains_transaction_id(&self, transaction_id: &N::TransactionID) -> Result<bool> {
         // The transaction store holds every confirmed transaction, a rejected built-in transaction and a
-        // rejected proof-less execution included, so the index of rejected and aborted IDs answers for the
+        // rejected signed execution included, so the index of rejected and aborted IDs answers for the
         // other IDs.
         Ok(self.transaction_store().contains_transaction_id(transaction_id)?
             || self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)?)
@@ -1057,11 +1057,11 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         if self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)? {
             return Ok(true);
         }
-        // A rejected built-in transaction and a rejected proof-less execution keep their IDs, so the index does
+        // A rejected built-in transaction and a rejected signed execution keep their IDs, so the index does
         // not hold them: the confirmed type tells.
         Ok(matches!(
             self.confirmed_transactions_map().get_confirmed(transaction_id)?.as_deref(),
-            Some((_, ConfirmedTxType::RejectedBuiltin(_) | ConfirmedTxType::RejectedProoflessExecution(_), _))
+            Some((_, ConfirmedTxType::RejectedBuiltin(_) | ConfirmedTxType::RejectedSignedExecution(_), _))
         ))
     }
 
