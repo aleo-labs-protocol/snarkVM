@@ -47,7 +47,9 @@ impl<N: Network> Literal<N> {
     /// Note that casting to left along the hierarchy always preserves information.
     pub fn cast(&self, to_type: LiteralType) -> Result<Self> {
         match self {
-            Self::Address(address) => cast_group_to_type(address.to_group(), to_type),
+            Self::Address(crate::Identity::New(_)) if to_type == LiteralType::Address => Ok(self.clone()),
+            Self::Address(crate::Identity::New(_)) => bail!("Short identities cannot be cast to '{to_type}'"),
+            Self::Address(crate::Identity::Old(address)) => cast_group_to_type(address.to_group(), to_type),
             Self::Boolean(boolean) => cast_boolean_to_type(boolean, to_type),
             Self::Field(field) => cast_field_to_type(field, to_type),
             Self::Group(group) => cast_group_to_type(group, to_type),
@@ -73,7 +75,7 @@ impl<N: Network> Literal<N> {
 macro_rules! impl_cast_body {
     ($type_name:ident, $cast:ident, $input:expr, $to_type:expr) => {
         match $to_type {
-            LiteralType::Address => Ok(Literal::Address($input.$cast()?)),
+            LiteralType::Address => Ok(Literal::Address(crate::Identity::Old($input.$cast()?))),
             LiteralType::Boolean => Ok(Literal::Boolean($input.$cast()?)),
             LiteralType::Field => Ok(Literal::Field($input.$cast()?)),
             LiteralType::Group => Ok(Literal::Group($input.$cast()?)),
@@ -112,7 +114,7 @@ fn cast_field_to_type<N: Network>(input: &Field<N>, to_type: LiteralType) -> Res
 /// Casts a group literal to the given literal type.
 fn cast_group_to_type<N: Network>(input: &Group<N>, to_type: LiteralType) -> Result<Literal<N>> {
     match to_type {
-        LiteralType::Address => Ok(Literal::Address(Address::new(*input))),
+        LiteralType::Address => Ok(Literal::from(Address::new(*input))),
         LiteralType::Group => Ok(Literal::Group(*input)),
         _ => cast_field_to_type(&input.to_x_coordinate(), to_type),
     }

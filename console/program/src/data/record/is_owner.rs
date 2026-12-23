@@ -120,7 +120,7 @@ mod tests {
             check_is_owner::<CurrentNetwork>(view_key, owner, &mut rng)?;
 
             // Private owner.
-            let owner = Owner::Private(Plaintext::from(Literal::Address(address)));
+            let owner = Owner::Private(Plaintext::from(Literal::from(address)));
             check_is_owner::<CurrentNetwork>(view_key, owner, &mut rng)?;
         }
         Ok(())

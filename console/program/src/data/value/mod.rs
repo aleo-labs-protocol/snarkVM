@@ -44,6 +44,25 @@ pub enum Value<N: Network> {
     DynamicFuture(DynamicFuture<N>),
 }
 
+impl<N: Network> Value<N> {
+    /// Returns whether the value contains a literal outside the Varuna address and signature layout.
+    pub fn contains_identity(&self) -> bool {
+        let check_entry = |entry: &Entry<N, Plaintext<N>>| match entry {
+            Entry::Constant(p) | Entry::Public(p) | Entry::Private(p) => p.contains_identity(),
+        };
+        match self {
+            Self::Plaintext(p) => p.contains_identity(),
+            Self::Record(r) => {
+                matches!(r.owner(), crate::Owner::Private(owner) if owner.contains_identity())
+                    || r.data().values().any(check_entry)
+            }
+            Self::DynamicRecord(r) => r.data().iter().any(|data| data.values().any(check_entry)),
+            Self::Future(f) => f.contains_identity(),
+            Self::DynamicFuture(f) => f.arguments().iter().flatten().any(Argument::contains_identity),
+        }
+    }
+}
+
 impl<N: Network> From<Literal<N>> for Value<N> {
     /// Initializes the value from a literal.
     fn from(literal: Literal<N>) -> Self {

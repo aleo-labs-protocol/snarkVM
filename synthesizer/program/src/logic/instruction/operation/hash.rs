@@ -505,9 +505,9 @@ impl<N: Network, const VARIANT: u8> HashInstruction<N, VARIANT> {
 // the `Aleo` functions don't return a `Result` but the `Network` ones do.
 #[rustfmt::skip]
 macro_rules! do_hash {
-    ($N: ident, $variant: expr, $destination_type: expr, $input: expr, $pt: ty, $lt: ty, $q: expr) => {{
+    ($N: ident, $variant: expr, $destination_type: expr, $input: expr, $pt: ty, $lt: ty, $q: expr, $raw: expr) => {{
         let bits = || $input.to_bits_le();
-        let bits_raw = || $input.to_bits_raw_le();
+        let bits_raw = $raw;
 
         let fields = || $q($input.to_fields());
         let fields_raw = || $q($input.to_fields_raw());
@@ -595,7 +595,8 @@ fn evaluate_hash_internal<N: Network>(
     input: &Value<N>,
     destination_type: &PlaintextType<N>,
 ) -> Result<Plaintext<N>> {
-    Ok(do_hash!(N, variant, destination_type, input, Plaintext::<N>, Literal::<N>, |x| x))
+    let raw = || if variant.requires_byte_alignment() { input.to_bits_raw_for_bytes() } else { input.to_bits_raw_le() };
+    Ok(do_hash!(N, variant, destination_type, input, Plaintext::<N>, Literal::<N>, |x| x, raw))
 }
 
 impl<N: Network, const VARIANT: u8> HashInstruction<N, VARIANT> {
@@ -646,7 +647,8 @@ impl<N: Network, const VARIANT: u8> HashInstruction<N, VARIANT> {
             input,
             circuit::Plaintext::<A>,
             circuit::Literal::<A>,
-            Result::<_>::Ok
+            Result::<_>::Ok,
+            || input.to_bits_raw_le()
         );
 
         // Store the output.

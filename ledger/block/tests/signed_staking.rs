@@ -106,7 +106,7 @@ fn cases() -> Result<Vec<Case>> {
         Case {
             function: SignedFunction::BondValidator,
             name: "bond_validator",
-            inputs: vec![Literal::Address(withdrawal), amount(microcredits), Literal::U8(U8::new(15))],
+            inputs: vec![Literal::from(withdrawal), amount(microcredits), Literal::U8(U8::new(15))],
             input_bytes: [address_bytes(&withdrawal)?, amount_bytes.clone(), vec![0, 9, 0, 15]].concat(),
             size: 428,
             compute: 4_702,
@@ -114,7 +114,7 @@ fn cases() -> Result<Vec<Case>> {
         Case {
             function: SignedFunction::BondPublic,
             name: "bond_public",
-            inputs: vec![Literal::Address(validator), Literal::Address(withdrawal), amount(microcredits)],
+            inputs: vec![Literal::from(validator), Literal::from(withdrawal), amount(microcredits)],
             input_bytes: [address_bytes(&validator)?, address_bytes(&withdrawal)?, amount_bytes.clone()].concat(),
             size: 456,
             compute: 4_102,
@@ -122,7 +122,7 @@ fn cases() -> Result<Vec<Case>> {
         Case {
             function: SignedFunction::UnbondPublic,
             name: "unbond_public",
-            inputs: vec![Literal::Address(staker), amount(microcredits)],
+            inputs: vec![Literal::from(staker), amount(microcredits)],
             input_bytes: [address_bytes(&staker)?, amount_bytes.clone()].concat(),
             size: 423,
             compute: 9_397,
@@ -130,7 +130,7 @@ fn cases() -> Result<Vec<Case>> {
         Case {
             function: SignedFunction::ClaimUnbondPublic,
             name: "claim_unbond_public",
-            inputs: vec![Literal::Address(staker)],
+            inputs: vec![Literal::from(staker)],
             input_bytes: address_bytes(&staker)?,
             size: 418,
             compute: 1_735,
@@ -146,7 +146,7 @@ fn cases() -> Result<Vec<Case>> {
         Case {
             function: SignedFunction::TransferPublic,
             name: "transfer_public",
-            inputs: vec![Literal::Address(recipient), amount(microcredits)],
+            inputs: vec![Literal::from(recipient), amount(microcredits)],
             input_bytes: [address_bytes(&recipient)?, amount_bytes].concat(),
             size: 425,
             compute: 1_305,
@@ -352,10 +352,10 @@ fn the_stateless_checks_leave_the_body_of_the_function_to_the_vm() -> Result<()>
     let key = key(SIGNER_KEY_SEED);
     let bond_validator = |withdrawal, microcredits, commission| {
         let commission = Literal::U8(U8::new(commission));
-        call("bond_validator", vec![Literal::Address(withdrawal), amount(microcredits), commission])
+        call("bond_validator", vec![Literal::from(withdrawal), amount(microcredits), commission])
     };
     let bond_public = |validator, withdrawal, microcredits| {
-        call("bond_public", vec![Literal::Address(validator), Literal::Address(withdrawal), amount(microcredits)])
+        call("bond_public", vec![Literal::from(validator), Literal::from(withdrawal), amount(microcredits)])
     };
 
     let calls = [
@@ -408,7 +408,10 @@ fn accepted_signed_executions_hold_more_than_the_fee_debit() -> Result<()> {
 /// The bytes of a rejected unbond, relabelled as an accepted one, do not read.
 #[test]
 fn a_rejected_unbond_does_not_read_as_accepted() -> Result<()> {
-    let transaction = transaction(call("unbond_public", vec![Literal::Address(address(6)), amount(1)]))?;
+    let transaction = transaction(call("unbond_public", vec![
+        Literal::Address(snarkvm_console::account::Identity::Old(address(6))),
+        amount(1),
+    ]))?;
     let fee_debit =
         vec![FinalizeOperation::UpdateKeyValue(CurrentField::one(), CurrentField::one(), CurrentField::one())];
     assert!(ConfirmedTransaction::accepted_signed_execution(0, transaction.clone(), fee_debit.clone()).is_err());

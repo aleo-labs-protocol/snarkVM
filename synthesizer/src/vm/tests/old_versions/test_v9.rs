@@ -1529,7 +1529,7 @@ constructor:
     vm.add_next_block(&block)?;
 
     // Check that the caller is the admin.
-    let Some(Value::Plaintext(Plaintext::Literal(Literal::Address(admin), _))) =
+    let Some(Value::Plaintext(Plaintext::Literal(Literal::Address(console::account::Identity::Old(admin)), _))) =
         vm.finalize_store().get_value_confirmed(
             ProgramID::from_str("locked_upgrade.aleo")?,
             Identifier::from_str("admin")?,

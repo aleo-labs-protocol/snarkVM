@@ -46,7 +46,7 @@ pub fn committee_and_delegated_maps_into_committee<N: Network>(
         .map(|(key, value)| {
             // Extract the address from the key.
             let address = match key {
-                Plaintext::Literal(Literal::Address(address), _) => address,
+                Plaintext::Literal(Literal::Address(console::account::Identity::Old(address)), _) => address,
                 _ => bail!("Invalid committee key (missing address) - {key}"),
             };
 
@@ -73,7 +73,7 @@ pub fn committee_and_delegated_maps_into_committee<N: Network>(
             let Some(microcredits) = delegated_map.iter().find_map(|(delegated_key, delegated_value)| {
                 // Retrieve the delegated address.
                 let delegated_address = match delegated_key {
-                    Plaintext::Literal(Literal::Address(address), _) => Some(address),
+                    Plaintext::Literal(Literal::Address(console::account::Identity::Old(address)), _) => Some(address),
                     _ => None,
                 };
                 // Check if the address matches.
@@ -110,7 +110,7 @@ pub fn bonded_map_into_stakers<N: Network>(
     let convert = |key, value| {
         // Extract the staker from the key.
         let address = match key {
-            Plaintext::Literal(Literal::Address(address), _) => address,
+            Plaintext::Literal(Literal::Address(console::account::Identity::Old(address)), _) => address,
             _ => bail!("Invalid bonded key (missing staker) - {key}"),
         };
         // Extract the bonded state from the value.
@@ -118,7 +118,9 @@ pub fn bonded_map_into_stakers<N: Network>(
             Value::Plaintext(Plaintext::Struct(state, _)) => {
                 // Extract the validator from the value.
                 let validator = match state.get(&validator_identifier) {
-                    Some(Plaintext::Literal(Literal::Address(validator), _)) => *validator,
+                    Some(Plaintext::Literal(Literal::Address(console::account::Identity::Old(validator)), _)) => {
+                        *validator
+                    }
                     _ => bail!("Invalid bonded state (missing validator) - {value}"),
                 };
                 // Extract the microcredits from the value.
@@ -250,7 +252,7 @@ pub fn to_next_committee_bonded_delegated_map<N: Network>(
             };
             // Return the committee state.
             (
-                Plaintext::from(Literal::Address(*validator)),
+                Plaintext::from(Literal::from(*validator)),
                 Value::Plaintext(Plaintext::Struct(committee_state, Default::default())),
             )
         })
@@ -261,12 +263,12 @@ pub fn to_next_committee_bonded_delegated_map<N: Network>(
         .map(|(staker, (validator, microcredits))| {
             // Construct the bonded state.
             let bonded_state = indexmap! {
-                validator_identifier => Plaintext::from(Literal::Address(*validator)),
+                validator_identifier => Plaintext::from(Literal::from(*validator)),
                 microcredits_identifier => Plaintext::from(Literal::U64(U64::new(*microcredits))),
             };
             // Return the bonded state.
             (
-                Plaintext::from(Literal::Address(*staker)),
+                Plaintext::from(Literal::from(*staker)),
                 Value::Plaintext(Plaintext::Struct(bonded_state, Default::default())),
             )
         })
@@ -276,7 +278,7 @@ pub fn to_next_committee_bonded_delegated_map<N: Network>(
     let delegated_map = cfg_iter!(next_delegated)
         .map(|(delegatee, microcredits)| {
             (
-                Plaintext::from(Literal::Address(*delegatee)),
+                Plaintext::from(Literal::from(*delegatee)),
                 Value::Plaintext(Plaintext::Literal(Literal::U64(U64::new(*microcredits)), Default::default())),
             )
         })
@@ -292,8 +294,8 @@ pub fn to_next_withdraw_map<N: Network>(
     cfg_iter!(withdrawal_addresses)
         .map(|(staker, withdraw_address)| {
             (
-                Plaintext::from(Literal::Address(*staker)),
-                Value::Plaintext(Plaintext::Literal(Literal::Address(*withdraw_address), Default::default())),
+                Plaintext::from(Literal::from(*staker)),
+                Value::Plaintext(Plaintext::Literal(Literal::from(*withdraw_address), Default::default())),
             )
         })
         .collect::<Vec<_>>()
@@ -392,7 +394,7 @@ mod tests {
                 let is_open = Boolean::<N>::new(*is_open);
                 let commission = U8::<N>::new(*commission);
                 (
-                    Plaintext::from(Literal::Address(*validator)),
+                    Plaintext::from(Literal::from(*validator)),
                     Value::from_str(&format!("{{ is_open: {is_open}, commission: {commission} }}")).unwrap(),
                 )
             })
@@ -405,7 +407,7 @@ mod tests {
             .par_iter()
             .map(|(validator, (microcredits, _, _))| {
                 (
-                    Plaintext::from(Literal::Address(*validator)),
+                    Plaintext::from(Literal::from(*validator)),
                     Value::Plaintext(Plaintext::Literal(Literal::U64(U64::new(*microcredits)), Default::default())),
                 )
             })
@@ -423,12 +425,12 @@ mod tests {
             .map(|(staker, (validator, microcredits))| {
                 // Construct the bonded state.
                 let bonded_state = indexmap! {
-                    validator_identifier => Plaintext::from(Literal::Address(*validator)),
+                    validator_identifier => Plaintext::from(Literal::from(*validator)),
                     microcredits_identifier => Plaintext::from(Literal::U64(U64::new(*microcredits))),
                 };
                 // Return the bonded state.
                 (
-                    Plaintext::from(Literal::Address(*staker)),
+                    Plaintext::from(Literal::from(*staker)),
                     Value::Plaintext(Plaintext::Struct(bonded_state, Default::default())),
                 )
             })
@@ -443,13 +445,15 @@ mod tests {
         let convert = |key, value| {
             // Extract the staker from the key.
             let staker = match key {
-                Plaintext::Literal(Literal::Address(address), _) => address,
+                Plaintext::Literal(Literal::Address(console::account::Identity::Old(address)), _) => address,
                 _ => bail!("Invalid withdraw key (missing staker) - {key}"),
             };
 
             // Extract the withdrawal address from the value.
             let withdrawal_address = match value {
-                Value::Plaintext(Plaintext::Literal(Literal::Address(address), _)) => address,
+                Value::Plaintext(Plaintext::Literal(Literal::Address(console::account::Identity::Old(address)), _)) => {
+                    address
+                }
                 _ => bail!("Invalid withdraw value (missing address) - {key}"),
             };
 

@@ -40,6 +40,13 @@ use snarkvm_synthesizer_process::aleo_protocol_controls::{
 };
 
 impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
+    pub(super) fn check_identity_deployment(transaction: &Transaction<N>, height: u32) -> Result<()> {
+        if let Transaction::Deploy(_, _, _, deployment, _) = transaction {
+            deployment.program().check_identity_literals(N::identities_active(height))?;
+        }
+        Ok(())
+    }
+
     /// Returns `true` if the block at `block_height` may contain a built-in transaction with `action`.
     fn is_builtin_action_active_at(action: &BuiltinAction<N>, block_height: u32) -> bool {
         N::CONSENSUS_VERSION(block_height).is_ok_and(|version| version >= action.consensus_version())
@@ -51,6 +58,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     pub(super) fn check_builtins_for_finalize(&self, height: u32, transactions: &Transactions<N>) -> Result<()> {
         for transaction in transactions.iter() {
             let transaction = transaction.transaction();
+            Self::check_identity_deployment(transaction, height)?;
             if let Transaction::Builtin(id, signed) = transaction {
                 ensure!(
                     !self.block_store().contains_transaction_id(id)?,

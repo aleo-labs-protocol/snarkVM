@@ -625,7 +625,7 @@ mod tests {
             "call mint_public aleo1wfyyj2uvwuqw0c0dqa5x70wrawnlkkvuepn4y08xyaqfqqwweqys39jayw 100u64",
             CallOperator::from_str("mint_public").unwrap(),
             vec![
-                Operand::Literal(Literal::Address(
+                Operand::Literal(Literal::from(
                     Address::from_str("aleo1wfyyj2uvwuqw0c0dqa5x70wrawnlkkvuepn4y08xyaqfqqwweqys39jayw").unwrap(),
                 )),
                 Operand::Literal(Literal::U64(U64::from_str("100u64").unwrap())),

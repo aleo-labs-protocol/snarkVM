@@ -23,11 +23,30 @@ impl<N: Network> FromBits for Plaintext<N> {
 
     /// Initializes a new plaintext from a list of big-endian bits *without* trailing zeros.
     fn from_bits_be(bits_be: &[bool]) -> Result<Self> {
-        Self::from_bits_be_internal(bits_be, 0)
+        let mut value = Self::from_bits_be_internal(bits_be, 0)?;
+        if value.contains_identity() {
+            value.clear_bit_cache();
+        }
+        Ok(value)
     }
 }
 
 impl<N: Network> Plaintext<N> {
+    fn clear_bit_cache(&mut self) {
+        let cache = match self {
+            Self::Literal(_, cache) => cache,
+            Self::Struct(members, cache) => {
+                members.values_mut().for_each(Self::clear_bit_cache);
+                cache
+            }
+            Self::Array(values, cache) => {
+                values.iter_mut().for_each(Self::clear_bit_cache);
+                cache
+            }
+        };
+        cache.take();
+    }
+
     /// Initializes a new plaintext from a list of little-endian bits *without* trailing zeros, while the depth of the data.
     fn from_bits_le_internal(bits_le: &[bool], depth: usize) -> Result<Self> {
         // Ensure that the depth is within the maximum limit.
@@ -62,6 +81,8 @@ impl<N: Network> Plaintext<N> {
         if variant == PlaintextType::<N>::LITERAL_PREFIX_BITS {
             let literal_variant = u8::from_bits_le(next_bits(8)?)?;
             let literal_size = u16::from_bits_le(next_bits(16)?)?;
+            ensure!(literal_variant != 18, "The plaintext type ID of an address is zero");
+            let literal_variant = if literal_variant == 0 && literal_size == 520 { 18 } else { literal_variant };
             let literal = Literal::from_bits_le(literal_variant, next_bits(literal_size as usize)?)?;
 
             // Cache the plaintext bits, and return the literal.
@@ -148,6 +169,8 @@ impl<N: Network> Plaintext<N> {
         if variant == PlaintextType::<N>::LITERAL_PREFIX_BITS {
             let literal_variant = u8::from_bits_be(next_bits(8)?)?;
             let literal_size = u16::from_bits_be(next_bits(16)?)?;
+            ensure!(literal_variant != 18, "The plaintext type ID of an address is zero");
+            let literal_variant = if literal_variant == 0 && literal_size == 520 { 18 } else { literal_variant };
             let literal = Literal::from_bits_be(literal_variant, next_bits(literal_size as usize)?)?;
 
             // Cache the plaintext bits, and return the literal.

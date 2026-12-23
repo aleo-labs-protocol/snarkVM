@@ -108,7 +108,7 @@ fn entries(env: &Env, name: &str) -> Vec<(Plaintext<CurrentNetwork>, Value<Curre
 
 /// Returns the committed value of `credits.aleo/{name}[{address}]`.
 pub(super) fn entry(env: &Env, name: &str, address: CurrentAddress) -> Option<Value<CurrentNetwork>> {
-    env.mapping("credits.aleo", name, Plaintext::from(Literal::Address(address)))
+    env.mapping("credits.aleo", name, Plaintext::from(Literal::from(address)))
 }
 
 /// Returns the value that `literal` spells.
@@ -161,7 +161,7 @@ fn state_without_fees(env: &Env, fees: &HashMap<CurrentAddress, u64>) -> Vec<Vec
         let mut mapping: Vec<_> = entries(env, name)
             .into_iter()
             .map(|(key, value)| match (name, &key) {
-                ("account", Plaintext::Literal(Literal::Address(address), _)) => {
+                ("account", Plaintext::Literal(Literal::Address(console::account::Identity::Old(address)), _)) => {
                     let balance = microcredits(&value) + fees.get(address).copied().unwrap_or(0);
                     (key.to_string(), balance.to_string())
                 }

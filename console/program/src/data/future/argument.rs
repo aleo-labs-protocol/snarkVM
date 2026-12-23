@@ -127,6 +127,16 @@ impl<N: Network> ToFields for Argument<N> {
     }
 }
 
+impl<N: Network> Argument<N> {
+    pub(crate) fn contains_identity(&self) -> bool {
+        match self {
+            Self::Plaintext(p) => p.contains_identity(),
+            Self::Future(f) => f.contains_identity(),
+            Self::DynamicFuture(f) => f.arguments().iter().flatten().any(Self::contains_identity),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

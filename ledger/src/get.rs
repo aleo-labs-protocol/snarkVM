@@ -398,7 +398,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         // Select the delegators for the given validator.
         cfg_into_iter!(bonded)
             .filter_map(|(bonded_address, bond_state)| {
-                let Plaintext::Literal(Literal::Address(bonded_address), _) = bonded_address else {
+                let Plaintext::Literal(Literal::Address(console::account::Identity::Old(bonded_address)), _) =
+                    bonded_address
+                else {
                     return Some(Err(anyhow!("Invalid delegator in finalize storage.")));
                 };
                 let Value::Plaintext(Plaintext::Struct(bond_state, _)) = bond_state else {
@@ -407,7 +409,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
                 let Some(mapping_validator) = bond_state.get(&bonded_mapping_key) else {
                     return Some(Err(anyhow!("Invalid bond_state validator in finalize storage.")));
                 };
-                let Plaintext::Literal(Literal::Address(mapping_validator), _) = mapping_validator else {
+                let Plaintext::Literal(Literal::Address(console::account::Identity::Old(mapping_validator)), _) =
+                    mapping_validator
+                else {
                     return Some(Err(anyhow!("Invalid validator in finalize storage.")));
                 };
                 // Select bonded addresses which:
@@ -425,7 +429,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         // Construct the bonded mapping name.
         let bonded_mapping = Identifier::from_str("bonded")?;
         // Construct the bonded mapping key name.
-        let bonded_mapping_key = Plaintext::from(Literal::Address(*address));
+        let bonded_mapping_key = Plaintext::from(Literal::from(*address));
         // Construct the bond_state microcredits key.
         let microcredits_key = Identifier::from_str("microcredits")?;
         // Get the bond state for the given staker.
