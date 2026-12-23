@@ -1066,6 +1066,53 @@ mod tests {
         Ok(())
     }
 
+    /// The circuit accepts a record, global or local, only with its own serial number and gamma.
+    #[test]
+    fn test_inclusion_v2_serial_number() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let commitments = (0..5).map(|_| Field::<CurrentNetwork>::rand(rng)).collect::<Vec<_>>();
+        let leaves = commitments.iter().map(|commitment| commitment.to_bits_le()).collect::<Vec<_>>();
+        let global = CurrentNetwork::merkle_tree_bhp::<COMMITMENTS_DEPTH>(&leaves)?;
+        let local = CurrentNetwork::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&leaves)?;
+        let (root, local_root) = (*global.root(), *local.root());
+
+        let (gamma, serial_number) = sample_serial_number(commitments[3], rng)?;
+        // The gamma and serial number of another record.
+        let (other_gamma, other_serial_number) = sample_serial_number(commitments[1], rng)?;
+        for is_global in [true, false] {
+            let accepts = |gamma, serial_number| {
+                let assignment = match is_global {
+                    true => InclusionV2Assignment::new_global(
+                        global.prove(3, &leaves[3])?,
+                        commitments[3],
+                        gamma,
+                        serial_number,
+                        root,
+                        local_root,
+                        true,
+                        0,
+                    ),
+                    false => InclusionV2Assignment::new_local(
+                        &local.prove(3, &leaves[3])?,
+                        commitments[3],
+                        gamma,
+                        serial_number,
+                        root,
+                        local_root,
+                        true,
+                        0,
+                    )?,
+                };
+                Ok::<_, Error>(synthesize(&assignment)?.1)
+            };
+            assert!(accepts(gamma, serial_number)?, "is_global {is_global}");
+            assert!(!accepts(gamma, Field::rand(rng))?, "is_global {is_global}");
+            assert!(!accepts(Group::rand(rng), serial_number)?, "is_global {is_global}");
+            assert!(!accepts(other_gamma, other_serial_number)?, "is_global {is_global}");
+        }
+        Ok(())
+    }
+
     /// The empty local commitments tree, which every first transition and every fee uses, holds no record.
     #[test]
     fn test_empty_local_root_admits_no_proof() -> Result<()> {
