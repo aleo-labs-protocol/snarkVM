@@ -137,11 +137,14 @@ fn commitments_path_nodes<A: Aleo, const DEPTH: u8>(
     nodes
 }
 
-/// Returns the leaf index of `path`, and enforces that bits `COMMITMENTS_DEPTH..64` of its `U64` leaf index are zero.
+/// Returns the lower 32 bits of the leaf index of `path`. `U32::from_bits_le` enforces that bits `32..64` of the
+/// `U64` leaf index are zero.
 ///
-/// The path walk reads only the lower `COMMITMENTS_DEPTH` bits of the leaf index. Without this check a prover could
-/// set the upper bits freely, and any comparison on the full `U64` would be the prover's choice.
+/// The path walk reads only the lower `COMMITMENTS_DEPTH` bits of the leaf index, so the returned index is the one the
+/// walk proves only while `COMMITMENTS_DEPTH` is 32. Without the zero check a prover could set the upper bits freely,
+/// and any comparison on the full `U64` would be the prover's choice.
 pub fn commitments_leaf_index<A: Aleo>(path: &CommitmentsPath<A>) -> U32<A> {
+    const _: () = assert!(COMMITMENTS_DEPTH as u32 == u32::BITS);
     U32::from_bits_le(&path.leaf_index().to_bits_le())
 }
 
