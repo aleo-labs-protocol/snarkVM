@@ -104,8 +104,9 @@
 //!
 //! - `BlockStore::trees` guards the block tree, the state, and `Trees::removal_epoch`. An insert, the
 //!   commit of a deferred block and a removal hold its write lock across the block's batch. A step holds
-//!   it to write a chunk and to install its tree, and checks first that no removal ran since it read: a
-//!   removal between the reading and the writing of a step makes the step write nothing.
+//!   it to write a chunk, to install its tree, and to remove the watermark after its tree failed to
+//!   rebuild, and checks first that no removal ran since it read: a removal between the reading and the
+//!   writing of a step makes the step write nothing.
 //! - `BlockStore::prepared_roots` guards a block stored by `insert_deferring_block_tree` and not yet
 //!   committed. A step installs its tree only while no such block waits, because that block was stored
 //!   without entries in the maps.
@@ -747,7 +748,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         }
 
         // Bring the step's tree to the watermark.
-        if !self.align_building_tree(building, watermark)? {
+        if !self.align_building_tree(building, watermark, removal_epoch)? {
             return Ok(CommitmentsStep::Done(self.commitments_progress()?));
         }
 
@@ -785,12 +786,17 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     /// the leaf map. Returns `false` if the tree fails to rebuild: the watermark is then removed, so that
     /// the next steps clear the maps.
     ///
+    /// The step read `watermark` without a lock, when no removal had run since `removal_epoch`. A removal
+    /// after that takes leaves away and writes the watermark of the maps it leaves, which are whole. The
+    /// rebuild for `watermark` then fails, and the watermark stays: the next step reads the stored one.
+    ///
     /// Between two steps, only removals change the maps, and only from the top, so a tree ahead of the
     /// watermark is rolled back to it.
     fn align_building_tree(
         &self,
         building: &mut Option<BuildingTree<N>>,
         watermark: Option<CommitmentsWatermark<N>>,
+        removal_epoch: u64,
     ) -> Result<bool> {
         if let Some(built) = building.as_mut()
             && built.watermark != watermark
@@ -831,8 +837,12 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             match tree {
                 Ok(tree) => *building = Some(BuildingTree { tree, watermark, size_checked: false }),
                 Err(error) => {
-                    warn!("Failed to load the record commitments tree ({error}); rebuilding its maps");
-                    remove_commitments_watermark(&self.storage)?;
+                    // The trees' write lock keeps removals, which write the watermark, out.
+                    let trees = self.trees.write();
+                    if trees.removal_epoch == removal_epoch && get_commitments_watermark(&self.storage)? == watermark {
+                        warn!("Failed to load the record commitments tree ({error}); rebuilding its maps");
+                        remove_commitments_watermark(&self.storage)?;
+                    }
                     return Ok(false);
                 }
             }
@@ -2770,6 +2780,79 @@ mod tests {
     #[test]
     fn test_removal_between_the_halves_of_a_step_rocksdb() {
         check_removal_between_the_halves_of_a_step(open_fresh_rocks, reopen_rocks);
+    }
+
+    /// Checks that a removal between a step's read of the watermark and the rebuild of its tree does not
+    /// cost the maps. The removal rolls the maps back and takes leaves away, so the rebuild for the
+    /// watermark that the step read fails. The step must then leave the watermark that the removal wrote,
+    /// and the next steps go on from it without a clear of the maps. Without a removal, a tree that fails
+    /// to rebuild still removes the watermark.
+    fn check_removal_before_the_rebuild_of_a_step<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let tip = u32::try_from(blocks.len() - 1).unwrap();
+        // A store that reopens has no tree for its steps: its first step rebuilds one from the leaf map.
+        let behind_at_20 = || {
+            let store = reopen_behind(open(), &blocks, &reopen);
+            build_up_to(&store, 4, 20);
+            let store = reopen(store).unwrap();
+            assert!(!is_ready(&store));
+            store
+        };
+
+        // The step begins: it reads the removal epoch and the watermark.
+        let store = behind_at_20();
+        let mut building = store.commitments_step.lock();
+        let removal_epoch = store.trees.read().removal_epoch;
+        let watermark = get_commitments_watermark(&store.storage).unwrap();
+        assert_eq!(watermark.map(|watermark| watermark.height), Some(20));
+        // A removal rolls the maps back to block 17, and takes the leaves of the blocks above it away.
+        store.remove_last_n(tip - 17).unwrap();
+        let rolled_back = maps(&store.storage);
+        assert_eq!(rolled_back.watermark.map(|watermark| watermark.height), Some(17));
+        assert!(rolled_back.watermark.unwrap().leaves < watermark.unwrap().leaves);
+        // The rebuild fails on a leaf that is gone, and the maps stay as the removal left them.
+        assert!(!store.align_building_tree(&mut building, watermark, removal_epoch).unwrap());
+        assert!(building.is_none());
+        drop(building);
+        assert_eq!(maps(&store.storage), rolled_back);
+
+        // The next steps go on from the watermark, without a clear: no step leaves the store without one.
+        for block in &blocks[18..] {
+            store.insert(block).unwrap();
+        }
+        loop {
+            let progress = store.advance_commitments_tree(4).unwrap();
+            assert!(progress.watermark_height >= Some(17));
+            if progress.ready {
+                break;
+            }
+        }
+        assert_eq!(snapshot(&store), inserted_snapshot(&blocks, Some(ANCHOR_HEIGHT)));
+
+        // No removal ran: the maps lack a leaf of their own watermark, and the step removes the watermark.
+        let store = behind_at_20();
+        store.storage.commitment_leaf_map().remove(&3).unwrap();
+        let progress = store.advance_commitments_tree(4).unwrap();
+        assert_eq!((progress.ready, progress.watermark_height), (false, None));
+        catch_up(&store, STEP_HEIGHTS).unwrap();
+        assert_eq!(snapshot(&store), inserted_snapshot(&blocks, Some(ANCHOR_HEIGHT)));
+    }
+
+    /// Ensures a removal before the rebuild of a step's tree keeps the maps, with in-memory storage.
+    #[test]
+    fn test_removal_before_the_rebuild_of_a_step() {
+        check_removal_before_the_rebuild_of_a_step(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
+    }
+
+    /// Ensures a removal before the rebuild of a step's tree keeps the maps, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_removal_before_the_rebuild_of_a_step_rocksdb() {
+        check_removal_before_the_rebuild_of_a_step(open_fresh_rocks, reopen_rocks);
     }
 
     /// Ensures that after the last step the store is ready, that a following insert appends directly, and
