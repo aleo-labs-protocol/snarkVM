@@ -547,8 +547,14 @@ fn confirmed_proofless_execution_round_trips() -> Result<()> {
     let mut accepted_with_one = bytes.clone();
     accepted_with_one[0] = 6;
     refuse(&accepted_with_one, "finalize operations (found '1')");
-    // The confirmed tags of a built-in, `4` and `5`, and the tags after `7` have no encoding.
-    for tag in [4, 5, 8, 255] {
+    // The confirmed tags of a built-in transaction, `4` and `5`, refuse a proof-less execution.
+    for tag in [4, 5] {
+        let mut bad = bytes.clone();
+        bad[0] = tag;
+        refuse(&bad, "is not a built-in transaction");
+    }
+    // The tags after `7` have no encoding.
+    for tag in [8, 255] {
         let mut bad = bytes.clone();
         bad[0] = tag;
         refuse(&bad, &format!("Failed to decode confirmed transaction variant {tag}"));
