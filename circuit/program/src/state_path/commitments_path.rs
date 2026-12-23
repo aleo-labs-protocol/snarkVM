@@ -117,6 +117,9 @@ pub fn verify_commitments_path<A: Aleo>(
 ///
 /// Each hash receives the complete input of one hash call: the prefix bit, then the bits of the commitment for
 /// `hash_leaf`, or the bits of the left and right children for `hash_node`.
+///
+/// The soundness argument of `verify_commitments_path` holds for the BHP hashes only. A caller with other hashes
+/// must show the four properties that the argument names for them.
 pub fn verify_commitments_path_with_hashes<A: Aleo>(
     path: &CommitmentsPath<A>,
     commitments_root: &Field<A>,
