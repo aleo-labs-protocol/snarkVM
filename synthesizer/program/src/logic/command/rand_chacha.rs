@@ -136,7 +136,7 @@ impl<N: Network> RandChaCha<N> {
 
         // Sample a random element.
         let output = match self.destination_type {
-            LiteralType::Address => Literal::Address(Address::new(Group::rand(&mut rng))),
+            LiteralType::Address => Literal::from(Address::new(Group::rand(&mut rng))),
             LiteralType::Boolean => Literal::Boolean(Boolean::rand(&mut rng)),
             LiteralType::Field => Literal::Field(Field::rand(&mut rng)),
             LiteralType::Group => Literal::Group(Group::rand(&mut rng)),

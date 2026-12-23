@@ -173,7 +173,9 @@ impl<N: Network> DynamicRecord<N> {
         // Create the owner.
         let owner = match owner_is_private {
             false => Owner::<N, Plaintext<N>>::Public(self.owner),
-            true => Owner::<N, Plaintext<N>>::Private(Plaintext::from(Literal::Address(self.owner))),
+            true => {
+                Owner::<N, Plaintext<N>>::Private(Plaintext::from(Literal::Address(crate::Identity::Old(self.owner))))
+            }
         };
         // Return the record.
         Record::<N, Plaintext<N>>::from_plaintext(owner, data.clone(), self.nonce, self.version)
@@ -237,7 +239,7 @@ mod tests {
         owner_is_private: bool,
     ) -> Record<CurrentNetwork, Plaintext<CurrentNetwork>> {
         let owner = match owner_is_private {
-            true => Owner::Private(Plaintext::from(Literal::Address(Address::rand(rng)))),
+            true => Owner::Private(Plaintext::from(Literal::from(Address::rand(rng)))),
             false => Owner::Public(Address::rand(rng)),
         };
         Record::<CurrentNetwork, Plaintext<CurrentNetwork>>::from_plaintext(owner, data, Group::rand(rng), U8::new(0))
@@ -369,7 +371,7 @@ mod tests {
         // Finding "owner" must return the owner address.
         let path = [Access::Member(Identifier::from_str("owner").unwrap())];
         let value = dynamic.find(&path).unwrap();
-        assert_eq!(value, Value::Plaintext(Plaintext::from(Literal::Address(owner_addr))));
+        assert_eq!(value, Value::Plaintext(Plaintext::from(Literal::from(owner_addr))));
     }
 
     #[test]

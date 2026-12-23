@@ -275,7 +275,7 @@ impl<N: Network, const VARIANT: u8> ECDSAVerify<N, VARIANT> {
 macro_rules! do_ecdsa_verification {
     ($variant: expr, $signature: expr, $pub_key: expr, $message: expr) => {{
         let bits = || $message.to_bits_le();
-        let bits_raw = || $message.to_bits_raw_le();
+        let bits_raw = || $message.to_bits_raw_for_bytes();
 
         let pub_key = || ECDSASignature::verifying_key_from_bytes(&bytes_from_bits_le(&$pub_key.to_bits_raw_le()));
         let ethereum_address = || {
@@ -387,9 +387,8 @@ impl<N: Network, const VARIANT: u8> ECDSAVerify<N, VARIANT> {
         let variant = ECDSAVerifyVariant::new(VARIANT);
         let signature = registers.load_cow(stack, &self.operands[0])?;
         let public_key = registers.load_cow(stack, &self.operands[1])?;
-        // The variants that read the raw bits of a plaintext message only read it. The other variants call
-        // `to_bits_le`, which caches the bits inside the message, so they take a copy and leave the registers as
-        // they are.
+        // The variants that read the raw bits of the message only read it. The other variants call `to_bits_le`,
+        // which caches the bits inside the message, so they take a copy and leave the registers as they are.
         let message = match variant.requires_byte_alignment() {
             true => registers.load_cow(stack, &self.operands[2])?,
             false => Cow::Owned(registers.load(stack, &self.operands[2])?),
@@ -671,6 +670,97 @@ mod tests {
     use console::network::MainnetV0;
 
     type CurrentNetwork = MainnetV0;
+
+    #[test]
+    fn test_raw_ecdsa_matches_hash_for_mixed_addresses() -> Result<()> {
+        use crate::HashVariant;
+        use console::{
+            account::{MlDsa65SigningKey, ShortIdentity},
+            algorithms::RecoveryID,
+            types::{Address, U8},
+        };
+        use k256::ecdsa::{SigningKey, signature::hazmat::PrehashSigner};
+
+        let key = SigningKey::from_slice(&[1; 32])?;
+        let byte_array = |bytes: &[u8]| {
+            Value::<CurrentNetwork>::Plaintext(Plaintext::Array(
+                bytes.iter().map(|byte| Plaintext::from(Literal::U8(U8::new(*byte)))).collect(),
+                Default::default(),
+            ))
+        };
+        let public = byte_array(key.verifying_key().to_sec1_point(true).as_bytes());
+        let eth = byte_array(&ECDSASignature::ethereum_address_from_public_key(key.verifying_key())?);
+        let old = Address::<CurrentNetwork>::rand(&mut TestRng::fixed(54));
+        let short = ShortIdentity::from_ml_dsa_65_public_key(&MlDsa65SigningKey::from_seed(&[3; 32]).public_key())?;
+        let old = Plaintext::from(Literal::from(old));
+        let new = Plaintext::from(Literal::Address(console::account::Identity::New(short)));
+        for n in [0, 1, 7, 8] {
+            let mut elements = vec![old.clone(); 8];
+            elements[..n].fill(new.clone());
+            elements.rotate_left(1);
+            let message = Value::Plaintext(Plaintext::Array(elements, Default::default()));
+            for (width, hash, raw, ethereum) in [
+                (
+                    256,
+                    HashVariant::HashKeccak256NativeRaw,
+                    ECDSAVerifyVariant::HashKeccak256Raw,
+                    ECDSAVerifyVariant::HashKeccak256Eth,
+                ),
+                (
+                    384,
+                    HashVariant::HashKeccak384NativeRaw,
+                    ECDSAVerifyVariant::HashKeccak384Raw,
+                    ECDSAVerifyVariant::HashKeccak384Eth,
+                ),
+                (
+                    512,
+                    HashVariant::HashKeccak512NativeRaw,
+                    ECDSAVerifyVariant::HashKeccak512Raw,
+                    ECDSAVerifyVariant::HashKeccak512Eth,
+                ),
+                (
+                    256,
+                    HashVariant::HashSha3_256NativeRaw,
+                    ECDSAVerifyVariant::HashSha3_256Raw,
+                    ECDSAVerifyVariant::HashSha3_256Eth,
+                ),
+                (
+                    384,
+                    HashVariant::HashSha3_384NativeRaw,
+                    ECDSAVerifyVariant::HashSha3_384Raw,
+                    ECDSAVerifyVariant::HashSha3_384Eth,
+                ),
+                (
+                    512,
+                    HashVariant::HashSha3_512NativeRaw,
+                    ECDSAVerifyVariant::HashSha3_512Raw,
+                    ECDSAVerifyVariant::HashSha3_512Eth,
+                ),
+            ] {
+                let digest = crate::evaluate_hash(hash, &message, &format!("[boolean; {width}u32]").parse()?)?;
+                let (signature, recovery_id) = key.sign_prehash(&bytes_from_bits_le(&digest.to_bits_raw_le()))?;
+                let signature = ECDSASignature { signature, recovery_id: RecoveryID { recovery_id, chain_id: None } };
+                let sig = byte_array(&signature.to_bytes_le()?);
+                for (variant, signer) in [(raw, &public), (ethereum, &eth)] {
+                    assert!(
+                        evaluate_ecdsa_verification(variant.clone(), &sig, signer, &message)?,
+                        "{} with {n} identities",
+                        variant.opcode()
+                    );
+                    if n == 0 {
+                        assert!(evaluate_ecdsa_verification_internal(
+                            variant,
+                            &sig,
+                            signer,
+                            &message,
+                            ConsensusVersion::V24
+                        )?);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_fixed_digest_shape() -> Result<()> {

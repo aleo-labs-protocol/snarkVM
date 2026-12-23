@@ -81,6 +81,15 @@ pub enum Identity<N: Network> {
     New(ShortIdentity),
 }
 
+impl<N: Network> crate::Ternary for Identity<N> {
+    type Boolean = snarkvm_console_types::Boolean<N>;
+    type Output = Self;
+
+    fn ternary(condition: &Self::Boolean, first: &Self, second: &Self) -> Self {
+        if **condition { *first } else { *second }
+    }
+}
+
 impl<N: Network> From<Address<N>> for Identity<N> {
     fn from(address: Address<N>) -> Self {
         Self::Old(address)
@@ -499,7 +508,8 @@ impl IdentitySignature {
         self.0[0] == ML_DSA_65
     }
 
-    fn parts(&self) -> (&[u8], ReceiveHash, &[u8]) {
+    /// Returns the public key, receive hash and raw signature for the scheme.
+    pub fn parts(&self) -> (&[u8], ReceiveHash, &[u8]) {
         let (key, tail) =
             self.0[1..].split_at(if self.is_ml_dsa_65() { ML_DSA_65_PUBLIC_KEY_BYTES } else { P521_PUBLIC_KEY_BYTES });
         // Both constructors and the decoder enforce a 64-byte binding between the key and signature.

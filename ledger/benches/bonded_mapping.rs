@@ -69,11 +69,11 @@ fn bench_bonded_mappings(c: &mut Criterion) {
 
             // Create the bonded state.
             let bonded_state = indexmap! {
-                validator_identifier => Plaintext::from(Literal::Address(validator_address)),
+                validator_identifier => Plaintext::from(Literal::from(validator_address)),
                 microcredits_identifier => Plaintext::from(Literal::U64(U64::new(MIN_DELEGATOR_STAKE))),
             };
             (
-                Plaintext::from(Literal::Address(staker_address)),
+                Plaintext::from(Literal::from(staker_address)),
                 Value::Plaintext(Plaintext::Struct(bonded_state, Default::default())),
             )
         })
@@ -82,7 +82,7 @@ fn bench_bonded_mappings(c: &mut Criterion) {
     // Get a key that exists within the bonded mapping.
     let private_key = PrivateKey::try_from(Field::from_u64(5)).unwrap();
     let staker_address = Address::<CurrentNetwork>::try_from(&private_key).unwrap();
-    let key = Plaintext::from(Literal::Address(staker_address));
+    let key = Plaintext::from(Literal::from(staker_address));
 
     // Insert increasing numbers of entries into the bonded mapping and bench get_value_speculative and get_value_confirmed at each interval.
     BONDED_INTERVALS.iter().for_each(|num_entries| {

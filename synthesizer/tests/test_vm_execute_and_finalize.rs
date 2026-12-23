@@ -167,7 +167,7 @@ fn run_test(test: &ProgramTest, genesis: &OnceLock<Genesis>) -> serde_yaml::Mapp
                 &genesis_private_key,
                 ("credits.aleo", "transfer_public"),
                 [
-                    Value::Plaintext(Plaintext::from(Literal::Address(Address::try_from(key).unwrap()))),
+                    Value::Plaintext(Plaintext::from(Literal::from(Address::try_from(key).unwrap()))),
                     Value::Plaintext(Plaintext::from(Literal::U64(U64::new(1_000_000_000_000)))),
                 ]
                 .iter(),

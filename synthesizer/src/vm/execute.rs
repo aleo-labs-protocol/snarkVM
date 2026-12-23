@@ -82,7 +82,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let fee = match is_fee_required || is_priority_fee_declared {
             true => {
                 // Compute the minimum execution cost.
-                let consensus_version = N::CONSENSUS_VERSION(query.current_block_height()?)?;
+                let consensus_version = N::transaction_fee_version(query.current_block_height()?)?;
                 let (minimum_execution_cost, _) = execution_cost(&self.process, &execution, consensus_version)?;
                 // Compute the execution ID.
                 let execution_id = execution.to_execution_id()?;

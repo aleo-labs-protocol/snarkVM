@@ -119,7 +119,7 @@ mod tests {
             Identifier::from_str("b").unwrap() => Entry::Public(Plaintext::from(Literal::U64(U64::rand(rng)))),
             Identifier::from_str("c").unwrap() => Entry::Constant(Plaintext::from(Literal::U64(U64::rand(rng)))),
         };
-        let owner = Owner::Private(Plaintext::from(Literal::Address(Address::rand(rng))));
+        let owner = Owner::Private(Plaintext::from(Literal::from(Address::rand(rng))));
         let record = Record::<CurrentNetwork, Plaintext<CurrentNetwork>>::from_plaintext(
             owner,
             data,

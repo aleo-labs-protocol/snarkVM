@@ -45,13 +45,13 @@ impl<N: Network> ToFields for Value<N> {
         // let to_field_elements = |input: &[Literal<_>]| {
         //     // Determine whether the input is comprised of field-friendly literals.
         //     match input.iter().all(|literal| {
-        //         matches!(literal, Literal::Address(_) | Literal::Field(_) | Literal::Group(_) | Literal::Scalar(_))
+        //         matches!(literal, Literal::Address(crate::Identity::Old(_)) | Literal::Field(_) | Literal::Group(_) | Literal::Scalar(_))
         //     }) {
         //         // Case 1 - Map each literal directly to its field representation.
         //         true => input
         //             .iter()
         //             .map(|literal| match literal {
-        //                 Literal::Address(address) => address.to_field(),
+        //                 Literal::Address(crate::Identity::Old(address)) => address.to_field(),
         //                 Literal::Field(field) => field.clone(),
         //                 Literal::Group(group) => group.to_x_coordinate(),
         //                 Literal::Scalar(scalar) => scalar.to_field(),

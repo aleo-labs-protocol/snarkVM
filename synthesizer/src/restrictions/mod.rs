@@ -105,9 +105,8 @@ use indexmap::IndexMap;
 ///         .unwrap();
 /// let program_id = ProgramID::from_str("credits.aleo").unwrap();
 /// let function_id = Identifier::from_str("transfer_public").unwrap();
-/// let literal = Literal::Address(
-///     Address::from_str("aleo10unn23a4z4jh2ea4g2n9fa7vz5mxzd2jf5nxpmv7f2f2sh3ur5rstqnpcg").unwrap(),
-/// );
+/// let literal = Literal::Address(console::account::Identity::Old(///     Address::from_str("aleo10unn23a4z4jh2ea4g2n9fa7vz5mxzd2jf5nxpmv7f2f2sh3ur5rstqnpcg").unwrap(),
+///));
 /// let index = 0;
 /// let range = BlockRange::RangeFrom(150..);
 /// restrictions.arguments.insert(

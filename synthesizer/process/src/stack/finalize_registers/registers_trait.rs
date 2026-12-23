@@ -14,7 +14,7 @@
 // limitations under the License.
 
 use super::*;
-use console::program::FinalizeType;
+use console::program::{FinalizeType, ValueType};
 
 use std::{borrow::Cow, sync::OnceLock};
 
@@ -69,19 +69,20 @@ impl<N: Network> FinalizeRegisters<N> {
         // Retrieve the register.
         let register = match operand {
             // If the operand is a literal, return the literal.
-            Operand::Literal(literal) => return Ok(Loaded::Owned(Value::Plaintext(Plaintext::from(literal)))),
+            Operand::Literal(literal) => {
+                ensure!(
+                    !literal.is_identity_literal() || N::identities_active(self.state.block_height()),
+                    "Identity literals are inactive"
+                );
+                return Ok(Loaded::Owned(Value::Plaintext(Plaintext::from(literal))));
+            }
             // If the operand is a register, load the value from the register.
             Operand::Register(register) => register,
             // If the operand is the program ID, load the program address.
             Operand::ProgramID(program_id) => {
-                return Ok(Loaded::Owned(Value::Plaintext(Plaintext::from(Literal::Address(
-                    program_id.to_address()?,
-                )))));
+                return Ok(Loaded::Owned(Value::Plaintext(Plaintext::from(Literal::from(program_id.to_address()?)))));
             }
-            // If the operand is the signer, throw an error.
-            Operand::Signer => bail!("Forbidden operation: Cannot use 'self.signer' in 'finalize'"),
-            // If the operand is the caller, throw an error.
-            Operand::Caller => bail!("Forbidden operation: Cannot use 'self.caller' in 'finalize'"),
+            Operand::Signer | Operand::Caller => bail!("Caller and signer are unavailable in finalize"),
             // If the operand is the block height, load the block height.
             Operand::BlockHeight => {
                 return Ok(Loaded::Owned(Value::Plaintext(Plaintext::from(Literal::U32(U32::new(
@@ -149,7 +150,7 @@ impl<N: Network> FinalizeRegisters<N> {
                     Some(address) => address,
                     None => bail!("The program owner does not exist for the program '{}'.", stack.program_id()),
                 };
-                return Ok(Loaded::Owned(Value::Plaintext(Plaintext::from(Literal::Address(address)))));
+                return Ok(Loaded::Owned(Value::Plaintext(Plaintext::from(Literal::from(address)))));
             }
             // If the operand is a component checksum, load the checksum of the named component.
             Operand::ComponentChecksum(program_id, name) => {
@@ -256,6 +257,10 @@ impl<N: Network> RegistersTrait<N> for FinalizeRegisters<N> {
     /// This method will halt if the given register is an input register.
     /// This method will halt if the register is already used.
     fn store(&mut self, stack: &impl StackTrait<N>, register: &Register<N>, stack_value: Value<N>) -> Result<()> {
+        let identities = N::identities_active(self.state.block_height());
+        if !identities && !matches!(&stack_value, Value::Plaintext(_)) {
+            ensure!(!stack_value.contains_identity(), "Identity literals are inactive");
+        }
         // Store the value to the register.
         match (register, stack_value) {
             (Register::Locator(locator), stack_value) => {
@@ -281,7 +286,11 @@ impl<N: Network> RegistersTrait<N> for FinalizeRegisters<N> {
                             // were not allowed before V13.
                             plaintext_type = plaintext_type.unqualify();
                         }
-                        stack.matches_plaintext(plaintext_value, &plaintext_type)?
+                        if identities {
+                            stack.matches_plaintext(plaintext_value, &plaintext_type)?
+                        } else {
+                            stack.matches_value_type(&stack_value, &ValueType::Public(plaintext_type))?
+                        }
                     }
                     // Ensure the future value matches the future type.
                     (Ok(FinalizeType::Future(locator)), Value::Future(future)) => {
@@ -451,6 +460,38 @@ mod tests {
     }
 
     #[test]
+    fn test_nested_identity_activation_in_finalize() -> Result<()> {
+        use console::account::ShortIdentity;
+        let program = Program::<CurrentNetwork>::from_str(
+            "program test_members.aleo;
+struct pair:
+    owners as [address; 2u32];
+function run:
+    input r0 as pair.public;
+    async run r0 into r1;
+    output r1 as test_members.aleo/run.future;
+finalize run:
+    input r0 as pair.public;
+    assert.eq r0 r0;",
+        )?;
+        let stack = Stack::new(&Process::load()?, &program)?;
+        let legacy = program.id().to_address()?;
+        let short = ShortIdentity::try_from([1; 65])?;
+        let start = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        for height in [start - 1, start] {
+            for (other, expected) in
+                [(legacy.to_string(), true), (short.to_string(), CurrentNetwork::identities_active(height))]
+            {
+                let mut registers = sample_registers(&stack, vec![]);
+                registers.state = FinalizeGlobalState::from(1, height, None, [0; 32], None, None);
+                let value = Value::from_str(&format!("{{ owners: [{legacy}, {other}] }}"))?;
+                assert_eq!(registers.store(&stack, &Register::Locator(0), value).is_ok(), expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_borrowing_loads_match_load_on_plaintexts() {
         let program = Program::<CurrentNetwork>::from_str(
             "program testing.aleo;
@@ -491,7 +532,7 @@ finalize run:
         check_loads(&registers, &stack, "9u8", Ok(value("9u8")), Borrows::Neither);
         check_loads(&registers, &stack, "block.height", Ok(value("1u32")), Borrows::Neither);
         let address =
-            Literal::Address(ProgramID::<CurrentNetwork>::from_str("testing.aleo").unwrap().to_address().unwrap());
+            Literal::from(ProgramID::<CurrentNetwork>::from_str("testing.aleo").unwrap().to_address().unwrap());
         check_loads(
             &registers,
             &stack,
@@ -499,8 +540,10 @@ finalize run:
             Ok(Value::Plaintext(Plaintext::from(address))),
             Borrows::Neither,
         );
-        let error = "Forbidden operation: Cannot use 'self.caller' in 'finalize'";
-        check_loads(&registers, &stack, "self.caller", Err(anyhow!(error)), Borrows::Neither);
+        for operand in ["self.caller", "self.signer"] {
+            let error = "Caller and signer are unavailable in finalize";
+            check_loads(&registers, &stack, operand, Err(anyhow!(error)), Borrows::Neither);
+        }
 
         // A register without a value, and an access that leads nowhere, fail as a load by copy fails.
         for (operand, expected) in [
@@ -672,6 +715,12 @@ finalize run:
         let v25 = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap();
         let mut registers = registers_at(v25, 0);
         registers.store(&stack, &Register::Locator(0), array.clone()).unwrap();
+        if v25 == u32::MAX {
+            // An unscheduled upgrade stays inactive even at the maximum height.
+            assert!(CurrentNetwork::CONSENSUS_VERSION(v25).unwrap() < ConsensusVersion::V25);
+            assert_eq!(registers.stored_bits().get(), 0);
+            return;
+        }
         assert_eq!(registers.stored_bits().get(), array_bits);
         registers.store(&stack, &Register::Locator(1), boolean.clone()).unwrap();
         assert_eq!(registers.stored_bits().get(), array_bits + boolean_bits);

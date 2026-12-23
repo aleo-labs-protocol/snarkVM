@@ -121,7 +121,7 @@ macro_rules! matches_type {
             plaintext: &$($type_path)::+::Plaintext<$type_generic>,
             plaintext_type: &PlaintextType<N>,
         ) -> Result<()> {
-            $matches_plaintext_internal(stack, plaintext, plaintext_type, 0)
+            $matches_plaintext_internal(stack, plaintext, plaintext_type, 0, |_| true)
         }
 
         // Checks that the given future matches the layout of the future type.
@@ -204,7 +204,7 @@ macro_rules! matches_type {
                 ($($type_path)::+::Entry::Constant(plaintext), EntryType::Constant(plaintext_type))
                 | ($($type_path)::+::Entry::Public(plaintext), EntryType::Public(plaintext_type))
                 | ($($type_path)::+::Entry::Private(plaintext), EntryType::Private(plaintext_type)) => {
-                    match $matches_plaintext_internal(stack, plaintext, plaintext_type, depth) {
+                    match $matches_plaintext_internal(stack, plaintext, plaintext_type, depth, |_| true) {
                         Ok(()) => Ok(()),
                         Err(error) => bail!("Invalid record entry '{record_name}.{entry_name}': {error}"),
                     }
@@ -221,6 +221,7 @@ macro_rules! matches_type {
             plaintext: &$($type_path)::+::Plaintext<$type_generic>,
             plaintext_type: &PlaintextType<N>,
             depth: usize,
+            literal_allowed: impl Fn(&$($type_path)::+::Literal<$type_generic>) -> bool + Copy,
         ) -> Result<()> {
             // If the depth exceeds the maximum depth, then the plaintext type is invalid.
             ensure!(depth <= N::MAX_DATA_DEPTH, "Plaintext exceeded maximum depth of {}", N::MAX_DATA_DEPTH);
@@ -230,6 +231,7 @@ macro_rules! matches_type {
                 PlaintextType::Literal(literal_type) => match plaintext {
                     // If `plaintext` is a literal, it must match the literal type.
                     $($type_path)::+::Plaintext::Literal(literal, ..) => {
+                        ensure!(literal_allowed(literal), "Identity literals are inactive in this scope");
                         // Ensure the literal type matches.
                         match literal.to_type() == *literal_type {
                             true => Ok(()),
@@ -244,7 +246,7 @@ macro_rules! matches_type {
                 PlaintextType::ExternalStruct(locator) => {
                     let external_stack = stack.get_external_stack(locator.program_id())?;
                     let new_type = PlaintextType::Struct(*locator.resource());
-                    $matches_plaintext_internal(&*external_stack, plaintext, &new_type, depth)
+                    $matches_plaintext_internal(&*external_stack, plaintext, &new_type, depth, literal_allowed)
                 }
                 PlaintextType::Struct(struct_name) => {
                     // Ensure the struct name is valid.
@@ -300,7 +302,7 @@ macro_rules! matches_type {
                         // Ensure the member name is valid.
                         ensure!(!Program::is_reserved_keyword(&member_name.$ejection_function()), "Member name '{member_name}' is reserved");
                         // Ensure the member plaintext matches (recursive call).
-                        $matches_plaintext_internal(stack, member, expected_type, depth + 1)?;
+                        $matches_plaintext_internal(stack, member, expected_type, depth + 1, literal_allowed)?;
                     }
 
                     Ok(())
@@ -321,7 +323,7 @@ macro_rules! matches_type {
                         }
                         // Ensure the array elements match.
                         for element in array.iter() {
-                            $matches_plaintext_internal(stack, element, array_type.next_element_type(), depth + 1)?;
+                            $matches_plaintext_internal(stack, element, array_type.next_element_type(), depth + 1, literal_allowed)?;
                         }
                         Ok(())
                     }
@@ -372,9 +374,9 @@ macro_rules! matches_type {
                 match (argument, input.finalize_type()) {
                     ($($type_path)::+::Argument::Plaintext(plaintext), FinalizeType::Plaintext(plaintext_type)) => match &external_stack {
                         Some(external_stack) => {
-                            $matches_plaintext_internal(&**external_stack, plaintext, plaintext_type, depth + 1)?
+                            $matches_plaintext_internal(&**external_stack, plaintext, plaintext_type, depth + 1, |_| true)?
                         }
-                        None => $matches_plaintext_internal(stack, plaintext, plaintext_type, depth + 1)?,
+                        None => $matches_plaintext_internal(stack, plaintext, plaintext_type, depth + 1, |_| true)?,
                     },
                     ($($type_path)::+::Argument::Future(future), FinalizeType::Future(locator)) => match &external_stack {
                         Some(external_stack) => $matches_future_internal(&**external_stack, future, locator, depth + 1)?,
