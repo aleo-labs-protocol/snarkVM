@@ -58,19 +58,19 @@ impl<N: Network> Serialize for ConfirmedTransaction<N> {
                     object.serialize_field("finalize", finalize_operations)?;
                     object.end()
                 }
-                Self::AcceptedProoflessExecution(index, transaction, finalize_operations) => {
+                Self::AcceptedSignedExecution(index, transaction, finalize_operations) => {
                     let mut object = serializer.serialize_struct("ConfirmedTransaction", 5)?;
                     object.serialize_field("status", "accepted")?;
-                    object.serialize_field("type", "proofless_execution")?;
+                    object.serialize_field("type", "signed_execution")?;
                     object.serialize_field("index", index)?;
                     object.serialize_field("transaction", transaction)?;
                     object.serialize_field("finalize", finalize_operations)?;
                     object.end()
                 }
-                Self::RejectedProoflessExecution(index, transaction, finalize_operations) => {
+                Self::RejectedSignedExecution(index, transaction, finalize_operations) => {
                     let mut object = serializer.serialize_struct("ConfirmedTransaction", 5)?;
                     object.serialize_field("status", "rejected")?;
-                    object.serialize_field("type", "proofless_execution")?;
+                    object.serialize_field("type", "signed_execution")?;
                     object.serialize_field("index", index)?;
                     object.serialize_field("transaction", transaction)?;
                     object.serialize_field("finalize", finalize_operations)?;
@@ -129,17 +129,17 @@ impl<'de, N: Network> Deserialize<'de> for ConfirmedTransaction<N> {
                         // Return the rejected execute transaction.
                         Self::rejected_execute(index, transaction, rejected, finalize).map_err(de::Error::custom)
                     }
-                    (Some("accepted"), Some("proofless_execution")) => {
+                    (Some("accepted"), Some("signed_execution")) => {
                         // Parse the finalize operations.
                         let finalize: Vec<_> = DeserializeExt::take_from_value::<D>(&mut object, "finalize")?;
-                        // Return the accepted proof-less execution.
-                        Self::accepted_proofless_execution(index, transaction, finalize).map_err(de::Error::custom)
+                        // Return the accepted signed execution.
+                        Self::accepted_signed_execution(index, transaction, finalize).map_err(de::Error::custom)
                     }
-                    (Some("rejected"), Some("proofless_execution")) => {
+                    (Some("rejected"), Some("signed_execution")) => {
                         // Parse the finalize operations.
                         let finalize: Vec<_> = DeserializeExt::take_from_value::<D>(&mut object, "finalize")?;
-                        // Return the rejected proof-less execution.
-                        Self::rejected_proofless_execution(index, transaction, finalize).map_err(de::Error::custom)
+                        // Return the rejected signed execution.
+                        Self::rejected_signed_execution(index, transaction, finalize).map_err(de::Error::custom)
                     }
                     _ => Err(de::Error::custom("Invalid confirmed transaction type")),
                 }

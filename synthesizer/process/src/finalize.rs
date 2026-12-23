@@ -1157,7 +1157,7 @@ mod tests {
         Value::from(Literal::U64(U64::new(value)))
     }
 
-    /// For each function that a proof-less execution may call, `Stack::evaluate_function_without_request` returns
+    /// For each function that a signed execution may call, `Stack::evaluate_function_without_request` returns
     /// the future of the transition of an execution of the same call, and `finalize_function_without_transition`
     /// on the arguments of that future returns the finalize operations that `finalize_execution` returns for the
     /// transition, on the same state.

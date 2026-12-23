@@ -35,9 +35,9 @@ mod test_v25;
 // Tests for the deployment freeze, enforced from `DEPLOYMENT_FREEZE_CONSENSUS_VERSION`.
 mod test_deployment_freeze;
 
-// Tests for proof-less executions, accepted from `PROOFLESS_EXECUTION_CONSENSUS_VERSION`.
-mod test_proofless_execution;
-mod test_proofless_staking;
+// Tests for signed executions, accepted from `SIGNED_EXECUTION_CONSENSUS_VERSION`.
+mod test_signed_execution;
+mod test_signed_staking;
 
 use super::*;
 use crate::vm::test_helpers::*;

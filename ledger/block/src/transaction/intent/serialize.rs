@@ -21,9 +21,9 @@ pub(in crate::transaction) fn check_fields<E: de::Error>(
     value: &Value,
     allowed: impl Fn(&str) -> bool,
 ) -> Result<(), E> {
-    let fields = value.as_object().ok_or_else(|| E::custom("Expected a proof-less transaction JSON object"))?;
+    let fields = value.as_object().ok_or_else(|| E::custom("Expected a signed transaction JSON object"))?;
     if let Some(field) = fields.keys().find(|field| !allowed(field)) {
-        return Err(E::custom(format!("Unexpected proof-less transaction field '{field}'")));
+        return Err(E::custom(format!("Unexpected signed transaction field '{field}'")));
     }
     Ok(())
 }
@@ -65,7 +65,7 @@ where
 {
     let value: T = encoded.parse().map_err(de::Error::custom)?;
     if value.to_string() != encoded {
-        return Err(de::Error::custom(format!("Noncanonical proof-less transaction value in '{field}'")));
+        return Err(de::Error::custom(format!("Noncanonical signed transaction value in '{field}'")));
     }
     Ok(value)
 }
@@ -86,7 +86,7 @@ impl<N: Network> IntentHeader<N> {
         });
         match (payload.as_object_mut(), header) {
             (Some(fields), Value::Object(header)) => fields.extend(header),
-            _ => bail!("The payload of a proof-less transaction is not a JSON object"),
+            _ => bail!("The payload of a signed transaction is not a JSON object"),
         }
         Ok(payload)
     }
@@ -110,7 +110,7 @@ impl<N: Network> IntentHeader<N> {
 }
 
 impl<N: Network> IntentAuthorization<N> {
-    /// Returns the JSON object of a signed proof-less transaction: the JSON object `body` and the
+    /// Returns the JSON object of a signed transaction: the JSON object `body` and the
     /// bytes of the authorization.
     pub(in crate::transaction) fn signed_to_json(&self, signer: &Address<N>, body: Value) -> Result<Value> {
         let mut authorization = Vec::with_capacity(LEGACY_AUTHORIZATION_SIZE);
@@ -118,7 +118,7 @@ impl<N: Network> IntentAuthorization<N> {
         Ok(json!({ "body": body, "authorization": authorization }))
     }
 
-    /// Takes the authorization of `signer` out of the JSON object `value` of a signed proof-less
+    /// Takes the authorization of `signer` out of the JSON object `value` of a signed
     /// transaction, and refuses any field that is left in `value`. The caller takes the body first.
     pub(in crate::transaction) fn take_from_json<'de, D: Deserializer<'de>>(
         signer: &Address<N>,
@@ -127,7 +127,7 @@ impl<N: Network> IntentAuthorization<N> {
         let bytes: Vec<u8> = take::<D, _>(value, "authorization")?;
         ensure_consumed::<D::Error>(value)?;
         if bytes.len() != LEGACY_AUTHORIZATION_SIZE {
-            return Err(de::Error::custom("Invalid proof-less transaction authorization size"));
+            return Err(de::Error::custom("Invalid signed transaction authorization size"));
         }
         Self::read_le(signer, bytes.as_slice()).map_err(de::Error::custom)
     }

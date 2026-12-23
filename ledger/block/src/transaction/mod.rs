@@ -25,8 +25,8 @@ pub use fee::*;
 mod intent;
 pub use intent::IntentHeader;
 
-mod proofless_execution;
-pub use proofless_execution::*;
+mod signed_execution;
+pub use signed_execution::*;
 
 mod bytes;
 mod merkle;
@@ -61,9 +61,9 @@ pub enum Transaction<N: Network> {
     Execute(N::TransactionID, ExecutionID<N>, Box<Execution<N>>, Option<Fee<N>>),
     /// The fee transaction represents a fee paid to the network, used for rejected transactions.
     Fee(N::TransactionID, Fee<N>),
-    /// The proof-less execution authorizes a call of a program function and its fee with one account signature,
+    /// The signed execution authorizes a call of a program function and its fee with one account signature,
     /// in place of a proof.
-    ProoflessExecution(N::TransactionID, Box<ProoflessExecution<N>>),
+    SignedExecution(N::TransactionID, Box<SignedExecution<N>>),
 }
 
 impl<N: Network> Transaction<N> {
@@ -116,14 +116,14 @@ impl<N: Network> Transaction<N> {
         Ok(Self::Fee(id.into(), fee))
     }
 
-    /// Initializes a new proof-less execution from a signed intent, verifying its signature. This does not
-    /// check the call (see `ProoflessExecution::verify_authorization`); `VM::check_transaction` does.
-    pub fn from_proofless_execution(signed: ProoflessExecution<N>) -> Result<Self> {
+    /// Initializes a new signed execution from a signed intent, verifying its signature. This does not
+    /// check the call (see `SignedExecution::verify_authorization`); `VM::check_transaction` does.
+    pub fn from_signed_execution(signed: SignedExecution<N>) -> Result<Self> {
         signed.verify_authorization()?;
         // Compute the transaction ID.
-        let id = *Self::proofless_execution_tree(&signed.body)?.root();
-        // Construct the proof-less execution.
-        Ok(Self::ProoflessExecution(id.into(), Box::new(signed)))
+        let id = *Self::signed_execution_tree(&signed.body)?.root();
+        // Construct the signed execution.
+        Ok(Self::SignedExecution(id.into(), Box::new(signed)))
     }
 }
 
@@ -146,10 +146,10 @@ impl<N: Network> Transaction<N> {
         matches!(self, Self::Fee(..))
     }
 
-    /// Returns `true` if the transaction is a proof-less execution.
+    /// Returns `true` if the transaction is a signed execution.
     #[inline]
-    pub const fn is_proofless_execution(&self) -> bool {
-        matches!(self, Self::ProoflessExecution(..))
+    pub const fn is_signed_execution(&self) -> bool {
+        matches!(self, Self::SignedExecution(..))
     }
 }
 
@@ -207,34 +207,34 @@ impl<N: Network> Transaction<N> {
         }
     }
 
-    /// Returns `Some(signed)` if the transaction is a proof-less execution. Otherwise, returns `None`.
+    /// Returns `Some(signed)` if the transaction is a signed execution. Otherwise, returns `None`.
     #[inline]
-    pub fn proofless_execution(&self) -> Option<&ProoflessExecution<N>> {
+    pub fn signed_execution(&self) -> Option<&SignedExecution<N>> {
         match self {
-            Self::ProoflessExecution(_, signed) => Some(signed),
+            Self::SignedExecution(_, signed) => Some(signed),
             _ => None,
         }
     }
 
     /// Returns the global state roots that the transaction refers to: those of its execution and of its fee, or
-    /// the one in its proof-less execution body.
+    /// the one in its signed execution body.
     pub fn global_state_roots(&self) -> impl Iterator<Item = N::StateRoot> + use<N> {
         let roots = match self {
             Self::Deploy(_, _, _, _, fee) | Self::Fee(_, fee) => [Some(fee.global_state_root()), None],
             Self::Execute(_, _, execution, fee) => {
                 [Some(execution.global_state_root()), fee.as_ref().map(Fee::global_state_root)]
             }
-            Self::ProoflessExecution(_, signed) => [Some(signed.body.header.state_root), None],
+            Self::SignedExecution(_, signed) => [Some(signed.body.header.state_root), None],
         };
         roots.into_iter().flatten()
     }
 
-    /// Returns the header of the body, if the transaction is a proof-less transaction: one that an account
+    /// Returns the header of the body, if the transaction is a signed transaction: one that an account
     /// signature authorizes in place of a proof.
     pub fn intent_header(&self) -> Option<&IntentHeader<N>> {
         match self {
             Self::Deploy(..) | Self::Execute(..) | Self::Fee(..) => None,
-            Self::ProoflessExecution(_, signed) => Some(&signed.body.header),
+            Self::SignedExecution(_, signed) => Some(&signed.body.header),
         }
     }
 }
@@ -276,7 +276,7 @@ impl<N: Network> Transaction<N> {
         match self {
             Self::Deploy(id, ..) => *id,
             Self::Execute(id, ..) => *id,
-            Self::Fee(id, ..) | Self::ProoflessExecution(id, ..) => *id,
+            Self::Fee(id, ..) | Self::SignedExecution(id, ..) => *id,
         }
     }
 
@@ -287,7 +287,7 @@ impl<N: Network> Transaction<N> {
             Self::Execute(_, _, _, Some(fee)) => fee.amount(),
             Self::Execute(_, _, _, None) => Ok(U64::zero()),
             Self::Fee(_, fee) => fee.amount(),
-            Self::ProoflessExecution(_, signed) => Ok(U64::new(signed.body.header.total_fee()?)),
+            Self::SignedExecution(_, signed) => Ok(U64::new(signed.body.header.total_fee()?)),
         }
     }
 
@@ -298,7 +298,7 @@ impl<N: Network> Transaction<N> {
             Self::Execute(_, _, _, Some(fee)) => fee.base_amount(),
             Self::Execute(_, _, _, None) => Ok(U64::zero()),
             Self::Fee(_, fee) => fee.base_amount(),
-            Self::ProoflessExecution(_, signed) => Ok(U64::new(signed.body.header.base_fee)),
+            Self::SignedExecution(_, signed) => Ok(U64::new(signed.body.header.base_fee)),
         }
     }
 
@@ -309,17 +309,17 @@ impl<N: Network> Transaction<N> {
             Self::Execute(_, _, _, Some(fee)) => fee.priority_amount(),
             Self::Execute(_, _, _, None) => Ok(U64::zero()),
             Self::Fee(_, fee) => fee.priority_amount(),
-            Self::ProoflessExecution(_, signed) => Ok(U64::new(signed.body.header.priority_fee)),
+            Self::SignedExecution(_, signed) => Ok(U64::new(signed.body.header.priority_fee)),
         }
     }
 
-    /// Returns the fee transition. A proof-less execution pays its fee without a transition.
+    /// Returns the fee transition. A signed execution pays its fee without a transition.
     pub fn fee_transition(&self) -> Option<Fee<N>> {
         match self {
             Self::Deploy(_, _, _, _, fee) => Some(fee.clone()),
             Self::Execute(_, _, _, fee) => fee.clone(),
             Self::Fee(_, fee) => Some(fee.clone()),
-            Self::ProoflessExecution(..) => None,
+            Self::SignedExecution(..) => None,
         }
     }
 }
@@ -337,8 +337,8 @@ impl<N: Network> Transaction<N> {
             }
             // Check the fee.
             Self::Fee(_, fee) => fee.id() == transition_id,
-            // A proof-less execution has no transitions.
-            Self::ProoflessExecution(..) => false,
+            // A signed execution has no transitions.
+            Self::SignedExecution(..) => false,
         }
     }
 
@@ -374,8 +374,8 @@ impl<N: Network> Transaction<N> {
                 true => Some(fee.transition()),
                 false => None,
             },
-            // A proof-less execution has no transitions.
-            Self::ProoflessExecution(..) => None,
+            // A signed execution has no transitions.
+            Self::SignedExecution(..) => None,
         }
     }
 
@@ -409,7 +409,7 @@ impl<N: Network> Transaction<N> {
                 IterWrap::Execute(execution.transitions().chain(fee.as_ref().map(|fee| fee.transition())))
             }
             Self::Fee(_, fee) => IterWrap::Fee(Some(fee.transition()).into_iter()),
-            Self::ProoflessExecution(..) => IterWrap::Fee(None.into_iter()),
+            Self::SignedExecution(..) => IterWrap::Fee(None.into_iter()),
         }
     }
 
@@ -477,7 +477,7 @@ impl<N: Network> Transaction<N> {
                 IterWrap::Execute(execution.into_transitions().chain(fee.map(|fee| fee.into_transition())))
             }
             Self::Fee(_, fee) => IterWrap::Fee(Some(fee.into_transition()).into_iter()),
-            Self::ProoflessExecution(..) => IterWrap::Fee(None.into_iter()),
+            Self::SignedExecution(..) => IterWrap::Fee(None.into_iter()),
         }
     }
 
@@ -666,26 +666,26 @@ pub mod test_helpers {
         Transaction::from_fee(fee).unwrap()
     }
 
-    /// Samples a proof-less execution of `credits.aleo/transfer_public` from a random signer to a random
+    /// Samples a signed execution of `credits.aleo/transfer_public` from a random signer to a random
     /// recipient.
-    pub fn sample_proofless_execution_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
+    pub fn sample_signed_execution_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
         let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
         let inputs = vec![
             Plaintext::from(Literal::Address(Uniform::rand(rng))),
             Plaintext::from(Literal::U64(U64::new(rng.random()))),
         ];
         let function_name = Identifier::from_str("transfer_public").unwrap();
-        let body = ProoflessBody::new(
+        let body = SignedExecutionBody::new(
             Field::<CurrentNetwork>::rand(rng).into(),
             Field::<CurrentNetwork>::rand(rng).into(),
             rng.random_range(1..u32::MAX),
             rng.random_range(0..1_000_000),
             rng.random(),
             Address::try_from(&key).unwrap(),
-            ProoflessCall::new(ProgramID::credits(), 0, function_name, inputs).unwrap(),
+            SignedCall::new(ProgramID::credits(), 0, function_name, inputs).unwrap(),
         )
         .unwrap();
-        Transaction::from_proofless_execution(ProoflessExecution::sign_legacy(body, &key, rng).unwrap()).unwrap()
+        Transaction::from_signed_execution(SignedExecution::sign_legacy(body, &key, rng).unwrap()).unwrap()
     }
 }
 
@@ -770,9 +770,9 @@ mod tests {
     fn test_global_state_roots() {
         let rng = &mut TestRng::default();
 
-        let proofless = test_helpers::sample_proofless_execution_transaction(rng);
-        let roots: Vec<_> = proofless.global_state_roots().collect();
-        assert_eq!(roots, [proofless.proofless_execution().unwrap().body.header.state_root]);
+        let signed_execution = test_helpers::sample_signed_execution_transaction(rng);
+        let roots: Vec<_> = signed_execution.global_state_roots().collect();
+        assert_eq!(roots, [signed_execution.signed_execution().unwrap().body.header.state_root]);
 
         for transaction in [
             test_helpers::sample_deployment_transaction(1, 0, false, false, rng),

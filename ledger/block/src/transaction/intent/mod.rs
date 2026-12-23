@@ -18,11 +18,11 @@ pub(super) mod serialize;
 
 use super::*;
 use console::{
-    account::{PrivateKey, ProoflessDomain, Signature},
+    account::{IntentDomain, PrivateKey, Signature},
     types::Address,
 };
 
-/// The version byte that starts the body of every proof-less transaction.
+/// The version byte that starts the body of every signed transaction.
 const BODY_VERSION: u8 = 1;
 /// The fixed part of the minimum base fee, in microcredits.
 const OPERATION_COST: u64 = 1_000;
@@ -38,15 +38,15 @@ const LEGACY_AUTHORIZATION_SIZE: usize = 1 + 32 + LEGACY_SIGNATURE_SIZE;
 /// transaction ID.
 const TRANSACTION_PREFIX_SIZE: usize = 34;
 
-/// The fields that the body of every proof-less transaction holds beside its payload.
+/// The fields that the body of every signed transaction holds beside its payload.
 ///
-/// A proof-less transaction is a signed intent: an account signature authorizes it in place of a
-/// proof. Its body is this header and a payload, and its ID commits to the body alone. A proof-less
-/// execution is the proof-less transaction whose payload is a call of a program function.
+/// A signed transaction is a signed intent: an account signature authorizes it in place of a
+/// proof. Its body is this header and a payload, and its ID commits to the body alone. A signed
+/// execution is the signed transaction whose payload is a call of a program function.
 ///
-/// The header gives every proof-less transaction one replay rule (the chain, a known state root, an
+/// The header gives every signed transaction one replay rule (the chain, a known state root, an
 /// expiry height and a salt) and one fee rule. A transaction variant supplies its payload, its
-/// signature domain (a `ProoflessDomain`) and its intent domain (see `intent_field`).
+/// signature domain (a `IntentDomain`) and its intent domain (see `intent_field`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IntentHeader<N: Network> {
     pub network: u16,
@@ -74,25 +74,23 @@ impl<N: Network> IntentHeader<N> {
 
     /// Returns the checked sum of the base and priority fees in microcredits.
     pub fn total_fee(&self) -> Result<u64> {
-        let amount = self
-            .base_fee
-            .checked_add(self.priority_fee)
-            .ok_or_else(|| anyhow!("Proof-less transaction fee overflow"))?;
-        ensure!(amount <= N::MAX_FEE, "Proof-less transaction fee exceeds the maximum limit");
+        let amount =
+            self.base_fee.checked_add(self.priority_fee).ok_or_else(|| anyhow!("Signed transaction fee overflow"))?;
+        ensure!(amount <= N::MAX_FEE, "Signed transaction fee exceeds the maximum limit");
         Ok(amount)
     }
 
     /// Checks the fields that do not depend on ledger state: the network, the nonzero expiry height
     /// and the fee sum.
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.network == N::ID, "Proof-less transaction network ID mismatch");
-        ensure!(self.expires_at != 0, "Proof-less transaction expiry height is zero");
+        ensure!(self.network == N::ID, "Signed transaction network ID mismatch");
+        ensure!(self.expires_at != 0, "Signed transaction expiry height is zero");
         self.total_fee()?;
         Ok(())
     }
 }
 
-/// Returns the minimum base fee of a proof-less transaction whose body is `body_size` bytes:
+/// Returns the minimum base fee of a signed transaction whose body is `body_size` bytes:
 /// `OPERATION_COST`, plus the storage charge of the wire encoding of the transaction under the execution
 /// storage schedule, plus `compute_charge`, the compute charge of the payload.
 ///
@@ -102,13 +100,13 @@ pub(super) fn intent_minimum_base_fee<N: Network>(body_size: usize, compute_char
     let storage_cost = if size <= N::EXECUTION_STORAGE_PENALTY_THRESHOLD {
         size
     } else {
-        size.checked_mul(size).ok_or_else(|| anyhow!("Proof-less transaction storage charge overflow"))?
+        size.checked_mul(size).ok_or_else(|| anyhow!("Signed transaction storage charge overflow"))?
             / N::EXECUTION_STORAGE_FEE_SCALING_FACTOR
     };
     OPERATION_COST
         .checked_add(storage_cost)
         .and_then(|fee| fee.checked_add(compute_charge))
-        .ok_or_else(|| anyhow!("Proof-less transaction minimum base fee overflow"))
+        .ok_or_else(|| anyhow!("Signed transaction minimum base fee overflow"))
 }
 
 /// Returns the commitment to the unsigned intent whose body bytes are `body`. The only leaf of the
@@ -118,35 +116,35 @@ pub(super) fn intent_field<N: Network>(intent_domain: &[u8], body: &[u8]) -> Res
     N::hash_bhp1024(&to_bits_le![intent_domain, body])
 }
 
-/// The authorization of a proof-less transaction. Only Aleo account signatures exist today.
+/// The authorization of a signed transaction. Only Aleo account signatures exist today.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum IntentAuthorization<N: Network> {
-    /// A signature of the signer over `Signature::proofless_message` of the body bytes, under the
+    /// A signature of the signer over `Signature::intent_message` of the body bytes, under the
     /// signature domain of the transaction variant.
     Legacy(Signature<N>),
 }
 
 impl<N: Network> IntentAuthorization<N> {
     /// Signs the body bytes `body` under `domain` with the Aleo account key of `signer`. The signature
-    /// is over `Signature::proofless_message`, which starts with a domain field that no message of
+    /// is over `Signature::intent_message`, which starts with a domain field that no message of
     /// `Signature::sign`, `sign_bytes` or `sign_bits` starts with.
     pub(super) fn sign_legacy<R: Rng + CryptoRng>(
-        domain: ProoflessDomain,
+        domain: IntentDomain,
         signer: &Address<N>,
         body: &[u8],
         key: &PrivateKey<N>,
         rng: &mut R,
     ) -> Result<Self> {
         ensure!(*signer == Address::try_from(key)?, "Legacy key does not match the signer");
-        Ok(Self::Legacy(Signature::sign_proofless(key, domain, body, rng)?))
+        Ok(Self::Legacy(Signature::sign_intent(key, domain, body, rng)?))
     }
 
     /// Verifies the authorization of the body bytes `body` by `signer`, under `domain`.
-    pub(super) fn verify(&self, domain: ProoflessDomain, signer: &Address<N>, body: &[u8]) -> Result<()> {
+    pub(super) fn verify(&self, domain: IntentDomain, signer: &Address<N>, body: &[u8]) -> Result<()> {
         match self {
             Self::Legacy(signature) => {
-                let message = Signature::proofless_message(domain, body)?;
-                ensure!(signature.verify(signer, &message), "Invalid legacy proof-less transaction signature");
+                let message = Signature::intent_message(domain, body)?;
+                ensure!(signature.verify(signer, &message), "Invalid legacy signed transaction signature");
                 Ok(())
             }
         }
@@ -206,8 +204,8 @@ mod tests {
     fn test_intent_field_depends_on_the_intent_domain() {
         let rng = &mut TestRng::default();
         let body: Vec<u8> = (0..100).map(|_| rng.random()).collect();
-        let field = intent_field::<CurrentNetwork>(b"aleo/proofless/intent/v1", &body).unwrap();
-        assert_eq!(field, intent_field::<CurrentNetwork>(b"aleo/proofless/intent/v1", &body).unwrap());
+        let field = intent_field::<CurrentNetwork>(b"aleo/signed_execution/intent/v1", &body).unwrap();
+        assert_eq!(field, intent_field::<CurrentNetwork>(b"aleo/signed_execution/intent/v1", &body).unwrap());
         assert_ne!(field, intent_field::<CurrentNetwork>(b"aleo/builtin/intent/v1", &body).unwrap());
     }
 
@@ -219,10 +217,9 @@ mod tests {
         let other = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap();
         let body: Vec<u8> = (0..100).map(|_| rng.random()).collect();
 
-        for (domain, other_domain) in [
-            (ProoflessDomain::Execution, ProoflessDomain::Builtin),
-            (ProoflessDomain::Builtin, ProoflessDomain::Execution),
-        ] {
+        for (domain, other_domain) in
+            [(IntentDomain::Execution, IntentDomain::Builtin), (IntentDomain::Builtin, IntentDomain::Execution)]
+        {
             let authorization = IntentAuthorization::sign_legacy(domain, &signer, &body, &key, rng).unwrap();
             authorization.verify(domain, &signer, &body).unwrap();
             assert!(authorization.verify(other_domain, &signer, &body).is_err());

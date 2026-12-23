@@ -95,21 +95,21 @@ impl<N: Network> FromBytes for Transaction<N> {
             4 => {
                 // Read the ID.
                 let id = N::TransactionID::read_le(&mut reader)?;
-                // Read the proof-less execution.
-                let signed = ProoflessExecution::read_unverified(&mut reader)?;
+                // Read the signed execution.
+                let signed = SignedExecution::read_unverified(&mut reader)?;
                 // Initialize the transaction. An unchecked read trusts the ID and the signature, as it trusts
-                // the ID and the proofs of the other transactions. The VM checks both for every proof-less execution
+                // the ID and the proofs of the other transactions. The VM checks both for every signed execution
                 // that it admits or finds in a block.
                 //
                 // Hazard: `IntentHeader::validate` runs on every read, with no block height, including
                 // reads of stored blocks. So its rules (the network ID, the nonzero expiry height and
                 // `N::MAX_FEE`) and the limit of `N::MAX_INPUTS` inputs are part of the stored format. A rule may
                 // be loosened, but a tightened rule would stop stored blocks from decoding. A read does not check
-                // the call: which functions a proof-less execution may call is a rule of the VM, at the height of
+                // the call: which functions a signed execution may call is a rule of the VM, at the height of
                 // the block.
                 let transaction = match unchecked {
-                    true => signed.body.header.validate().map(|()| Self::ProoflessExecution(id, Box::new(signed))),
-                    false => Self::from_proofless_execution(signed),
+                    true => signed.body.header.validate().map(|()| Self::SignedExecution(id, Box::new(signed))),
+                    false => Self::from_signed_execution(signed),
                 }
                 .map_err(|e| error(e.to_string()))?;
                 // Return the ID and the transaction.
@@ -138,7 +138,7 @@ impl<N: Network> FromBytes for Transaction<N> {
         Self::read_le_with_unchecked(reader, true)
     }
 
-    /// Returns the transaction that `bytes` hold. Bytes after a proof-less execution are an error. Bytes
+    /// Returns the transaction that `bytes` hold. Bytes after a signed execution are an error. Bytes
     /// after a deployment, an execution or a fee transaction are ignored.
     fn from_bytes_le(mut bytes: &[u8]) -> Result<Self> {
         let transaction = Self::read_le(&mut bytes)?;
@@ -157,12 +157,9 @@ impl<N: Network> FromBytes for Transaction<N> {
 
 impl<N: Network> Transaction<N> {
     /// Ensures that `remaining`, the bytes after this transaction in a buffer, are empty if this is a
-    /// proof-less execution.
+    /// signed execution.
     fn ensure_no_trailing_bytes(&self, remaining: &[u8]) -> Result<()> {
-        ensure!(
-            !self.is_proofless_execution() || remaining.is_empty(),
-            "Trailing bytes in proof-less execution transaction"
-        );
+        ensure!(!self.is_signed_execution() || remaining.is_empty(), "Trailing bytes in signed execution transaction");
         Ok(())
     }
 }
@@ -214,12 +211,12 @@ impl<N: Network> ToBytes for Transaction<N> {
                 // Write the fee.
                 fee.write_le(&mut writer)
             }
-            Self::ProoflessExecution(id, signed) => {
+            Self::SignedExecution(id, signed) => {
                 // Write the variant.
                 4u8.write_le(&mut writer)?;
                 // Write the ID.
                 id.write_le(&mut writer)?;
-                // Write the proof-less execution.
+                // Write the signed execution.
                 signed.write_le(&mut writer)
             }
         }
@@ -245,7 +242,7 @@ mod tests {
             crate::transaction::test_helpers::sample_deployment_transaction(2, Uniform::rand(rng), true, false, rng),
             crate::transaction::test_helpers::sample_execution_transaction_with_fee(true, rng, 0),
             crate::transaction::test_helpers::sample_execution_transaction_with_fee(false, rng, 0),
-            crate::transaction::test_helpers::sample_proofless_execution_transaction(rng),
+            crate::transaction::test_helpers::sample_signed_execution_transaction(rng),
         ]
         .into_iter()
         {
@@ -276,8 +273,8 @@ mod tests {
             assert_eq!(expected, Transaction::from_bytes_le_unchecked(&bytes)?);
         }
 
-        // A proof-less execution does not. A read from a stream leaves the bytes in the stream.
-        let expected = crate::transaction::test_helpers::sample_proofless_execution_transaction(rng);
+        // A signed execution does not. A read from a stream leaves the bytes in the stream.
+        let expected = crate::transaction::test_helpers::sample_signed_execution_transaction(rng);
         let mut bytes = expected.to_bytes_le()?;
         assert_eq!(expected, Transaction::from_bytes_le(&bytes)?);
         assert_eq!(expected, Transaction::from_bytes_le_unchecked(&bytes)?);

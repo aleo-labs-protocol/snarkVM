@@ -24,7 +24,7 @@ impl<N: Network> Transaction<N> {
         Ok(*self.to_tree()?.root())
     }
 
-    /// Returns the Merkle leaf for the given ID of a function, transition or proof-less intent in the transaction.
+    /// Returns the Merkle leaf for the given ID of a function, transition or signed intent in the transaction.
     pub fn to_leaf(&self, id: &Field<N>) -> Result<TransactionLeaf<N>> {
         match self {
             Self::Deploy(_, _, _, deployment, fee) => {
@@ -89,11 +89,11 @@ impl<N: Network> Transaction<N> {
                 // Error if the transition ID was not found.
                 bail!("Transition ID not found in fee transaction");
             }
-            Self::ProoflessExecution(_, signed) => {
-                // The only leaf of a proof-less execution holds its intent field.
+            Self::SignedExecution(_, signed) => {
+                // The only leaf of a signed execution holds its intent field.
                 let intent = signed.body.intent_field()?;
-                ensure!(*id == intent, "Proof-less execution has no transition; expected the intent field");
-                Ok(TransactionLeaf::new_proofless_execution(intent))
+                ensure!(*id == intent, "Signed execution has no transition; expected the intent field");
+                Ok(TransactionLeaf::new_signed_execution(intent))
             }
         }
     }
@@ -117,8 +117,8 @@ impl<N: Network> Transaction<N> {
             }
             // Compute the fee tree.
             Transaction::Fee(_, fee) => Self::fee_tree(fee),
-            // Compute the proof-less execution tree.
-            Transaction::ProoflessExecution(_, signed) => Self::proofless_execution_tree(&signed.body),
+            // Compute the signed execution tree.
+            Transaction::SignedExecution(_, signed) => Self::signed_execution_tree(&signed.body),
         }
     }
 }
@@ -201,12 +201,12 @@ impl<N: Network> Transaction<N> {
         N::merkle_tree_bhp::<TRANSACTION_DEPTH>(&[leaf])
     }
 
-    /// Returns the Merkle tree for the given proof-less execution body: one leaf holding its intent field.
-    pub fn proofless_execution_tree(body: &ProoflessBody<N>) -> Result<TransactionTree<N>> {
-        Self::intent_tree(&TransactionLeaf::new_proofless_execution(body.intent_field()?))
+    /// Returns the Merkle tree for the given signed execution body: one leaf holding its intent field.
+    pub fn signed_execution_tree(body: &SignedExecutionBody<N>) -> Result<TransactionTree<N>> {
+        Self::intent_tree(&TransactionLeaf::new_signed_execution(body.intent_field()?))
     }
 
-    /// Returns the Merkle tree of a proof-less transaction: `leaf`, which holds the intent field of the
+    /// Returns the Merkle tree of a signed transaction: `leaf`, which holds the intent field of the
     /// body under the variant of the transaction, is its only leaf.
     fn intent_tree(leaf: &TransactionLeaf<N>) -> Result<TransactionTree<N>> {
         N::merkle_tree_bhp::<TRANSACTION_DEPTH>(&[leaf.to_bits_le()])

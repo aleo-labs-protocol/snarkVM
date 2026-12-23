@@ -16,7 +16,7 @@
 use super::*;
 
 impl<N: Network> IntentHeader<N> {
-    /// Writes the body of a proof-less transaction: the version byte, the network ID and the genesis
+    /// Writes the body of a signed transaction: the version byte, the network ID and the genesis
     /// hash, then `payload`, then the salt, the state root, the expiry height, the fees and the signer
     /// after its kind byte.
     pub(in crate::transaction) fn write_body<P: ToBytes, W: Write>(&self, payload: &P, mut writer: W) -> IoResult<()> {
@@ -33,11 +33,11 @@ impl<N: Network> IntentHeader<N> {
         self.signer.write_le(writer)
     }
 
-    /// Reads the body of a proof-less transaction, as `write_body` writes it, and returns the header
+    /// Reads the body of a signed transaction, as `write_body` writes it, and returns the header
     /// and the payload. Another version byte or signer kind has no encoding.
     pub(in crate::transaction) fn read_body<P: FromBytes, R: Read>(mut reader: R) -> IoResult<(Self, P)> {
         if u8::read_le(&mut reader)? != BODY_VERSION {
-            return Err(error("Invalid proof-less transaction version"));
+            return Err(error("Invalid signed transaction version"));
         }
         let network = u16::read_le(&mut reader)?;
         let genesis = N::BlockHash::read_le(&mut reader)?;
@@ -48,7 +48,7 @@ impl<N: Network> IntentHeader<N> {
         let base_fee = u64::read_le(&mut reader)?;
         let priority_fee = u64::read_le(&mut reader)?;
         if u8::read_le(&mut reader)? != LEGACY_SIGNER_KIND {
-            return Err(error("Invalid proof-less transaction signer kind"));
+            return Err(error("Invalid signed transaction signer kind"));
         }
         let signer = Address::read_le(reader)?;
         Ok((Self { network, genesis, state_root, expires_at, base_fee, priority_fee, salt, signer }, payload))
@@ -59,7 +59,7 @@ impl<N: Network> IntentAuthorization<N> {
     /// Reads the authorization that follows the body of `signer`.
     pub(in crate::transaction) fn read_le<R: Read>(signer: &Address<N>, mut reader: R) -> IoResult<Self> {
         if u8::read_le(&mut reader)? != LEGACY_SIGNER_KIND {
-            return Err(error("Invalid proof-less transaction authorization tag"));
+            return Err(error("Invalid signed transaction authorization tag"));
         }
         if Address::read_le(&mut reader)? != *signer {
             return Err(error("Legacy authorization address does not match the signer"));

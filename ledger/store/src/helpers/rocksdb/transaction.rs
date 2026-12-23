@@ -49,8 +49,8 @@ use snarkvm_synthesizer_snark::{Certificate, Proof, VerifyingKey};
 pub struct TransactionDB<N: Network> {
     /// The mapping of `transaction ID` to `transaction type`.
     id_map: DataMap<N::TransactionID, TransactionType>,
-    /// The mapping of `transaction ID` to `proof-less execution`.
-    proofless_execution_map: DataMap<N::TransactionID, Transaction<N>>,
+    /// The mapping of `transaction ID` to `signed execution`.
+    signed_execution_map: DataMap<N::TransactionID, Transaction<N>>,
     /// The deployment store.
     deployment_store: DeploymentStore<N, DeploymentDB<N>>,
     /// The execution store.
@@ -64,7 +64,7 @@ impl<N: Network> crate::sealed::Sealed for TransactionDB<N> {}
 #[rustfmt::skip]
 impl<N: Network> TransactionStorage<N> for TransactionDB<N> {
     type IDMap = DataMap<N::TransactionID, TransactionType>;
-    type ProoflessExecutionMap = DataMap<N::TransactionID, Transaction<N>>;
+    type SignedExecutionMap = DataMap<N::TransactionID, Transaction<N>>;
     type DeploymentStorage = DeploymentDB<N>;
     type ExecutionStorage = ExecutionDB<N>;
     type FeeStorage = FeeDB<N>;
@@ -82,7 +82,7 @@ impl<N: Network> TransactionStorage<N> for TransactionDB<N> {
         let storage_mode = execution_store.storage_mode().clone();
         Ok(Self {
             id_map: rocksdb::RocksDB::open_map(N::ID, storage_mode.clone(), MapID::Transaction(TransactionMap::ID))?,
-            proofless_execution_map: rocksdb::RocksDB::open_map(N::ID, storage_mode, MapID::Transaction(TransactionMap::ProoflessExecution))?,
+            signed_execution_map: rocksdb::RocksDB::open_map(N::ID, storage_mode, MapID::Transaction(TransactionMap::SignedExecution))?,
             deployment_store,
             execution_store,
             fee_store,
@@ -94,14 +94,14 @@ impl<N: Network> TransactionStorage<N> for TransactionDB<N> {
         &self.id_map
     }
 
-    /// Returns the proof-less execution map.
-    fn proofless_execution_map(&self) -> &Self::ProoflessExecutionMap {
-        &self.proofless_execution_map
+    /// Returns the signed execution map.
+    fn signed_execution_map(&self) -> &Self::SignedExecutionMap {
+        &self.signed_execution_map
     }
 
-    /// Stamps the database with the version that a proof-less execution needs.
-    fn allow_proofless_executions(&self) -> Result<()> {
-        self.proofless_execution_map.raise_storage_version(rocksdb::StorageVersion::V3)
+    /// Stamps the database with the version that a signed execution needs.
+    fn allow_signed_executions(&self) -> Result<()> {
+        self.signed_execution_map.raise_storage_version(rocksdb::StorageVersion::V3)
     }
 
     /// Returns the deployment store.

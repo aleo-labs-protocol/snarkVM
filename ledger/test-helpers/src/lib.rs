@@ -40,10 +40,10 @@ use snarkvm_ledger_block::{
     Fee,
     Input,
     Output,
-    ProoflessBody,
-    ProoflessCall,
-    ProoflessExecution,
     Rejected,
+    SignedCall,
+    SignedExecution,
+    SignedExecutionBody,
     Transaction,
     Transactions,
     Transition,
@@ -803,84 +803,84 @@ pub fn sample_fee_public_signature_transaction(rng: &mut TestRng) -> Transaction
     Transaction::from_fee(fee).unwrap()
 }
 
-/// Returns a proof-less call of `credits.aleo/{function_name}` at edition `0`, the edition of `credits.aleo`, with
+/// Returns a signed call of `credits.aleo/{function_name}` at edition `0`, the edition of `credits.aleo`, with
 /// the given inputs.
 #[inline]
-pub fn sample_credits_call(function_name: &str, inputs: Vec<Literal<CurrentNetwork>>) -> ProoflessCall<CurrentNetwork> {
+pub fn sample_credits_call(function_name: &str, inputs: Vec<Literal<CurrentNetwork>>) -> SignedCall<CurrentNetwork> {
     let function_name = Identifier::from_str(function_name).unwrap();
     let inputs = inputs.into_iter().map(Plaintext::from).collect();
-    ProoflessCall::new(ProgramID::credits(), 0, function_name, inputs).unwrap()
+    SignedCall::new(ProgramID::credits(), 0, function_name, inputs).unwrap()
 }
 
-/// Returns a proof-less call of `credits.aleo/bond_validator`.
+/// Returns a signed call of `credits.aleo/bond_validator`.
 #[inline]
 pub fn sample_bond_validator_call(
     withdrawal: Address<CurrentNetwork>,
     amount: u64,
     commission: u8,
-) -> ProoflessCall<CurrentNetwork> {
+) -> SignedCall<CurrentNetwork> {
     let inputs = vec![Literal::Address(withdrawal), Literal::U64(U64::new(amount)), Literal::U8(U8::new(commission))];
     crate::sample_credits_call("bond_validator", inputs)
 }
 
-/// Returns a proof-less call of `credits.aleo/bond_public`.
+/// Returns a signed call of `credits.aleo/bond_public`.
 #[inline]
 pub fn sample_bond_public_call(
     validator: Address<CurrentNetwork>,
     withdrawal: Address<CurrentNetwork>,
     amount: u64,
-) -> ProoflessCall<CurrentNetwork> {
+) -> SignedCall<CurrentNetwork> {
     let inputs = vec![Literal::Address(validator), Literal::Address(withdrawal), Literal::U64(U64::new(amount))];
     crate::sample_credits_call("bond_public", inputs)
 }
 
-/// Returns a proof-less call of `credits.aleo/unbond_public`.
+/// Returns a signed call of `credits.aleo/unbond_public`.
 #[inline]
-pub fn sample_unbond_public_call(staker: Address<CurrentNetwork>, amount: u64) -> ProoflessCall<CurrentNetwork> {
+pub fn sample_unbond_public_call(staker: Address<CurrentNetwork>, amount: u64) -> SignedCall<CurrentNetwork> {
     crate::sample_credits_call("unbond_public", vec![Literal::Address(staker), Literal::U64(U64::new(amount))])
 }
 
-/// Returns a proof-less call of `credits.aleo/claim_unbond_public`.
+/// Returns a signed call of `credits.aleo/claim_unbond_public`.
 #[inline]
-pub fn sample_claim_unbond_public_call(staker: Address<CurrentNetwork>) -> ProoflessCall<CurrentNetwork> {
+pub fn sample_claim_unbond_public_call(staker: Address<CurrentNetwork>) -> SignedCall<CurrentNetwork> {
     crate::sample_credits_call("claim_unbond_public", vec![Literal::Address(staker)])
 }
 
-/// Returns a proof-less call of `credits.aleo/set_validator_state`.
+/// Returns a signed call of `credits.aleo/set_validator_state`.
 #[inline]
-pub fn sample_set_validator_state_call(is_open: bool) -> ProoflessCall<CurrentNetwork> {
+pub fn sample_set_validator_state_call(is_open: bool) -> SignedCall<CurrentNetwork> {
     crate::sample_credits_call("set_validator_state", vec![Literal::Boolean(Boolean::new(is_open))])
 }
 
-/// Returns a proof-less call of `credits.aleo/transfer_public`.
+/// Returns a signed call of `credits.aleo/transfer_public`.
 #[inline]
-pub fn sample_transfer_public_call(recipient: Address<CurrentNetwork>, amount: u64) -> ProoflessCall<CurrentNetwork> {
+pub fn sample_transfer_public_call(recipient: Address<CurrentNetwork>, amount: u64) -> SignedCall<CurrentNetwork> {
     crate::sample_credits_call("transfer_public", vec![Literal::Address(recipient), Literal::U64(U64::new(amount))])
 }
 
-/// Samples a proof-less execution of `credits.aleo/transfer_public` from a random signer to a random recipient, for
+/// Samples a signed execution of `credits.aleo/transfer_public` from a random signer to a random recipient, for
 /// a random genesis hash and global state root.
 #[inline]
-pub fn sample_proofless_execution_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
+pub fn sample_signed_execution_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
     let genesis = Field::<CurrentNetwork>::rand(rng).into();
     let state_root = Field::<CurrentNetwork>::rand(rng).into();
     let call = crate::sample_transfer_public_call(Uniform::rand(rng), rng.random());
-    crate::sample_proofless_execution_transaction_of(genesis, state_root, call, rng)
+    crate::sample_signed_execution_transaction_of(genesis, state_root, call, rng)
 }
 
-/// Samples a proof-less execution of `call` from a random signer, for the given genesis hash and global state
+/// Samples a signed execution of `call` from a random signer, for the given genesis hash and global state
 /// root. It expires at a random height of at least 1,000, and it pays a random priority fee and the minimum base fee.
 #[inline]
-pub fn sample_proofless_execution_transaction_of(
+pub fn sample_signed_execution_transaction_of(
     genesis: <CurrentNetwork as Network>::BlockHash,
     state_root: <CurrentNetwork as Network>::StateRoot,
-    call: ProoflessCall<CurrentNetwork>,
+    call: SignedCall<CurrentNetwork>,
     rng: &mut TestRng,
 ) -> Transaction<CurrentNetwork> {
     let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
     let expires_at = rng.random_range(1_000..u32::MAX);
     let priority_fee = rng.random_range(0..1_000_000);
-    let body = ProoflessBody::new(
+    let body = SignedExecutionBody::new(
         genesis,
         state_root,
         expires_at,
@@ -890,7 +890,7 @@ pub fn sample_proofless_execution_transaction_of(
         call,
     )
     .unwrap();
-    Transaction::from_proofless_execution(ProoflessExecution::sign_legacy(body, &key, rng).unwrap()).unwrap()
+    Transaction::from_signed_execution(SignedExecution::sign_legacy(body, &key, rng).unwrap()).unwrap()
 }
 
 /****************************************** Transactions ******************************************/

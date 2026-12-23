@@ -29,10 +29,10 @@ pub enum ConfirmedTxType<N: Network> {
     RejectedDeploy(u32, Rejected<N>),
     /// An execute transaction that was rejected.
     RejectedExecute(u32, Rejected<N>),
-    /// A proof-less execution that was accepted.
-    AcceptedProoflessExecution(u32),
-    /// A proof-less execution whose call was rejected after its fee debit.
-    RejectedProoflessExecution(u32),
+    /// A signed execution that was accepted.
+    AcceptedSignedExecution(u32),
+    /// A signed execution whose call was rejected after its fee debit.
+    RejectedSignedExecution(u32),
 }
 
 #[cfg(test)]
@@ -83,8 +83,8 @@ pub mod test_helpers {
             sample_rejected_deploy(1, rng),
             sample_rejected_deploy(2, rng),
             sample_rejected_execute(rng),
-            ConfirmedTxType::AcceptedProoflessExecution(rng.random()),
-            ConfirmedTxType::RejectedProoflessExecution(rng.random()),
+            ConfirmedTxType::AcceptedSignedExecution(rng.random()),
+            ConfirmedTxType::RejectedSignedExecution(rng.random()),
         ]
     }
 }

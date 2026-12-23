@@ -17,8 +17,8 @@ mod helpers;
 pub use helpers::*;
 
 mod authorize;
-mod proofless_execution;
-pub use snarkvm_ledger_block::PROOFLESS_EXECUTION_CONSENSUS_VERSION;
+mod signed_execution;
+pub use snarkvm_ledger_block::SIGNED_EXECUTION_CONSENSUS_VERSION;
 mod deploy;
 mod deployment_freeze;
 mod execute;
@@ -88,7 +88,7 @@ use snarkvm_synthesizer_process::{
     deployment_cost,
     execute_compute_cost_in_microcredits,
     execution_cost,
-    proofless_execution_compute_spend_in_microcredits,
+    signed_execution_compute_spend_in_microcredits,
     transaction_compute_spend_in_microcredits,
 };
 use snarkvm_synthesizer_program::{
@@ -545,8 +545,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             block_synthesis_limit,
         )?;
 
-        // Check the proof-less executions while their IDs are not yet in the ledger.
-        self.check_proofless_executions_for_finalize(block.height(), block.transactions())?;
+        // Check the signed executions while their IDs are not yet in the ledger.
+        self.check_signed_executions_for_finalize(block.height(), block.transactions())?;
 
         // Pause the atomic writes, so that both the insertion and finalization belong to a single batch.
         #[cfg(feature = "rocks")]
