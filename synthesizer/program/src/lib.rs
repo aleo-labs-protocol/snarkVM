@@ -1477,28 +1477,47 @@ impl<N: Network> ProgramCore<N> {
     }
 
     /// Returns `true` if a program contains any V25 syntax.
-    /// This includes the `ecdsa.verify.p521.sha512` opcode.
+    /// This includes the `ecdsa.verify.p521.sha512`, `mldsa65.verify` and `mldsa65.verify.ctx` opcodes.
     ///
     /// This is enforced to be `false` for programs before `ConsensusVersion::V25`.
     ///
-    /// Note that `contains_v11_syntax` also returns `true` for this opcode, as it starts with `ecdsa.verify`.
+    /// Note that `contains_v11_syntax` also returns `true` for `ecdsa.verify.p521.sha512`, as it starts with `ecdsa.verify`.
     #[inline]
     pub fn contains_v25_syntax(&self) -> bool {
-        let is_v25 = |instruction: &Instruction<N>| matches!(instruction, Instruction::ECDSAVerifyP521Sha512(_));
+        self.contains_instruction(|instruction| {
+            matches!(
+                instruction,
+                Instruction::ECDSAVerifyP521Sha512(_)
+                    | Instruction::MLDSA65Verify(_)
+                    | Instruction::MLDSA65VerifyCtx(_)
+            )
+        })
+    }
 
-        // Determine if any function or closure instructions contain the new syntax.
+    /// Returns `true` if a program uses the `snark.verify` or `snark.verify.batch` opcode.
+    ///
+    /// This is enforced to be `false` for programs deployed from `ConsensusVersion::V25`.
+    #[inline]
+    pub fn contains_snark_verify(&self) -> bool {
+        self.contains_instruction(|instruction| {
+            matches!(instruction, Instruction::SnarkVerify(_) | Instruction::SnarkVerifyBatch(_))
+        })
+    }
+
+    /// Returns `true` if an instruction in a function, closure, finalize scope, constructor or view satisfies
+    /// `predicate`.
+    fn contains_instruction(&self, predicate: impl Fn(&Instruction<N>) -> bool + Sync + Send) -> bool {
         let instruction_contains = cfg_iter!(self.functions())
             .flat_map(|(_, function)| function.instructions())
             .chain(cfg_iter!(self.closures()).flat_map(|(_, closure)| closure.instructions()))
-            .any(is_v25);
+            .any(&predicate);
 
-        // Determine if any finalize, constructor, or view commands contain the new syntax.
         let command_contains = cfg_iter!(self.functions())
             .flat_map(|(_, function)| function.finalize_logic().map(|finalize| finalize.commands()))
             .flatten()
             .chain(cfg_iter!(self.constructor).flat_map(|constructor| constructor.commands()))
             .chain(cfg_iter!(self.views).flat_map(|(_, view)| view.commands()))
-            .any(|command| matches!(command, Command::Instruction(instruction) if is_v25(instruction)));
+            .any(|command| matches!(command, Command::Instruction(instruction) if predicate(instruction)));
 
         instruction_contains || command_contains
     }
@@ -2031,50 +2050,144 @@ constructor:
     }
 
     #[test]
-    fn test_contains_v25_syntax() -> Result<()> {
-        // Each V25 opcode, in each scope that can hold an instruction.
-        for opcode in ["ecdsa.verify.p521.sha512"] {
-            let programs = [
-                format!(
-                    r"program test.aleo;
+    fn test_exceeds_max_array_size() -> Result<()> {
+        // Each place that a program can declare an array type, with an array of 33 elements.
+        let functions = [
+            "input r0 as [u8; 33u32].public;",
+            "input r0 as [[u8; 33u32]; 2u32].public;",
+            "input r0 as [[u8; 2u32]; 33u32].public;",
+            "input r0 as u8.public;\n    output r0 as [u8; 33u32].public;",
+            "input r0 as u8.public;\n    cast r0 into r1 as [u8; 33u32];",
+            "input r0 as u8.public;\n    serialize.bits.raw r0 (u8) into r1 ([boolean; 33u32]);",
+            "input r0 as u8.public;\n    deserialize.bits.raw r0 ([boolean; 33u32]) into r1 (u8);",
+            "input r0 as u8.public;\n    hash.keccak256.native r0 into r1 as [boolean; 33u32];",
+            "input r0 as u8.public;\n    hash.sha3_512.native.raw r0 into r1 as [boolean; 33u32];",
+            "input r0 as dynamic.record;\n    get.record.dynamic r0.data into r1 as [u8; 33u32];",
+            "input r0 as field.public;\n    call.dynamic r0 r0 r0 with r0 (as [u8; 33u32].public);",
+            "input r0 as field.public;\n    call.dynamic r0 r0 r0 into r1 (as [u8; 33u32].public);",
+            "input r0 as u8.public;\n    serialize.bits.raw r0 ([u8; 33u32]) into r1 ([boolean; 8u32]);",
+            "input r0 as u8.public;\n    deserialize.bits.raw r0 ([boolean; 8u32]) into r1 ([u8; 33u32]);",
+            "input r0 as u8.public;\n    hash.bhp256 r0 into r1 as [u8; 33u32];",
+            "input r0 as u8.public;\n    cast r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 into r1 as [u8; 2u32];",
+        ]
+        .map(|body| format!("program test.aleo;\nfunction foo:\n    {body}"));
+
+        let commands = [
+            "cast r0 into r1 as [u8; 33u32];",
+            "hash.bhp256 r0 into r1 as [u8; 33u32];",
+            "hash.keccak256.native r0 into r1 as [boolean; 33u32];",
+            "get.dynamic r0 r0 r0[r0] into r1 as [u8; 33u32];",
+            "get.or_use.dynamic r0 r0 r0[r0] r0 into r1 as [u8; 33u32];",
+        ];
+        let finalizes = commands.map(|command| {
+            format!(
+                r"program test.aleo;
+function foo:
+    input r0 as field.public;
+    async foo r0 into r1;
+    output r1 as test.aleo/foo.future;
+finalize foo:
+    input r0 as field.public;
+    {command}"
+            )
+        });
+        let constructors = commands.map(|command| {
+            format!("program test.aleo;\nfunction foo:\nconstructor:\n    cast 0field into r0 as field;\n    {command}")
+        });
+        let views = commands.map(|command| {
+            format!(
+                "program test.aleo;\nfunction foo:\nview bar:\n    input r0 as field.public;\n    {command}\n    output r0 as field.public;"
+            )
+        });
+
+        let declarations = [
+            "struct data:\n    bytes as [u8; 33u32];",
+            "record data:\n    owner as address.private;\n    bytes as [u8; 33u32].private;",
+            "mapping data:\n    key as [u8; 33u32].public;\n    value as u8.public;",
+            "mapping data:\n    key as u8.public;\n    value as [u8; 33u32].public;",
+            "closure bar:\n    input r0 as [u8; 33u32];\n    is.eq r0 r0 into r1;",
+        ]
+        .map(|declaration| format!("program test.aleo;\n{declaration}\nfunction foo:"));
+
+        for program in functions.iter().chain(&finalizes).chain(&constructors).chain(&views).chain(&declarations) {
+            let parsed = Program::<CurrentNetwork>::from_str(program)?;
+            assert!(parsed.exceeds_max_array_size(32), "{program}");
+            assert!(!parsed.exceeds_max_array_size(33), "{program}");
+        }
+        Ok(())
+    }
+
+    /// Returns one program per scope that can hold an instruction: a function, its finalize scope, a closure, a
+    /// constructor and a view. Each runs `operation(r)` into a new register, where `r` is a `u8` operand.
+    fn programs_in_every_scope(operation: impl Fn(&str) -> String) -> Result<Vec<Program<CurrentNetwork>>> {
+        let (register, literal) = (operation("r0"), operation("0u8"));
+        [
+            format!(
+                r"program test.aleo;
 function foo:
     input r0 as u8.public;
     async foo r0 into r1;
     output r1 as test.aleo/foo.future;
 finalize foo:
     input r0 as u8.public;
-    {opcode} r0 r0 r0 into r1;"
-                ),
-                format!(
-                    r"program test.aleo;
+    {register} into r1;"
+            ),
+            format!(
+                r"program test.aleo;
 function foo:
     input r0 as u8.public;
-    {opcode} r0 r0 r0 into r1;"
-                ),
-                format!(
-                    r"program test.aleo;
+    {register} into r1;"
+            ),
+            format!(
+                r"program test.aleo;
 closure foo:
     input r0 as u8;
-    {opcode} r0 r0 r0 into r1;
+    {register} into r1;
     output r1 as boolean;"
-                ),
-                format!(
-                    r"program test.aleo;
+            ),
+            format!(
+                r"program test.aleo;
 function dummy:
 constructor:
-    {opcode} 0u8 0u8 0u8 into r0;"
-                ),
-                format!(
-                    r"program test.aleo;
+    {literal} into r0;"
+            ),
+            format!(
+                r"program test.aleo;
 function dummy:
 view foo:
     input r0 as u8.public;
-    {opcode} r0 r0 r0 into r1;
+    {register} into r1;
     output r1 as boolean.public;"
-                ),
-            ];
-            for program in programs {
-                assert!(Program::<CurrentNetwork>::from_str(&program)?.contains_v25_syntax(), "{opcode}");
+            ),
+        ]
+        .iter()
+        .map(|program| Program::from_str(program))
+        .collect()
+    }
+
+    #[test]
+    fn test_contains_snark_verify() -> Result<()> {
+        // Each opcode, in each scope that can hold an instruction.
+        for opcode in ["snark.verify", "snark.verify.batch"] {
+            for program in programs_in_every_scope(|r| format!("{opcode} {r} 1u8 {r} {r}"))? {
+                assert!(program.contains_snark_verify(), "{opcode}");
+            }
+        }
+        // Another opcode in each scope.
+        for program in programs_in_every_scope(|r| format!("is.eq {r} {r}"))? {
+            assert!(!program.contains_snark_verify());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_contains_v25_syntax() -> Result<()> {
+        // Each V25 opcode, in each scope that can hold an instruction.
+        for (opcode, context) in
+            [("ecdsa.verify.p521.sha512", ""), ("mldsa65.verify", ""), ("mldsa65.verify.ctx", " 0u8")]
+        {
+            for program in programs_in_every_scope(|r| format!("{opcode} {r} {r} {r}{context}"))? {
+                assert!(program.contains_v25_syntax(), "{opcode}");
             }
         }
 

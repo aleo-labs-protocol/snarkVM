@@ -40,6 +40,7 @@ use console::{
     program::{Identifier, ProgramID, ProgramOwner},
     types::U8,
 };
+use snarkvm_ledger_block::FeeAuthorization;
 use snarkvm_synthesizer_program::Program;
 use snarkvm_synthesizer_snark::{Certificate, Proof, VerifyingKey};
 
@@ -324,7 +325,7 @@ impl<N: Network> ExecutionStorage<N> for ExecutionDB<N> {
 #[allow(clippy::type_complexity)]
 pub struct FeeDB<N: Network> {
     /// The fee map.
-    fee_map: DataMap<N::TransactionID, (N::TransitionID, N::StateRoot, Option<Proof<N>>)>,
+    fee_map: DataMap<N::TransactionID, (N::TransitionID, N::StateRoot, FeeAuthorization<N>)>,
     /// The reverse fee map.
     reverse_fee_map: DataMap<N::TransitionID, N::TransactionID>,
     /// The transition store.
@@ -335,7 +336,7 @@ impl<N: Network> crate::sealed::Sealed for FeeDB<N> {}
 
 #[rustfmt::skip]
 impl<N: Network> FeeStorage<N> for FeeDB<N> {
-    type FeeMap = DataMap<N::TransactionID, (N::TransitionID, N::StateRoot, Option<Proof<N>>)>;
+    type FeeMap = DataMap<N::TransactionID, (N::TransitionID, N::StateRoot, FeeAuthorization<N>)>;
     type ReverseFeeMap = DataMap<N::TransitionID, N::TransactionID>;
     type TransitionStorage = TransitionDB<N>;
 
@@ -369,5 +370,10 @@ impl<N: Network> FeeStorage<N> for FeeDB<N> {
     /// rest of its row, which holds a proof.
     fn get_fee_transition_id(&self, transaction_id: &N::TransactionID) -> Result<Option<N::TransitionID>> {
         self.fee_map.get_confirmed_prefix(transaction_id)
+    }
+
+    /// Stamps the database with the version that a fee authorized by a signature needs.
+    fn allow_signed_fees(&self) -> Result<()> {
+        self.fee_map.raise_storage_version(rocksdb::StorageVersion::V3)
     }
 }
