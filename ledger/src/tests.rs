@@ -588,6 +588,8 @@ fn test_check_next_block_rejects_a_commitments_root() -> Result<()> {
     assert_eq!(block_with_root.header().version(), 2);
     let error = ledger.check_next_block(&block_with_root, rng).unwrap_err();
     assert!(format!("{error:#}").contains("Commitments root is present in block 1"), "{error:#}");
+    // The ledger rejects it before the VM checks the block.
+    assert!(!format!("{error:#}").contains("VerificationFailed"), "{error:#}");
     assert_eq!(ledger.latest_height(), 0);
 
     // An advance without the check rejects the copy too, and stores nothing.
@@ -669,6 +671,8 @@ fn test_check_next_block_checks_the_commitments_root_from_v25() -> Result<()> {
     let error = ledger.check_next_block(&with_commitments_root(&block, Some(root))?, rng).unwrap_err();
     let expected = format!("Commitments root is present in block {}", v25_height - 1);
     assert!(format!("{error:#}").contains(&expected), "{error:#}");
+    // The ledger rejects it before the VM checks the block.
+    assert!(!format!("{error:#}").contains("VerificationFailed"), "{error:#}");
     // A caller that skips the check cannot store the block.
     let error = ledger.advance_to_next_block(&with_commitments_root(&block, Some(root))?).unwrap_err();
     assert!(format!("{error:#}").contains(&expected), "{error:#}");
@@ -687,6 +691,8 @@ fn test_check_next_block_checks_the_commitments_root_from_v25() -> Result<()> {
         let error = ledger.check_next_block(&with_commitments_root(&block, None)?, rng).unwrap_err();
         let expected = format!("Commitments root is missing in block {height}");
         assert!(format!("{error:#}").contains(&expected), "{error:#}");
+        // The ledger rejects it before the VM checks the block.
+        assert!(!format!("{error:#}").contains("VerificationFailed"), "{error:#}");
         // A caller that skips the check cannot store the block.
         let error = ledger.advance_to_next_block(&with_commitments_root(&block, None)?).unwrap_err();
         assert!(format!("{error:#}").contains(&expected), "{error:#}");
@@ -698,6 +704,8 @@ fn test_check_next_block_checks_the_commitments_root_from_v25() -> Result<()> {
             let error = ledger.check_next_block(&wrong, rng).unwrap_err();
             let expected = format!("Commitments root is incorrect in block {height}");
             assert!(format!("{error:#}").contains(&expected), "{error:#}");
+            // The VM rejects it: only the VM compares the root with the expected one.
+            assert!(format!("{error:#}").contains("VerificationFailed"), "{error:#}");
             // A caller that skips the check cannot store the block.
             let error = ledger.advance_to_next_block(&wrong).unwrap_err();
             let expected = "is not the root of the record commitments tree after the block";
