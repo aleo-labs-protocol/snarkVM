@@ -193,8 +193,12 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
                 }
                 Transaction::ProoflessExecution(id, _) => {
                     // A proof-less execution keeps its ID when it is rejected, so a second insert of the same ID is
-                    // a bug.
-                    ensure!(!self.id_map().contains_key_speculative(id)?, "Proof-less execution '{id}' already stored");
+                    // a bug. The committed map answers with one lookup: `Transactions` holds an ID once, and a
+                    // batch inserts the transactions of one block.
+                    //
+                    // Hazard: this does not see the pending batch. A batch that inserts two blocks would hide a
+                    // duplicate, and a batch that removes an ID and inserts it again would be refused.
+                    ensure!(!self.id_map().contains_key_confirmed(id)?, "Proof-less execution '{id}' already stored");
                     // Store the transaction type.
                     self.id_map().insert(*id, TransactionType::ProoflessExecution)?;
                     // Store the proof-less execution.
@@ -786,7 +790,8 @@ mod tests {
 
         // Insert, refuse a duplicate, get, remove, and insert again.
         store.insert(&transaction).unwrap();
-        assert!(store.insert(&transaction).is_err());
+        let error = store.insert(&transaction).unwrap_err().to_string();
+        assert!(error.contains("already stored"), "{error}");
         assert!(store.contains_transaction_id(&id).unwrap());
         assert_eq!(store.get_transaction(&id).unwrap(), Some(transaction.clone()));
         assert_eq!(store.get_edition(&id).unwrap(), None);
