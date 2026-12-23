@@ -50,6 +50,7 @@ use snarkvm_synthesizer_process::{
         ACTION_FREEZE,
         ACTION_THAW,
         DEPLOYMENT_FREEZE_CONSENSUS_VERSION,
+        DEPLOYMENT_FREEZE_KEY,
         DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION,
         FREEZE_DELAY,
         FREEZE_MAPPING,
@@ -405,7 +406,7 @@ impl Env {
     }
 
     /// Signs `literal` as `snarkos account sign` does, for each of the given validators.
-    fn vote_entries(
+    pub(super) fn vote_entries(
         &self,
         signers: &[usize],
         literal: &str,
@@ -414,9 +415,29 @@ impl Env {
         signers.iter().map(|index| (self.address(*index), sign_literal(&self.keys[*index], literal, rng))).collect()
     }
 
+    /// Returns an unsigned `protocol_vote` body from `submitter`, valid for ten blocks.
+    pub(super) fn vote_body(
+        &self,
+        submitter: Address<CurrentNetwork>,
+        vote: ProtocolVote<CurrentNetwork>,
+        salt: u8,
+    ) -> BuiltinBody<CurrentNetwork> {
+        let block_store = self.vm.block_store();
+        BuiltinBody::new(
+            block_store.get_block_hash(0).unwrap().unwrap(),
+            block_store.current_state_root(),
+            self.height() + 11,
+            0,
+            [salt; 32],
+            submitter,
+            BuiltinAction::ProtocolVote(Box::new(vote)),
+        )
+        .unwrap()
+    }
+
     /// Returns a signed `protocol_vote` built-in from `submitter`, valid for ten blocks, that carries
     /// `entries` over `vote`.
-    fn builtin_vote_with(
+    pub(super) fn builtin_vote_with(
         &self,
         submitter: &PrivateKey<CurrentNetwork>,
         vote: impl Into<ProtocolVoteMessage>,
@@ -424,23 +445,14 @@ impl Env {
         salt: u8,
         rng: &mut TestRng,
     ) -> Transaction<CurrentNetwork> {
-        let block_store = self.vm.block_store();
-        let body = BuiltinBody::new(
-            block_store.get_block_hash(0).unwrap().unwrap(),
-            block_store.current_state_root(),
-            self.height() + 11,
-            0,
-            [salt; 32],
-            Address::try_from(submitter).unwrap(),
-            BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(vote, entries).unwrap())),
-        )
-        .unwrap();
+        let vote = ProtocolVote::new(vote, entries).unwrap();
+        let body = self.vote_body(Address::try_from(submitter).unwrap(), vote, salt);
         Transaction::from_builtin(SignedBuiltin::sign_legacy(body, submitter, rng).unwrap()).unwrap()
     }
 
     /// Returns a signed `protocol_vote` built-in from validator 0 that carries the signatures of
     /// `signers` over `vote`.
-    fn builtin_vote(
+    pub(super) fn builtin_vote(
         &self,
         signers: &[usize],
         vote: impl Into<ProtocolVoteMessage>,
@@ -453,12 +465,12 @@ impl Env {
     }
 
     /// Returns the answer of `check_protocol_vote` on the vote of `transaction` for the next block.
-    fn would_pass(&self, transaction: &Transaction<CurrentNetwork>) -> bool {
+    pub(super) fn would_pass(&self, transaction: &Transaction<CurrentNetwork>) -> bool {
         self.vm.check_protocol_vote(transaction.protocol_vote().unwrap(), self.height() + 1).unwrap()
     }
 
-    /// Writes `freeze[0u8]` and `nonce[0u8]` directly into committed state, bypassing every vote.
-    fn write_control(&self, window: FreezeWindow, nonce: u64) {
+    /// Writes `freeze[key]` and `nonce[key]` directly into committed state, bypassing every vote.
+    pub(super) fn write_control(&self, key: u8, window: FreezeWindow, nonce: u64) {
         let store = self.vm.finalize_store();
         let program_id = protocol_controls_program_id::<CurrentNetwork>();
         let nonce = Value::from(Literal::U64(U64::new(nonce)));
@@ -466,11 +478,19 @@ impl Env {
             .update_key_value(
                 program_id,
                 Identifier::from_str(FREEZE_MAPPING).unwrap(),
-                key_0u8(),
+                control_key(key),
                 window.to_value().unwrap(),
             )
             .unwrap();
-        store.update_key_value(program_id, Identifier::from_str(NONCE_MAPPING).unwrap(), key_0u8(), nonce).unwrap();
+        store
+            .update_key_value(program_id, Identifier::from_str(NONCE_MAPPING).unwrap(), control_key(key), nonce)
+            .unwrap();
+    }
+
+    /// Reads the committed `freeze[key]` and `nonce[key]`.
+    pub(super) fn read_control(&self, key: u8) -> (Option<Value<CurrentNetwork>>, Option<Value<CurrentNetwork>>) {
+        let read = |mapping: &str| self.mapping(PROTOCOL_CONTROLS_PROGRAM_ID, mapping, control_key(key));
+        (read(FREEZE_MAPPING), read(NONCE_MAPPING))
     }
 
     /// Returns the mask and the signature array for `literal` signed by the given validators, laid
@@ -748,7 +768,7 @@ fn env_at_activation(rng: &mut TestRng) -> Env {
 }
 
 /// Returns the confirmed form of `transaction` in `block`.
-fn confirmed<'a>(
+pub(super) fn confirmed<'a>(
     block: &'a Block<CurrentNetwork>,
     transaction: &Transaction<CurrentNetwork>,
 ) -> &'a ConfirmedTransaction<CurrentNetwork> {
@@ -1196,7 +1216,9 @@ fn test_deployment_freeze_activation() {
 }
 
 /// The validators whose stake reaches the threshold exactly.
-const QUORUM: [usize; 3] = [0, 1, 2];
+pub(super) const QUORUM: [usize; 3] = [0, 1, 2];
+/// The validators that hold one microcredit below the quorum threshold.
+pub(super) const SHORT: [usize; 3] = [0, 1, 3];
 
 /// The setup the `submit_votes` tests share. Each proof of `submit_votes` takes tens of seconds, so the
 /// program's checks are split across tests that each prove a few submissions, to stay well under CI's
@@ -1294,7 +1316,7 @@ fn test_deployment_freeze_submit_votes_threshold_and_replay() {
         CurrentNetwork::MAX_DEPLOYMENT_CONSTRAINTS_V2
     );
     // Validators 0, 1 and 3 hold 4M+2, one microcredit below the threshold.
-    let short = env.submit_unproven_with(list, 4, &[0, 1, 3], &good, rng);
+    let short = env.submit_unproven_with(list, 4, &SHORT, &good, rng);
     let spend =
         transaction_compute_spend_in_microcredits(env.vm.process(), &short, ConsensusVersion::latest()).unwrap();
     let limit = consensus_config_value_by_version!(CurrentNetwork, TRANSACTION_SPEND_LIMIT, ConsensusVersion::latest())
@@ -1482,7 +1504,7 @@ fn test_deployment_freeze_submit_votes_stake_changes() {
         FreezeVote { network_id: CurrentNetwork::ID, action: ACTION_FREEZE, duration: 200, nonce: 0, expires: 1_000 }
             .literal();
     let at_threshold = env.sign_list(&list, &QUORUM, &literal, rng);
-    let below_threshold = env.sign_list(&list, &[0, 1, 3], &literal, rng);
+    let below_threshold = env.sign_list(&list, &SHORT, &literal, rng);
 
     // A delegator bonds the minimum delegation to validator 3, before the activation block.
     bond_delegator(&env, 3, rng);
@@ -1671,15 +1693,9 @@ fn test_deployment_freeze_votes_full_committee() {
     assert_eq!(env.nonce(), 2);
 }
 
-/// The validators that hold one microcredit below the quorum threshold.
-const SHORT: [usize; 3] = [0, 1, 3];
-
 /// Reads the committed `freeze[1u8]` and `nonce[1u8]`, the switch of `varuna`.
 fn varuna_switch(env: &Env) -> (Option<Value<CurrentNetwork>>, Option<Value<CurrentNetwork>>) {
-    let read = |mapping: &str| {
-        env.mapping(PROTOCOL_CONTROLS_PROGRAM_ID, mapping, control_key(ProofSystem::Varuna.control_key()))
-    };
-    (read(FREEZE_MAPPING), read(NONCE_MAPPING))
+    env.read_control(ProofSystem::Varuna.control_key())
 }
 
 /// The built-in vote: a freeze passes at the threshold and fails one microcredit below. A stale
@@ -1928,14 +1944,14 @@ fn test_deployment_freeze_vote_matches_submit_votes() {
     // A freeze in force, one that waits for its start, one in its last block, one that has ended, and a thawed one.
     let windows = [(10, 1_000), (50, 1_000), (5, height + 1), (5, height), (0, 0)];
     for (start, end) in windows {
-        env.write_control(FreezeWindow { start, end }, 3);
+        env.write_control(DEPLOYMENT_FREEZE_KEY, FreezeWindow { start, end }, 3);
         assert!(compare(freeze(200, 3), &QUORUM, rng), "window {start}..{end}");
         assert!(compare(freeze(FREEZE_DELAY + 1, 3), &QUORUM, rng), "window {start}..{end}");
         assert!(compare(thaw(3), &QUORUM, rng), "window {start}..{end}");
     }
 
     // Each failure on the message, on a freeze in force.
-    env.write_control(FreezeWindow { start: 10, end: 1_000 }, 3);
+    env.write_control(DEPLOYMENT_FREEZE_KEY, FreezeWindow { start: 10, end: 1_000 }, 3);
     let good = freeze(200, 3);
     let failing = [
         FreezeVote { network_id: CurrentNetwork::ID + 1, ..good },
@@ -1953,12 +1969,12 @@ fn test_deployment_freeze_vote_matches_submit_votes() {
     }
     assert!(!compare(good, &SHORT, rng));
     // The nonce cannot move past its greatest value.
-    env.write_control(FreezeWindow { start: 10, end: 1_000 }, u64::MAX);
+    env.write_control(DEPLOYMENT_FREEZE_KEY, FreezeWindow { start: 10, end: 1_000 }, u64::MAX);
     assert!(!compare(freeze(200, u64::MAX), &QUORUM, rng));
     assert!(!compare(thaw(u64::MAX), &QUORUM, rng));
 
     // The renewal of a freeze in force, added to the ledger: the window and the nonce are those of the program.
-    env.write_control(FreezeWindow { start: 10, end: 1_000 }, 3);
+    env.write_control(DEPLOYMENT_FREEZE_KEY, FreezeWindow { start: 10, end: 1_000 }, 3);
     assert!(compare(good, &QUORUM, rng));
     let renewal = env.builtin_vote(&QUORUM, good, 0, rng);
     let block = env.add_block(std::slice::from_ref(&renewal), rng);
