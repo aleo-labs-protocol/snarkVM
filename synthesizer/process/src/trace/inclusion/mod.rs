@@ -405,6 +405,7 @@ mod tests {
     };
     use snarkvm_algorithms::r1cs::{ConstraintSynthesizer, TestConstraintSystem};
     use snarkvm_ledger_block::{Input, Output};
+    use snarkvm_synthesizer_snark::UniversalSRS;
 
     type CurrentNetwork = MainnetV0;
 
@@ -574,10 +575,10 @@ mod tests {
     /// and variable domains.
     ///
     /// Any change to the constraints, their order, or their variables or coefficients changes the digest. A change of
-    /// the digest means the shipped keys must be generated again. The test does not index the circuit, so it does not
-    /// show that the shipped verifying keys were generated from this constraint system: it checks only that their
-    /// sizes match it. `parameters/examples/inclusion.rs` generates the keys from the sample that
-    /// `sample_v2_assignment(1, 0, true, ..)` has the shape of.
+    /// the digest means the shipped keys must be generated again. The test checks only that the sizes of the shipped
+    /// verifying keys match the circuit; `test_inclusion_v2_verifying_keys_match_circuit` indexes it.
+    /// `parameters/examples/inclusion.rs` generates the keys from the sample that `sample_v2_assignment(1, 0, true, ..)`
+    /// has the shape of.
     #[test]
     fn test_inclusion_v2_circuit_size() -> Result<()> {
         let rng = &mut TestRng::default();
@@ -665,12 +666,21 @@ mod tests {
         compare_constraints(&key_sample, &high)?;
 
         // The testnet circuit has the constraint system of the mainnet circuit, so one key serves both.
+        compare_constraints(&key_sample, &sample_testnet_v2_assignment(rng)?)?;
+        Ok(())
+    }
+
+    /// Returns the testnet inclusion V2 assignment of a global record in a tree of one leaf, with the upgrade check
+    /// passed at an upgrade leaf index of zero.
+    fn sample_testnet_v2_assignment(
+        rng: &mut TestRng,
+    ) -> Result<circuit::Assignment<<TestnetV0 as Environment>::Field>> {
         let commitment = Field::<TestnetV0>::rand(rng);
         let leaf = commitment.to_bits_le();
         let tree = TestnetV0::merkle_tree_bhp::<COMMITMENTS_DEPTH>(std::slice::from_ref(&leaf))?;
         let gamma = Group::<TestnetV0>::rand(rng);
         let serial_number = Record::<TestnetV0, Plaintext<TestnetV0>>::serial_number_from_gamma(&gamma, commitment)?;
-        let testnet = InclusionV2Assignment::<TestnetV0>::new_global(
+        InclusionV2Assignment::<TestnetV0>::new_global(
             tree.prove(0, &leaf)?,
             commitment,
             gamma,
@@ -680,8 +690,21 @@ mod tests {
             true,
             0,
         )
-        .to_circuit_assignment::<AleoTestnetV0>()?;
-        compare_constraints(&key_sample, &testnet)?;
+        .to_circuit_assignment::<AleoTestnetV0>()
+    }
+
+    /// The shipped inclusion V2 verifying keys are the keys of this circuit, indexed with the universal SRS. The
+    /// networks read a shipped key from its second byte on, past the version byte of `VerifyingKey`.
+    #[test]
+    fn test_inclusion_v2_verifying_keys_match_circuit() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let mainnet = sample_v2_assignment(1, 0, true, rng)?.to_circuit_assignment::<AleoV0>()?;
+        let (_, verifying_key) = UniversalSRS::<MainnetV0>::load()?.to_circuit_key("inclusion_v2", &mainnet)?;
+        assert_eq!(verifying_key.deref().to_bytes_le()?, MainnetV0::inclusion_v2_verifying_key().to_bytes_le()?);
+
+        let testnet = sample_testnet_v2_assignment(rng)?;
+        let (_, verifying_key) = UniversalSRS::<TestnetV0>::load()?.to_circuit_key("inclusion_v2", &testnet)?;
+        assert_eq!(verifying_key.deref().to_bytes_le()?, TestnetV0::inclusion_v2_verifying_key().to_bytes_le()?);
         Ok(())
     }
 
