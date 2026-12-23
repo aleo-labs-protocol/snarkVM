@@ -25,7 +25,7 @@
 
 use super::{
     test_deployment_freeze::{Env, outcome, sign_literal, small_program},
-    test_proofless_execution::CreditsCall,
+    test_proofless_execution::{CreditsCall, speculate_with_spend_limit},
     test_proofless_staking::{entry, proofless_execution, value},
     *,
 };
@@ -1909,4 +1909,22 @@ fn test_protocol_vote_duplicate_candidates_confirm_once() {
     assert_eq!(confirmed_of(&block, &first).transaction(), &first);
     assert_eq!(switch_nonce(&env), 1);
     assert_eq!(env.public_balance(env.address(0)), balance_before - *first.fee_amount().unwrap());
+}
+
+/// Before the proof switch version, speculation aborts a vote on its own, without the checks at inclusion,
+/// and confirms nothing.
+#[test]
+#[ignore = "slow"]
+fn test_protocol_vote_before_the_version_is_aborted_by_speculation_alone() {
+    let rng = &mut TestRng::default();
+    let env = Env::new(rng);
+    env.advance_to(activation_height() - 2, rng);
+    assert!(CurrentNetwork::CONSENSUS_VERSION(env.height() + 1).unwrap() < PROOF_SWITCH_CONSENSUS_VERSION);
+
+    let vote = submit(&env, &QUORUM, disable(&env), 1, rng);
+    let (_, confirmed, aborted) = speculate_with_spend_limit(&env, std::slice::from_ref(&vote), u64::MAX);
+    assert!(confirmed.is_empty());
+    assert_eq!(aborted.len(), 1);
+    assert_eq!(aborted[0].0.id(), vote.id());
+    assert!(aborted[0].1.contains("Built-in 'protocol_vote' transactions are inactive"), "{}", aborted[0].1);
 }
