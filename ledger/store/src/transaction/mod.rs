@@ -216,8 +216,12 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
                 }
                 Transaction::Builtin(id, _) => {
                     // A built-in transaction keeps its ID when it is rejected, so a second insert of the same ID is
-                    // a bug.
-                    ensure!(!self.id_map().contains_key_speculative(id)?, "Built-in transaction '{id}' already stored");
+                    // a bug. The committed map answers with one lookup: `Transactions` holds an ID once, and a
+                    // batch inserts the transactions of one block.
+                    //
+                    // Hazard: this does not see the pending batch. A batch that inserts two blocks would hide a
+                    // duplicate, and a batch that removes an ID and inserts it again would be refused.
+                    ensure!(!self.id_map().contains_key_confirmed(id)?, "Built-in transaction '{id}' already stored");
                     // Store the transaction type.
                     self.id_map().insert(*id, TransactionType::Builtin)?;
                     // Store the built-in transaction.
