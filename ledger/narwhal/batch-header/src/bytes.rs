@@ -14,6 +14,62 @@
 // limitations under the License.
 
 use super::*;
+use console::account::IdentitySignature;
+
+/// The first occurrence of each validator key in a version 3 subdag carries a full signature.
+/// A reference names an earlier key, including its scheme and receiving commitment. The table
+/// belongs to one subdag and conveys no trust in the keys or signatures.
+#[derive(Default)]
+pub struct SubdagKeys(IndexSet<Vec<u8>>);
+
+impl SubdagKeys {
+    const REFERENCE: u8 = 3;
+
+    fn split(signature: &IdentitySignature) -> (&[u8], &[u8]) {
+        let (_, _, raw) = signature.parts();
+        signature.as_bytes().split_at(signature.as_bytes().len() - raw.len())
+    }
+
+    pub fn write<N: Network>(&mut self, signature: &AccountSignature<N>, mut writer: impl Write) -> IoResult<()> {
+        if let AccountSignature::New(sig) = signature {
+            let (prefix, raw) = Self::split(sig);
+            if let Some(index) = self.0.get_index_of(prefix) {
+                Self::REFERENCE.write_le(&mut writer)?;
+                u16::try_from(index).map_err(io_error)?.write_le(&mut writer)?;
+                return writer.write_all(raw);
+            }
+            self.insert(prefix)?;
+        }
+        signature.write_le(writer)
+    }
+
+    fn insert(&mut self, prefix: &[u8]) -> IoResult<()> {
+        if self.0.len() > usize::from(u16::MAX) || !self.0.insert(prefix.to_vec()) {
+            return Err(error("Excess or repeated validator key in subdag"));
+        }
+        Ok(())
+    }
+
+    pub fn read<N: Network>(
+        &mut self,
+        mut reader: impl Read,
+        unchecked: bool,
+        cache: &mut ComputeKeyCache<N>,
+    ) -> IoResult<AccountSignature<N>> {
+        let tag = u8::read_le(&mut reader)?;
+        if tag == Self::REFERENCE {
+            let index = usize::from(u16::read_le(&mut reader)?);
+            let prefix = self.0.get_index(index).ok_or_else(|| error("Unknown subdag validator key"))?;
+            let signature = IdentitySignature::read_le(prefix.as_slice().chain(reader))?;
+            return Ok(AccountSignature::New(signature));
+        }
+        let signature = AccountSignature::read_le_with_cache([tag].as_slice().chain(reader), unchecked, cache)?;
+        if let AccountSignature::New(sig) = &signature {
+            self.insert(Self::split(sig).0)?;
+        }
+        Ok(signature)
+    }
+}
 
 /// Reads a batch from a frame whose length is known to the enclosing format.
 pub struct BatchFrame<T>(pub T);
@@ -58,7 +114,7 @@ impl<N: Network> BatchHeader<N> {
         unchecked: bool,
         cache: &mut ComputeKeyCache<N>,
     ) -> IoResult<Self> {
-        Self::read_for_certificate(&mut reader, unchecked, false, cache)
+        Self::read_for_certificate(&mut reader, unchecked, false, cache, None)
     }
 
     /// A subdag can defer identity checks until the ledger has the historical committee.
@@ -68,6 +124,7 @@ impl<N: Network> BatchHeader<N> {
         unchecked: bool,
         defer: bool,
         cache: &mut ComputeKeyCache<N>,
+        keys: Option<&mut SubdagKeys>,
     ) -> IoResult<Self> {
         // Read the version.
         let version = u8::read_le(&mut reader)?;
@@ -139,7 +196,10 @@ impl<N: Network> BatchHeader<N> {
         }
 
         let batch = if let Some(genesis) = genesis {
-            let signature = AccountSignature::read_le(&mut reader)?;
+            let signature = match keys {
+                Some(keys) => keys.read(&mut reader, unchecked, cache)?,
+                None => AccountSignature::read_le(&mut reader)?,
+            };
             if unchecked || defer {
                 Self::check_batch_bounds(round, &transmission_ids, &previous_certificate_ids).map_err(io_error)?;
                 if signature.identity().map_err(io_error)? != author {
@@ -233,7 +293,14 @@ impl<N: Network> FromBytes for BatchHeader<N> {
 
 impl<N: Network> ToBytes for BatchHeader<N> {
     /// Writes the batch header to the buffer.
-    fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
+    fn write_le<W: Write>(&self, writer: W) -> IoResult<()> {
+        self.write_for_certificate(writer, None)
+    }
+}
+
+impl<N: Network> BatchHeader<N> {
+    #[doc(hidden)]
+    pub fn write_for_certificate(&self, mut writer: impl Write, keys: Option<&mut SubdagKeys>) -> IoResult<()> {
         // Write the version.
         if let Some(genesis) = self.genesis_hash() {
             2u8.write_le(&mut writer)?;
@@ -271,7 +338,10 @@ impl<N: Network> ToBytes for BatchHeader<N> {
         // Write the signature.
         match self.signature() {
             Some(signature) => signature.write_le(&mut writer),
-            None => self.signature.write_le(&mut writer),
+            None => match keys {
+                Some(keys) => keys.write(&self.signature, writer),
+                None => self.signature.write_le(writer),
+            },
         }
     }
 }
