@@ -142,11 +142,15 @@
 //! changed since the tree was built, with or without a stored root. A rebuild finds it where a root is
 //! stored, and the tree goes from file to file for as long as the store stops with a write of the file.
 //!
-//! A store writes the file only while the tip leaf of its block tree is the leaf of the stored
-//! watermark's block, and its tree has the stored watermark's number of leaves. The file then holds the
-//! tree that the store's inserts and removals built for the blocks up to the watermark. That is the tree
-//! of the leaf map, unless the tree in memory and the maps differed before the write: the writer does not
-//! compare them.
+//! A store writes the file only while its trees hold the stored blocks up to the stored watermark, and no
+//! others: the tip of its block tree is at the watermark's height, with the leaf of the watermark's block,
+//! the root of its block tree is the state root that storage holds for that height, and its tree has the
+//! watermark's number of leaves. The state root covers every block of the block tree. The tip leaf alone
+//! does not: an insert does not compare the previous hash of its block, so, while a batch is open, the
+//! trees can hold another block below a tip that matches. The file then holds the tree that the store's
+//! inserts and removals built for exactly the stored blocks up to the watermark. That is the tree of the
+//! leaf map, unless the tree in memory and the maps differed before the write: the writer does not compare
+//! them.
 //!
 //! A file that fails a check is no error of the open. An open that reaches the record commitments tree
 //! removes the file, whether it loaded the tree from it or not: a store that stops without writing a file
@@ -1094,7 +1098,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     /// Writes the record commitments tree to its cache file, from which the next open loads it. Writes
     /// nothing, and leaves a file from before in place, if the store keeps no cache file, if the tree is
     /// behind or has no leaves, or if the trees are not at the stored watermark: while a batch is open,
-    /// the trees hold blocks that the stored watermark does not, or lack blocks that it holds.
+    /// the trees hold blocks that the stored watermark does not, lack blocks that it holds, or hold another
+    /// block than a stored one at or below its height.
     ///
     /// A file from before is the tree of the watermark it names, and an open loads it only under that
     /// watermark.
@@ -1113,13 +1118,20 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             let Some(watermark) = get_commitments_watermark(&self.storage)? else {
                 return Ok(());
             };
-            // The file pairs the stored watermark with the tree in memory, so both must be at one block:
-            // the latest block of the trees is the watermark's, by its height and its leaf of the block
-            // tree, and the tree has the watermark's leaves. The proof is made only for the leaf that the
-            // block tree holds at the height, and hashes that leaf alone.
+            // The file pairs the stored watermark with the tree in memory, so the trees must hold the stored
+            // blocks up to the watermark, and no others: the latest block of the trees is the watermark's, by
+            // its height and its leaf of the block tree, the tree has the watermark's leaves, and the root of
+            // the block tree is the state root stored for the height. The proof is made only for the leaf
+            // that the block tree holds at the height, and hashes that leaf alone.
+            //
+            // The state root is the check of the blocks below the tip: an insert does not compare the
+            // previous hash of its block, so the trees can hold another block below a tip that matches.
+            // Under `dev_genesis_state_root`, height 0 stores a constant, and only the tip leaf is checked.
             let at_watermark = Some(watermark.height) == tip_height(&trees)?
                 && u64::try_from(tree.number_of_leaves())? == watermark.leaves
-                && trees.block.prove(usize::try_from(watermark.height)?, &watermark.block_hash.to_bits_le()).is_ok();
+                && trees.block.prove(usize::try_from(watermark.height)?, &watermark.block_hash.to_bits_le()).is_ok()
+                && self.storage.get_state_root(watermark.height)?
+                    == Some(stored_state_root(watermark.height, *trees.block.root()));
             // A tree without leaves has no leaf for the open to check, and is rebuilt at no cost.
             if !at_watermark || watermark.leaves == 0 {
                 return Ok(());
@@ -4470,6 +4482,72 @@ mod tests {
         store.cache_block_tree().unwrap();
         assert!(block_tree_cache_file(&storage_mode).exists());
         assert!(!cache_file(&storage_mode).exists());
+    }
+
+    /// Ensures the cache file is not written while the trees hold another block below the stored watermark's
+    /// block, and that block itself at the tip, as in a paused batch after a removal: the store does not
+    /// compare the previous hash of a block that it inserts. The other block has the record commitments of
+    /// the block it replaces, but for one leaf that an open does not check against the leaf map. A file
+    /// from before stays as it is, and the store, which stops with the batch unwritten, opens with the tree
+    /// of its blocks.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_cache_file_is_not_written_for_another_block_below_the_watermark() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let blocks = &blocks[..=23];
+        let leaves_below = leaves_of(&blocks[..22]).len();
+        let sample = sampled_leaves(leaves_of(blocks).len());
+        let changed = (leaves_below..leaves_of(&blocks[..=22]).len()).find(|index| !sample.contains(index)).unwrap();
+        let mut commitments = blocks[22].commitments().copied().collect::<Vec<_>>();
+        commitments[changed - leaves_below] = Field::rand(rng);
+        let fork = sample_block_with_commitments(&blocks[21], &commitments, rng);
+
+        for (anchor_height, file_from_before) in
+            [(None, false), (None, true), (Some(ANCHOR_HEIGHT), false), (Some(ANCHOR_HEIGHT), true)]
+        {
+            let case = format!("anchor height {anchor_height:?}, file from before: {file_from_before}");
+            let (store, storage_mode) = rocks_with(blocks, anchor_height);
+            if file_from_before {
+                store.cache_block_tree().unwrap();
+            }
+            let file = std::fs::read(cache_file(&storage_mode)).ok();
+            assert_eq!(file.is_some(), file_from_before);
+            let before = snapshot(&store);
+            let watermark = before.maps.watermark.unwrap();
+            let tree = nodes(&store);
+
+            // The trees hold the other block below the watermark's block, and are at the stored watermark
+            // by their tip and their number of leaves.
+            store.pause_atomic_writes().unwrap();
+            store.remove_last_n(2).unwrap();
+            store.insert(&fork).unwrap();
+            store.insert(&blocks[23]).unwrap();
+            assert_eq!(maps(&store.storage).watermark, Some(watermark));
+            {
+                let trees = store.trees.read();
+                assert_eq!(tip_height(&trees).unwrap(), Some(watermark.height));
+                assert!(trees.block.prove(23, &watermark.block_hash.to_bits_le()).is_ok());
+                let tree = trees.commitments.as_ref().unwrap();
+                assert_eq!(u64::try_from(tree.number_of_leaves()).unwrap(), watermark.leaves);
+            }
+            assert_ne!(nodes(&store), tree);
+            store.cache_block_tree().unwrap();
+            assert!(block_tree_cache_file(&storage_mode).exists(), "{case}");
+            assert_eq!(std::fs::read(cache_file(&storage_mode)).ok(), file, "{case}");
+
+            // The store stops with the batch unwritten, as in a crash. The block tree was cached with the
+            // other block.
+            store.abort_atomic();
+            store.unpause_atomic_writes::<true>().unwrap();
+            drop(store);
+            std::fs::remove_file(block_tree_cache_file(&storage_mode)).unwrap();
+            let (store, loads) = open_counting(&storage_mode, anchor_height);
+            assert_eq!(loads, if file_from_before { CACHED } else { REBUILT }, "{case}");
+            assert_eq!(snapshot(&store), before, "{case}");
+            assert_eq!(nodes(&store), tree, "{case}");
+            assert_tree_holds(&store, blocks, anchor_height);
+        }
     }
 
     /// Ensures a store over in-memory storage that is built with the `rocks` feature leaves the cache file
