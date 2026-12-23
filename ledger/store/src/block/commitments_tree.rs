@@ -64,8 +64,8 @@
 //! instance writes nothing, and its steps fail: it is *ready* only if it opens over checked maps that
 //! reach the latest block.
 //!
-//! A stored watermark that does not parse, of another length or with a mark that is neither 0 nor 1,
-//! says nothing about the maps. It is no error of the open: the open removes it as a watermark that
+//! A stored watermark that does not parse, of another length, as one without the byte of the mark, or
+//! with a mark that is neither 0 nor 1, says nothing about the maps. It is no error of the open: the open removes it as a watermark that
 //! does not match, and enters *behind*. On a secondary instance it stays, and every read of the stored
 //! watermark takes it for none.
 //!
@@ -221,8 +221,7 @@ impl<N: Network> Default for CommitmentsMapsWrite<N> {
 /// How far the maps reach: they hold every block up to `height`, whose hash is `block_hash`, and
 /// `leaves` leaves. Stored under [`BlockMetadataKey::CommitmentsTree`] as the little-endian `height`, the
 /// byte form of `block_hash`, the little-endian `leaves`, and one byte, 1 if `size_checked` and 0 if
-/// not. A stored watermark that ends after `leaves` is not checked. Any other stored value does not
-/// parse, and is no watermark: see [`get_commitments_watermark`].
+/// not. Any other stored value does not parse, and is no watermark: see [`get_commitments_watermark`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CommitmentsWatermark<N: Network> {
     pub(super) height: u32,
@@ -271,10 +270,7 @@ fn parse_commitments_watermark<N: Network>(bytes: &[u8]) -> Result<CommitmentsWa
     let height = u32::read_le(&mut reader)?;
     let block_hash = N::BlockHash::read_le(&mut reader)?;
     let leaves = u64::read_le(&mut reader)?;
-    let size_checked = match reader.is_empty() {
-        true => false,
-        false => bool::read_le(&mut reader)?,
-    };
+    let size_checked = bool::read_le(&mut reader)?;
     ensure!(reader.is_empty(), "{} trailing bytes", reader.len());
     Ok(CommitmentsWatermark { height, block_hash, leaves, size_checked })
 }
@@ -1537,7 +1533,7 @@ mod tests {
                 CommitmentsWatermark { height: rng.random(), block_hash, leaves: rng.random(), size_checked };
             set_commitments_watermark(&storage, Some(watermark)).unwrap();
             assert_eq!(get_commitments_watermark(&storage).unwrap(), Some(watermark));
-            // The mark is one byte after the fields a watermark without it has.
+            // The mark is one byte after the other fields.
             let bytes = stored();
             assert_eq!(bytes.len(), unmarked_len + 1);
             assert_eq!(bytes[unmarked_len], u8::from(size_checked));
@@ -1546,12 +1542,8 @@ mod tests {
             unmarked.extend(watermark.leaves.to_le_bytes());
             assert_eq!(bytes[..unmarked_len], unmarked[..]);
 
-            // Without the mark, the watermark is not checked.
-            metadata.insert(BlockMetadataKey::CommitmentsTree, unmarked.clone()).unwrap();
-            let read = get_commitments_watermark(&storage).unwrap();
-            assert_eq!(read, Some(CommitmentsWatermark { size_checked: false, ..watermark }));
-
             let malformed = [
+                unmarked.clone(),
                 unmarked[..unmarked_len - 1].to_vec(),
                 [&unmarked[..], &[2]].concat(),
                 [&unmarked[..], &[u8::MAX]].concat(),
@@ -3508,55 +3500,6 @@ mod tests {
         check_reopen_before_a_failing_size_check(open_fresh_rocks, reopen_rocks);
     }
 
-    /// Checks that a store whose watermark is stored without the checked mark, at the latest block, opens
-    /// behind, that one step runs the size check, stores the mark and makes the tree ready, and that the store
-    /// then reopens ready.
-    fn check_watermark_without_the_mark<B: BlockStorage<CurrentNetwork>>(
-        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
-        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
-    ) {
-        let rng = &mut TestRng::default();
-        let blocks = sample_chain(rng);
-        let tip = u32::try_from(blocks.len() - 1).unwrap();
-        let store = open();
-        for block in &blocks {
-            store.insert(block).unwrap();
-        }
-        let expected = snapshot(&store);
-        let stored = |store: &BlockStore<CurrentNetwork, B>| {
-            let metadata = store.storage.block_metadata_map();
-            metadata.get_confirmed(&BlockMetadataKey::CommitmentsTree).unwrap().unwrap().into_owned()
-        };
-        let marked = stored(&store);
-        let unmarked = marked[..marked.len() - 1].to_vec();
-        store.storage.block_metadata_map().insert(BlockMetadataKey::CommitmentsTree, unmarked.clone()).unwrap();
-
-        let store = reopen(store).unwrap();
-        assert!(!is_ready(&store));
-        assert_eq!(stored(&store), unmarked);
-        assert_eq!(store.advance_commitments_tree(1).unwrap(), ready_at(tip));
-        assert_eq!(size_checks(&store), 1);
-        assert_eq!(stored(&store), marked);
-        assert_eq!(snapshot(&store), expected);
-
-        let store = reopen(store).unwrap();
-        assert!(is_ready(&store));
-        assert_eq!(snapshot(&store), expected);
-    }
-
-    /// Ensures a watermark stored without the checked mark is not checked, with in-memory storage.
-    #[test]
-    fn test_watermark_without_the_mark() {
-        check_watermark_without_the_mark(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
-    }
-
-    /// Ensures a watermark stored without the checked mark is not checked, with RocksDB storage.
-    #[cfg(feature = "rocks")]
-    #[test]
-    fn test_watermark_without_the_mark_rocksdb() {
-        check_watermark_without_the_mark(open_fresh_rocks, reopen_rocks);
-    }
-
     /// Checks that a store synced from nothing by inserts has a checked watermark through inserts, direct
     /// and deferred, and removals, and reopens ready after them without a size check: after the first block,
     /// after more blocks, after a removal, and after the removal of every block and a new first block.
@@ -3714,6 +3657,7 @@ mod tests {
             ("no bytes", Vec::new()),
             ("cut short in the height", marked[..3].to_vec()),
             ("cut short in the leaves", marked[..unmarked - 1].to_vec()),
+            ("without the byte of the mark", marked[..unmarked].to_vec()),
             ("a mark that is neither 0 nor 1", [&marked[..unmarked], &[2]].concat()),
             ("one byte too long", [marked, &[0]].concat()),
             ("a block hash that is no field element", other_block_hash),
