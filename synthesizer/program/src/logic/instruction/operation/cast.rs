@@ -225,6 +225,15 @@ impl<N: Network, const VARIANT: u8> CastOperation<N, VARIANT> {
         matches!(&self.cast_type, CastType::Plaintext(plaintext_type) if plaintext_type.contains_external_struct())
     }
 
+    /// Returns `true` if the instruction contains an array type with a size that exceeds the given maximum.
+    #[inline]
+    pub fn exceeds_max_array_size(&self, max_array_size: u32) -> bool {
+        // A cast into an array has one operand per element, whatever its declared length.
+        self.cast_type.exceeds_max_array_size(max_array_size)
+            || (matches!(self.cast_type, CastType::Plaintext(PlaintextType::Array(_)))
+                && self.operands.len() > max_array_size as usize)
+    }
+
     /// Validates the operands and destination for a DynamicRecord cast.
     /// Returns an error if the cast type is DynamicRecord and the operands/destination are invalid.
     fn validate_dynamic_record_cast(

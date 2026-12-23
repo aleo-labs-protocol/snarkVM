@@ -56,6 +56,7 @@ dev_skip_checks = [ ]
 # Helpers for tests. They are not part of the API, and semver does not cover them.
 test-helpers = [
   "snarkvm-console-account?/test-helpers",
+  "snarkvm-console-algorithms?/test-helpers",
   "snarkvm-console-network/test-helpers",
   "snarkvm-console-program?/test-helpers"
 ]

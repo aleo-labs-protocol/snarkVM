@@ -17,6 +17,8 @@ use crate::matches_type;
 
 use super::*;
 
+use std::{cell::Cell, rc::Rc};
+
 impl<N: Network> snarkvm_synthesizer_program::sealed_execution::Sealed for Stack<N> {}
 
 impl<N: Network> StackTrait<N> for Stack<N> {
@@ -435,8 +437,9 @@ impl<N: Network> StackTrait<N> for Stack<N> {
         store: &dyn FinalizeStoreTrait<N>,
         view_name: &Identifier<N>,
         inputs: Vec<Value<N>>,
+        stored_bits: &Rc<Cell<u64>>,
     ) -> Result<Vec<Value<N>>> {
-        crate::view::evaluate_view_inner(state, store, self, view_name, inputs)
+        crate::view::evaluate_view_inner(state, store, self, view_name, inputs, stored_bits)
     }
 }
 

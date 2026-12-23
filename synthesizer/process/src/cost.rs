@@ -733,6 +733,10 @@ const ECDSA_VERIFY_ETH_BASE_COST: u64 = 75_000;
 // `ecdsa.verify.digest` (9.00 on an AWS c7i.4xlarge).
 const ECDSA_VERIFY_P521_SHA512_BASE_COST: u64 = 540_000;
 
+// `ECDSA_VERIFY_BASE_COST` scaled by the finalize time of `mldsa65.verify` with a 32-byte message over that of
+// `ecdsa.verify.digest` (1.89 on an AWS c7i.4xlarge), rounded up to a multiple of 5,000.
+const MLDSA65_VERIFY_BASE_COST: u64 = 115_000;
+
 const SNARK_VERIFY_BASE_COST: u64 = 100_000;
 const SNARK_VERIFY_PER_BYTE_COST: u64 = 50;
 
@@ -816,8 +820,8 @@ fn cost_in_size<'a, N: Network>(
 }
 
 /// Returns the cost of a `SignatureVerify` instruction: the variant's base cost, plus a per-byte cost on the bytes
-/// of the message's raw bits, which are what the instruction hashes. The signature and the public key have fixed
-/// sizes, so they are covered by the base cost.
+/// of the raw bits of the message and the context, which are what the instruction hashes. The signature and the
+/// public key have fixed sizes, so they are covered by the base cost.
 fn signature_verify_cost<N: Network, const VARIANT: u8>(
     stack: &Stack<N>,
     finalize_types: &FinalizeTypes<N>,
@@ -825,14 +829,19 @@ fn signature_verify_cost<N: Network, const VARIANT: u8>(
 ) -> Result<u64> {
     let base_cost = match SignatureVerifyVariant::new(VARIANT) {
         SignatureVerifyVariant::P521Sha512 => ECDSA_VERIFY_P521_SHA512_BASE_COST,
+        SignatureVerifyVariant::MLDSA65 | SignatureVerifyVariant::MLDSA65Ctx => MLDSA65_VERIFY_BASE_COST,
     };
-    let message = verify.operands().get(2).ok_or_else(|| anyhow!("Instruction '{verify}' is missing its message"))?;
-    let FinalizeType::Plaintext(message_type) = finalize_types.get_type_from_operand(stack, message)? else {
-        bail!("Instruction '{verify}' expects a plaintext message");
-    };
-    // Type checking ensures that the raw bits are whole bytes.
-    let message_bytes = u64::try_from(SignatureVerify::<N, VARIANT>::message_size_in_bits(stack, &message_type)? / 8)?;
-    Ok(base_cost.saturating_add(HASH_PER_BYTE_COST.saturating_mul(message_bytes)))
+    let hashed = verify.operands().get(2..).ok_or_else(|| anyhow!("Instruction '{verify}' is missing its message"))?;
+    // Type checking ensures that the raw bits of the message and of the context are whole bytes.
+    let hashed_bits = hashed.iter().try_fold(0usize, |total, operand| {
+        let FinalizeType::Plaintext(plaintext_type) = finalize_types.get_type_from_operand(stack, operand)? else {
+            bail!("Instruction '{verify}' expects plaintext operands");
+        };
+        let size_in_bits = SignatureVerify::<N, VARIANT>::message_size_in_bits(stack, &plaintext_type)?;
+        total.checked_add(size_in_bits).ok_or_else(|| anyhow!("The size of '{verify}' overflowed"))
+    })?;
+    let hashed_bytes = u64::try_from(hashed_bits / 8)?;
+    Ok(base_cost.saturating_add(HASH_PER_BYTE_COST.saturating_mul(hashed_bytes)))
 }
 
 /// Returns the the cost of a command in a finalize scope.
@@ -864,16 +873,7 @@ pub fn cost_per_command<N: Network>(
         let FinalizeType::Plaintext(plaintext_type) = finalize_types.get_type_from_operand(stack, input)? else {
             bail!("Expected a plaintext hash input");
         };
-        let encoded_bits = plaintext_type.size_in_bits_with_context(
-            &StackRef::Internal(stack),
-            &|context| *context.program_id(),
-            &|context, name| context.program().get_struct(name).cloned(),
-            &|context, locator| {
-                let external = context.get_external_stack(locator.program_id())?;
-                let definition = external.program().get_struct(locator.resource())?.clone();
-                Ok((StackRef::External(external), definition))
-            },
-        )?;
+        let encoded_bits = stack.plaintext_type_size_in_bits(&plaintext_type, &mut HashMap::new())?;
         let encoded_bytes = u64::try_from(encoded_bits.div_ceil(8))?;
         let input_cost =
             encoded_bytes.checked_mul(byte_multiplier).ok_or_else(|| anyhow!("Hash input cost overflowed"))?;
@@ -1206,6 +1206,12 @@ pub fn cost_per_command<N: Network>(
         Command::Instruction(Instruction::IsNeq(_)) => Ok(500),
         Command::Instruction(Instruction::LessThan(_)) => Ok(500),
         Command::Instruction(Instruction::LessThanOrEqual(_)) => Ok(500),
+        Command::Instruction(Instruction::MLDSA65Verify(verify)) => {
+            signature_verify_cost(stack, finalize_types, verify)
+        }
+        Command::Instruction(Instruction::MLDSA65VerifyCtx(verify)) => {
+            signature_verify_cost(stack, finalize_types, verify)
+        }
         Command::Instruction(Instruction::Modulo(_)) => Ok(500),
         Command::Instruction(Instruction::Mul(mul)) => {
             // Ensure `mul` has exactly two operands.
@@ -1747,10 +1753,12 @@ finalize price:
 
     #[test]
     fn test_signature_verify_cost() -> Result<()> {
-        // Each case is an (opcode, signature type, public key type, base cost).
-        for (opcode, signature_type, public_key_type, base_cost) in
-            [("ecdsa.verify.p521.sha512", "[u8; 132u32]", "[u8; 67u32]", ECDSA_VERIFY_P521_SHA512_BASE_COST)]
-        {
+        // Each case is an (opcode, signature type, public key type, context operand, context size, base cost).
+        for (opcode, signature_type, public_key_type, context, context_bytes, base_cost) in [
+            ("ecdsa.verify.p521.sha512", "[u8; 132u32]", "[u8; 67u32]", "", 0, ECDSA_VERIFY_P521_SHA512_BASE_COST),
+            ("mldsa65.verify", "[u8; 3309u32]", "[u8; 1952u32]", "", 0, MLDSA65_VERIFY_BASE_COST),
+            ("mldsa65.verify.ctx", "[u8; 3309u32]", "[u8; 1952u32]", " r2", 6, MLDSA65_VERIFY_BASE_COST),
+        ] {
             // `outer` holds a struct that only the imported program declares.
             let shapes = Program::<MainnetV0>::from_str(
                 r"
@@ -1789,10 +1797,10 @@ finalize verify:
     input r3 as [[u16; 2u32]; 2u32].public;
     input r4 as [boolean; 8u32].public;
     input r5 as shapes.aleo/outer.public;
-    {opcode} r0 r1 r2 into r6;
-    {opcode} r0 r1 r3 into r7;
-    {opcode} r0 r1 r4 into r8;
-    {opcode} r0 r1 r5 into r9;
+    {opcode} r0 r1 r2{context} into r6;
+    {opcode} r0 r1 r3{context} into r7;
+    {opcode} r0 r1 r4{context} into r8;
+    {opcode} r0 r1 r5{context} into r9;
 "
             ))?;
             let process = Process::<MainnetV0>::load()?;
@@ -1801,7 +1809,7 @@ finalize verify:
             let function_name = Identifier::from_str("verify")?;
             let finalize = stack.get_function_ref(&function_name)?.finalize_logic().unwrap();
             let finalize_types = stack.get_finalize_types(&function_name)?;
-            // Only the message is priced, by the bytes of its raw bits.
+            // Only the message and the context are priced, by the bytes of their raw bits.
             for (command, message_bytes) in finalize.commands().iter().zip_eq([6, 8, 1, 1]) {
                 let cost = cost_per_command(
                     &stack,
@@ -1810,7 +1818,7 @@ finalize verify:
                     ConsensusFeeVersion::V3,
                     Some(ConsensusVersion::V25),
                 )?;
-                assert_eq!(cost, base_cost + HASH_PER_BYTE_COST * message_bytes, "{command}");
+                assert_eq!(cost, base_cost + HASH_PER_BYTE_COST * (message_bytes + context_bytes), "{command}");
             }
         }
         Ok(())
