@@ -113,11 +113,15 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// `committee` holds the committee that the tally of a protocol vote builds (see
     /// `tally_protocol_vote`). The caller passes `None` for the first built-in of a block, and the
     /// same value for every later built-in of that block.
+    ///
+    /// `balance_after_fee` is the result of `builtin_balance_after_fee` for `signed`, if the caller read
+    /// it with no write to the finalize store since. `None` reads it here.
     pub(super) fn finalize_builtin(
         &self,
         signed: &SignedBuiltin<N>,
         state: FinalizeGlobalState,
         committee: &mut Option<Committee<N>>,
+        balance_after_fee: Option<u64>,
     ) -> Result<IntentOutcome<N>> {
         let height = state.block_height();
         let body = &signed.body;
@@ -127,8 +131,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             body.function_name()
         );
         let description = format!("built-in '{}'", body.function_name());
-        self.finalize_intent(&body.header, body.minimum_base_fee()?, &description, None, || match &body.action {
-            BuiltinAction::ProtocolVote(vote) => self.finalize_builtin_protocol_vote(vote, state, committee),
+        self.finalize_intent(&body.header, body.minimum_base_fee()?, &description, balance_after_fee, || {
+            match &body.action {
+                BuiltinAction::ProtocolVote(vote) => self.finalize_builtin_protocol_vote(vote, state, committee),
+            }
         })
     }
 }
