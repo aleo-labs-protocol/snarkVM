@@ -308,6 +308,8 @@ impl<N: Network> Trace<N> {
 
     /// Checks the proof for the execution.
     /// Note: This does *not* check that the global state root exists in the ledger.
+    /// With `InclusionVersion::V2` the root is the record commitments root. The caller must then look for it among the
+    /// record commitments roots of the ledger only, and not among its state roots.
     pub fn verify_execution_proof(
         locator: &str,
         varuna_version: VarunaVersion,
@@ -343,6 +345,8 @@ impl<N: Network> Trace<N> {
 
     /// Checks the proof for the fee.
     /// Note: This does *not* check that the global state root exists in the ledger.
+    /// With `InclusionVersion::V2` the root is the record commitments root. The caller must then look for it among the
+    /// record commitments roots of the ledger only, and not among its state roots.
     pub fn verify_fee_proof(
         varuna_version: VarunaVersion,
         inclusion_version: InclusionVersion,
@@ -489,6 +493,8 @@ impl<N: Network> Trace<N> {
 
     /// Checks the proof for the given inputs.
     /// Note: This does *not* check that the global state root exists in the ledger.
+    /// With `InclusionVersion::V2` the root is the record commitments root. The caller must then look for it among the
+    /// record commitments roots of the ledger only, and not among its state roots.
     fn verify_batch<'a>(
         locator: &str,
         varuna_version: VarunaVersion,
