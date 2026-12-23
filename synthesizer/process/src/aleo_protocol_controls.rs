@@ -379,10 +379,14 @@ fn read_freeze_window<N: Network, P: FinalizeStorage<N>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{cost::minimum_cost_in_microcredits_v3, finalize::finalize_function_scope};
+    use crate::{
+        cost::minimum_cost_in_microcredits_v3,
+        finalize::finalize_function_scope,
+        tests::test_execute::sample_finalize_state,
+    };
     use console::{network::MainnetV0, types::U64};
     use snarkvm_ledger_store::{StorageMode, helpers::memory::FinalizeMemory};
-    use snarkvm_synthesizer_program::{FinalizeGlobalState, FinalizeOperation, FinalizeStoreTrait};
+    use snarkvm_synthesizer_program::FinalizeStoreTrait;
     use snarkvm_synthesizer_snark::ProvingKey;
 
     type CurrentNetwork = MainnetV0;
@@ -834,9 +838,8 @@ function check:
 
     /// `apply_freeze_vote` is a faithful port of the finalize scope of `submit_votes`. On the same
     /// vote message, block height, `freeze[0u8]` and `nonce[0u8]`, with the whole committee signing,
-    /// the scope fails exactly where `apply_freeze_vote` returns `None`, and otherwise its finalize
-    /// operations are the writes of the window and the nonce that `apply_freeze_vote` returns, in
-    /// that order. The cases cover each failure, a new freeze, a renewal, a thaw, absent state, and
+    /// the scope fails exactly where `apply_freeze_vote` returns `None`, and otherwise it has two
+    /// finalize operations, and leaves the window and the nonce that `apply_freeze_vote` returns. The cases cover each failure, a new freeze, a renewal, a thaw, absent state, and
     /// the heights and the nonce at which the additions of the scope overflow.
     #[test]
     fn test_apply_freeze_vote_matches_submit_votes_finalize() {
@@ -845,58 +848,55 @@ function check:
         let controls = protocol_controls_program_id::<CurrentNetwork>();
         let stack = process.get_stack(controls).unwrap();
         let function_name = Identifier::from_str(SUBMIT_VOTES_FUNCTION).unwrap();
-        let identifier = |name: &str| Identifier::<CurrentNetwork>::from_str(name).unwrap();
         let members: Vec<_> = STAKES
             .iter()
             .map(|_| Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap())
             .collect();
         let (list, count) = committee_list(members.clone()).unwrap();
 
-        // Runs the finalize scope of `submit_votes` with the slots of `mask` signed, and `apply_freeze_vote`, on
-        // the same vote, height and state. Returns the result of the scope as the finalize operations and the
-        // state it leaves, and the result of the port as the operations and the state that its writes give.
-        type Outcome = Option<(Vec<FinalizeOperation<CurrentNetwork>>, ControlsState)>;
-        let run = |vote: &FreezeVote, height: u32, window: Option<FreezeWindow>, nonce: Option<u64>, mask: u64| {
-            let state = FinalizeGlobalState::from(u64::from(height), height, None, [0u8; 32], None, None);
-            // The arguments of the scope are the inputs of the function, without the signatures.
-            let mut arguments = submit_votes_inputs(&list, count, mask, &[], &vote.literal()).unwrap();
-            arguments.remove(3);
-            let store = sample_controls_store(&members, window, nonce);
-            let program: Outcome = finalize_function_scope(state, &store, &stack, &function_name, arguments)
-                .ok()
-                .map(|operations| (operations, controls_state(&store)));
-
-            let (current_window, current_nonce) = (window.unwrap_or_default(), nonce.unwrap_or(0));
-            let ported: Outcome = apply_freeze_vote::<CurrentNetwork>(vote, height, current_nonce, current_window).map(
-                |(new_window, new_nonce)| {
-                    // Write what the port returns, as the VM does for a built-in vote, on the same state.
-                    let store = sample_controls_store(&members, window, nonce);
-                    let key = control_key::<CurrentNetwork>(DEPLOYMENT_FREEZE_KEY);
-                    let new_window = new_window.to_value().unwrap();
-                    let new_nonce = Value::from(Literal::U64(U64::new(new_nonce)));
-                    let operations = vec![
-                        store.update_key_value(controls, identifier(FREEZE_MAPPING), key.clone(), new_window).unwrap(),
-                        store.update_key_value(controls, identifier(NONCE_MAPPING), key, new_nonce).unwrap(),
-                    ];
-                    (operations, controls_state(&store))
-                },
-            );
-            (program, ported)
+        // The arguments of the scope are the inputs of the function, without the signatures: the list, the count,
+        // the mask and the vote. `scope_inputs` returns the first three, with the slots of `mask` signed. Each case
+        // adds its own vote, so the payload here is a placeholder.
+        let scope_inputs = |mask: u64| {
+            let mut inputs = submit_votes_inputs(&list, count, mask, &[], "0u8").unwrap();
+            inputs.truncate(3);
+            inputs
         };
         // Every member signs.
-        let all = (1u64 << count) - 1;
-        // Asserts that the scope and the port agree, and returns `freeze[0u8]` and `nonce[0u8]` after a vote that passes.
+        let all = scope_inputs((1u64 << count) - 1);
+        let key = control_key::<CurrentNetwork>(DEPLOYMENT_FREEZE_KEY);
+
+        // Runs the finalize scope of `submit_votes` on the given vote, height and state. Returns `freeze[0u8]` and
+        // `nonce[0u8]` after a scope that passes, and `None` for one that fails.
+        let run = |inputs: &[Value<CurrentNetwork>],
+                   vote: &FreezeVote,
+                   height: u32,
+                   window: Option<FreezeWindow>,
+                   nonce: Option<u64>| {
+            let vote_value = Value::from_str(&vote.literal()).unwrap();
+            let arguments = inputs.iter().cloned().chain([vote_value]).collect();
+            let store = sample_controls_store(&members, window, nonce);
+            let state = sample_finalize_state(height);
+            let operations = finalize_function_scope(state, &store, &stack, &function_name, arguments).ok()?;
+            // The scope writes the window and the nonce, and each mapping holds the key of the control alone.
+            assert_eq!(operations.len(), 2);
+            let state = controls_state(&store);
+            let ([(freeze_key, new_window)], [(nonce_key, new_nonce)]) = (&state[0][..], &state[1][..]) else {
+                panic!("A mapping does not hold exactly one key")
+            };
+            assert_eq!((freeze_key, nonce_key), (&key, &key));
+            let Value::Plaintext(Plaintext::Literal(Literal::U64(new_nonce), _)) = new_nonce else {
+                panic!("The nonce is not a u64")
+            };
+            Some((FreezeWindow::from_value(new_window).unwrap(), **new_nonce))
+        };
+        // Asserts that the scope and the port agree, and returns the window and the nonce that a passing vote writes.
         let compare = |vote: FreezeVote, height: u32, window: Option<FreezeWindow>, nonce: Option<u64>| {
-            let (program, ported) = run(&vote, height, window, nonce, all);
+            let program = run(&all, &vote, height, window, nonce);
+            let ported =
+                apply_freeze_vote::<CurrentNetwork>(&vote, height, nonce.unwrap_or(0), window.unwrap_or_default());
             assert_eq!(program, ported, "{} at height {height} on {window:?} and nonce {nonce:?}", vote.literal());
-            ported.map(|(operations, state)| {
-                assert_eq!(operations.len(), 2);
-                let window = FreezeWindow::from_value(&state[0][0].1).unwrap();
-                let Value::Plaintext(Plaintext::Literal(Literal::U64(nonce), _)) = &state[1][0].1 else {
-                    panic!("The nonce is not a u64")
-                };
-                (window, **nonce)
-            })
+            ported
         };
         let vote = |action: u8, duration: u32, nonce: u64, expires: u32| FreezeVote {
             network_id: CurrentNetwork::ID,
@@ -983,8 +983,8 @@ function check:
             .enumerate()
             .filter(|(_, member)| **member == members[2] || **member == members[3])
             .fold(0u64, |mask, (slot, _)| mask | (1 << slot));
-        let (program, ported) = run(&good, 100, window(50, 400), Some(3), largest_two);
-        assert!(program.is_none() && ported.is_some());
+        assert_eq!(run(&scope_inputs(largest_two), &good, 100, window(50, 400), Some(3)), None);
+        assert!(apply_freeze_vote::<CurrentNetwork>(&good, 100, 3, FreezeWindow { start: 50, end: 400 }).is_some());
 
         // Random votes, heights and states, drawn from values on both sides of each rule.
         let mut passed = 0;

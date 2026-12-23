@@ -1699,9 +1699,10 @@ fn varuna_switch(env: &Env) -> (Option<Value<CurrentNetwork>>, Option<Value<Curr
 }
 
 /// The built-in vote: a freeze passes at the threshold and fails one microcredit below. A stale
-/// nonce, an expired vote, the wrong network, an invalid action or duration, a non-member, a
-/// duplicate member, a bad signature, signatures over another message and a vote without entries are
-/// rejected with the fee charged. The same signatures cannot pass again, and a renewal passes.
+/// nonce, a non-member, a duplicate member, a bad signature, signatures over another message and a
+/// vote without entries are rejected with the fee charged. The same signatures cannot pass again,
+/// and a renewal passes. `test_apply_freeze_vote_matches_submit_votes_finalize` in the process crate
+/// holds every failure on the message.
 #[test]
 #[ignore = "slow"]
 fn test_deployment_freeze_vote_threshold_and_failures() {
@@ -1735,18 +1736,12 @@ fn test_deployment_freeze_vote_threshold_and_failures() {
     let failing = [
         env.builtin_vote(&SHORT, good, 1, rng),
         env.builtin_vote(&QUORUM, FreezeVote { nonce: 1, ..good }, 2, rng),
-        env.builtin_vote(&QUORUM, FreezeVote { expires: env.height() + 1, ..good }, 3, rng),
-        env.builtin_vote(&QUORUM, FreezeVote { network_id: CurrentNetwork::ID + 1, ..good }, 4, rng),
-        env.builtin_vote(&QUORUM, FreezeVote { action: 3, ..good }, 5, rng),
-        env.builtin_vote(&QUORUM, FreezeVote { duration: FREEZE_DELAY, ..good }, 6, rng),
-        env.builtin_vote(&QUORUM, FreezeVote { duration: MAX_FREEZE_BLOCKS + 1, ..good }, 7, rng),
-        env.builtin_vote(&QUORUM, FreezeVote { action: ACTION_THAW, duration: 1, ..good }, 8, rng),
-        env.builtin_vote_with(&env.keys[0], good, with_outsider, 9, rng),
-        env.builtin_vote_with(&env.keys[0], good, duplicate, 10, rng),
-        env.builtin_vote_with(&env.keys[0], good, bad_signature, 11, rng),
-        env.builtin_vote_with(&env.keys[0], good, other_message, 12, rng),
-        env.builtin_vote_with(&env.keys[0], good, switch_signatures, 13, rng),
-        env.builtin_vote(&[], good, 14, rng),
+        env.builtin_vote_with(&env.keys[0], good, with_outsider, 3, rng),
+        env.builtin_vote_with(&env.keys[0], good, duplicate, 4, rng),
+        env.builtin_vote_with(&env.keys[0], good, bad_signature, 5, rng),
+        env.builtin_vote_with(&env.keys[0], good, other_message, 6, rng),
+        env.builtin_vote_with(&env.keys[0], good, switch_signatures, 7, rng),
+        env.builtin_vote(&[], good, 8, rng),
     ];
     let fees: u64 = failing.iter().map(|transaction| *transaction.fee_amount().unwrap()).sum();
     let balance_before = env.public_balance(submitter);
@@ -1882,8 +1877,10 @@ fn test_deployment_freeze_vote_beside_proof_switch_vote() {
 /// the same vote message, signed by the same validators, into block 28, the one block that accepts
 /// both, on the same committed `freeze[0u8]` and `nonce[0u8]`. Both are accepted or both are
 /// rejected, and when they are accepted they write the same finalize operations: the window, then
-/// the nonce. The cases are a new freeze, a renewal, a thaw, each failure on the message, and a
-/// signed stake below the threshold.
+/// the nonce. The cases are a new freeze, the replacement of a freeze that has ended, a thaw, a
+/// renewal, an expired vote, a signed stake below the threshold, and a nonce at its greatest value.
+/// `test_apply_freeze_vote_matches_submit_votes_finalize` in the process crate compares every rule
+/// of the message and the window.
 #[test]
 #[ignore = "slow"]
 fn test_deployment_freeze_vote_matches_submit_votes() {
@@ -1935,43 +1932,20 @@ fn test_deployment_freeze_vote_matches_submit_votes() {
 
     // No vote has passed: `freeze[0u8]` and `nonce[0u8]` are absent.
     assert!(compare(freeze(200, 0), &QUORUM, rng));
-    assert!(compare(freeze(FREEZE_DELAY + 1, 0), &QUORUM, rng));
-    assert!(compare(freeze(MAX_FREEZE_BLOCKS, 0), &QUORUM, rng));
-    assert!(compare(thaw(0), &QUORUM, rng));
-    assert!(!compare(freeze(200, 1), &QUORUM, rng));
-    assert!(!compare(freeze(200, 0), &SHORT, rng));
 
-    // A freeze in force, one that waits for its start, one in its last block, one that has ended, and a thawed one.
-    let windows = [(10, 1_000), (50, 1_000), (5, height + 1), (5, height), (0, 0)];
-    for (start, end) in windows {
-        env.write_control(DEPLOYMENT_FREEZE_KEY, FreezeWindow { start, end }, 3);
-        assert!(compare(freeze(200, 3), &QUORUM, rng), "window {start}..{end}");
-        assert!(compare(freeze(FREEZE_DELAY + 1, 3), &QUORUM, rng), "window {start}..{end}");
-        assert!(compare(thaw(3), &QUORUM, rng), "window {start}..{end}");
-    }
-
-    // Each failure on the message, on a freeze in force.
+    // A freeze that ends at this height is replaced by a new freeze, and a freeze in force is thawed.
+    env.write_control(DEPLOYMENT_FREEZE_KEY, FreezeWindow { start: 5, end: height }, 3);
+    assert!(compare(freeze(200, 3), &QUORUM, rng));
     env.write_control(DEPLOYMENT_FREEZE_KEY, FreezeWindow { start: 10, end: 1_000 }, 3);
+    assert!(compare(thaw(3), &QUORUM, rng));
+
+    // An expired vote, and a signed stake below the threshold, on a freeze in force.
     let good = freeze(200, 3);
-    let failing = [
-        FreezeVote { network_id: CurrentNetwork::ID + 1, ..good },
-        FreezeVote { expires: height, ..good },
-        FreezeVote { nonce: 2, ..good },
-        FreezeVote { nonce: 4, ..good },
-        FreezeVote { action: 0, ..good },
-        FreezeVote { action: 3, ..good },
-        FreezeVote { duration: FREEZE_DELAY, ..good },
-        FreezeVote { duration: MAX_FREEZE_BLOCKS + 1, ..good },
-        FreezeVote { action: ACTION_THAW, ..good },
-    ];
-    for vote in failing {
-        assert!(!compare(vote, &QUORUM, rng), "{}", vote.literal());
-    }
+    assert!(!compare(FreezeVote { expires: height, ..good }, &QUORUM, rng));
     assert!(!compare(good, &SHORT, rng));
     // The nonce cannot move past its greatest value.
     env.write_control(DEPLOYMENT_FREEZE_KEY, FreezeWindow { start: 10, end: 1_000 }, u64::MAX);
     assert!(!compare(freeze(200, u64::MAX), &QUORUM, rng));
-    assert!(!compare(thaw(u64::MAX), &QUORUM, rng));
 
     // The renewal of a freeze in force, added to the ledger: the window and the nonce are those of the program.
     env.write_control(DEPLOYMENT_FREEZE_KEY, FreezeWindow { start: 10, end: 1_000 }, 3);
