@@ -979,6 +979,18 @@ mod tests {
             let (transaction, _) = transaction_of(freeze, count, rng);
             let bytes = transaction.to_bytes_le().unwrap();
             assert_eq!(Transaction::<CurrentNetwork>::from_bytes_le(&bytes).unwrap(), transaction);
+            // A decode of the whole transaction refuses a trailing byte. A read from a stream leaves it there.
+            let extra_byte = [&bytes[..], &[0]].concat();
+            for result in [
+                Transaction::<CurrentNetwork>::from_bytes_le(&extra_byte),
+                Transaction::<CurrentNetwork>::from_bytes_le_unchecked(&extra_byte),
+            ] {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("Trailing bytes in built-in transaction"), "{error}");
+            }
+            let mut stream = extra_byte.as_slice();
+            assert_eq!(Transaction::<CurrentNetwork>::read_le(&mut stream).unwrap(), transaction);
+            assert_eq!(stream, &[0]);
             assert_eq!(
                 bincode::deserialize::<Transaction<CurrentNetwork>>(&bincode::serialize(&transaction).unwrap())
                     .unwrap(),
