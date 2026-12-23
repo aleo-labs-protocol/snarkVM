@@ -4754,14 +4754,24 @@ mod tests {
 
     /// Ensures an open does not load a cache file that fails a check, rebuilds the tree from the leaf map
     /// instead, to the same tree, and removes the file: with roots stored from the anchor height, with no
-    /// root stored, and with no root stored but the root in the latest header.
+    /// root stored, and with no root stored but the root in the latest header. The chains have an odd
+    /// number of leaves, and an even one, after which the file of a tree with one leaf less has the length
+    /// of the store's file.
     #[cfg(feature = "rocks")]
     #[test]
     fn test_invalid_cache_file_falls_back_to_the_rebuild() {
         let rng = &mut TestRng::default();
         let plain = sample_chain(rng);
         let with_roots = sample_chain_with_roots(rng);
-        for (blocks, anchor_height) in [(&plain, Some(ANCHOR_HEIGHT)), (&plain, None), (&with_roots, None)] {
+        let even = &plain[..=22];
+        assert_eq!((leaves_of(&plain).len() % 2, leaves_of(even).len() % 2), (1, 0));
+        for (blocks, anchor_height) in [
+            (&plain[..], Some(ANCHOR_HEIGHT)),
+            (&plain[..], None),
+            (&with_roots[..], None),
+            (even, Some(ANCHOR_HEIGHT)),
+            (even, None),
+        ] {
             let leaves = leaves_of(blocks);
             let (store, storage_mode) = rocks_with(blocks, anchor_height);
             let before = snapshot(&store);
@@ -4775,6 +4785,10 @@ mod tests {
             let valid = std::fs::read(cache_file(&storage_mode)).unwrap();
 
             let mut caches = invalid_caches(&valid, watermark, &leaves, rng);
+            // A tree with one leaf less than an even number has as many nodes, so the length of its file
+            // does not show it.
+            let one_leaf_less = caches.iter().find(|(name, _)| *name == "a tree with one leaf less").unwrap();
+            assert_eq!(one_leaf_less.1.len() == valid.len(), leaves.len().is_multiple_of(2));
             // A changed leaf outside the sample changes the root, which only a stored root or a root in
             // the latest header shows.
             if has_stored_root || has_header_root {
