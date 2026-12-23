@@ -279,7 +279,8 @@ pub enum RecordsFilter<N: Network> {
 /// One step follows the other without a pause, with one exception.
 /// The tree becomes ready only while its maps reach the latest block and the store holds no block between
 /// its insert and its commit, which is the time of the finalize of that block.
-/// A step that finds the maps at the latest block and cannot make the tree ready returns at once.
+/// A step that finds the maps at the latest block and cannot make the tree ready writes nothing.
+/// The first such step counts the record commitments for the size check; each later one returns at once.
 /// After a second such step, the thread pauses for `COMMITMENTS_BUILD_STALL_PAUSE` before each next step,
 /// until a step changes the watermark or the latest block.
 ///
