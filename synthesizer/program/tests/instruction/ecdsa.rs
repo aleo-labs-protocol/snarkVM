@@ -187,6 +187,7 @@ pub fn sample_ecdsa_finalize_registers(
         *function_name,
         stack.get_finalize_types(function_name)?.clone(),
         Some(0u64),
+        Default::default(),
     );
 
     // Initialize the signature.
