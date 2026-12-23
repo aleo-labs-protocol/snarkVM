@@ -2851,6 +2851,57 @@ mod tests {
         check_ready_and_deferred_blocks(open_fresh_rocks, reopen_rocks);
     }
 
+    /// Checks that a block deferred during the count of the size check keeps the step from making its tree
+    /// ready. The step began its count while no block waited, so only its look before the install sees the
+    /// block, which is stored while the tree is behind. Once the block is committed, the steps add it to the
+    /// checked tree without a second count, and the result equals the maps inserts write.
+    fn check_deferred_block_during_the_count<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let store = reopen_behind(open(), &blocks[..20], &reopen);
+        let next = blocks[20].clone();
+        let mut deferred = false;
+        *store.after_commitments_count.lock() = Some(Box::new(move |store| {
+            if !deferred {
+                deferred = true;
+                store.pause_atomic_writes().unwrap();
+                store.insert_deferring_block_tree(&next).unwrap();
+            }
+        }));
+        while size_checks(&store) == 0 {
+            assert!(!store.advance_commitments_tree(STEP_HEIGHTS).unwrap().ready);
+        }
+        // The maps reach the latest block and the size check passed, but the deferred block waits.
+        for _ in 0..3 {
+            let progress = store.advance_commitments_tree(STEP_HEIGHTS).unwrap();
+            assert!(!progress.ready);
+            assert_eq!((progress.watermark_height, progress.tip_height), (Some(19), Some(19)));
+            assert!(!is_ready(&store));
+        }
+        store.commit_paused_writes_and_publish_block_tree(&blocks[20]).unwrap();
+        catch_up(&store, STEP_HEIGHTS).unwrap();
+        assert_eq!(size_checks(&store), 1);
+        assert_eq!(snapshot(&store), inserted_snapshot(&blocks[..=20], Some(ANCHOR_HEIGHT)));
+    }
+
+    /// Ensures a block deferred during the count of the size check keeps the tree behind until it is
+    /// committed, with in-memory storage.
+    #[test]
+    fn test_deferred_block_during_the_count() {
+        check_deferred_block_during_the_count(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
+    }
+
+    /// Ensures a block deferred during the count of the size check keeps the tree behind until it is
+    /// committed, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_deferred_block_during_the_count_rocksdb() {
+        check_deferred_block_during_the_count(open_fresh_rocks, reopen_rocks);
+    }
+
     /// Ensures every read of the record commitments tree fails while the tree is behind, before and after
     /// some steps, and succeeds once it is ready.
     #[test]
