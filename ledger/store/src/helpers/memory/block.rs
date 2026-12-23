@@ -78,9 +78,9 @@ pub struct BlockMemory<N: Network> {
     /// The commitment count map.
     commitment_count_map: MemoryMap<u32, u64>,
     /// The commitments root map.
-    commitments_root_map: MemoryMap<u32, Field<N>>,
+    commitments_root_map: MemoryMap<u32, CommitmentsRoot<N>>,
     /// The reverse commitments root map.
-    reverse_commitments_root_map: MemoryMap<Field<N>, u32>,
+    reverse_commitments_root_map: MemoryMap<CommitmentsRoot<N>, u32>,
     /// The reverse commitment leaf map.
     reverse_commitment_leaf_map: MemoryMap<Field<N>, u32>,
     /// The transaction store.
@@ -111,8 +111,8 @@ impl<N: Network> BlockStorage<N> for BlockMemory<N> {
     type BlockMetadataMap = MemoryMap<BlockMetadataKey, Vec<u8>>;
     type CommitmentLeafMap = MemoryMap<u32, Field<N>>;
     type CommitmentCountMap = MemoryMap<u32, u64>;
-    type CommitmentsRootMap = MemoryMap<u32, Field<N>>;
-    type ReverseCommitmentsRootMap = MemoryMap<Field<N>, u32>;
+    type CommitmentsRootMap = MemoryMap<u32, CommitmentsRoot<N>>;
+    type ReverseCommitmentsRootMap = MemoryMap<CommitmentsRoot<N>, u32>;
     type ReverseCommitmentLeafMap = MemoryMap<Field<N>, u32>;
     type TransactionStorage = TransactionMemory<N>;
     type TransitionStorage = TransitionMemory<N>;

@@ -533,7 +533,7 @@ fn test_check_next_block_rejects_a_beacon_block() {
 /// that header.
 fn with_commitments_root(
     block: &Block<CurrentNetwork>,
-    commitments_root: Option<Field<CurrentNetwork>>,
+    commitments_root: Option<CommitmentsRoot<CurrentNetwork>>,
 ) -> Result<Block<CurrentNetwork>> {
     let Authority::Quorum(subdag) = block.authority() else { bail!("The block is not a quorum block") };
     let header = Header::from(
@@ -584,7 +584,7 @@ fn test_check_next_block_rejects_a_commitments_root() -> Result<()> {
     assert_eq!(with_commitments_root(&block, block.header().commitments_root())?, block);
 
     // The copy with a version 2 header that differs only in its commitments root is rejected.
-    let block_with_root = with_commitments_root(&block, Some(Field::from_u64(1)))?;
+    let block_with_root = with_commitments_root(&block, Some(CommitmentsRoot::from(Field::from_u64(1))))?;
     assert_eq!(block_with_root.header().version(), 2);
     let error = ledger.check_next_block(&block_with_root, rng).unwrap_err();
     assert!(format!("{error:#}").contains("Commitments root is present in block 1"), "{error:#}");
@@ -699,7 +699,7 @@ fn test_check_next_block_checks_the_commitments_root_from_v25() -> Result<()> {
         assert_eq!((ledger.latest_height(), store.max_height()), (height - 1, Some(height - 1)));
 
         // The root of the tree before the block, and a root of no tree.
-        for wrong_root in [root_below, Field::from_u64(1)] {
+        for wrong_root in [root_below, CommitmentsRoot::from(Field::from_u64(1))] {
             let wrong = with_commitments_root(&block, Some(wrong_root))?;
             let error = ledger.check_next_block(&wrong, rng).unwrap_err();
             let expected = format!("Commitments root is incorrect in block {height}");
@@ -896,7 +896,7 @@ mod commitments_build {
     }
 
     /// The root of the record commitments tree of a ledger's store, its number of leaves, and its progress.
-    type Snapshot = (Field<CurrentNetwork>, Option<u64>, CommitmentsTreeProgress);
+    type Snapshot = (CommitmentsRoot<CurrentNetwork>, Option<u64>, CommitmentsTreeProgress);
 
     /// The first height at which a block of the test chain accepts the transaction of [`prepare_block`].
     const FIRST_RECORD_HEIGHT: u32 = 12;

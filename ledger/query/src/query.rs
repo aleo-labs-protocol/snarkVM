@@ -202,7 +202,7 @@ impl<N: Network, B: BlockStorage<N>> QueryTrait<N> for Query<N, B> {
     }
 
     /// Returns the current record commitments root.
-    fn current_commitments_root(&self) -> Result<Field<N>> {
+    fn current_commitments_root(&self) -> Result<CommitmentsRoot<N>> {
         match self {
             Self::VM(block_store) => block_store.current_commitments_root(),
             Self::REST(query) => query.current_commitments_root(),
@@ -212,7 +212,7 @@ impl<N: Network, B: BlockStorage<N>> QueryTrait<N> for Query<N, B> {
 
     /// Returns the current record commitments root.
     #[cfg(feature = "async")]
-    async fn current_commitments_root_async(&self) -> Result<Field<N>> {
+    async fn current_commitments_root_async(&self) -> Result<CommitmentsRoot<N>> {
         match self {
             Self::VM(block_store) => block_store.current_commitments_root(),
             Self::REST(query) => query.current_commitments_root_async().await,
@@ -221,7 +221,7 @@ impl<N: Network, B: BlockStorage<N>> QueryTrait<N> for Query<N, B> {
     }
 
     /// Returns a record commitments root, and the path of each of the given `commitment`s against it.
-    fn get_commitment_paths(&self, commitments: &[Field<N>]) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
+    fn get_commitment_paths(&self, commitments: &[Field<N>]) -> Result<(CommitmentsRoot<N>, Vec<CommitmentsPath<N>>)> {
         match self {
             Self::VM(block_store) => block_store.get_commitment_paths(commitments),
             Self::REST(query) => query.get_commitment_paths(commitments),
@@ -234,7 +234,7 @@ impl<N: Network, B: BlockStorage<N>> QueryTrait<N> for Query<N, B> {
     async fn get_commitment_paths_async(
         &self,
         commitments: &[Field<N>],
-    ) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
+    ) -> Result<(CommitmentsRoot<N>, Vec<CommitmentsPath<N>>)> {
         match self {
             Self::VM(block_store) => block_store.get_commitment_paths(commitments),
             Self::REST(query) => query.get_commitment_paths_async(commitments).await,

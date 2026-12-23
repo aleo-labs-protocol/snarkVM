@@ -279,7 +279,7 @@ pub struct CommitmentsTreeUpdate<N: Network> {
     /// The number of leaves before the block.
     pub leaves_before: u64,
     /// The root after the block, if it is an anchor.
-    pub anchor: Option<Field<N>>,
+    pub anchor: Option<CommitmentsRoot<N>>,
     /// Whether the block is the first after which `anchor` is the root. Only then does the reverse
     /// root map point the root at the block.
     pub first_height_of_anchor: bool,
@@ -307,9 +307,9 @@ pub struct CommitmentsMapsWrite<N: Network> {
     /// The count map's entries.
     pub(crate) counts: Vec<(u32, Option<u64>)>,
     /// The root map's entries.
-    pub(crate) roots: Vec<(u32, Option<Field<N>>)>,
+    pub(crate) roots: Vec<(u32, Option<CommitmentsRoot<N>>)>,
     /// The reverse root map's entries.
-    pub(crate) first_heights: Vec<(Field<N>, Option<u32>)>,
+    pub(crate) first_heights: Vec<(CommitmentsRoot<N>, Option<u32>)>,
     /// The watermark's bytes, `Some(None)` to remove it, or `None` to leave it.
     pub(crate) watermark: Option<Option<Vec<u8>>>,
 }
@@ -439,6 +439,7 @@ pub(super) fn commitment_leaves<N: Network>(transactions: &Transactions<N>) -> V
 /// after the header's block. A header without a commitments root passes: the store does not decide which
 /// heights have one.
 pub(super) fn check_header_commitments_root<N: Network>(header: &Header<N>, root: Field<N>) -> Result<()> {
+    let root = CommitmentsRoot::from(root);
     if let Some(header_root) = header.commitments_root() {
         ensure!(
             header_root == root,
@@ -472,7 +473,7 @@ fn write_height<N: Network, B: BlockStorage<N>>(
     storage: &B,
     height: u32,
     leaves: u64,
-    anchor: Option<(Field<N>, bool)>,
+    anchor: Option<(CommitmentsRoot<N>, bool)>,
 ) -> Result<()> {
     storage.commitment_count_map().insert(height, leaves)?;
     if let Some((root, first_height_of_anchor)) = anchor {
@@ -814,10 +815,10 @@ fn check_stored_commitments_root<N: Network, B: BlockStorage<N>>(
     tree: &CommitmentsTree<N>,
 ) -> Result<()> {
     if let Some(root) = storage.commitments_root_map().get_confirmed(&watermark.height)? {
+        let tree_root = CommitmentsRoot::from(*tree.root());
         ensure!(
-            *tree.root() == *root,
-            "The record commitments tree's root {} does not match the root {} stored for block {}",
-            tree.root(),
+            tree_root == *root,
+            "The record commitments tree's root {tree_root} does not match the root {} stored for block {}",
             *root,
             watermark.height
         );
@@ -1424,11 +1425,12 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             {
                 tree.append(&pending)?;
                 pending.clear();
-                write.roots.push((height, Some(*tree.root())));
+                let root = CommitmentsRoot::from(*tree.root());
+                write.roots.push((height, Some(root)));
                 // A block without record commitments repeats the root of the block below, unless it is the
                 // first anchor.
                 if !commitments.is_empty() || height == anchor_height {
-                    write.first_heights.push((*tree.root(), Some(height)));
+                    write.first_heights.push((root, Some(height)));
                 }
             }
         }
@@ -1653,11 +1655,11 @@ mod tests {
                 .sorted()
                 .collect(),
             count_map: storage.commitment_count_map().iter_confirmed().map(|(k, v)| (*k, *v)).sorted().collect(),
-            root_map: storage.commitments_root_map().iter_confirmed().map(|(k, v)| (*k, *v)).sorted().collect(),
+            root_map: storage.commitments_root_map().iter_confirmed().map(|(k, v)| (*k, **v)).sorted().collect(),
             reverse_root_map: storage
                 .reverse_commitments_root_map()
                 .iter_confirmed()
-                .map(|(k, v)| (*k, *v))
+                .map(|(k, v)| (**k, *v))
                 .sorted()
                 .collect(),
             watermark: get_commitments_watermark(storage).unwrap(),
@@ -1667,7 +1669,7 @@ mod tests {
     /// The state of a ready store's record commitments tree and its maps.
     #[derive(Debug, PartialEq, Eq)]
     struct Snapshot {
-        root: Field<CurrentNetwork>,
+        root: CommitmentsRoot<CurrentNetwork>,
         leaves: usize,
         maps: Maps,
     }
@@ -1676,7 +1678,7 @@ mod tests {
         let (root, leaves) = {
             let trees = store.trees.read();
             let tree = trees.commitments.as_ref().expect("The record commitments tree must be ready");
-            (*tree.root(), tree.number_of_leaves())
+            (CommitmentsRoot::from(*tree.root()), tree.number_of_leaves())
         };
         Snapshot { root, leaves, maps: maps(&store.storage) }
     }
@@ -1774,7 +1776,7 @@ mod tests {
     /// Returns `block` with `commitments_root` in its header. The block keeps its hash.
     fn with_commitments_root(
         block: &Block<CurrentNetwork>,
-        commitments_root: Option<Field<CurrentNetwork>>,
+        commitments_root: Option<CommitmentsRoot<CurrentNetwork>>,
     ) -> Block<CurrentNetwork> {
         let header = Header::from(
             block.header().previous_state_root(),
@@ -1809,7 +1811,7 @@ mod tests {
         for block in &mut blocks {
             tree.append(&commitment_leaves(block.transactions())).unwrap();
             if block.height() > ANCHOR_HEIGHT {
-                *block = with_commitments_root(block, Some(*tree.root()));
+                *block = with_commitments_root(block, Some(CommitmentsRoot::from(*tree.root())));
             }
         }
         blocks
@@ -2181,7 +2183,7 @@ mod tests {
 
             // A root of no tree, the root before the block, and the root of the block's leaves alone.
             let leaves_alone: Tree = CurrentNetwork::merkle_tree_bhp(&commitment_leaves(block.transactions())).unwrap();
-            for wrong_root in [Field::rand(rng), root_before, *leaves_alone.root()] {
+            for wrong_root in [CommitmentsRoot::rand(rng), root_before, CommitmentsRoot::from(*leaves_alone.root())] {
                 if wrong_root == root {
                     continue;
                 }
@@ -2395,7 +2397,7 @@ mod tests {
             let watermark = CommitmentsWatermark { height, block_hash, leaves, size_checked: true };
             set_watermark(&store.storage, Some(watermark));
             // A stale anchor the rebuild must remove.
-            store.storage.reverse_commitments_root_map().insert(Field::from_u32(7), 1).unwrap();
+            store.storage.reverse_commitments_root_map().insert(CommitmentsRoot::from(Field::from_u32(7)), 1).unwrap();
             let store = reopen(store.clone()).unwrap();
             assert!(!is_ready(&store));
             catch_up(&store, STEP_HEIGHTS).unwrap();
@@ -2567,7 +2569,7 @@ mod tests {
         let timer = Instant::now();
         let tree = load_commitments_tree(&storage, &watermark, COMMITMENTS_LOAD_CHUNK_LEAVES).unwrap();
         println!("Reload of the tree of {} leaves: {:.2} s", watermark.leaves, timer.elapsed().as_secs_f64());
-        assert_eq!(*tree.root(), expected);
+        assert_eq!(*tree.root(), *expected);
     }
 
     /// Ensures the paths for leaves at the edges of the tree, of blocks and of powers of two verify
@@ -2805,7 +2807,7 @@ mod tests {
             let store = BlockStore::from_storage(storage, None, Some(ANCHOR_HEIGHT)).unwrap();
             assert_eq!(store.current_block_height(), tip);
             let leaf = leaves_of(&blocks)[0];
-            let root = Field::rand(rng);
+            let root = CommitmentsRoot::rand(rng);
             let next = sample_block(&blocks[tip as usize], &[1], rng);
             assert!(!is_ready(&store));
             let errors = [
@@ -3105,6 +3107,7 @@ mod tests {
     /// Checks that every map of the commitments tree joins the storage's atomic batches.
     fn check_maps_join_the_batches<B: BlockStorage<CurrentNetwork>>(storage: B) {
         let field = |i: u32| Field::<CurrentNetwork>::from_u32(i);
+        let root = |i: u32| CommitmentsRoot::from(field(i));
         check_map_joins_the_batches!(storage, commitment_leaf_map, [
             (1, field(1)),
             (2, field(2)),
@@ -3113,16 +3116,16 @@ mod tests {
         ]);
         check_map_joins_the_batches!(storage, commitment_count_map, [(1, 1u64), (2, 2), (3, 3), (4, 4)]);
         check_map_joins_the_batches!(storage, commitments_root_map, [
-            (1, field(1)),
-            (2, field(2)),
-            (3, field(3)),
-            (4, field(4))
+            (1, root(1)),
+            (2, root(2)),
+            (3, root(3)),
+            (4, root(4))
         ]);
         check_map_joins_the_batches!(storage, reverse_commitments_root_map, [
-            (field(1), 1u32),
-            (field(2), 2),
-            (field(3), 3),
-            (field(4), 4)
+            (root(1), 1u32),
+            (root(2), 2),
+            (root(3), 3),
+            (root(4), 4)
         ]);
         check_map_joins_the_batches!(storage, reverse_commitment_leaf_map, [
             (field(1), 1u32),
@@ -3666,7 +3669,7 @@ mod tests {
         assert_eq!(snapshot(&store), expected);
 
         // A behind store does not check the header it stores.
-        let wrong = with_commitments_root(&blocks[tip], Some(Field::rand(rng)));
+        let wrong = with_commitments_root(&blocks[tip], Some(CommitmentsRoot::rand(rng)));
         let store = reopen_behind(open(), &blocks[..tip], &reopen);
         store.insert(&wrong).unwrap();
         for _ in 0..2 {
@@ -3686,7 +3689,7 @@ mod tests {
         assert_eq!(snapshot(&store), expected);
 
         // Only the latest header is compared.
-        let below = with_commitments_root(&blocks[tip - 1], Some(Field::rand(rng)));
+        let below = with_commitments_root(&blocks[tip - 1], Some(CommitmentsRoot::rand(rng)));
         let store = reopen_behind(open(), &blocks[..tip - 1], &reopen);
         store.insert(&below).unwrap();
         store.insert(&blocks[tip]).unwrap();
@@ -3782,7 +3785,7 @@ mod tests {
         };
         let store = reopen_behind(open_memory(Some(0)), &blocks, &reopen);
         let leaf = leaves_of(&blocks)[0];
-        let root = Field::rand(rng);
+        let root = CommitmentsRoot::rand(rng);
         let next = sample_block(&blocks[tip as usize], &[1], rng);
         let reads = |store: &BlockStore<CurrentNetwork, BlockMemory<CurrentNetwork>>| {
             [
@@ -3820,7 +3823,7 @@ mod tests {
         let rng = &mut TestRng::default();
         let empty = maps(&open_memory(Some(0)).storage);
         let empty_tree: Tree = CurrentNetwork::merkle_tree_bhp(&[]).unwrap();
-        let empty_root = *empty_tree.root();
+        let empty_root = CommitmentsRoot::from(*empty_tree.root());
 
         let store = open();
         assert!(is_ready(&store));

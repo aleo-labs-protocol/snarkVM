@@ -317,7 +317,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         latest_block: &Block<N>,
         latest_block_timestamp: i64,
         latest_state_root: N::StateRoot,
-        expected_commitments_root: Option<Field<N>>,
+        expected_commitments_root: Option<CommitmentsRoot<N>>,
         previous_committee_lookback: &Committee<N>,
         committee_lookback: &Committee<N>,
         puzzle: &Puzzle<N>,

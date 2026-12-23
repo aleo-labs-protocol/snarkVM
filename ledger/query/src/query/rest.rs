@@ -16,7 +16,7 @@
 use crate::QueryTrait;
 
 use snarkvm_console::{
-    network::Network,
+    network::{CommitmentsRoot, Network},
     program::{CommitmentsPath, ProgramID, StatePath},
     types::Field,
 };
@@ -240,26 +240,26 @@ impl<N: Network> QueryTrait<N> for RestQuery<N> {
     }
 
     /// Returns the current record commitments root.
-    fn current_commitments_root(&self) -> Result<Field<N>> {
+    fn current_commitments_root(&self) -> Result<CommitmentsRoot<N>> {
         self.get_request("commitmentsRoot/latest")
     }
 
     /// Returns the current record commitments root.
     #[cfg(feature = "async")]
-    async fn current_commitments_root_async(&self) -> Result<Field<N>> {
+    async fn current_commitments_root_async(&self) -> Result<CommitmentsRoot<N>> {
         self.get_request_async("commitmentsRoot/latest").await
     }
 
     /// Returns a record commitments root, and the path of each of the given `commitment`s against it.
     /// The node answers with the JSON of `(root, paths)`.
-    fn get_commitment_paths(&self, commitments: &[Field<N>]) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
+    fn get_commitment_paths(&self, commitments: &[Field<N>]) -> Result<(CommitmentsRoot<N>, Vec<CommitmentsPath<N>>)> {
         // See `get_state_paths_for_commitments`.
         if commitments.is_empty() {
             return Ok((self.current_commitments_root()?, Vec::new()));
         }
         // Construct the comma separated string of commitments.
         let commitments_string = commitments.iter().map(|cm| cm.to_string()).collect::<Vec<_>>().join(",");
-        let (root, paths): (Field<N>, Vec<CommitmentsPath<N>>) =
+        let (root, paths): (CommitmentsRoot<N>, Vec<CommitmentsPath<N>>) =
             self.get_request(&format!("commitmentPaths?commitments={commitments_string}"))?;
         ensure!(
             paths.len() == commitments.len(),
@@ -276,14 +276,14 @@ impl<N: Network> QueryTrait<N> for RestQuery<N> {
     async fn get_commitment_paths_async(
         &self,
         commitments: &[Field<N>],
-    ) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
+    ) -> Result<(CommitmentsRoot<N>, Vec<CommitmentsPath<N>>)> {
         // See `get_state_paths_for_commitments`.
         if commitments.is_empty() {
             return Ok((self.current_commitments_root_async().await?, Vec::new()));
         }
         // Construct the comma separated string of commitments.
         let commitments_string = commitments.iter().map(|cm| cm.to_string()).collect::<Vec<_>>().join(",");
-        let (root, paths): (Field<N>, Vec<CommitmentsPath<N>>) =
+        let (root, paths): (CommitmentsRoot<N>, Vec<CommitmentsPath<N>>) =
             self.get_request_async(&format!("commitmentPaths?commitments={commitments_string}")).await?;
         ensure!(
             paths.len() == commitments.len(),
@@ -604,18 +604,19 @@ mod tests {
         let leaves = commitments.iter().map(|commitment| commitment.to_bits_le()).collect::<Vec<_>>();
         let tree = CurrentNetwork::merkle_tree_bhp::<COMMITMENTS_DEPTH>(&leaves)?;
         let paths = vec![tree.prove(0, &leaves[0])?, tree.prove(1, &leaves[1])?];
+        let root = CommitmentsRoot::from(*tree.root());
 
-        let (url, requests) = recording_node(serde_json::to_string(&(*tree.root(), &paths))?);
+        let (url, requests) = recording_node(serde_json::to_string(&(root, &paths))?);
         let query = RestQuery::<CurrentNetwork>::from_str(&url)?;
-        assert_eq!(query.get_commitment_paths(&commitments)?, (*tree.root(), paths));
+        assert_eq!(query.get_commitment_paths(&commitments)?, (root, paths));
         assert_eq!(
             requests.recv()?,
             format!("GET /testnet/commitmentPaths?commitments={},{} HTTP/1.1", commitments[0], commitments[1])
         );
 
         // The other routes.
-        let (url, requests) = recording_node(serde_json::to_string(tree.root())?);
-        assert_eq!(RestQuery::<CurrentNetwork>::from_str(&url)?.current_commitments_root()?, *tree.root());
+        let (url, requests) = recording_node(serde_json::to_string(&root)?);
+        assert_eq!(RestQuery::<CurrentNetwork>::from_str(&url)?.current_commitments_root()?, root);
         assert_eq!(requests.recv()?, "GET /testnet/commitmentsRoot/latest HTTP/1.1");
         let (url, requests) = recording_node("42".to_string());
         assert_eq!(RestQuery::<CurrentNetwork>::from_str(&url)?.upgrade_leaf_index()?, 42);

@@ -30,7 +30,7 @@ impl<N: Network> Header<N> {
         expected_ratifications_root: Field<N>,
         expected_solutions_root: Field<N>,
         expected_subdag_root: Field<N>,
-        expected_commitments_root: Option<Field<N>>,
+        expected_commitments_root: Option<CommitmentsRoot<N>>,
         expected_round: u64,
         expected_height: u32,
         expected_cumulative_weight: u128,
@@ -129,7 +129,7 @@ mod tests {
     /// Verifies `header` against its own fields, and against `expected_commitments_root`.
     fn verify_with(
         header: &Header<CurrentNetwork>,
-        expected_commitments_root: Option<Field<CurrentNetwork>>,
+        expected_commitments_root: Option<CommitmentsRoot<CurrentNetwork>>,
     ) -> Result<()> {
         header.verify(
             header.previous_state_root(),
@@ -159,7 +159,7 @@ mod tests {
         let header_v1 = crate::header::test_helpers::pinned_v1_header();
         let header_v2 = crate::header::test_helpers::sample_block_header_v2(rng);
         let commitments_root = header_v2.commitments_root().unwrap();
-        let other_root = Field::rand(rng);
+        let other_root = CommitmentsRoot::rand(rng);
         assert_ne!(commitments_root, other_root);
 
         // A header verifies only against its own commitments root, or against none if it has none.
