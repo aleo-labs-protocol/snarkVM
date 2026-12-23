@@ -464,9 +464,10 @@ fn test_proofless_execution_transfer_public_rejected_on_overdraft() {
         env.vm.finalize_store().get_rejected_reason(&transaction.id()).unwrap(),
         Some(RejectedReason::VM(Some((credits, edition)), Some(Identifier::from_str("transfer_public").unwrap())))
     );
-    // The stores return the rejected transaction under its own ID.
+    // The stores return the rejected transaction under its own ID, and know that it was rejected.
     let id = transaction.id();
     assert_stored(&env, &block, &transaction);
+    assert!(env.vm.block_store().contains_rejected_or_aborted_transaction_id(&id).unwrap());
 
     // A block that lists the rejected proof-less execution as accepted is refused.
     let operations = confirmed_operations(&block, &transaction);
@@ -490,10 +491,11 @@ fn test_proofless_execution_transfer_public_rejected_on_overdraft() {
     assert_block_read_from_storage(&env, &aborting_block, rng);
     assert_eq!(env.vm.block_store().get_block(&block.hash()).unwrap(), Some(block.clone()));
 
-    // Without the blocks after the rejection, the stores still return the rejected transaction.
+    // Without the blocks after the rejection, the ID is still that of a rejected transaction.
     env.vm.block_store().remove_last_n(env.height() - block.height()).unwrap();
     assert_eq!(env.height(), block.height());
     assert_stored(&env, &block, &transaction);
+    assert!(env.vm.block_store().contains_rejected_or_aborted_transaction_id(&id).unwrap());
     // Without the block of the rejection, the ID is unknown.
     env.vm.block_store().remove_last_n(1).unwrap();
     assert!(!env.vm.block_store().contains_rejected_or_aborted_transaction_id(&id).unwrap());

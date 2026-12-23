@@ -1018,13 +1018,22 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
 
     /// Returns `true` if the given transaction ID exists.
     fn contains_transaction_id(&self, transaction_id: &N::TransactionID) -> Result<bool> {
+        // The transaction store holds every confirmed transaction, a rejected proof-less execution included,
+        // so the index of rejected and aborted IDs answers for the other IDs.
         Ok(self.transaction_store().contains_transaction_id(transaction_id)?
-            || self.contains_rejected_or_aborted_transaction_id(transaction_id)?)
+            || self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)?)
     }
 
     /// Returns `true` if the given rejected transaction ID or aborted transaction ID exists.
     fn contains_rejected_or_aborted_transaction_id(&self, transaction_id: &N::TransactionID) -> Result<bool> {
-        self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)
+        if self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)? {
+            return Ok(true);
+        }
+        // A rejected proof-less execution keeps its ID, so the index does not hold it: its confirmed type tells.
+        Ok(matches!(
+            self.confirmed_transactions_map().get_confirmed(transaction_id)?.as_deref(),
+            Some((_, ConfirmedTxType::RejectedProoflessExecution(_), _))
+        ))
     }
 
     /// Returns `true` if the given rejected deployment or execution ID.
