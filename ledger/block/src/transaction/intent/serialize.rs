@@ -14,13 +14,85 @@
 // limitations under the License.
 
 use super::*;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+/// Tracks duplicate fields in the receipt, transaction, built-in envelope, and built-in body.
+pub(crate) struct TransactionJson {
+    pub(crate) value: Value,
+    pub(crate) duplicate: Option<String>,
+}
+
+impl TransactionJson {
+    pub(crate) fn deserialize_receipt<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(TransactionObject::Receipt)
+    }
+}
+
+enum TransactionObject {
+    Receipt,
+    Transaction,
+    Builtin,
+    Body,
+    Vote,
+}
+
+impl<'de> Deserialize<'de> for TransactionJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(TransactionObject::Transaction)
+    }
+}
+
+impl<'de> de::DeserializeSeed<'de> for TransactionObject {
+    type Value = TransactionJson;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for TransactionObject {
+    type Value = TransactionJson;
+
+    fn expecting(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("a transaction JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut fields = Map::new();
+        let mut duplicate = None;
+        while let Some(key) = map.next_key::<String>()? {
+            let nested = match (&self, key.as_str()) {
+                (Self::Receipt, "transaction") => Some(Self::Transaction),
+                (Self::Transaction, "builtin" | "signed_execution") => Some(Self::Builtin),
+                (Self::Builtin, "body") => Some(Self::Body),
+                (Self::Body, "vote") => Some(Self::Vote),
+                _ => None,
+            };
+            let value = if let Some(nested) = nested {
+                let field = map.next_value_seed(nested)?;
+                duplicate = duplicate.or(field.duplicate);
+                field.value
+            } else if matches!(self, Self::Body) && key == "signatures" {
+                let entries = map.next_value::<Vec<TransactionJson>>()?;
+                let mut signatures = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    duplicate = duplicate.or(entry.duplicate);
+                    signatures.push(entry.value);
+                }
+                Value::Array(signatures)
+            } else {
+                map.next_value()?
+            };
+            if fields.contains_key(&key) {
+                duplicate.get_or_insert_with(|| key.clone());
+            }
+            fields.insert(key, value);
+        }
+        Ok(TransactionJson { value: Value::Object(fields), duplicate })
+    }
+}
 
 /// Returns an error if `value` is not an object or holds a field that `allowed` refuses.
-pub(in crate::transaction) fn check_fields<E: de::Error>(
-    value: &Value,
-    allowed: impl Fn(&str) -> bool,
-) -> Result<(), E> {
+pub(crate) fn check_fields<E: de::Error>(value: &Value, allowed: impl Fn(&str) -> bool) -> Result<(), E> {
     let fields = value.as_object().ok_or_else(|| E::custom("Expected a signed transaction JSON object"))?;
     if let Some(field) = fields.keys().find(|field| !allowed(field)) {
         return Err(E::custom(format!("Unexpected signed transaction field '{field}'")));
@@ -82,7 +154,7 @@ impl<N: Network> IntentHeader<N> {
             "base_fee": self.base_fee,
             "priority_fee": self.priority_fee,
             "salt": self.salt,
-            "signer": self.signer,
+            "signer": self.signer.to_string(),
         });
         match (payload.as_object_mut(), header) {
             (Some(fields), Value::Object(header)) => fields.extend(header),
@@ -104,7 +176,7 @@ impl<N: Network> IntentHeader<N> {
             base_fee: take::<D, _>(fields, "base_fee")?,
             priority_fee: take::<D, _>(fields, "priority_fee")?,
             salt: take::<D, _>(fields, "salt")?,
-            signer: canonical::<D, Address<N>>(fields, "signer")?,
+            signer: canonical::<D, Identity<N>>(fields, "signer")?,
         })
     }
 }
@@ -112,8 +184,8 @@ impl<N: Network> IntentHeader<N> {
 impl<N: Network> IntentAuthorization<N> {
     /// Returns the JSON object of a signed transaction: the JSON object `body` and the
     /// bytes of the authorization.
-    pub(in crate::transaction) fn signed_to_json(&self, signer: &Address<N>, body: Value) -> Result<Value> {
-        let mut authorization = Vec::with_capacity(LEGACY_AUTHORIZATION_SIZE);
+    pub(in crate::transaction) fn signed_to_json(&self, signer: &Identity<N>, body: Value) -> Result<Value> {
+        let mut authorization = Vec::with_capacity(self.scheme().authorization_size());
         self.write_le(signer, &mut authorization)?;
         Ok(json!({ "body": body, "authorization": authorization }))
     }
@@ -121,14 +193,16 @@ impl<N: Network> IntentAuthorization<N> {
     /// Takes the authorization of `signer` out of the JSON object `value` of a signed
     /// transaction, and refuses any field that is left in `value`. The caller takes the body first.
     pub(in crate::transaction) fn take_from_json<'de, D: Deserializer<'de>>(
-        signer: &Address<N>,
+        signer: &Identity<N>,
         value: &mut Value,
     ) -> Result<Self, D::Error> {
         let bytes: Vec<u8> = take::<D, _>(value, "authorization")?;
         ensure_consumed::<D::Error>(value)?;
-        if bytes.len() != LEGACY_AUTHORIZATION_SIZE {
+        let mut remaining = bytes.as_slice();
+        let auth = Self::read_le(signer, &mut remaining).map_err(de::Error::custom)?;
+        if !remaining.is_empty() {
             return Err(de::Error::custom("Invalid signed transaction authorization size"));
         }
-        Self::read_le(signer, bytes.as_slice()).map_err(de::Error::custom)
+        Ok(auth)
     }
 }

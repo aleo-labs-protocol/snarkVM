@@ -67,8 +67,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         program.mappings().values().map(|mapping| store.initialize_mapping(*program.id(), *mapping.name())).collect()
     }
 
-    /// Performs the cheap checks on a frozen deployment, none of which touch its program,
-    /// circuits or verifying keys beyond their recorded sizes. On failure, the deployment is aborted.
+    /// Checks deployment syntax and fee eligibility without verifying circuits or keys. On failure, the deployment is aborted.
     ///
     /// This runs from `should_abort_transaction`, so the block builder (in `prepare_for_speculate`
     /// and in `atomic_speculate`) and the block checker (in `atomic_speculate`) run the same checks.
@@ -97,7 +96,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // Deployment version: version 2 or later. A version 1 deployment ID does not cover the
         // verifying keys, so the fee would not be bound to them.
         ensure!(
-            deployment.version()? != DeploymentVersion::V1,
+            self.check_deployment_syntax(id, deployment, consensus_version)? != DeploymentVersion::V1,
             "Frozen deployment '{id}' must be deployment version 2 or later"
         );
 
