@@ -1137,6 +1137,130 @@ mod tests {
         Ok(())
     }
 
+    /// Returns the variables of `assignment`, other than the constant one, whose value plus one leaves satisfied every
+    /// constraint that mentions them. Every variable must be in a constraint. A free private variable must be the
+    /// inverse witness of the check that the walk reaches `root`.
+    fn free_variables(
+        assignment: &circuit::Assignment<<CurrentNetwork as Environment>::Field>,
+        root: Field<CurrentNetwork>,
+    ) -> Result<Vec<snarkvm_algorithms::r1cs::Index>> {
+        use snarkvm_algorithms::{r1cs::Index, snark::varuna::ahp::indexer::ConstraintSystem};
+        type F = <CurrentNetwork as Environment>::Field;
+
+        let mut cs = ConstraintSystem::<F>::new();
+        assignment.generate_constraints(&mut cs)?;
+        let mut public = assignment.public_inputs().iter().map(|variable| variable.value()).collect::<Vec<_>>();
+        let mut private = assignment.private_inputs().iter().map(|variable| variable.value()).collect::<Vec<_>>();
+        ensure!(cs.is_satisfied(&public, &private), "The assignment is unsatisfied");
+
+        // The constraints that mention each variable.
+        let mut public_uses = vec![vec![]; public.len()];
+        let mut private_uses = vec![vec![]; private.len()];
+        for (constraint, ((a, b), c)) in cs.a.iter().zip_eq(&cs.b).zip_eq(&cs.c).enumerate() {
+            for (_, index) in a.iter().chain(b).chain(c) {
+                let uses = match index {
+                    Index::Public(i) => &mut public_uses[*i],
+                    Index::Private(i) => &mut private_uses[*i],
+                };
+                if uses.last() != Some(&constraint) {
+                    uses.push(constraint);
+                }
+            }
+        }
+        // The constant one is the first public variable.
+        let variables = (1..public.len()).map(Index::Public).chain((0..private.len()).map(Index::Private));
+        let uses = |index: &Index| match index {
+            Index::Public(i) => &public_uses[*i],
+            Index::Private(i) => &private_uses[*i],
+        };
+        let unused = variables.clone().filter(|index| uses(index).is_empty()).collect::<Vec<_>>();
+        ensure!(unused.is_empty(), "Variables in no constraint: {unused:?}");
+
+        let mut free = vec![];
+        for index in variables {
+            let bump = |public: &mut [F], private: &mut [F], delta: F| match index {
+                Index::Public(i) => public[i] += delta,
+                Index::Private(i) => private[i] += delta,
+            };
+            bump(&mut public, &mut private, F::one());
+            let evaluate = |row: &[(F, Index)]| {
+                row.iter().fold(F::zero(), |sum, (coefficient, index)| match index {
+                    Index::Public(i) => sum + *coefficient * public[*i],
+                    Index::Private(i) => sum + *coefficient * private[*i],
+                })
+            };
+            let is_free = uses(&index).iter().all(|&i| evaluate(&cs.a[i]) * evaluate(&cs.b[i]) == evaluate(&cs.c[i]));
+            bump(&mut public, &mut private, -F::one());
+            if !is_free {
+                continue;
+            }
+            if let Index::Private(variable) = index {
+                // `Field::is_equal` enforces `(x - y) * inverse = is_neq`. With `x = y`, the inverse is free.
+                let [constraint] = private_uses[variable][..] else {
+                    bail!("Free private variable {variable} is in several constraints")
+                };
+                let value = |(_, index): &(F, Index)| match index {
+                    Index::Public(i) => public[*i],
+                    Index::Private(i) => private[*i],
+                };
+                let is_root_check = cs.b[constraint] == [(F::one(), Index::Private(variable))]
+                    && cs.a[constraint].len() == 2
+                    && cs.a[constraint].iter().all(|term| value(term) == *root)
+                    && cs.a[constraint].iter().map(|(coefficient, _)| *coefficient).sum::<F>().is_zero()
+                    && cs.c[constraint].len() == 1
+                    && cs.c[constraint].iter().all(|term| value(term).is_zero());
+                ensure!(is_root_check, "Free private variable {variable} is not the inverse witness of the root check");
+            }
+            free.push(index);
+        }
+        Ok(free)
+    }
+
+    /// Each variable of the inclusion V2 circuit is bound: changing its value alone leaves a constraint unsatisfied,
+    /// for a global `credits.aleo` spend, by `transfer_private` and by `upgrade`, a global `token.aleo` spend, and a
+    /// local spend. There are two exceptions, and the prover gains nothing from either:
+    /// - The inverse witness of the check that the selected node of the walk equals the selected root.
+    ///   `Field::is_equal` enforces `(root - candidate) * inverse = is_neq` and `(root - candidate) * (1 - is_neq) = 0`.
+    ///   With `root = candidate` the inverse multiplies zero, and `is_neq` is zero whatever it is.
+    /// - The root that `is_global` does not select: the local commitments root of a global spend, and the commitments
+    ///   root of a local spend. `Field::ternary` enforces `is_global * (commitments_root - local_commitments_root) =
+    ///   root - local_commitments_root`, in which the unselected root cancels. The verifier fixes both roots.
+    ///
+    /// The test changes one variable at a time, so it shows only that each variable is bound by its own constraints.
+    /// It does not show soundness: a prover who changes several variables together, for example a sibling of a local
+    /// spend above `LOCAL_COMMITMENTS_DEPTH` and the nodes it reaches, may still satisfy the circuit, as
+    /// `test_local_spend_upper_levels_are_free` shows.
+    #[test]
+    fn test_inclusion_v2_free_variables() -> Result<()> {
+        use snarkvm_algorithms::r1cs::Index;
+
+        let rng = &mut TestRng::default();
+        let upgrade_leaf_index = 1000;
+        let global = |program, function, leaf_index, rng: &mut TestRng| -> Result<_> {
+            let (assignment, verifier_inputs) =
+                sample_global_v2(program, function, leaf_index, upgrade_leaf_index, rng)?;
+            ensure!(is_satisfied(&assignment));
+            Ok((assignment, Field::new(verifier_inputs[1]), true))
+        };
+        let local = sample_v2_assignment(6, 5, false, rng)?.to_circuit_assignment::<AleoV0>()?;
+        let local_root = Field::new(local.public_inputs()[2].value());
+        for (name, (assignment, root, is_global)) in [
+            ("credits.aleo/transfer_private", global("credits.aleo", "transfer_private", upgrade_leaf_index + 5, rng)?),
+            ("credits.aleo/upgrade", global("credits.aleo", "upgrade", upgrade_leaf_index - 5, rng)?),
+            ("token.aleo/transfer", global("token.aleo", "transfer", 3, rng)?),
+            ("local", (local, local_root, false)),
+        ] {
+            let free = free_variables(&assignment, root)?;
+            // The public inputs are the constant one, the commitments root, and the local commitments root, then the
+            // serial number and the upgrade check.
+            let unselected_root = Index::Public(if is_global { 2 } else { 1 });
+            assert_eq!(free.len(), 2, "{name}: {free:?}");
+            assert_eq!(free[0], unselected_root, "{name}");
+            assert!(matches!(free[1], Index::Private(_)), "{name}");
+        }
+        Ok(())
+    }
+
     /// The empty local commitments tree, which every first transition and every fee uses, holds no record.
     #[test]
     fn test_empty_local_root_admits_no_proof() -> Result<()> {
