@@ -365,8 +365,8 @@ fn test_builtin_staking_stateless_assertions_refused() {
     }
 }
 
-/// Two networks with the same staking state. One takes each staking function as an execution with a
-/// proof, the other as a built-in.
+/// Two networks with the same staking state. One takes each `credits.aleo` function as an execution
+/// with a proof, the other as a built-in.
 struct Pair {
     executed: Env,
     direct: Env,
@@ -486,6 +486,15 @@ fn test_builtin_staking_matches_execution() {
     pair.direct.advance_to(claim_height - 1, rng);
     pair.step(&any_key, &BuiltinAction::ClaimUnbondPublic { staker: delegator }, CLAIM_UNBOND_PUBLIC_SPEND, rng);
     assert!(entry(&pair.direct, "unbonding", delegator).is_none());
+    // An account transfers to a new account, which inserts its balance, then to itself and to an account
+    // that holds a balance, which update theirs.
+    let (_, recipient) = account(rng);
+    let payer = Address::try_from(&any_key).unwrap();
+    for recipient in [recipient, payer, delegator] {
+        let action = BuiltinAction::TransferPublic { recipient, amount: CREDIT };
+        pair.step(&any_key, &action, TRANSFER_PUBLIC_SPEND, rng);
+    }
+    assert!(entry(&pair.direct, "account", recipient).is_some());
     assert_eq!(pair.direct_fees.len(), 4);
 }
 

@@ -251,8 +251,7 @@ pub fn transaction_compute_spend_in_microcredits<N: Network>(
 /// and a block. This does NOT represent the fee of a built-in transaction, which is `BuiltinBody::minimum_base_fee`.
 /// The spend is `BuiltinAction::compute_charge`, the part of that fee that pays for it.
 ///
-/// A built-in action performs the reads and writes of the finalize scope of the `credits.aleo` function it
-/// mirrors: a staking action runs that scope, and `transfer_public` writes what it writes. The charge is the
+/// A built-in action runs the finalize scope of the `credits.aleo` function it mirrors. The charge is the
 /// finalize cost of that scope, so the spend equals the compute spend of an execution of one transition of that
 /// function.
 pub fn builtin_compute_spend_in_microcredits<N: Network>(action: &BuiltinAction<N>) -> u64 {

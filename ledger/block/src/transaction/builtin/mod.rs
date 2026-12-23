@@ -71,9 +71,8 @@ const MAX_COMMISSION: u8 = 100;
 
 /// The typed arguments to a built-in public call.
 ///
-/// Every action but `TransferPublic` is a staking action: the node runs the finalize scope of the
-/// `credits.aleo` function of the same name on the signer and these arguments, and `validate`
-/// checks what the body of that function asserts.
+/// The node runs the finalize scope of the `credits.aleo` function of the same name on the signer and
+/// these arguments, and `validate` checks what the body of that function asserts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuiltinAction<N: Network> {
     /// Bonds `amount` microcredits of the signer to itself as a validator, with `withdrawal` as its

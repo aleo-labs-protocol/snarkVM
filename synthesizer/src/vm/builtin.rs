@@ -14,8 +14,8 @@
 // limitations under the License.
 
 //! The VM side of built-in transactions: the checks a signed built-in call must pass to enter a
-//! block, and its finalization. A transfer settles against `credits.aleo/account`. A staking
-//! action runs the finalize scope of the `credits.aleo` function of the same name.
+//! block, and its finalization. An action runs the finalize scope of the `credits.aleo` function of
+//! the same name.
 
 use super::*;
 
@@ -178,8 +178,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// without a write is an error, and so is a signer that cannot pay the fee: `atomic_speculate_inner`
     /// aborts such a transaction before it counts its compute spend, and does not call this for it.
     ///
-    /// The fee debit is in the store before the action runs. The finalize scope of a staking action
-    /// reads the signer's balance from the store, so it sees the balance after the fee.
+    /// The fee debit is in the store before the action runs. The finalize scope of the action reads the
+    /// signer's balance from the store, so it sees the balance after the fee.
     pub(super) fn finalize_builtin(
         &self,
         process: &ProcessExclusiveGuard<'_, N>,
@@ -201,21 +201,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 
         let store = self.finalize_store();
         ensure!(store.is_atomic_in_progress(), "Built-in finalization requires an atomic block scope");
-        let fee_operation = store.update_key_value(
-            ProgramID::credits(),
-            account,
-            signer_key.clone(),
-            amount_value(balance_after_fee),
-        )?;
+        let fee_operation =
+            store.update_key_value(ProgramID::credits(), account, signer_key, amount_value(balance_after_fee))?;
 
         store.atomic_checkpoint();
-        let action = match &body.action {
-            BuiltinAction::TransferPublic { recipient, amount } => {
-                self.finalize_builtin_transfer_public(account, signer_key, *recipient, balance_after_fee, *amount)
-            }
-            staking => self.finalize_builtin_staking(process, state, body.signer, staking),
-        };
-        match action {
+        match self.finalize_builtin_credits_function(process, state, body.signer, &body.action) {
             // An accepted action must write. An accepted and a rejected built-in keep the same ID, so only
             // their finalize operations tell them apart.
             Ok(Some(action_operations)) if action_operations.is_empty() => {
@@ -240,13 +230,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         }
     }
 
-    /// Runs the finalize scope of the `credits.aleo` function that the staking action mirrors, for a
+    /// Runs the finalize scope of the `credits.aleo` function that the action mirrors, for a
     /// call by `signer`. Returns `None` if the scope fails; the scope then leaves no write.
     ///
     /// The body of the function does not run. `SignedBuiltin::verify` checks its assertions.
     /// A `bond_validator` that would grow the committee past its maximum size also returns `None`, as
     /// `prepare_for_execution` rejects its execution.
-    fn finalize_builtin_staking(
+    fn finalize_builtin_credits_function(
         &self,
         process: &ProcessExclusiveGuard<'_, N>,
         state: FinalizeGlobalState,
@@ -260,11 +250,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             trace!("Failed to finalize the built-in 'credits.aleo/bond_validator' - {error}");
             return Ok(None);
         }
-        ensure!(
-            !matches!(action, BuiltinAction::TransferPublic { .. }),
-            "Built-in '{}' is not a staking action",
-            action.function_name()
-        );
         // The arguments are the operands of the `async` instruction in the body of the function: the signer,
         // then the inputs of the function. `claim_unbond_public` does not pass its signer.
         let signer = match action {
@@ -280,37 +265,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 Ok(None)
             }
         }
-    }
-
-    /// Moves `amount` from the signer, whose balance after the fee is `balance_after_fee`, to the
-    /// recipient. Returns `None` if the signer cannot cover the amount or the recipient's balance
-    /// would overflow.
-    ///
-    /// It writes as the finalize scope of `credits.aleo/transfer_public` does: the debit of the
-    /// signer, then the credit of the recipient, on the recipient's balance after the debit. A
-    /// transfer to the signer writes both. A refused transfer may leave the debit in the store, and
-    /// `finalize_builtin` rewinds it.
-    fn finalize_builtin_transfer_public(
-        &self,
-        account: Identifier<N>,
-        signer_key: Plaintext<N>,
-        recipient: Address<N>,
-        balance_after_fee: u64,
-        amount: u64,
-    ) -> Result<Option<Vec<FinalizeOperation<N>>>> {
-        let Some(debit) = balance_after_fee.checked_sub(amount) else {
-            return Ok(None);
-        };
-        let store = self.finalize_store();
-        let program_id = ProgramID::credits();
-        let debit_operation = store.update_key_value(program_id, account, signer_key, amount_value(debit))?;
-        let recipient_key = Plaintext::from(Literal::Address(recipient));
-        let recipient_balance = self.builtin_balance(&recipient_key)?;
-        let Some(credit) = recipient_balance.checked_add(amount) else {
-            return Ok(None);
-        };
-        let credit_operation = store.update_key_value(program_id, account, recipient_key, amount_value(credit))?;
-        Ok(Some(vec![debit_operation, credit_operation]))
     }
 }
 
