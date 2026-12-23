@@ -230,14 +230,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         );
         // A header has a commitments root from `ConsensusVersion::V25` on, and none below. A caller can advance
         // without a check. The block store compares the root with the root of its tree while that tree is ready.
-        let needs_root = N::CONSENSUS_VERSION(block.height())? >= ConsensusVersion::V25;
-        match (block.header().commitments_root(), needs_root) {
-            (Some(found), false) => {
-                bail!("Commitments root is present in block {} (found '{found}', expected none)", block.height())
-            }
-            (None, true) => bail!("Commitments root is missing in block {}", block.height()),
-            (None, false) | (Some(_), true) => (),
-        }
+        Self::check_commitments_root_presence(block)?;
         // Update the VM.
         self.vm.add_next_block(block).with_context(|| "Failed to add block to VM")?;
         // Copy the block before the caches change, to keep the time from the cache updates to the swap below short.

@@ -235,6 +235,10 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             return Err(CheckBlockError::SolutionsAfterPuzzleRetirement { height: block.height() });
         }
 
+        // Reject a header with a commitments root below V25, or without one from V25 on, before speculating on the
+        // block. `Header::verify` repeats this check for callers that do not go through the ledger.
+        Self::check_commitments_root_presence(block)?;
+
         // Ensure the solutions do not already exist.
         for solution_id in block.solutions().solution_ids() {
             if self.contains_solution_id(solution_id)? {
