@@ -192,7 +192,7 @@ const BLOCK_CACHE_SIZE: u32 = 10;
 
 /// Asserts that block storage returns `transaction`, which `block` confirms, under its ID: alone, in
 /// its confirmed form, and in the transactions of `block`.
-fn assert_stored(env: &Env, block: &Block<CurrentNetwork>, transaction: &Transaction<CurrentNetwork>) {
+pub(super) fn assert_stored(env: &Env, block: &Block<CurrentNetwork>, transaction: &Transaction<CurrentNetwork>) {
     let store = env.vm.block_store();
     let id = transaction.id();
     let confirmed = block.transactions().get(&id).unwrap();
@@ -206,7 +206,7 @@ fn assert_stored(env: &Env, block: &Block<CurrentNetwork>, transaction: &Transac
 }
 
 /// Adds blocks until `get_block` reads `block` from storage, and asserts that it returns `block`.
-fn assert_block_read_from_storage(env: &Env, block: &Block<CurrentNetwork>, rng: &mut TestRng) {
+pub(super) fn assert_block_read_from_storage(env: &Env, block: &Block<CurrentNetwork>, rng: &mut TestRng) {
     env.advance_to(block.height() + BLOCK_CACHE_SIZE + 1, rng);
     assert_eq!(env.vm.block_store().get_block(&block.hash()).unwrap().as_ref(), Some(block));
 }

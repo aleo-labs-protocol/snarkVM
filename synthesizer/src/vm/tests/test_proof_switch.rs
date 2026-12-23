@@ -25,7 +25,12 @@
 
 use super::{
     test_deployment_freeze::{Env, outcome, sign_literal, small_program},
-    test_proofless_execution::{CreditsCall, speculate_with_spend_limit},
+    test_proofless_execution::{
+        CreditsCall,
+        assert_block_read_from_storage,
+        assert_stored,
+        speculate_with_spend_limit,
+    },
     test_proofless_staking::{entry, proofless_execution, value},
     *,
 };
@@ -1814,6 +1819,57 @@ fn test_vote_and_proofless_execution_confirm_under_their_own_variants() {
         assert_eq!(block_store.get_transaction(&transaction.id()).unwrap().as_ref(), Some(transaction));
         let confirmed = block_store.get_confirmed_transaction(&transaction.id()).unwrap().unwrap();
         assert_eq!(&confirmed, confirmed_of(&block, transaction));
+    }
+}
+
+/// A block that aborts the ID of a confirmed vote does not hide the block that confirms the vote. The ID of a
+/// rejected vote is that of a rejected transaction while its block is stored. The ID of an accepted vote is
+/// that of an aborted transaction only while a stored block aborts it.
+#[test]
+#[ignore = "slow"]
+fn test_protocol_vote_aborted_in_a_later_block_stays_readable() {
+    let rng = &mut TestRng::default();
+    let env = env_at_activation(rng);
+    let block_store = env.vm.block_store();
+    let is_rejected_or_aborted = |transaction: &Transaction<CurrentNetwork>| {
+        block_store.contains_rejected_or_aborted_transaction_id(&transaction.id()).unwrap()
+    };
+
+    let passing = submit(&env, &QUORUM, disable(&env), 1, rng);
+    let failing = submit(&env, &SHORT, disable(&env), 2, rng);
+    let block = env.add_block(&[failing.clone(), passing.clone()], rng);
+    assert_eq!(outcome(&block, &passing), "accepted");
+    assert_eq!(outcome(&block, &failing), "rejected");
+    assert_eq!(confirmed_of(&block, &failing).to_unconfirmed_transaction_id().unwrap(), failing.id());
+    assert!(!is_rejected_or_aborted(&passing));
+    assert!(is_rejected_or_aborted(&failing));
+
+    // A second inclusion of each vote is aborted. The stores still return each vote from the first block.
+    let aborting_block = env.add_block(&[passing.clone(), failing.clone()], rng);
+    for vote in [&passing, &failing] {
+        assert_eq!(outcome(&aborting_block, vote), "aborted");
+        assert_stored(&env, &block, vote);
+        assert!(is_rejected_or_aborted(vote));
+    }
+    assert_block_read_from_storage(&env, &aborting_block, rng);
+    assert_eq!(block_store.get_block(&block.hash()).unwrap(), Some(block.clone()));
+
+    // Without the blocks after the first one, only the rejected vote has the ID of a rejected transaction.
+    block_store.remove_last_n(env.height() - block.height()).unwrap();
+    assert_eq!(env.height(), block.height());
+    for vote in [&passing, &failing] {
+        assert_stored(&env, &block, vote);
+    }
+    assert!(!is_rejected_or_aborted(&passing));
+    assert!(is_rejected_or_aborted(&failing));
+    // Without the first block, both IDs are unknown.
+    block_store.remove_last_n(1).unwrap();
+    for vote in [&passing, &failing] {
+        assert!(!is_rejected_or_aborted(vote));
+        assert!(!block_store.contains_transaction_id(&vote.id()).unwrap());
+        assert_eq!(block_store.get_transaction(&vote.id()).unwrap(), None);
+        assert_eq!(block_store.get_confirmed_transaction(&vote.id()).unwrap(), None);
+        assert_eq!(block_store.find_block_hash(&vote.id()).unwrap(), None);
     }
 }
 
