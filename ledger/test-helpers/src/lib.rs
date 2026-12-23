@@ -35,15 +35,15 @@ use console::{
 use snarkvm_algorithms::snark::varuna::VarunaVersion;
 use snarkvm_ledger_block::{
     Block,
-    BuiltinAction,
-    BuiltinBody,
     Deployment,
     Execution,
     Fee,
     Input,
     Output,
+    ProoflessBody,
+    ProoflessCall,
+    ProoflessExecution,
     Rejected,
-    SignedBuiltin,
     Transaction,
     Transactions,
     Transition,
@@ -803,29 +803,29 @@ pub fn sample_fee_public_signature_transaction(rng: &mut TestRng) -> Transaction
     Transaction::from_fee(fee).unwrap()
 }
 
-/// Samples a built-in `transfer_public` transaction from a random signer to a random recipient, for a random genesis
+/// Samples a proof-less execution of `transfer_public` from a random signer to a random recipient, for a random genesis
 /// hash and global state root.
 #[inline]
-pub fn sample_builtin_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
+pub fn sample_proofless_execution_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
     let genesis = Field::<CurrentNetwork>::rand(rng).into();
     let state_root = Field::<CurrentNetwork>::rand(rng).into();
-    let action = BuiltinAction::TransferPublic { recipient: Uniform::rand(rng), amount: rng.random() };
-    crate::sample_builtin_transaction_of(genesis, state_root, action, rng)
+    let action = ProoflessCall::TransferPublic { recipient: Uniform::rand(rng), amount: rng.random() };
+    crate::sample_proofless_execution_transaction_of(genesis, state_root, action, rng)
 }
 
-/// Samples a built-in transaction of `action` from a random signer, for the given genesis hash and global state
+/// Samples a proof-less execution of `action` from a random signer, for the given genesis hash and global state
 /// root. It expires at a random height of at least 1,000, and it pays a random priority fee and the minimum base fee.
 #[inline]
-pub fn sample_builtin_transaction_of(
+pub fn sample_proofless_execution_transaction_of(
     genesis: <CurrentNetwork as Network>::BlockHash,
     state_root: <CurrentNetwork as Network>::StateRoot,
-    action: BuiltinAction<CurrentNetwork>,
+    action: ProoflessCall<CurrentNetwork>,
     rng: &mut TestRng,
 ) -> Transaction<CurrentNetwork> {
     let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
     let expires_at = rng.random_range(1_000..u32::MAX);
     let priority_fee = rng.random_range(0..1_000_000);
-    let body = BuiltinBody::new(
+    let body = ProoflessBody::new(
         genesis,
         state_root,
         expires_at,
@@ -835,7 +835,7 @@ pub fn sample_builtin_transaction_of(
         action,
     )
     .unwrap();
-    Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, rng).unwrap()).unwrap()
+    Transaction::from_proofless_execution(ProoflessExecution::sign_legacy(body, &key, rng).unwrap()).unwrap()
 }
 
 /****************************************** Transactions ******************************************/

@@ -15,7 +15,7 @@
 
 use super::*;
 
-impl<N: Network> ToBytes for BuiltinBody<N> {
+impl<N: Network> ToBytes for ProoflessBody<N> {
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         CALL_VERSION.write_le(&mut writer)?;
         self.network.write_le(&mut writer)?;
@@ -32,22 +32,22 @@ impl<N: Network> ToBytes for BuiltinBody<N> {
     }
 }
 
-impl<N: Network> FromBytes for BuiltinBody<N> {
+impl<N: Network> FromBytes for ProoflessBody<N> {
     fn read_le<R: Read>(mut reader: R) -> IoResult<Self> {
         if u8::read_le(&mut reader)? != CALL_VERSION {
-            return Err(error("Invalid built-in call version"));
+            return Err(error("Invalid proof-less execution version"));
         }
         let network = u16::read_le(&mut reader)?;
         let genesis = N::BlockHash::read_le(&mut reader)?;
         let tag = u8::read_le(&mut reader)?;
-        let action = BuiltinAction::read_arguments(tag, &mut reader)?;
+        let action = ProoflessCall::read_arguments(tag, &mut reader)?;
         let salt = <[u8; 32]>::read_le(&mut reader)?;
         let state_root = N::StateRoot::read_le(&mut reader)?;
         let expires_at = u32::read_le(&mut reader)?;
         let base_fee = u64::read_le(&mut reader)?;
         let priority_fee = u64::read_le(&mut reader)?;
         if u8::read_le(&mut reader)? != LEGACY_SIGNER_KIND {
-            return Err(error("Invalid built-in signer kind"));
+            return Err(error("Invalid proof-less execution signer kind"));
         }
         let signer = Address::read_le(reader)?;
         Ok(Self { network, genesis, state_root, expires_at, base_fee, priority_fee, salt, signer, action })
@@ -55,7 +55,7 @@ impl<N: Network> FromBytes for BuiltinBody<N> {
 
     fn from_bytes_le(mut bytes: &[u8]) -> Result<Self> {
         let body = Self::read_le(&mut bytes)?;
-        ensure!(bytes.is_empty(), "Trailing bytes in built-in body");
+        ensure!(bytes.is_empty(), "Trailing bytes in proof-less execution body");
         Ok(body)
     }
 
@@ -64,7 +64,7 @@ impl<N: Network> FromBytes for BuiltinBody<N> {
     }
 }
 
-impl<N: Network> BuiltinAction<N> {
+impl<N: Network> ProoflessCall<N> {
     fn write_arguments<W: Write>(&self, mut writer: W) -> IoResult<()> {
         match self {
             Self::BondValidator { withdrawal, amount, commission } => {
@@ -110,7 +110,7 @@ impl<N: Network> BuiltinAction<N> {
             TRANSFER_PUBLIC_TAG => {
                 Ok(Self::TransferPublic { recipient: read_address(&mut reader)?, amount: u64::read_le(reader)? })
             }
-            _ => Err(error("Invalid built-in function tag")),
+            _ => Err(error("Invalid proof-less execution function tag")),
         }
     }
 }
@@ -124,15 +124,15 @@ fn write_address<N: Network, W: Write>(address: &Address<N>, mut writer: W) -> I
 /// Reads an address argument, and refuses a kind byte other than that of an account address.
 fn read_address<N: Network, R: Read>(mut reader: R) -> IoResult<Address<N>> {
     if u8::read_le(&mut reader)? != LEGACY_SIGNER_KIND {
-        return Err(error("Invalid built-in address kind"));
+        return Err(error("Invalid proof-less execution address kind"));
     }
     Address::read_le(reader)
 }
 
-impl<N: Network> BuiltinAuthorization<N> {
+impl<N: Network> IntentAuthorization<N> {
     pub(super) fn read_le<R: Read>(signer: &Address<N>, mut reader: R) -> IoResult<Self> {
         if u8::read_le(&mut reader)? != LEGACY_SIGNER_KIND {
-            return Err(error("Invalid built-in authorization tag"));
+            return Err(error("Invalid proof-less execution authorization tag"));
         }
         if Address::read_le(&mut reader)? != *signer {
             return Err(error("Legacy authorization address does not match the signer"));
@@ -151,16 +151,16 @@ impl<N: Network> BuiltinAuthorization<N> {
     }
 }
 
-impl<N: Network> SignedBuiltin<N> {
+impl<N: Network> ProoflessExecution<N> {
     /// Reads the body and authorization without checking the signature.
     pub(in crate::transaction) fn read_unverified<R: Read>(mut reader: R) -> IoResult<Self> {
-        let body = BuiltinBody::read_le(&mut reader)?;
-        let authorization = BuiltinAuthorization::read_le(&body.signer, reader)?;
+        let body = ProoflessBody::read_le(&mut reader)?;
+        let authorization = IntentAuthorization::read_le(&body.signer, reader)?;
         Ok(Self { body, authorization })
     }
 }
 
-impl<N: Network> FromBytes for SignedBuiltin<N> {
+impl<N: Network> FromBytes for ProoflessExecution<N> {
     fn read_le<R: Read>(reader: R) -> IoResult<Self> {
         let signed = Self::read_unverified(reader)?;
         signed.verify().map_err(|e| error(e.to_string()))?;
@@ -169,7 +169,7 @@ impl<N: Network> FromBytes for SignedBuiltin<N> {
 
     fn from_bytes_le(mut bytes: &[u8]) -> Result<Self> {
         let signed = Self::read_le(&mut bytes)?;
-        ensure!(bytes.is_empty(), "Trailing bytes in signed built-in call");
+        ensure!(bytes.is_empty(), "Trailing bytes in proof-less execution");
         Ok(signed)
     }
 
@@ -178,7 +178,7 @@ impl<N: Network> FromBytes for SignedBuiltin<N> {
     }
 }
 
-impl<N: Network> ToBytes for SignedBuiltin<N> {
+impl<N: Network> ToBytes for ProoflessExecution<N> {
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         self.body.write_le(&mut writer)?;
         self.authorization.write_le(&self.body.signer, writer)

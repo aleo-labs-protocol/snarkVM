@@ -21,9 +21,9 @@ pub(in crate::transaction) fn check_fields<E: de::Error>(
     value: &Value,
     allowed: impl Fn(&str) -> bool,
 ) -> Result<(), E> {
-    let fields = value.as_object().ok_or_else(|| E::custom("Expected a built-in JSON object"))?;
+    let fields = value.as_object().ok_or_else(|| E::custom("Expected a proof-less execution JSON object"))?;
     if let Some(field) = fields.keys().find(|field| !allowed(field)) {
-        return Err(E::custom(format!("Unexpected built-in field '{field}'")));
+        return Err(E::custom(format!("Unexpected proof-less execution field '{field}'")));
     }
     Ok(())
 }
@@ -48,12 +48,12 @@ fn canonical_address<'de, D: Deserializer<'de>, N: Network>(
     let encoded: String = take::<D, _>(fields, field)?;
     let address: Address<N> = encoded.parse().map_err(de::Error::custom)?;
     if address.to_string() != encoded {
-        return Err(de::Error::custom(format!("Noncanonical built-in address in '{field}'")));
+        return Err(de::Error::custom(format!("Noncanonical proof-less execution address in '{field}'")));
     }
     Ok(address)
 }
 
-impl<N: Network> SignedBuiltin<N> {
+impl<N: Network> ProoflessExecution<N> {
     pub(in crate::transaction) fn to_json(&self) -> Result<Value> {
         let body = &self.body;
         let mut authorization = Vec::with_capacity(LEGACY_AUTHORIZATION_SIZE);
@@ -70,27 +70,27 @@ impl<N: Network> SignedBuiltin<N> {
             "signer": body.signer,
         });
         match body.action {
-            BuiltinAction::BondValidator { withdrawal, amount, commission } => {
+            ProoflessCall::BondValidator { withdrawal, amount, commission } => {
                 fields["withdrawal"] = json!(withdrawal);
                 fields["amount"] = json!(amount);
                 fields["commission"] = json!(commission);
             }
-            BuiltinAction::BondPublic { validator, withdrawal, amount } => {
+            ProoflessCall::BondPublic { validator, withdrawal, amount } => {
                 fields["validator"] = json!(validator);
                 fields["withdrawal"] = json!(withdrawal);
                 fields["amount"] = json!(amount);
             }
-            BuiltinAction::UnbondPublic { staker, amount } => {
+            ProoflessCall::UnbondPublic { staker, amount } => {
                 fields["staker"] = json!(staker);
                 fields["amount"] = json!(amount);
             }
-            BuiltinAction::ClaimUnbondPublic { staker } => {
+            ProoflessCall::ClaimUnbondPublic { staker } => {
                 fields["staker"] = json!(staker);
             }
-            BuiltinAction::SetValidatorState { is_open } => {
+            ProoflessCall::SetValidatorState { is_open } => {
                 fields["is_open"] = json!(is_open);
             }
-            BuiltinAction::TransferPublic { recipient, amount } => {
+            ProoflessCall::TransferPublic { recipient, amount } => {
                 fields["recipient"] = json!(recipient);
                 fields["amount"] = json!(amount);
             }
@@ -101,8 +101,8 @@ impl<N: Network> SignedBuiltin<N> {
     pub(in crate::transaction) fn from_json<'de, D: Deserializer<'de>>(mut value: Value) -> Result<Self, D::Error> {
         let mut fields: Value = take::<D, _>(&mut value, "body")?;
         let function: String = take::<D, _>(&mut fields, "function")?;
-        let action = BuiltinAction::from_json::<D>(&function, &mut fields)?;
-        let body = BuiltinBody {
+        let action = ProoflessCall::from_json::<D>(&function, &mut fields)?;
+        let body = ProoflessBody {
             network: take::<D, _>(&mut fields, "network")?,
             genesis: take::<D, _>(&mut fields, "genesis")?,
             state_root: take::<D, _>(&mut fields, "state_root")?,
@@ -117,14 +117,14 @@ impl<N: Network> SignedBuiltin<N> {
         let bytes: Vec<u8> = take::<D, _>(&mut value, "authorization")?;
         ensure_consumed::<D::Error>(&value)?;
         if bytes.len() != LEGACY_AUTHORIZATION_SIZE {
-            return Err(de::Error::custom("Invalid built-in authorization size"));
+            return Err(de::Error::custom("Invalid proof-less execution authorization size"));
         }
-        let authorization = BuiltinAuthorization::read_le(&body.signer, bytes.as_slice()).map_err(de::Error::custom)?;
+        let authorization = IntentAuthorization::read_le(&body.signer, bytes.as_slice()).map_err(de::Error::custom)?;
         Ok(Self { body, authorization })
     }
 }
 
-impl<N: Network> BuiltinAction<N> {
+impl<N: Network> ProoflessCall<N> {
     /// Takes the arguments of `function` out of `fields`.
     fn from_json<'de, D: Deserializer<'de>>(function: &str, fields: &mut Value) -> Result<Self, D::Error> {
         match function {
@@ -150,7 +150,7 @@ impl<N: Network> BuiltinAction<N> {
                 recipient: canonical_address::<D, N>(fields, "recipient")?,
                 amount: take::<D, _>(fields, "amount")?,
             }),
-            _ => Err(de::Error::custom("Invalid built-in function")),
+            _ => Err(de::Error::custom("Invalid proof-less execution function")),
         }
     }
 }

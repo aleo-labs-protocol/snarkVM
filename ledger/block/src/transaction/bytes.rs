@@ -92,28 +92,28 @@ impl<N: Network> FromBytes for Transaction<N> {
                 // Return the ID and the transaction.
                 (id, transaction)
             }
-            3 => {
+            4 => {
                 // Read the ID.
                 let id = N::TransactionID::read_le(&mut reader)?;
-                // Read the signed built-in call.
-                let signed = SignedBuiltin::read_unverified(&mut reader)?;
+                // Read the proof-less execution.
+                let signed = ProoflessExecution::read_unverified(&mut reader)?;
                 // Initialize the transaction. An unchecked read trusts the ID and the signature, as it trusts
-                // the ID and the proofs of the other transactions. The VM checks both for every built-in that it
-                // admits or finds in a block.
+                // the ID and the proofs of the other transactions. The VM checks both for every proof-less execution
+                // that it admits or finds in a block.
                 //
-                // Hazard: `BuiltinBody::validate` runs on every read, with no block height, including reads
+                // Hazard: `ProoflessBody::validate` runs on every read, with no block height, including reads
                 // of stored blocks. So its rules, such as the minimum bond, the commission limit and
                 // `N::MAX_FEE`, are part of the stored format. A rule may be loosened, but a tightened rule
                 // would stop stored blocks from decoding.
                 let transaction = match unchecked {
-                    true => signed.body.validate().map(|()| Self::Builtin(id, Box::new(signed))),
-                    false => Self::from_builtin(signed),
+                    true => signed.body.validate().map(|()| Self::ProoflessExecution(id, Box::new(signed))),
+                    false => Self::from_proofless_execution(signed),
                 }
                 .map_err(|e| error(e.to_string()))?;
                 // Return the ID and the transaction.
                 (id, transaction)
             }
-            4.. => return Err(error("Invalid transaction variant")),
+            3 | 5.. => return Err(error("Invalid transaction variant")),
         };
 
         // Ensure the transaction ID matches.
@@ -184,12 +184,12 @@ impl<N: Network> ToBytes for Transaction<N> {
                 // Write the fee.
                 fee.write_le(&mut writer)
             }
-            Self::Builtin(id, signed) => {
+            Self::ProoflessExecution(id, signed) => {
                 // Write the variant.
-                3u8.write_le(&mut writer)?;
+                4u8.write_le(&mut writer)?;
                 // Write the ID.
                 id.write_le(&mut writer)?;
-                // Write the signed built-in call.
+                // Write the proof-less execution.
                 signed.write_le(&mut writer)
             }
         }
@@ -215,7 +215,7 @@ mod tests {
             crate::transaction::test_helpers::sample_deployment_transaction(2, Uniform::rand(rng), true, false, rng),
             crate::transaction::test_helpers::sample_execution_transaction_with_fee(true, rng, 0),
             crate::transaction::test_helpers::sample_execution_transaction_with_fee(false, rng, 0),
-            crate::transaction::test_helpers::sample_builtin_transaction(rng),
+            crate::transaction::test_helpers::sample_proofless_execution_transaction(rng),
         ]
         .into_iter()
         {

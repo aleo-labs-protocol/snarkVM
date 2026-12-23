@@ -44,9 +44,9 @@ pub enum StorageVersion {
     /// write history ranges into the block metadata map.
     V2 = 2,
     /// The fee map may hold a fee that a signature authorizes, and the transaction maps may hold a
-    /// built-in transaction. A database is stamped `V3` before it stores the first of either. Older
+    /// proof-less execution. A database is stamped `V3` before it stores the first of either. Older
     /// builds read the authorization of a fee as an optional proof, and would fail on a signature.
-    /// They do not know the type of a built-in transaction.
+    /// They do not know the type of a proof-less execution.
     V3 = 3,
 }
 
@@ -300,9 +300,9 @@ mod tests {
         assert_eq!(fee_store.get_fee(&signed_id).unwrap(), Some(signed_fee));
     }
 
-    /// Ensures a transaction store is stamped `V3` when it first stores a built-in transaction.
+    /// Ensures a transaction store is stamped `V3` when it first stores a proof-less execution.
     #[test]
-    fn test_a_builtin_stamps_v3() {
+    fn test_a_proofless_execution_stamps_v3() {
         use crate::{
             TransactionStore,
             TransitionStore,
@@ -322,15 +322,15 @@ mod tests {
         let transaction_store = open();
         assert_eq!(version(), 0u32.to_le_bytes());
 
-        let builtin = snarkvm_ledger_test_helpers::sample_builtin_transaction(rng);
-        transaction_store.insert(&builtin).unwrap();
+        let proofless_execution = snarkvm_ledger_test_helpers::sample_proofless_execution_transaction(rng);
+        transaction_store.insert(&proofless_execution).unwrap();
         assert_eq!(version(), 3u32.to_le_bytes());
         drop(transaction_store);
 
-        // The stamped store opens again, and holds the built-in.
+        // The stamped store opens again, and holds the proof-less execution.
         let transaction_store = open();
         assert_eq!(version(), 3u32.to_le_bytes());
-        assert_eq!(transaction_store.get_transaction(&builtin.id()).unwrap(), Some(builtin));
+        assert_eq!(transaction_store.get_transaction(&proofless_execution.id()).unwrap(), Some(proofless_execution));
     }
 
     /// A build that predates `V1` takes this path on a `V1` store: the version is newer than it knows.

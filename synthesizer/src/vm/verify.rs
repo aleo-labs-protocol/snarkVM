@@ -309,9 +309,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             bail!("Transaction '{}' already exists in the ledger", transaction.id())
         }
 
-        // A built-in transaction has no proof and no fee transition: check it for the block after the tip.
-        if let Transaction::Builtin(_, signed) = transaction {
-            return self.check_builtin_for_next_block(transaction, signed, rejected_id, current_block_height);
+        // A proof-less execution has no proof and no fee transition: check it for the block after the tip.
+        if let Transaction::ProoflessExecution(_, signed) = transaction {
+            return self.check_proofless_execution_for_next_block(
+                transaction,
+                signed,
+                rejected_id,
+                current_block_height,
+            );
         }
 
         // Compute the Merkle root of the transaction.
@@ -906,7 +911,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 }
             }
             Transaction::Fee(..) => { /* no-op */ }
-            Transaction::Builtin(id, _) => bail!("Built-in transaction '{id}' is checked by 'check_builtin_at'"),
+            Transaction::ProoflessExecution(id, _) => {
+                bail!("Proof-less execution '{id}' is checked by 'check_proofless_execution_at'")
+            }
         }
 
         // Because the Stacks in the Process may have changed, recreate the cache key.
@@ -1008,9 +1015,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     ensure!(!is_fee_required, "Transaction '{id}' is missing a fee (execution)");
                 }
             }
-            // A built-in transaction is checked in full here, as `check_transaction` checks it.
-            Transaction::Builtin(_, signed) => {
-                self.check_builtin_for_next_block(transaction, signed, rejected_id, current_height)?;
+            // A proof-less execution is checked in full here, as `check_transaction` checks it.
+            Transaction::ProoflessExecution(_, signed) => {
+                self.check_proofless_execution_for_next_block(transaction, signed, rejected_id, current_height)?;
             }
             // Note: This transaction type does not need to check the fee amount, because:
             //  1. The fee is guaranteed to be non-zero by the constructor of `Transaction::Fee`.

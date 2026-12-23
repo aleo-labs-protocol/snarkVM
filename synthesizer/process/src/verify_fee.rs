@@ -449,7 +449,7 @@ mod tests {
                     let verifier_inputs = (verifying_key, vec![inputs]);
                     Trace::verify_fee_proof(VarunaVersion::V1, InclusionVersion::V0, verifier_inputs, &fee).unwrap();
                 }
-                Transaction::Builtin(id, _) => panic!("Built-in transaction '{id}' has no fee transition"),
+                Transaction::ProoflessExecution(id, _) => panic!("Proof-less execution '{id}' has no fee transition"),
             }
         }
     }

@@ -46,15 +46,15 @@ impl<N: Network> Serialize for ConfirmedTxType<N> {
                     confirmed_tx_type.serialize_field("rejected", rejected)?;
                     confirmed_tx_type.end()
                 }
-                Self::AcceptedBuiltin(index) => {
+                Self::AcceptedProoflessExecution(index) => {
                     let mut confirmed_tx_type = serializer.serialize_struct("ConfirmedTxType", 2)?;
-                    confirmed_tx_type.serialize_field("type", "AcceptedBuiltin")?;
+                    confirmed_tx_type.serialize_field("type", "AcceptedProoflessExecution")?;
                     confirmed_tx_type.serialize_field("index", index)?;
                     confirmed_tx_type.end()
                 }
-                Self::RejectedBuiltin(index) => {
+                Self::RejectedProoflessExecution(index) => {
                     let mut confirmed_tx_type = serializer.serialize_struct("ConfirmedTxType", 2)?;
-                    confirmed_tx_type.serialize_field("type", "RejectedBuiltin")?;
+                    confirmed_tx_type.serialize_field("type", "RejectedProoflessExecution")?;
                     confirmed_tx_type.serialize_field("index", index)?;
                     confirmed_tx_type.end()
                 }
@@ -96,11 +96,11 @@ impl<'de, N: Network> Deserialize<'de> for ConfirmedTxType<N> {
                             .map_err(de::Error::custom)?;
                         Ok(Self::RejectedExecute(index, rejected))
                     }
-                    "AcceptedBuiltin" => Ok(Self::AcceptedBuiltin(
+                    "AcceptedProoflessExecution" => Ok(Self::AcceptedProoflessExecution(
                         DeserializeExt::take_from_value::<D>(&mut confirmed_tx_type, "index")
                             .map_err(de::Error::custom)?,
                     )),
-                    "RejectedBuiltin" => Ok(Self::RejectedBuiltin(
+                    "RejectedProoflessExecution" => Ok(Self::RejectedProoflessExecution(
                         DeserializeExt::take_from_value::<D>(&mut confirmed_tx_type, "index")
                             .map_err(de::Error::custom)?,
                     )),

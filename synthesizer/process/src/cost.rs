@@ -25,7 +25,7 @@ use console::{
 };
 use indexmap::IndexMap;
 use snarkvm_algorithms::snark::varuna::VarunaVersion;
-use snarkvm_ledger_block::{BuiltinAction, Deployment, Execution, Transaction};
+use snarkvm_ledger_block::{Deployment, Execution, ProoflessCall, Transaction};
 use snarkvm_synthesizer_program::{
     CallDynamic,
     CastType,
@@ -241,20 +241,22 @@ pub fn transaction_compute_spend_in_microcredits<N: Network>(
             let (_, cost_details) = execution_cost(process, execution, consensus_version)?;
             Ok(execute_compute_cost_in_microcredits(cost_details, consensus_version))
         }
-        Transaction::Builtin(_, signed) => Ok(builtin_compute_spend_in_microcredits(&signed.body.action)),
+        Transaction::ProoflessExecution(_, signed) => {
+            Ok(proofless_execution_compute_spend_in_microcredits(&signed.body.action))
+        }
         Transaction::Fee(id, _) => bail!("Fee transaction '{id}' does not have deployment or execution spend"),
     }
 }
 
-/// Returns the compute spend for a built-in action in microcredits.
+/// Returns the compute spend for a proof-less call in microcredits.
 /// Like the compute spend of an execution, this limits the single-threaded compute of a transaction, a batch
-/// and a block. This does NOT represent the fee of a built-in transaction, which is `BuiltinBody::minimum_base_fee`.
-/// The spend is `BuiltinAction::compute_charge`, the part of that fee that pays for it.
+/// and a block. This does NOT represent the fee of a proof-less execution, which is `ProoflessBody::minimum_base_fee`.
+/// The spend is `ProoflessCall::compute_charge`, the part of that fee that pays for it.
 ///
-/// A built-in action runs the finalize scope of the `credits.aleo` function it mirrors. The charge is the
+/// A proof-less call runs the finalize scope of the `credits.aleo` function it mirrors. The charge is the
 /// finalize cost of that scope, so the spend equals the compute spend of an execution of one transition of that
 /// function.
-pub fn builtin_compute_spend_in_microcredits<N: Network>(action: &BuiltinAction<N>) -> u64 {
+pub fn proofless_execution_compute_spend_in_microcredits<N: Network>(action: &ProoflessCall<N>) -> u64 {
     action.compute_charge()
 }
 
@@ -1598,7 +1600,7 @@ mod tests {
         network::{ConsensusVersion, MainnetV0, TestnetV0, prelude::consensus_config_value_by_version},
         types::Address,
     };
-    use snarkvm_ledger_block::{BUILTIN_CONSENSUS_VERSION, Transition};
+    use snarkvm_ledger_block::{PROOFLESS_EXECUTION_CONSENSUS_VERSION, Transition};
     use snarkvm_synthesizer_program::Program;
     use snarkvm_synthesizer_snark::VerifyingKey;
     use std::sync::Arc;
@@ -1844,29 +1846,29 @@ finalize verify:
         test_storage_cost_bounds::<TestnetV0>();
     }
 
-    /// Returns one built-in action of each kind, with random arguments.
-    fn sample_builtin_actions(rng: &mut TestRng) -> Vec<BuiltinAction<MainnetV0>> {
+    /// Returns one proof-less call of each kind, with random arguments.
+    fn sample_proofless_calls(rng: &mut TestRng) -> Vec<ProoflessCall<MainnetV0>> {
         vec![
-            BuiltinAction::BondValidator {
+            ProoflessCall::BondValidator {
                 withdrawal: Address::rand(rng),
                 amount: rng.random_range(1_000_000..u64::MAX),
                 commission: 5,
             },
-            BuiltinAction::BondPublic {
+            ProoflessCall::BondPublic {
                 validator: Address::rand(rng),
                 withdrawal: Address::rand(rng),
                 amount: rng.random_range(1_000_000..u64::MAX),
             },
-            BuiltinAction::UnbondPublic { staker: Address::rand(rng), amount: rng.random() },
-            BuiltinAction::ClaimUnbondPublic { staker: Address::rand(rng) },
-            BuiltinAction::SetValidatorState { is_open: rng.random() },
-            BuiltinAction::TransferPublic { recipient: Address::rand(rng), amount: rng.random() },
+            ProoflessCall::UnbondPublic { staker: Address::rand(rng), amount: rng.random() },
+            ProoflessCall::ClaimUnbondPublic { staker: Address::rand(rng) },
+            ProoflessCall::SetValidatorState { is_open: rng.random() },
+            ProoflessCall::TransferPublic { recipient: Address::rand(rng), amount: rng.random() },
         ]
     }
 
-    /// Returns every consensus version from the built-in version to the latest.
-    fn builtin_consensus_versions() -> Vec<ConsensusVersion> {
-        (BUILTIN_CONSENSUS_VERSION as u16..=ConsensusVersion::latest() as u16)
+    /// Returns every consensus version from the proof-less execution version to the latest.
+    fn proofless_execution_consensus_versions() -> Vec<ConsensusVersion> {
+        (PROOFLESS_EXECUTION_CONSENSUS_VERSION as u16..=ConsensusVersion::latest() as u16)
             .map(|version| ConsensusVersion::from_bytes_le(&version.to_le_bytes()).unwrap())
             .collect()
     }
@@ -1895,26 +1897,27 @@ finalize verify:
         finalize_cost
     }
 
-    /// The minimum base fee of a built-in transaction is `1_000` microcredits, plus the execution storage cost of
+    /// The minimum base fee of a proof-less execution is `1_000` microcredits, plus the execution storage cost of
     /// its wire size, plus what an execution of one transition of the mirrored `credits.aleo` function pays for its
-    /// finalize scope. That last part is the compute spend of the built-in, at every consensus version from the
-    /// built-in version.
+    /// finalize scope. That last part is the compute spend of the proof-less execution, at every consensus version
+    /// from the proof-less execution version.
     #[test]
-    fn test_builtin_minimum_base_fee_matches_execution_cost() {
+    fn test_proofless_execution_minimum_base_fee_matches_execution_cost() {
         let rng = &mut TestRng::default();
         let process = Process::<MainnetV0>::load().unwrap();
         let genesis = Field::<MainnetV0>::rand(rng).into();
         let state_root = Field::<MainnetV0>::rand(rng).into();
-        for action in sample_builtin_actions(rng) {
-            let transaction =
-                snarkvm_ledger_test_helpers::sample_builtin_transaction_of(genesis, state_root, action, rng);
+        for action in sample_proofless_calls(rng) {
+            let transaction = snarkvm_ledger_test_helpers::sample_proofless_execution_transaction_of(
+                genesis, state_root, action, rng,
+            );
             let size = u64::try_from(transaction.to_bytes_le().unwrap().len()).unwrap();
-            let body = &transaction.builtin().unwrap().body;
+            let body = &transaction.proofless_execution().unwrap().body;
             let function_name = body.function_name();
-            for consensus_version in builtin_consensus_versions() {
+            for consensus_version in proofless_execution_consensus_versions() {
                 let finalize_cost = credits_execution_finalize_cost(&process, function_name, consensus_version, rng);
                 assert_eq!(body.action.compute_charge(), finalize_cost, "{function_name} at {consensus_version}");
-                let spend = builtin_compute_spend_in_microcredits(&body.action);
+                let spend = proofless_execution_compute_spend_in_microcredits(&body.action);
                 assert_eq!(spend, finalize_cost, "{function_name} at {consensus_version}");
                 assert_eq!(
                     body.minimum_base_fee().unwrap(),

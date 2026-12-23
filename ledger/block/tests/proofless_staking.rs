@@ -13,17 +13,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The wire contract of the staking built-in transactions, and their tie to `credits.aleo`: the
+//! The wire contract of the proof-less staking calls, and their tie to `credits.aleo`: the
 //! encodings of every action, the frames a reader must refuse, and the assertions of the function
-//! bodies that `BuiltinAction::validate` checks.
+//! bodies that `ProoflessCall::validate` checks.
 
 use snarkvm_console::{
-    account::{PrivateKey, Signature},
+    account::{PrivateKey, ProoflessDomain, Signature},
     network::{MainnetV0, prelude::*},
     program::{FinalizeType, Identifier, TRANSACTION_DEPTH, ValueType},
     types::{Address, Field},
 };
-use snarkvm_ledger_block::{BuiltinAction, BuiltinBody, ConfirmedTransaction, SignedBuiltin, Transaction};
+use snarkvm_ledger_block::{ConfirmedTransaction, ProoflessBody, ProoflessCall, ProoflessExecution, Transaction};
 use snarkvm_synthesizer_program::{Command, FinalizeOperation, Instruction, Program};
 
 use serde_json::{Value, json};
@@ -31,11 +31,11 @@ use serde_json::{Value, json};
 type CurrentNetwork = MainnetV0;
 type CurrentField = Field<CurrentNetwork>;
 type CurrentAddress = Address<CurrentNetwork>;
-type CurrentAction = BuiltinAction<CurrentNetwork>;
-type CurrentBody = BuiltinBody<CurrentNetwork>;
+type CurrentAction = ProoflessCall<CurrentNetwork>;
+type CurrentBody = ProoflessBody<CurrentNetwork>;
 type CurrentTransaction = Transaction<CurrentNetwork>;
 
-/// The field element whose private key signs every built-in in these tests.
+/// The field element whose private key signs every proof-less execution in these tests.
 const SIGNER_KEY_SEED: u64 = 3;
 /// The byte offset of the function tag in a body.
 const OFFSET_FUNCTION_TAG: usize = 35;
@@ -57,7 +57,7 @@ const TRANSFER_PUBLIC: u8 = 11;
 const ASSIGNED_TAGS: [u8; 6] =
     [BOND_VALIDATOR, BOND_PUBLIC, UNBOND_PUBLIC, CLAIM_UNBOND_PUBLIC, SET_VALIDATOR_STATE, TRANSFER_PUBLIC];
 
-/// The staking functions of `credits.aleo` that a built-in mirrors.
+/// The staking functions of `credits.aleo` that a proof-less execution mirrors.
 const STAKING_FUNCTIONS: [&str; 5] =
     ["bond_validator", "bond_public", "unbond_public", "claim_unbond_public", "set_validator_state"];
 
@@ -90,14 +90,14 @@ struct Case {
     compute: u64,
 }
 
-/// Returns one case for each built-in action whose arguments this crate encodes.
+/// Returns one case for each proof-less call whose arguments this crate encodes.
 fn cases() -> Result<Vec<Case>> {
     let (withdrawal, validator, staker, recipient) = (address(4), address(5), address(6), address(7));
     let bytes = |address: &CurrentAddress| address.to_bytes_le();
     let amount = 20_000_000_000u64;
     Ok(vec![
         Case {
-            action: BuiltinAction::BondValidator { withdrawal, amount, commission: 15 },
+            action: ProoflessCall::BondValidator { withdrawal, amount, commission: 15 },
             tag: BOND_VALIDATOR,
             function: "bond_validator",
             arguments: [&[0][..], &bytes(&withdrawal)?, &amount.to_le_bytes(), &[15]].concat(),
@@ -107,7 +107,7 @@ fn cases() -> Result<Vec<Case>> {
             compute: 4_702,
         },
         Case {
-            action: BuiltinAction::BondPublic { validator, withdrawal, amount },
+            action: ProoflessCall::BondPublic { validator, withdrawal, amount },
             tag: BOND_PUBLIC,
             function: "bond_public",
             arguments: [&[0][..], &bytes(&validator)?, &[0], &bytes(&withdrawal)?, &amount.to_le_bytes()].concat(),
@@ -117,7 +117,7 @@ fn cases() -> Result<Vec<Case>> {
             compute: 4_102,
         },
         Case {
-            action: BuiltinAction::UnbondPublic { staker, amount },
+            action: ProoflessCall::UnbondPublic { staker, amount },
             tag: UNBOND_PUBLIC,
             function: "unbond_public",
             arguments: [&[0][..], &bytes(&staker)?, &amount.to_le_bytes()].concat(),
@@ -127,7 +127,7 @@ fn cases() -> Result<Vec<Case>> {
             compute: 9_397,
         },
         Case {
-            action: BuiltinAction::ClaimUnbondPublic { staker },
+            action: ProoflessCall::ClaimUnbondPublic { staker },
             tag: CLAIM_UNBOND_PUBLIC,
             function: "claim_unbond_public",
             arguments: [&[0][..], &bytes(&staker)?].concat(),
@@ -137,7 +137,7 @@ fn cases() -> Result<Vec<Case>> {
             compute: 1_735,
         },
         Case {
-            action: BuiltinAction::SetValidatorState { is_open: true },
+            action: ProoflessCall::SetValidatorState { is_open: true },
             tag: SET_VALIDATOR_STATE,
             function: "set_validator_state",
             arguments: vec![1],
@@ -147,7 +147,7 @@ fn cases() -> Result<Vec<Case>> {
             compute: 714,
         },
         Case {
-            action: BuiltinAction::TransferPublic { recipient, amount },
+            action: ProoflessCall::TransferPublic { recipient, amount },
             tag: TRANSFER_PUBLIC,
             function: "transfer_public",
             arguments: [&[0][..], &bytes(&recipient)?, &amount.to_le_bytes()].concat(),
@@ -161,7 +161,7 @@ fn cases() -> Result<Vec<Case>> {
 
 /// Returns a body of `action` from the test signer, at the minimum base fee.
 fn body(action: &CurrentAction) -> Result<CurrentBody> {
-    BuiltinBody::new(
+    ProoflessBody::new(
         CurrentField::from_u64(1).into(),
         CurrentField::from_u64(2).into(),
         420,
@@ -174,23 +174,25 @@ fn body(action: &CurrentAction) -> Result<CurrentBody> {
 
 /// Returns a transaction of `action`, signed by the test signer.
 fn transaction(action: &CurrentAction) -> Result<CurrentTransaction> {
-    let signed = SignedBuiltin::sign_legacy(body(action)?, &key(SIGNER_KEY_SEED), &mut TestRng::from_seed(1))?;
-    CurrentTransaction::from_builtin(signed)
+    let signed = ProoflessExecution::sign_legacy(body(action)?, &key(SIGNER_KEY_SEED), &mut TestRng::from_seed(1))?;
+    CurrentTransaction::from_proofless_execution(signed)
 }
 
-/// Returns the bytes of a signed call for `body`, without the checks of `SignedBuiltin::sign_legacy`.
+/// Returns the bytes of a signed call for `body`, without the checks of `ProoflessExecution::sign_legacy`.
 fn sign_unchecked(body: &CurrentBody) -> Result<Vec<u8>> {
     let unsigned = body.to_bytes_le()?;
-    let signature = Signature::sign_builtin(&key(SIGNER_KEY_SEED), &unsigned, &mut TestRng::from_seed(1))?;
+    let (key, domain) = (key(SIGNER_KEY_SEED), ProoflessDomain::Execution);
+    let signature = Signature::sign_proofless(&key, domain, &unsigned, &mut TestRng::from_seed(1))?;
     Ok([&unsigned[..], &[0], &body.signer.to_bytes_le()?, &signature.to_bytes_le()?].concat())
 }
 
 /// Returns the bytes of a transaction for the signed call `signed`, whose body bytes are `unsigned`.
 fn frame(unsigned: &[u8], signed: &[u8]) -> Result<Vec<u8>> {
-    let intent = CurrentNetwork::hash_bhp1024(&[b"aleo/builtin/intent/v1".as_slice(), unsigned].concat().to_bits_le())?;
-    let leaf_bits = [[3u8, 0, 0].to_bits_le().as_slice(), intent.to_bits_le().as_slice()].concat();
+    let intent =
+        CurrentNetwork::hash_bhp1024(&[b"aleo/proofless/intent/v1".as_slice(), unsigned].concat().to_bits_le())?;
+    let leaf_bits = [[4u8, 0, 0].to_bits_le().as_slice(), intent.to_bits_le().as_slice()].concat();
     let root = *CurrentNetwork::merkle_tree_bhp::<TRANSACTION_DEPTH>(&[leaf_bits])?.root();
-    Ok([&[1, 3][..], &root.to_bytes_le()?, signed].concat())
+    Ok([&[1, 4][..], &root.to_bytes_le()?, signed].concat())
 }
 
 #[test]
@@ -220,7 +222,7 @@ fn actions_round_trip() -> Result<()> {
         assert_eq!(unsigned.len(), BODY_SIZE_WITHOUT_ARGUMENTS + case.arguments.len());
         assert_eq!(unsigned[OFFSET_FUNCTION_TAG], case.tag);
         assert_eq!(body.to_bytes_le()?, unsigned, "{}", case.function);
-        assert_eq!(BuiltinBody::from_bytes_le(&unsigned)?, body);
+        assert_eq!(ProoflessBody::from_bytes_le(&unsigned)?, body);
 
         // The size and the minimum base fee: the operation cost, the storage charge and the compute charge.
         assert_eq!(ENVELOPE_SIZE + unsigned.len(), case.size, "{}", case.function);
@@ -228,21 +230,21 @@ fn actions_round_trip() -> Result<()> {
         assert_eq!(body.base_fee, 1_000 + case.size as u64 + case.compute);
 
         // The signed call and the transaction.
-        let signed = SignedBuiltin::sign_legacy(body.clone(), &key(SIGNER_KEY_SEED), &mut TestRng::from_seed(1))?;
+        let signed = ProoflessExecution::sign_legacy(body.clone(), &key(SIGNER_KEY_SEED), &mut TestRng::from_seed(1))?;
         let signed_bytes = signed.to_bytes_le()?;
         assert_eq!(signed_bytes, sign_unchecked(&body)?);
-        assert_eq!(SignedBuiltin::from_bytes_le(&signed_bytes)?, signed);
-        let transaction = CurrentTransaction::from_builtin(signed)?;
+        assert_eq!(ProoflessExecution::from_bytes_le(&signed_bytes)?, signed);
+        let transaction = CurrentTransaction::from_proofless_execution(signed)?;
         let wire = transaction.to_bytes_le()?;
         assert_eq!(wire.len(), case.size);
         assert_eq!(wire, frame(&unsigned, &signed_bytes)?);
         assert_eq!(CurrentTransaction::from_bytes_le(&wire)?, transaction);
         assert_eq!(CurrentTransaction::from_bytes_le_unchecked(&wire)?, transaction);
         assert_eq!(bincode::deserialize::<CurrentTransaction>(&bincode::serialize(&transaction)?)?, transaction);
-        assert_eq!(transaction.builtin().map(|signed| &signed.body), Some(&body));
+        assert_eq!(transaction.proofless_execution().map(|signed| &signed.body), Some(&body));
         assert_eq!(*transaction.fee_amount()?, body.base_fee + 7);
 
-        // The JSON body: the fields of every built-in, then the arguments by name.
+        // The JSON body: the fields of every proof-less execution, then the arguments by name.
         let mut expected = json!({
             "function": case.function,
             "network": CurrentNetwork::ID,
@@ -258,8 +260,8 @@ fn actions_round_trip() -> Result<()> {
             expected[*name] = value.clone();
         }
         let json = serde_json::to_value(&transaction)?;
-        assert_eq!(json["type"], "builtin");
-        assert_eq!(json["builtin"]["body"].to_string(), expected.to_string(), "{}", case.function);
+        assert_eq!(json["type"], "proofless_execution");
+        assert_eq!(json["proofless_execution"]["body"].to_string(), expected.to_string(), "{}", case.function);
         assert_eq!(serde_json::from_value::<CurrentTransaction>(json.clone())?, transaction);
         assert_eq!(CurrentTransaction::from_str(&transaction.to_string())?, transaction);
 
@@ -269,13 +271,13 @@ fn actions_round_trip() -> Result<()> {
         };
         for (name, _) in &case.json {
             let mut bad = json.clone();
-            bad["builtin"]["body"].as_object_mut().expect("The body is an object").remove(*name);
+            bad["proofless_execution"]["body"].as_object_mut().expect("The body is an object").remove(*name);
             refuse(bad, &format!("a body without '{name}'"));
         }
         for name in ["extra", "recipient", "staker", "is_open", "commission"] {
             if case.json.iter().all(|(argument, _)| *argument != name) {
                 let mut bad = json.clone();
-                bad["builtin"]["body"][name] = json!(1);
+                bad["proofless_execution"]["body"][name] = json!(1);
                 refuse(bad, &format!("the field '{name}'"));
             }
         }
@@ -291,16 +293,16 @@ fn unknown_address_kinds_are_refused() -> Result<()> {
             let mut bad = unsigned.clone();
             assert_eq!(bad[offset], 0, "No kind byte at {offset} in {}", case.function);
             bad[offset] = kind;
-            let error = BuiltinBody::<CurrentNetwork>::from_bytes_le(&bad).unwrap_err().to_string();
+            let error = ProoflessBody::<CurrentNetwork>::from_bytes_le(&bad).unwrap_err().to_string();
             assert!(error.contains(expected), "{}: kind {kind} at {offset}: {error}", case.function);
         };
         for kind in [1, 2, 255] {
             // Every address argument.
             for offset in &case.kinds {
-                refuse(OFFSET_ARGUMENTS + offset, kind, "Invalid built-in address kind");
+                refuse(OFFSET_ARGUMENTS + offset, kind, "Invalid proof-less execution address kind");
             }
             // The signer.
-            refuse(unsigned.len() - 33, kind, "Invalid built-in signer kind");
+            refuse(unsigned.len() - 33, kind, "Invalid proof-less execution signer kind");
         }
     }
     Ok(())
@@ -312,14 +314,18 @@ fn reserved_tags_and_bad_frames_are_refused() -> Result<()> {
         let body = body(&case.action)?;
         let unsigned = body.to_bytes_le()?;
         let read =
-            |bytes: &[u8]| BuiltinBody::<CurrentNetwork>::from_bytes_le(bytes).map_err(|error| error.to_string());
+            |bytes: &[u8]| ProoflessBody::<CurrentNetwork>::from_bytes_le(bytes).map_err(|error| error.to_string());
 
         // Every function tag that has no function.
         for tag in (0..=u8::MAX).filter(|tag| !ASSIGNED_TAGS.contains(tag)) {
             let mut bad = unsigned.clone();
             bad[OFFSET_FUNCTION_TAG] = tag;
             let error = read(&bad).unwrap_err();
-            assert!(error.contains("Invalid built-in function tag"), "{}: tag {tag}: {error}", case.function);
+            assert!(
+                error.contains("Invalid proof-less execution function tag"),
+                "{}: tag {tag}: {error}",
+                case.function
+            );
         }
         // A trailing byte, and a missing byte.
         let error = read(&[&unsigned[..], &[0]].concat()).unwrap_err();
@@ -328,19 +334,19 @@ fn reserved_tags_and_bad_frames_are_refused() -> Result<()> {
 
         // The signed call refuses both, and the transaction refuses a missing byte.
         let signed = sign_unchecked(&body)?;
-        assert!(SignedBuiltin::<CurrentNetwork>::from_bytes_le(&signed).is_ok());
-        assert!(SignedBuiltin::<CurrentNetwork>::from_bytes_le(&[&signed[..], &[0]].concat()).is_err());
-        assert!(SignedBuiltin::<CurrentNetwork>::from_bytes_le(&signed[..signed.len() - 1]).is_err());
+        assert!(ProoflessExecution::<CurrentNetwork>::from_bytes_le(&signed).is_ok());
+        assert!(ProoflessExecution::<CurrentNetwork>::from_bytes_le(&[&signed[..], &[0]].concat()).is_err());
+        assert!(ProoflessExecution::<CurrentNetwork>::from_bytes_le(&signed[..signed.len() - 1]).is_err());
         let wire = frame(&unsigned, &signed)?;
         assert!(CurrentTransaction::from_bytes_le(&wire).is_ok());
         assert!(CurrentTransaction::from_bytes_le(&wire[..wire.len() - 1]).is_err());
     }
 
     // A flag other than 0 or 1.
-    let mut bad = body(&BuiltinAction::SetValidatorState { is_open: false })?.to_bytes_le()?;
+    let mut bad = body(&ProoflessCall::SetValidatorState { is_open: false })?.to_bytes_le()?;
     assert_eq!(bad[OFFSET_ARGUMENTS], 0);
     bad[OFFSET_ARGUMENTS] = 2;
-    assert!(BuiltinBody::<CurrentNetwork>::from_bytes_le(&bad).is_err());
+    assert!(ProoflessBody::<CurrentNetwork>::from_bytes_le(&bad).is_err());
     Ok(())
 }
 
@@ -351,40 +357,40 @@ fn stateless_assertions_are_checked() -> Result<()> {
     let key = key(SIGNER_KEY_SEED);
     let read = |body: &CurrentBody| -> Result<CurrentTransaction> {
         let signed = sign_unchecked(body)?;
-        SignedBuiltin::<CurrentNetwork>::from_bytes_le(&signed)?;
+        ProoflessExecution::<CurrentNetwork>::from_bytes_le(&signed)?;
         CurrentTransaction::from_bytes_le_unchecked(&frame(&body.to_bytes_le()?, &signed)?)?;
         CurrentTransaction::from_bytes_le(&frame(&body.to_bytes_le()?, &signed)?)
     };
 
     // The least amount, the greatest commission, and a delegator who is its own withdrawal address.
     let accepted = [
-        BuiltinAction::BondValidator { withdrawal, amount: 1_000_000, commission: 100 },
-        BuiltinAction::BondPublic { validator, withdrawal: signer, amount: 1_000_000 },
-        BuiltinAction::BondPublic { validator, withdrawal: validator, amount: u64::MAX },
+        ProoflessCall::BondValidator { withdrawal, amount: 1_000_000, commission: 100 },
+        ProoflessCall::BondPublic { validator, withdrawal: signer, amount: 1_000_000 },
+        ProoflessCall::BondPublic { validator, withdrawal: validator, amount: u64::MAX },
         // The bodies of these functions assert nothing.
-        BuiltinAction::UnbondPublic { staker: signer, amount: 0 },
-        BuiltinAction::ClaimUnbondPublic { staker: signer },
-        BuiltinAction::SetValidatorState { is_open: false },
-        BuiltinAction::TransferPublic { recipient: signer, amount: 0 },
+        ProoflessCall::UnbondPublic { staker: signer, amount: 0 },
+        ProoflessCall::ClaimUnbondPublic { staker: signer },
+        ProoflessCall::SetValidatorState { is_open: false },
+        ProoflessCall::TransferPublic { recipient: signer, amount: 0 },
     ];
     for action in accepted {
         let body = body(&action)?;
         action.validate(&signer)?;
         body.validate()?;
-        SignedBuiltin::sign_legacy(body.clone(), &key, &mut TestRng::from_seed(1))?;
+        ProoflessExecution::sign_legacy(body.clone(), &key, &mut TestRng::from_seed(1))?;
         read(&body)?;
     }
 
     // One refused action for each assertion in the bodies of `bond_validator` and `bond_public`.
     let refused = [
         (
-            BuiltinAction::BondValidator { withdrawal: signer, amount: 1_000_000, commission: 0 },
+            ProoflessCall::BondValidator { withdrawal: signer, amount: 1_000_000, commission: 0 },
             "withdrawal address of a validator",
         ),
-        (BuiltinAction::BondValidator { withdrawal, amount: 999_999, commission: 0 }, "bond amount is below"),
-        (BuiltinAction::BondValidator { withdrawal, amount: 1_000_000, commission: 101 }, "commission exceeds"),
-        (BuiltinAction::BondPublic { validator, withdrawal, amount: 999_999 }, "bond amount is below"),
-        (BuiltinAction::BondPublic { validator: signer, withdrawal, amount: 1_000_000 }, "bond to itself"),
+        (ProoflessCall::BondValidator { withdrawal, amount: 999_999, commission: 0 }, "bond amount is below"),
+        (ProoflessCall::BondValidator { withdrawal, amount: 1_000_000, commission: 101 }, "commission exceeds"),
+        (ProoflessCall::BondPublic { validator, withdrawal, amount: 999_999 }, "bond amount is below"),
+        (ProoflessCall::BondPublic { validator: signer, withdrawal, amount: 1_000_000 }, "bond to itself"),
     ];
     for (action, expected) in refused {
         let body = body(&action)?;
@@ -394,7 +400,7 @@ fn stateless_assertions_are_checked() -> Result<()> {
         };
         check(action.validate(&signer), "validate");
         check(body.validate(), "body validate");
-        check(SignedBuiltin::sign_legacy(body.clone(), &key, &mut TestRng::from_seed(1)).map(|_| ()), "sign");
+        check(ProoflessExecution::sign_legacy(body.clone(), &key, &mut TestRng::from_seed(1)).map(|_| ()), "sign");
         // A reader refuses the call, although its signature is valid.
         check(read(&body).map(|_| ()), "read");
     }
@@ -402,7 +408,7 @@ fn stateless_assertions_are_checked() -> Result<()> {
 }
 
 /// The bodies of the staking functions, which run in a proof for an execution, and never for a
-/// built-in. `BuiltinAction::validate` checks their assertions, and the VM passes the operands of
+/// proof-less execution. `ProoflessCall::validate` checks their assertions, and the VM passes the operands of
 /// their `async` instruction to the finalize scope. If a body changes, both must follow it.
 #[test]
 fn function_bodies_are_the_ones_that_validate_mirrors() -> Result<()> {
@@ -449,22 +455,23 @@ fn function_bodies_are_the_ones_that_validate_mirrors() -> Result<()> {
     Ok(())
 }
 
-/// A rejected built-in holds the fee debit alone, and has the ID of the accepted one. No accepted
-/// built-in holds the fee debit alone.
+/// A rejected proof-less execution holds the fee debit alone, and has the ID of the accepted one. No accepted
+/// proof-less execution holds the fee debit alone.
 #[test]
-fn accepted_builtins_hold_more_than_the_fee_debit() -> Result<()> {
+fn accepted_proofless_executions_hold_more_than_the_fee_debit() -> Result<()> {
     let actions: Vec<_> = cases()?.into_iter().map(|case| case.action).collect();
-    assert_eq!(actions.iter().map(BuiltinAction::tag).collect::<Vec<_>>(), ASSIGNED_TAGS, "An action for each tag");
+    assert_eq!(actions.iter().map(ProoflessCall::tag).collect::<Vec<_>>(), ASSIGNED_TAGS, "An action for each tag");
     let fee_debit = FinalizeOperation::UpdateKeyValue(CurrentField::one(), CurrentField::one(), CurrentField::one());
     for action in &actions {
         let transaction = transaction(action)?;
-        ConfirmedTransaction::rejected_builtin(0, transaction.clone(), vec![fee_debit])?;
-        // An accepted built-in holds the fee debit and at least one write, up to the limit of commands.
+        ConfirmedTransaction::rejected_proofless_execution(0, transaction.clone(), vec![fee_debit])?;
+        // An accepted proof-less execution holds the fee debit and at least one write, up to the limit of commands.
         let max = CurrentNetwork::MAX_COMMANDS;
         for (count, is_valid) in [(0, false), (1, false), (2, true), (3, true), (max, true), (max + 1, false)] {
-            let accepted = ConfirmedTransaction::accepted_builtin(0, transaction.clone(), vec![fee_debit; count]);
+            let accepted =
+                ConfirmedTransaction::accepted_proofless_execution(0, transaction.clone(), vec![fee_debit; count]);
             assert_eq!(accepted.is_ok(), is_valid, "{}: {count} operations", action.function_name());
-            // The byte encoding of an accepted built-in has the same bounds.
+            // The byte encoding of an accepted proof-less execution has the same bounds.
             if let Ok(accepted) = accepted {
                 assert_eq!(ConfirmedTransaction::read_le(&accepted.to_bytes_le()?[..])?, accepted);
             }
@@ -476,17 +483,17 @@ fn accepted_builtins_hold_more_than_the_fee_debit() -> Result<()> {
 /// The bytes of a rejected unbond, relabelled as an accepted one, do not read.
 #[test]
 fn a_rejected_unbond_does_not_read_as_accepted() -> Result<()> {
-    let transaction = transaction(&BuiltinAction::UnbondPublic { staker: address(6), amount: 1 })?;
+    let transaction = transaction(&ProoflessCall::UnbondPublic { staker: address(6), amount: 1 })?;
     let fee_debit =
         vec![FinalizeOperation::UpdateKeyValue(CurrentField::one(), CurrentField::one(), CurrentField::one())];
-    assert!(ConfirmedTransaction::accepted_builtin(0, transaction.clone(), fee_debit.clone()).is_err());
+    assert!(ConfirmedTransaction::accepted_proofless_execution(0, transaction.clone(), fee_debit.clone()).is_err());
 
-    let rejected = ConfirmedTransaction::rejected_builtin(0, transaction, fee_debit)?;
+    let rejected = ConfirmedTransaction::rejected_proofless_execution(0, transaction, fee_debit)?;
     let mut bytes = rejected.to_bytes_le()?;
     assert_eq!(ConfirmedTransaction::read_le(&bytes[..])?, rejected);
-    // The first byte is the variant: 4 for an accepted built-in, 5 for a rejected one.
-    assert_eq!(bytes[0], 5);
-    bytes[0] = 4;
+    // The first byte is the variant: 6 for an accepted proof-less execution, 7 for a rejected one.
+    assert_eq!(bytes[0], 7);
+    bytes[0] = 6;
     assert!(ConfirmedTransaction::<CurrentNetwork>::read_le(&bytes[..]).is_err());
     Ok(())
 }

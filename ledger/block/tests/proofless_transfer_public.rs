@@ -13,20 +13,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The wire contract of the built-in `transfer_public` transaction: a fixed vector, the byte offsets
+//! The wire contract of the proof-less execution of `transfer_public`: a fixed vector, the byte offsets
 //! of every field, and the frames and intents that a reader must refuse.
 
 use snarkvm_console::{
-    account::{PrivateKey, Signature},
+    account::{PrivateKey, ProoflessDomain, Signature},
     network::{MainnetV0, prelude::*},
     program::{TRANSACTION_DEPTH, TransactionLeaf},
     types::{Address, Field},
 };
 use snarkvm_ledger_block::{
-    BuiltinAction,
-    BuiltinBody,
     ConfirmedTransaction,
-    SignedBuiltin,
+    ProoflessBody,
+    ProoflessCall,
+    ProoflessExecution,
     Transaction,
     Transactions,
 };
@@ -57,19 +57,20 @@ const OFFSET_AUTHORIZATION_TAG: usize = 228;
 const OFFSET_AUTHORIZATION_ADDRESS: usize = 229;
 const OFFSET_SIGNATURE: usize = 261;
 const WIRE_SIZE: usize = 389;
-/// The domain field that starts the message of a built-in authorization: `2^252` plus the little-endian
-/// integer of the bytes of `aleo/builtin/v1`.
-const BUILTIN_DOMAIN_FIELD: &str = "7237005577332262213973186563042994240829630861230831166173197841851595713633field";
+/// The domain field that starts the message that the authorization of a proof-less execution signs: `2^252` plus
+/// the little-endian integer of the bytes of `aleo/proofless/v1`.
+const PROOFLESS_EXECUTION_DOMAIN_FIELD: &str =
+    "7237005577332262213973186563042994257660305303803223314872617189495452036193field";
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn vector_body() -> Result<(BuiltinBody<CurrentNetwork>, PrivateKey<CurrentNetwork>)> {
+fn vector_body() -> Result<(ProoflessBody<CurrentNetwork>, PrivateKey<CurrentNetwork>)> {
     let key = PrivateKey::try_from(CurrentField::from_u64(SIGNER_KEY_SEED))?;
     let recipient =
         Address::try_from(PrivateKey::<CurrentNetwork>::try_from(CurrentField::from_u64(RECIPIENT_KEY_SEED))?)?;
-    let body = BuiltinBody {
+    let body = ProoflessBody {
         network: CurrentNetwork::ID,
         genesis: CurrentField::from_u64(1).into(),
         state_root: CurrentField::from_u64(2).into(),
@@ -78,24 +79,24 @@ fn vector_body() -> Result<(BuiltinBody<CurrentNetwork>, PrivateKey<CurrentNetwo
         priority_fee: 7,
         salt: std::array::from_fn(|index| u8::try_from(index).expect("Salt has 32 bytes")),
         signer: Address::try_from(&key)?,
-        action: BuiltinAction::TransferPublic { recipient, amount: 100_000_000 },
+        action: ProoflessCall::TransferPublic { recipient, amount: 100_000_000 },
     };
     Ok((body, key))
 }
 
 fn sign(
-    body: BuiltinBody<CurrentNetwork>,
+    body: ProoflessBody<CurrentNetwork>,
     key: &PrivateKey<CurrentNetwork>,
     seed: u64,
-) -> Result<SignedBuiltin<CurrentNetwork>> {
-    SignedBuiltin::sign_legacy(body, key, &mut TestRng::from_seed(seed))
+) -> Result<ProoflessExecution<CurrentNetwork>> {
+    ProoflessExecution::sign_legacy(body, key, &mut TestRng::from_seed(seed))
 }
 
 #[test]
 fn vector_transfer_public() -> Result<()> {
     let (body, key) = vector_body()?;
     let signer = body.signer;
-    let BuiltinAction::TransferPublic { recipient, amount } = body.action else { panic!("The vector is a transfer") };
+    let ProoflessCall::TransferPublic { recipient, amount } = body.action else { panic!("The vector is a transfer") };
     let signer_bytes = signer.to_bytes_le()?;
     let genesis = CurrentField::from_u64(1).to_bytes_le()?;
     let state_root = CurrentField::from_u64(2).to_bytes_le()?;
@@ -118,26 +119,27 @@ fn vector_transfer_public() -> Result<()> {
         &signer_bytes,
     ]
     .concat();
-    // The signed message: the built-in domain field, the byte length of the body, and the body bits packed
-    // 252 to a field.
-    let domain = CurrentField::from_str(BUILTIN_DOMAIN_FIELD)?;
+    // The signed message: the domain field of a proof-less execution, the byte length of the body, and the body
+    // bits packed 252 to a field.
+    let domain_field = CurrentField::from_str(PROOFLESS_EXECUTION_DOMAIN_FIELD)?;
     let length = CurrentField::from_u64(u64::try_from(unsigned.len())?);
     let packed = unsigned.to_bits_le().chunks(252).map(CurrentField::from_bits_le).collect::<Result<Vec<_>>>()?;
-    let message = [vec![domain, length], packed].concat();
-    assert_eq!(Signature::builtin_message(&unsigned)?, message);
-    let signature = Signature::sign_builtin(&key, &unsigned, &mut TestRng::from_seed(SIGNATURE_RNG_SEED))?;
+    let message = [vec![domain_field, length], packed].concat();
+    let domain = ProoflessDomain::Execution;
+    assert_eq!(Signature::proofless_message(domain, &unsigned)?, message);
+    let signature = Signature::sign_proofless(&key, domain, &unsigned, &mut TestRng::from_seed(SIGNATURE_RNG_SEED))?;
     assert!(signature.verify(&signer, &message));
     let signature_bytes = signature.to_bytes_le()?;
     let intent =
-        CurrentNetwork::hash_bhp1024(&[b"aleo/builtin/intent/v1".as_slice(), &unsigned].concat().to_bits_le())?;
+        CurrentNetwork::hash_bhp1024(&[b"aleo/proofless/intent/v1".as_slice(), &unsigned].concat().to_bits_le())?;
     let intent_bytes = intent.to_bytes_le()?;
-    let leaf_bytes = [&[3, 0, 0][..], &intent_bytes].concat();
-    let leaf_bits = [[3u8, 0, 0].to_bits_le().as_slice(), intent.to_bits_le().as_slice()].concat();
+    let leaf_bytes = [&[4, 0, 0][..], &intent_bytes].concat();
+    let leaf_bits = [[4u8, 0, 0].to_bits_le().as_slice(), intent.to_bits_le().as_slice()].concat();
     let root = *CurrentNetwork::merkle_tree_bhp::<TRANSACTION_DEPTH>(&[leaf_bits])?.root();
     let id: <CurrentNetwork as Network>::TransactionID = root.into();
     let id_bytes = root.to_bytes_le()?;
     let authorization = [&[0][..], &signer_bytes, &signature_bytes].concat();
-    let wire = [&[1, 3][..], &id_bytes, &unsigned, &authorization].concat();
+    let wire = [&[1, 4][..], &id_bytes, &unsigned, &authorization].concat();
     assert_eq!(wire.len(), WIRE_SIZE);
 
     let vector = json!({
@@ -166,12 +168,12 @@ fn vector_transfer_public() -> Result<()> {
         "transaction_wire_hex": hex(&wire),
         "transaction_wire_size": wire.len(),
     });
-    let expected_vector: Value = serde_json::from_str(include_str!("fixtures/builtin_transfer_public_v1.json"))?;
+    let expected_vector: Value = serde_json::from_str(include_str!("fixtures/proofless_transfer_public_v1.json"))?;
     assert_eq!(vector, expected_vector, "{}", serde_json::to_string_pretty(&vector)?);
 
     // The library reproduces every stage of the vector.
     assert_eq!(body.to_bytes_le()?, unsigned);
-    assert_eq!(BuiltinBody::from_bytes_le(&unsigned)?, body);
+    assert_eq!(ProoflessBody::from_bytes_le(&unsigned)?, body);
     assert_eq!(body.intent_field()?, intent);
     assert_eq!(body.minimum_base_fee()?, 2_694);
     assert_eq!(body.total_fee()?, 2_701);
@@ -179,9 +181,9 @@ fn vector_transfer_public() -> Result<()> {
     let signed = sign(body.clone(), &key, SIGNATURE_RNG_SEED)?;
     let signed_wire = [unsigned, authorization.clone()].concat();
     assert_eq!(signed.to_bytes_le()?, signed_wire);
-    assert_eq!(SignedBuiltin::from_bytes_le(&signed_wire)?, signed);
-    let transaction = CurrentTransaction::from_builtin(signed)?;
-    assert!(transaction.is_builtin());
+    assert_eq!(ProoflessExecution::from_bytes_le(&signed_wire)?, signed);
+    let transaction = CurrentTransaction::from_proofless_execution(signed)?;
+    assert!(transaction.is_proofless_execution());
     assert_eq!(transaction.id(), id);
     assert_eq!(transaction.to_root()?, root);
     assert_eq!(transaction.to_bytes_le()?, wire);
@@ -191,9 +193,9 @@ fn vector_transfer_public() -> Result<()> {
 
     // The JSON encoding.
     let expected_json = json!({
-        "type": "builtin",
+        "type": "proofless_execution",
         "id": id,
-        "builtin": {
+        "proofless_execution": {
             "body": {
                 "function": "transfer_public",
                 "network": CurrentNetwork::ID,
@@ -216,7 +218,7 @@ fn vector_transfer_public() -> Result<()> {
 
     // The leaf, the path and the transaction accessors.
     let leaf = transaction.to_leaf(&intent)?;
-    assert_eq!(leaf, TransactionLeaf::new_builtin(intent));
+    assert_eq!(leaf, TransactionLeaf::new_proofless_execution(intent));
     assert_eq!(leaf.to_bytes_le()?, leaf_bytes);
     assert!(CurrentNetwork::verify_merkle_path_bhp(&transaction.to_path(&leaf)?, &root, &leaf.to_bits_le()));
     assert!(transaction.to_leaf(&CurrentField::zero()).is_err());
@@ -227,13 +229,13 @@ fn vector_transfer_public() -> Result<()> {
     assert_eq!(*transaction.fee_amount()?, 2_701);
     assert_eq!(*transaction.base_fee_amount()?, 2_694);
     assert_eq!(*transaction.priority_fee_amount()?, 7);
-    assert_eq!(transaction.builtin().map(|signed| &signed.body), Some(&body));
+    assert_eq!(transaction.proofless_execution().map(|signed| &signed.body), Some(&body));
     assert!(transaction.execution().is_none());
     assert!(transaction.deployment().is_none());
 
     // The transaction sits in a block's transactions tree under its own ID.
     let write = FinalizeOperation::UpdateKeyValue(CurrentField::one(), CurrentField::one(), CurrentField::one());
-    let confirmed = ConfirmedTransaction::accepted_builtin(0, transaction.clone(), vec![write; 3])?;
+    let confirmed = ConfirmedTransaction::accepted_proofless_execution(0, transaction.clone(), vec![write; 3])?;
     let transactions = Transactions::from(&[confirmed]);
     assert!(CurrentNetwork::verify_merkle_path_bhp(
         &transactions.to_path(id)?,
@@ -242,7 +244,7 @@ fn vector_transfer_public() -> Result<()> {
     ));
 
     // Signing the same intent again keeps the ID and changes the bytes.
-    let resigned = CurrentTransaction::from_builtin(sign(body, &key, SIGNATURE_RNG_SEED + 1)?)?;
+    let resigned = CurrentTransaction::from_proofless_execution(sign(body, &key, SIGNATURE_RNG_SEED + 1)?)?;
     assert_eq!(resigned.id(), id);
     assert_ne!(resigned.to_bytes_le()?, wire);
     Ok(())
@@ -254,55 +256,75 @@ fn vector_transfer_public() -> Result<()> {
 fn byte_signatures_are_not_authorizations() -> Result<()> {
     let (body, key) = vector_body()?;
     let unsigned = body.to_bytes_le()?;
-    for message in [[b"aleo/builtin/v1".as_slice(), &unsigned].concat(), unsigned.clone()] {
+    for message in [[b"aleo/proofless/v1".as_slice(), &unsigned].concat(), unsigned.clone()] {
         let signature = key.sign_bytes(&message, &mut TestRng::from_seed(SIGNATURE_RNG_SEED))?;
         let signed = [&unsigned[..], &[0], &body.signer.to_bytes_le()?, &signature.to_bytes_le()?].concat();
-        let error = SignedBuiltin::<CurrentNetwork>::from_bytes_le(&signed).unwrap_err();
-        assert!(error.to_string().contains("Invalid legacy built-in signature"), "{error}");
+        let error = ProoflessExecution::<CurrentNetwork>::from_bytes_le(&signed).unwrap_err();
+        assert!(error.to_string().contains("Invalid legacy proof-less execution signature"), "{error}");
     }
     // The signature of `sign_legacy` is an authorization.
     sign(body, &key, SIGNATURE_RNG_SEED)?.verify()
 }
 
+/// A signature over the same body under the domain of a built-in is not an authorization of a proof-less
+/// execution: the reader refuses the call.
 #[test]
-fn confirmed_builtin_round_trips() -> Result<()> {
+fn builtin_domain_signatures_are_not_authorizations() -> Result<()> {
     let (body, key) = vector_body()?;
-    let transaction = CurrentTransaction::from_builtin(sign(body, &key, SIGNATURE_RNG_SEED)?)?;
+    let unsigned = body.to_bytes_le()?;
+    let signed = |domain: ProoflessDomain| -> Result<Vec<u8>> {
+        let signature =
+            Signature::sign_proofless(&key, domain, &unsigned, &mut TestRng::from_seed(SIGNATURE_RNG_SEED))?;
+        Ok([&unsigned[..], &[0], &body.signer.to_bytes_le()?, &signature.to_bytes_le()?].concat())
+    };
+    let error = ProoflessExecution::<CurrentNetwork>::from_bytes_le(&signed(ProoflessDomain::Builtin)?).unwrap_err();
+    assert!(error.to_string().contains("Invalid legacy proof-less execution signature"), "{error}");
+    // The same key and body under the domain of a proof-less execution give an authorization.
+    ProoflessExecution::<CurrentNetwork>::from_bytes_le(&signed(ProoflessDomain::Execution)?)?.verify()
+}
+
+#[test]
+fn confirmed_proofless_execution_round_trips() -> Result<()> {
+    let (body, key) = vector_body()?;
+    let transaction = CurrentTransaction::from_proofless_execution(sign(body, &key, SIGNATURE_RNG_SEED)?)?;
     let write = FinalizeOperation::UpdateKeyValue(CurrentField::one(), CurrentField::one(), CurrentField::one());
 
     // An accepted transfer holds the fee debit, the debit of the signer and the credit of the recipient.
-    let accepted = ConfirmedTransaction::accepted_builtin(2, transaction.clone(), vec![write; 3])?;
+    let accepted = ConfirmedTransaction::accepted_proofless_execution(2, transaction.clone(), vec![write; 3])?;
     let bytes = accepted.to_bytes_le()?;
-    assert_eq!(bytes[0], 4);
+    assert_eq!(bytes[0], 6);
     assert_eq!(ConfirmedTransaction::read_le(&bytes[..])?, accepted);
     assert_eq!(ConfirmedTransaction::read_le_unchecked(&bytes[..])?, accepted);
     let json = serde_json::to_value(&accepted)?;
     assert_eq!(json["status"], "accepted");
-    assert_eq!(json["type"], "builtin");
+    assert_eq!(json["type"], "proofless_execution");
     assert_eq!(serde_json::from_value::<ConfirmedTransaction<CurrentNetwork>>(json)?, accepted);
     assert_eq!(ConfirmedTransaction::from_str(&accepted.to_string())?, accepted);
     assert_eq!(accepted.to_unconfirmed_transaction_id()?, transaction.id());
     assert_eq!(accepted.to_unconfirmed_transaction()?, transaction);
     for count in [0, 1] {
-        assert!(ConfirmedTransaction::accepted_builtin(2, transaction.clone(), vec![write; count]).is_err(), "{count}");
+        assert!(
+            ConfirmedTransaction::accepted_proofless_execution(2, transaction.clone(), vec![write; count]).is_err(),
+            "{count}"
+        );
     }
 
-    let rejected = ConfirmedTransaction::rejected_builtin(2, transaction.clone(), vec![write])?;
+    let rejected = ConfirmedTransaction::rejected_proofless_execution(2, transaction.clone(), vec![write])?;
     let bytes = rejected.to_bytes_le()?;
-    assert_eq!(bytes[0], 5);
+    assert_eq!(bytes[0], 7);
     assert_eq!(ConfirmedTransaction::read_le(&bytes[..])?, rejected);
     assert_eq!(ConfirmedTransaction::read_le_unchecked(&bytes[..])?, rejected);
     let json = serde_json::to_value(&rejected)?;
     assert_eq!(json["status"], "rejected");
-    assert_eq!(json["type"], "builtin");
+    assert_eq!(json["type"], "proofless_execution");
     assert!(json.get("rejected").is_none());
     assert_eq!(serde_json::from_value::<ConfirmedTransaction<CurrentNetwork>>(json)?, rejected);
     assert_eq!(rejected.to_unconfirmed_transaction_id()?, transaction.id());
     assert_eq!(rejected.to_unconfirmed_transaction()?, transaction);
     assert_eq!(rejected.to_rejected_id()?, None);
-    assert!(ConfirmedTransaction::rejected_builtin(2, transaction, vec![write; 2]).is_err());
+    assert!(ConfirmedTransaction::rejected_proofless_execution(2, transaction, vec![write; 2]).is_err());
 
-    // A rejected built-in with two operations is refused on the wire as well.
+    // A rejected proof-less execution with two operations is refused on the wire as well.
     let mut two_operations = bytes;
     two_operations[WIRE_SIZE + 5] = 2;
     assert!(ConfirmedTransaction::<CurrentNetwork>::read_le(&two_operations[..]).is_err());
@@ -312,7 +334,7 @@ fn confirmed_builtin_round_trips() -> Result<()> {
 #[test]
 fn bad_frames_are_rejected() -> Result<()> {
     let (body, key) = vector_body()?;
-    let transaction = CurrentTransaction::from_builtin(sign(body, &key, SIGNATURE_RNG_SEED)?)?;
+    let transaction = CurrentTransaction::from_proofless_execution(sign(body, &key, SIGNATURE_RNG_SEED)?)?;
     let wire = transaction.to_bytes_le()?;
     let mut rng = TestRng::from_seed(SIGNATURE_RNG_SEED);
 
@@ -327,7 +349,8 @@ fn bad_frames_are_rejected() -> Result<()> {
     };
 
     // The frame.
-    reject(&mutate(OFFSET_VARIANT, 4), "variant 4");
+    reject(&mutate(OFFSET_VARIANT, 3), "variant 3");
+    reject(&mutate(OFFSET_VARIANT, 5), "variant 5");
     reject(&mutate(OFFSET_CALL_VERSION, 2), "call version 2");
     reject(&wire[..wire.len() - 1], "a truncated frame");
     // A changed ID. An unchecked read trusts the ID.
@@ -346,7 +369,7 @@ fn bad_frames_are_rejected() -> Result<()> {
             5 => {
                 assert!(CurrentTransaction::from_bytes_le(&bad).is_err(), "Accepted function tag {tag}");
                 let unchecked = CurrentTransaction::from_bytes_le_unchecked(&bad)?;
-                assert!(unchecked.builtin().unwrap().verify().is_err());
+                assert!(unchecked.proofless_execution().unwrap().verify().is_err());
             }
             _ => reject(&bad, &format!("function tag {tag}")),
         }
@@ -365,7 +388,7 @@ fn bad_frames_are_rejected() -> Result<()> {
     if let Ok(unchecked) = CurrentTransaction::from_bytes_le_unchecked(&bad_signature) {
         assert_eq!(unchecked.id(), transaction.id());
         assert_ne!(unchecked, transaction);
-        assert!(unchecked.builtin().unwrap().verify().is_err());
+        assert!(unchecked.proofless_execution().unwrap().verify().is_err());
     }
     let other_key = PrivateKey::<CurrentNetwork>::new(&mut rng)?;
     let mut other_address = wire.clone();
@@ -378,7 +401,7 @@ fn bad_frames_are_rejected() -> Result<()> {
     let mut stream = extra_byte.as_slice();
     assert_eq!(CurrentTransaction::read_le(&mut stream)?, transaction);
     assert_eq!(stream, &[0]);
-    assert!(SignedBuiltin::<CurrentNetwork>::from_bytes_le(&extra_byte[OFFSET_CALL_VERSION..]).is_err());
+    assert!(ProoflessExecution::<CurrentNetwork>::from_bytes_le(&extra_byte[OFFSET_CALL_VERSION..]).is_err());
     Ok(())
 }
 
@@ -389,40 +412,40 @@ fn bad_intents_are_rejected() -> Result<()> {
     let other_key = PrivateKey::<CurrentNetwork>::new(&mut rng)?;
 
     // The signer must hold the key.
-    assert!(SignedBuiltin::sign_legacy(body.clone(), &other_key, &mut rng).is_err());
+    assert!(ProoflessExecution::sign_legacy(body.clone(), &other_key, &mut rng).is_err());
     // A mutated body fails verification and the transaction constructor.
     let mut tampered = sign(body.clone(), &key, SIGNATURE_RNG_SEED)?;
     tampered.body.priority_fee += 1;
     assert!(tampered.verify().is_err());
-    assert!(CurrentTransaction::from_builtin(tampered).is_err());
+    assert!(CurrentTransaction::from_proofless_execution(tampered).is_err());
     // The network, the expiry and the fee are checked before signing.
     let mut wrong_network = body.clone();
     wrong_network.network = CurrentNetwork::ID + 1;
-    assert!(SignedBuiltin::sign_legacy(wrong_network, &key, &mut rng).is_err());
+    assert!(ProoflessExecution::sign_legacy(wrong_network, &key, &mut rng).is_err());
     let mut zero_expiry = body.clone();
     zero_expiry.expires_at = 0;
-    assert!(SignedBuiltin::sign_legacy(zero_expiry, &key, &mut rng).is_err());
+    assert!(ProoflessExecution::sign_legacy(zero_expiry, &key, &mut rng).is_err());
     let mut fee_overflow = body.clone();
     fee_overflow.priority_fee = u64::MAX;
-    assert!(SignedBuiltin::sign_legacy(fee_overflow, &key, &mut rng).is_err());
+    assert!(ProoflessExecution::sign_legacy(fee_overflow, &key, &mut rng).is_err());
     let mut fee_too_large = body.clone();
     fee_too_large.base_fee = CurrentNetwork::MAX_FEE;
-    assert!(SignedBuiltin::sign_legacy(fee_too_large, &key, &mut rng).is_err());
+    assert!(ProoflessExecution::sign_legacy(fee_too_large, &key, &mut rng).is_err());
     // A body below the minimum base fee signs: the minimum is a ledger rule, checked at inclusion.
     let mut low_fee = body.clone();
     low_fee.base_fee = 1;
-    assert!(SignedBuiltin::sign_legacy(low_fee, &key, &mut rng).is_ok());
+    assert!(ProoflessExecution::sign_legacy(low_fee, &key, &mut rng).is_ok());
 
     // The JSON reader refuses unknown and changed fields.
-    let transaction = CurrentTransaction::from_builtin(sign(body, &key, SIGNATURE_RNG_SEED)?)?;
+    let transaction = CurrentTransaction::from_proofless_execution(sign(body, &key, SIGNATURE_RNG_SEED)?)?;
     let json = serde_json::to_value(&transaction)?;
     for (path, value) in [
-        (&["builtin", "body", "function"][..], json!("transfer")),
-        (&["builtin", "body", "amount"], json!(1)),
-        (&["builtin", "body", "expires_at"], json!(421)),
-        (&["builtin", "body", "signer"], json!(Address::try_from(&other_key)?)),
-        (&["builtin", "body", "extra"], Value::Null),
-        (&["builtin", "extra"], Value::Null),
+        (&["proofless_execution", "body", "function"][..], json!("transfer")),
+        (&["proofless_execution", "body", "amount"], json!(1)),
+        (&["proofless_execution", "body", "expires_at"], json!(421)),
+        (&["proofless_execution", "body", "signer"], json!(Address::try_from(&other_key)?)),
+        (&["proofless_execution", "body", "extra"], Value::Null),
+        (&["proofless_execution", "extra"], Value::Null),
         (&["extra"], Value::Null),
         (&["type"], json!("fee")),
     ] {
@@ -436,8 +459,9 @@ fn bad_intents_are_rejected() -> Result<()> {
     }
     // An address in a noncanonical spelling is refused.
     let mut uppercase = json;
-    let signer = uppercase["builtin"]["body"]["signer"].as_str().expect("Signer is a string").to_uppercase();
-    uppercase["builtin"]["body"]["signer"] = json!(signer);
+    let signer =
+        uppercase["proofless_execution"]["body"]["signer"].as_str().expect("Signer is a string").to_uppercase();
+    uppercase["proofless_execution"]["body"]["signer"] = json!(signer);
     assert!(serde_json::from_value::<CurrentTransaction>(uppercase).is_err());
     Ok(())
 }

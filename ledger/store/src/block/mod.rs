@@ -87,13 +87,13 @@ fn to_confirmed_tuple<N: Network>(
             // Return the confirmed tuple.
             Ok((ConfirmedTxType::RejectedExecute(index, rejected), tx, finalize_operations))
         }
-        ConfirmedTransaction::AcceptedBuiltin(index, tx, finalize_operations) => {
+        ConfirmedTransaction::AcceptedProoflessExecution(index, tx, finalize_operations) => {
             // Return the confirmed tuple.
-            Ok((ConfirmedTxType::AcceptedBuiltin(index), tx, finalize_operations))
+            Ok((ConfirmedTxType::AcceptedProoflessExecution(index), tx, finalize_operations))
         }
-        ConfirmedTransaction::RejectedBuiltin(index, tx, finalize_operations) => {
+        ConfirmedTransaction::RejectedProoflessExecution(index, tx, finalize_operations) => {
             // Return the confirmed tuple.
-            Ok((ConfirmedTxType::RejectedBuiltin(index), tx, finalize_operations))
+            Ok((ConfirmedTxType::RejectedProoflessExecution(index), tx, finalize_operations))
         }
     }
 }
@@ -120,13 +120,13 @@ fn to_confirmed_transaction<N: Network>(
             // Return the confirmed transaction.
             ConfirmedTransaction::rejected_execute(index, transaction, rejected, finalize_operations)
         }
-        ConfirmedTxType::AcceptedBuiltin(index) => {
+        ConfirmedTxType::AcceptedProoflessExecution(index) => {
             // Return the confirmed transaction.
-            ConfirmedTransaction::accepted_builtin(index, transaction, finalize_operations)
+            ConfirmedTransaction::accepted_proofless_execution(index, transaction, finalize_operations)
         }
-        ConfirmedTxType::RejectedBuiltin(index) => {
+        ConfirmedTxType::RejectedProoflessExecution(index) => {
             // Return the confirmed transaction.
-            ConfirmedTransaction::rejected_builtin(index, transaction, finalize_operations)
+            ConfirmedTransaction::rejected_proofless_execution(index, transaction, finalize_operations)
         }
     }
 }
@@ -801,7 +801,8 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         };
 
         // Prepare the rejected transaction IDs and their corresponding unconfirmed transaction IDs.
-        // A rejected built-in has no rejected object: it keeps its ID, which the confirmed transactions map indexes.
+        // A rejected proof-less execution has no rejected object: it keeps its ID, which the confirmed transactions
+        // map indexes.
         let rejected_transaction_ids: Vec<_> = block
             .transactions()
             .iter()
@@ -922,7 +923,8 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         let aborted_transaction_ids = self.get_block_aborted_transaction_ids(block_hash)?.unwrap_or_default();
 
         // Retrieve the rejected transaction IDs, and the deployment or execution ID.
-        // A rejected built-in has no rejected object: it keeps its ID, which the confirmed transactions map indexes.
+        // A rejected proof-less execution has no rejected object: it keeps its ID, which the confirmed transactions
+        // map indexes.
         let rejected_transaction_ids_and_deployment_or_execution_id = match self.get_block_transactions(block_hash)? {
             Some(transactions) => transactions
                 .iter()

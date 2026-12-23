@@ -39,8 +39,8 @@ use snarkvm_synthesizer_snark::{Certificate, Proof, VerifyingKey};
 pub struct TransactionMemory<N: Network> {
     /// The mapping of `transaction ID` to `transaction type`.
     id_map: MemoryMap<N::TransactionID, TransactionType>,
-    /// The mapping of `transaction ID` to `built-in transaction`.
-    builtin_map: MemoryMap<N::TransactionID, Transaction<N>>,
+    /// The mapping of `transaction ID` to `proof-less execution`.
+    proofless_execution_map: MemoryMap<N::TransactionID, Transaction<N>>,
     /// The deployment store.
     deployment_store: DeploymentStore<N, DeploymentMemory<N>>,
     /// The execution store.
@@ -54,7 +54,7 @@ impl<N: Network> crate::sealed::Sealed for TransactionMemory<N> {}
 #[rustfmt::skip]
 impl<N: Network> TransactionStorage<N> for TransactionMemory<N> {
     type IDMap = MemoryMap<N::TransactionID, TransactionType>;
-    type BuiltinMap = MemoryMap<N::TransactionID, Transaction<N>>;
+    type ProoflessExecutionMap = MemoryMap<N::TransactionID, Transaction<N>>;
     type DeploymentStorage = DeploymentMemory<N>;
     type ExecutionStorage = ExecutionMemory<N>;
     type FeeStorage = FeeMemory<N>;
@@ -69,7 +69,7 @@ impl<N: Network> TransactionStorage<N> for TransactionMemory<N> {
         // Initialize the execution store.
         let execution_store = ExecutionStore::<N, ExecutionMemory<N>>::open(fee_store.clone())?;
         // Return the transaction storage.
-        Ok(Self { id_map: MemoryMap::default(), builtin_map: MemoryMap::default(), deployment_store, execution_store, fee_store })
+        Ok(Self { id_map: MemoryMap::default(), proofless_execution_map: MemoryMap::default(), deployment_store, execution_store, fee_store })
     }
 
     /// Returns the ID map.
@@ -77,9 +77,9 @@ impl<N: Network> TransactionStorage<N> for TransactionMemory<N> {
         &self.id_map
     }
 
-    /// Returns the built-in map.
-    fn builtin_map(&self) -> &Self::BuiltinMap {
-        &self.builtin_map
+    /// Returns the proof-less execution map.
+    fn proofless_execution_map(&self) -> &Self::ProoflessExecutionMap {
+        &self.proofless_execution_map
     }
 
     /// Returns the deployment store.
