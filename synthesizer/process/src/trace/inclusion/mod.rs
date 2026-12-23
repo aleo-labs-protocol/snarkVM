@@ -718,9 +718,7 @@ mod tests {
         Vec<<CurrentNetwork as Environment>::Field>,
     )> {
         let commitment = Field::rand(rng);
-        let gamma = Group::rand(rng);
-        let serial_number =
-            Record::<CurrentNetwork, Plaintext<CurrentNetwork>>::serial_number_from_gamma(&gamma, commitment)?;
+        let (gamma, serial_number) = sample_serial_number(commitment, rng)?;
         let (path, root) = sample_commitments_path(commitment, leaf_index, rng)?;
 
         // `Transition::is_upgrade` requires two outputs.
