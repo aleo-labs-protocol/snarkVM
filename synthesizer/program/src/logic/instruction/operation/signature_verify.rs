@@ -86,9 +86,9 @@ impl SignatureVerifyVariant {
     /// Returns the opcode associated with the variant.
     pub const fn opcode(self) -> Opcode {
         match self {
-            Self::P521Sha512 => Opcode::SignatureVerify("ecdsa.verify.p521.sha512"),
-            Self::MLDSA65 => Opcode::SignatureVerify("mldsa65.verify"),
-            Self::MLDSA65Ctx => Opcode::SignatureVerify("mldsa65.verify.ctx"),
+            Self::P521Sha512 => Opcode::ECDSA("ecdsa.verify.p521.sha512"),
+            Self::MLDSA65 => Opcode::MLDSA("mldsa65.verify"),
+            Self::MLDSA65Ctx => Opcode::MLDSA("mldsa65.verify.ctx"),
         }
     }
 
