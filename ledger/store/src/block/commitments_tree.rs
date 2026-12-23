@@ -2327,6 +2327,60 @@ mod tests {
         check_leaves_of_blocks(&[genesis, block_1, block_2], &[genesis_leaves, 3, 0]);
     }
 
+    /// Ensures the steps read the leaves of transactions with a fee from RocksDB storage, which reads the
+    /// ID of a fee's transition from the start of the fee's row: a rejected execution with a private fee,
+    /// an accepted execution with a public fee, and a rejected deployment. The leaves that a step reads
+    /// are the block's record commitments, and the maps that the steps build equal the maps of inserts.
+    ///
+    /// A public fee has no record, so the steps find the same leaves with any ID for its transition. The
+    /// record of the private fee is a leaf only if the ID that is read is the fee's.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_steps_read_the_leaves_of_fees_rocksdb() {
+        let rng = &mut TestRng::default();
+        let genesis = snarkvm_ledger_test_helpers::sample_genesis_block(rng);
+        let genesis_leaves = genesis.commitments().count();
+
+        let fee = snarkvm_ledger_test_helpers::sample_fee_private_transaction(rng);
+        let rejected = snarkvm_ledger_test_helpers::sample_rejected_execution(rng);
+        let transactions =
+            Transactions::from_iter([ConfirmedTransaction::rejected_execute(0, fee, rejected, vec![]).unwrap()]);
+        let block_1 = sample_successor_block_with_transactions(&genesis, transactions, vec![], rng);
+
+        let fee = snarkvm_ledger_test_helpers::sample_fee_public_hardcoded(rng);
+        let execution = sample_execution(vec![sample_transition(sample_outputs(2, rng), rng)], Some(fee), rng);
+        let transactions =
+            Transactions::from_iter([ConfirmedTransaction::accepted_execute(0, execution, vec![]).unwrap()]);
+        let block_2 = sample_successor_block_with_transactions(&block_1, transactions, vec![], rng);
+
+        // The test helpers have one public fee, so the fee transaction is the fee of the execution above.
+        let fee = snarkvm_ledger_test_helpers::sample_fee_public_transaction(rng);
+        let rejected = snarkvm_ledger_test_helpers::sample_rejected_deployment(1, 0, false, rng);
+        let transactions =
+            Transactions::from_iter([ConfirmedTransaction::rejected_deploy(0, fee, rejected, vec![]).unwrap()]);
+        let block_3 = sample_successor_block_with_transactions(&block_2, transactions, vec![], rng);
+
+        let blocks = [genesis, block_1, block_2, block_3];
+        let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir().unwrap())));
+        let store = open_rocks(&storage_mode, Some(0)).unwrap();
+        for (block, expected) in blocks.iter().zip_eq([genesis_leaves, 1, 2, 0]) {
+            store.insert(block).unwrap();
+            let commitments = block.commitments().copied().collect::<Vec<_>>();
+            assert_eq!(commitments.len(), expected, "block {}", block.height());
+            let (block_hash, read) = read_block_commitments(&store.storage, block.height()).unwrap();
+            assert_eq!((block_hash, read), (block.hash(), commitments), "block {}", block.height());
+        }
+        assert_tree_holds(&store, &blocks, Some(0));
+        let inserted = snapshot(&store);
+
+        clear_commitments_maps(&store.storage);
+        drop(store);
+        let store = open_rocks(&storage_mode, Some(0)).unwrap();
+        assert!(!is_ready(&store));
+        catch_up(&store, 2).unwrap();
+        assert_eq!(snapshot(&store), inserted);
+    }
+
     /// Checks that the map `$map` of `$storage` joins the storage's atomic batches: each lifecycle method
     /// of the storage reaches it. `$entries` are four distinct entries.
     macro_rules! check_map_joins_the_batches {
