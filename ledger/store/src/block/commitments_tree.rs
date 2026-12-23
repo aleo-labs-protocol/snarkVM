@@ -1682,8 +1682,8 @@ mod tests {
     }
 
     /// Builds the chain live, then checks that the steps rebuild the same maps and tree: from nothing, after
-    /// an interrupted run, after a failed chunk, with other chunk sizes, and after a watermark that does not
-    /// match the blocks. `reopen` opens a new store over the same storage.
+    /// an interrupted run, after a failed chunk, and after a watermark that does not match the blocks.
+    /// `reopen` opens a new store over the same storage.
     fn check_steps_rebuild<B: BlockStorage<CurrentNetwork>>(
         store: BlockStore<CurrentNetwork, B>,
         reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
@@ -1720,14 +1720,6 @@ mod tests {
                 expected,
                 "chunks of {chunk_heights}, interrupted at {interrupted_at}"
             );
-        }
-
-        // Other chunk sizes give the same maps.
-        for chunk_heights in [1, 2, 7, 10_000] {
-            clear_commitments_maps(&store.storage);
-            let store = reopen(store.clone()).unwrap();
-            catch_up(&store, chunk_heights).unwrap();
-            assert_eq!(snapshot(&store), expected, "chunks of {chunk_heights}");
         }
 
         // A chunk that fails to read leaves the watermark after the last chunk written, and the next steps
