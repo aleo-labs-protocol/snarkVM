@@ -590,7 +590,8 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
 
     /// Writes `write` to the record commitments tree's maps and its watermark now, as one write, outside
     /// any atomic batch: a batch in progress or paused neither holds the write back nor discards it. Only
-    /// `BlockStore::advance_commitments_tree` calls it, and only while no insert writes those maps.
+    /// the open of a `BlockStore` and `BlockStore::advance_commitments_tree` call it, and only while no
+    /// insert writes those maps.
     #[doc(hidden)]
     fn write_commitments_outside_batch(&self, write: CommitmentsMapsWrite<N>) -> Result<()>;
 

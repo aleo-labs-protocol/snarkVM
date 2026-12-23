@@ -69,6 +69,10 @@
 //! them again. A secondary instance writes nothing, and its steps fail: it is *ready* only if it opens
 //! over checked maps that reach the latest block.
 //!
+//! A secondary instance that is *ready* keeps the tree of its open. After `catch_up_with_primary`,
+//! `current_commitments_root` still returns the root from the open, while the reads of the maps return
+//! the primary's newer entries. The block tree has the same limit.
+//!
 //! The open takes the latest block from the block tree, which a store may load from a cache file. A
 //! cache file of an earlier height gives a block tree that ends below the stored blocks. If the watermark
 //! is above that tree, and storage holds the watermark's block, the maps are not at fault: the open then
@@ -171,8 +175,9 @@
 //!
 //! - `BlockStore::trees` guards the block tree, the state, and `Trees::removal_epoch`. An insert, the
 //!   commit of a deferred block and a removal hold its write lock across the block's batch. A step holds
-//!   it to write a chunk and to install its tree, and checks first that no removal ran since it read: a
-//!   removal between the reading and the writing of a step makes the step write nothing.
+//!   it to write a chunk, to install its tree, and to remove the watermark after its tree failed to
+//!   rebuild, and checks first that no removal ran since it read: a removal between the reading and the
+//!   writing of a step makes the step write nothing.
 //! - `BlockStore::prepared_roots` guards a block stored by `insert_deferring_block_tree` and not yet
 //!   committed. A step installs its tree only while no such block waits, because that block was stored
 //!   without entries in the maps.
@@ -1199,7 +1204,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         }
 
         // Bring the step's tree to the watermark.
-        if !self.align_building_tree(building, watermark)? {
+        if !self.align_building_tree(building, watermark, removal_epoch)? {
             return Ok(CommitmentsStep::Done(self.commitments_progress()?));
         }
 
@@ -1237,12 +1242,17 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     /// the leaf map. Returns `false` if the tree fails to rebuild: the watermark is then removed, so that
     /// the next steps clear the maps.
     ///
+    /// The step read `watermark` without a lock, when no removal had run since `removal_epoch`. A removal
+    /// after that takes leaves away and writes the watermark of the maps it leaves, which are whole. The
+    /// rebuild for `watermark` then fails, and the watermark stays: the next step reads the stored one.
+    ///
     /// Between two steps, only removals change the maps, and only from the top, so a tree ahead of the
     /// watermark is rolled back to it.
     fn align_building_tree(
         &self,
         building: &mut Option<BuildingTree<N>>,
         watermark: Option<CommitmentsWatermark<N>>,
+        removal_epoch: u64,
     ) -> Result<bool> {
         if let Some(built) = building.as_mut()
             && built.watermark != watermark
@@ -1283,8 +1293,12 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             match tree {
                 Ok(tree) => *building = Some(BuildingTree { tree, watermark, size_checked: false }),
                 Err(error) => {
-                    warn!("Failed to load the record commitments tree ({error}); rebuilding its maps");
-                    remove_commitments_watermark(&self.storage)?;
+                    // The trees' write lock keeps removals, which write the watermark, out.
+                    let trees = self.trees.write();
+                    if trees.removal_epoch == removal_epoch && get_commitments_watermark(&self.storage)? == watermark {
+                        warn!("Failed to load the record commitments tree ({error}); rebuilding its maps");
+                        remove_commitments_watermark(&self.storage)?;
+                    }
                     return Ok(false);
                 }
             }
@@ -2278,8 +2292,8 @@ mod tests {
     }
 
     /// Builds the chain live, then checks that the steps rebuild the same maps and tree: from nothing, after
-    /// an interrupted run, after a failed chunk, with other chunk sizes, and after a watermark that does not
-    /// match the blocks. `reopen` opens a new store over the same storage.
+    /// an interrupted run, after a failed chunk, and after a watermark that does not match the blocks.
+    /// `reopen` opens a new store over the same storage.
     fn check_steps_rebuild<B: BlockStorage<CurrentNetwork>>(
         store: BlockStore<CurrentNetwork, B>,
         reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
@@ -2316,14 +2330,6 @@ mod tests {
                 expected,
                 "chunks of {chunk_heights}, interrupted at {interrupted_at}"
             );
-        }
-
-        // Other chunk sizes give the same maps.
-        for chunk_heights in [1, 2, 7, 10_000] {
-            clear_commitments_maps(&store.storage);
-            let store = reopen(store.clone()).unwrap();
-            catch_up(&store, chunk_heights).unwrap();
-            assert_eq!(snapshot(&store), expected, "chunks of {chunk_heights}");
         }
 
         // A chunk that fails to read leaves the watermark after the last chunk written, and the next steps
@@ -2925,6 +2931,60 @@ mod tests {
         check_leaves_of_blocks(&[genesis, block_1, block_2], &[genesis_leaves, 3, 0]);
     }
 
+    /// Ensures the steps read the leaves of transactions with a fee from RocksDB storage, which reads the
+    /// ID of a fee's transition from the start of the fee's row: a rejected execution with a private fee,
+    /// an accepted execution with a public fee, and a rejected deployment. The leaves that a step reads
+    /// are the block's record commitments, and the maps that the steps build equal the maps of inserts.
+    ///
+    /// A public fee has no record, so the steps find the same leaves with any ID for its transition. The
+    /// record of the private fee is a leaf only if the ID that is read is the fee's.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_steps_read_the_leaves_of_fees_rocksdb() {
+        let rng = &mut TestRng::default();
+        let genesis = snarkvm_ledger_test_helpers::sample_genesis_block(rng);
+        let genesis_leaves = genesis.commitments().count();
+
+        let fee = snarkvm_ledger_test_helpers::sample_fee_private_transaction(rng);
+        let rejected = snarkvm_ledger_test_helpers::sample_rejected_execution(rng);
+        let transactions =
+            Transactions::from_iter([ConfirmedTransaction::rejected_execute(0, fee, rejected, vec![]).unwrap()]);
+        let block_1 = sample_successor_block_with_transactions(&genesis, transactions, vec![], rng);
+
+        let fee = snarkvm_ledger_test_helpers::sample_fee_public_hardcoded(rng);
+        let execution = sample_execution(vec![sample_transition(sample_outputs(2, rng), rng)], Some(fee), rng);
+        let transactions =
+            Transactions::from_iter([ConfirmedTransaction::accepted_execute(0, execution, vec![]).unwrap()]);
+        let block_2 = sample_successor_block_with_transactions(&block_1, transactions, vec![], rng);
+
+        // The test helpers have one public fee, so the fee transaction is the fee of the execution above.
+        let fee = snarkvm_ledger_test_helpers::sample_fee_public_transaction(rng);
+        let rejected = snarkvm_ledger_test_helpers::sample_rejected_deployment(1, 0, false, rng);
+        let transactions =
+            Transactions::from_iter([ConfirmedTransaction::rejected_deploy(0, fee, rejected, vec![]).unwrap()]);
+        let block_3 = sample_successor_block_with_transactions(&block_2, transactions, vec![], rng);
+
+        let blocks = [genesis, block_1, block_2, block_3];
+        let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir().unwrap())));
+        let store = open_rocks(&storage_mode, Some(0)).unwrap();
+        for (block, expected) in blocks.iter().zip_eq([genesis_leaves, 1, 2, 0]) {
+            store.insert(block).unwrap();
+            let commitments = block.commitments().copied().collect::<Vec<_>>();
+            assert_eq!(commitments.len(), expected, "block {}", block.height());
+            let (block_hash, read) = read_block_commitments(&store.storage, block.height()).unwrap();
+            assert_eq!((block_hash, read), (block.hash(), commitments), "block {}", block.height());
+        }
+        assert_tree_holds(&store, &blocks, Some(0));
+        let inserted = snapshot(&store);
+
+        clear_commitments_maps(&store.storage);
+        drop(store);
+        let store = open_rocks(&storage_mode, Some(0)).unwrap();
+        assert!(!is_ready(&store));
+        catch_up(&store, 2).unwrap();
+        assert_eq!(snapshot(&store), inserted);
+    }
+
     /// Checks that the map `$map` of `$storage` joins the storage's atomic batches: each lifecycle method
     /// of the storage reaches it. `$entries` are four distinct entries.
     macro_rules! check_map_joins_the_batches {
@@ -3380,6 +3440,79 @@ mod tests {
         check_removal_between_the_halves_of_a_step(open_fresh_rocks, reopen_rocks);
     }
 
+    /// Checks that a removal between a step's read of the watermark and the rebuild of its tree does not
+    /// cost the maps. The removal rolls the maps back and takes leaves away, so the rebuild for the
+    /// watermark that the step read fails. The step must then leave the watermark that the removal wrote,
+    /// and the next steps go on from it without a clear of the maps. Without a removal, a tree that fails
+    /// to rebuild still removes the watermark.
+    fn check_removal_before_the_rebuild_of_a_step<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let tip = u32::try_from(blocks.len() - 1).unwrap();
+        // A store that reopens has no tree for its steps: its first step rebuilds one from the leaf map.
+        let behind_at_20 = || {
+            let store = reopen_behind(open(), &blocks, &reopen);
+            build_up_to(&store, 4, 20);
+            let store = reopen(store).unwrap();
+            assert!(!is_ready(&store));
+            store
+        };
+
+        // The step begins: it reads the removal epoch and the watermark.
+        let store = behind_at_20();
+        let mut building = store.commitments_step.lock();
+        let removal_epoch = store.trees.read().removal_epoch;
+        let watermark = get_commitments_watermark(&store.storage).unwrap();
+        assert_eq!(watermark.map(|watermark| watermark.height), Some(20));
+        // A removal rolls the maps back to block 17, and takes the leaves of the blocks above it away.
+        store.remove_last_n(tip - 17).unwrap();
+        let rolled_back = maps(&store.storage);
+        assert_eq!(rolled_back.watermark.map(|watermark| watermark.height), Some(17));
+        assert!(rolled_back.watermark.unwrap().leaves < watermark.unwrap().leaves);
+        // The rebuild fails on a leaf that is gone, and the maps stay as the removal left them.
+        assert!(!store.align_building_tree(&mut building, watermark, removal_epoch).unwrap());
+        assert!(building.is_none());
+        drop(building);
+        assert_eq!(maps(&store.storage), rolled_back);
+
+        // The next steps go on from the watermark, without a clear: no step leaves the store without one.
+        for block in &blocks[18..] {
+            store.insert(block).unwrap();
+        }
+        loop {
+            let progress = store.advance_commitments_tree(4).unwrap();
+            assert!(progress.watermark_height >= Some(17));
+            if progress.ready {
+                break;
+            }
+        }
+        assert_eq!(snapshot(&store), inserted_snapshot(&blocks, Some(ANCHOR_HEIGHT)));
+
+        // No removal ran: the maps lack a leaf of their own watermark, and the step removes the watermark.
+        let store = behind_at_20();
+        store.storage.commitment_leaf_map().remove(&3).unwrap();
+        let progress = store.advance_commitments_tree(4).unwrap();
+        assert_eq!((progress.ready, progress.watermark_height), (false, None));
+        catch_up(&store, STEP_HEIGHTS).unwrap();
+        assert_eq!(snapshot(&store), inserted_snapshot(&blocks, Some(ANCHOR_HEIGHT)));
+    }
+
+    /// Ensures a removal before the rebuild of a step's tree keeps the maps, with in-memory storage.
+    #[test]
+    fn test_removal_before_the_rebuild_of_a_step() {
+        check_removal_before_the_rebuild_of_a_step(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
+    }
+
+    /// Ensures a removal before the rebuild of a step's tree keeps the maps, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_removal_before_the_rebuild_of_a_step_rocksdb() {
+        check_removal_before_the_rebuild_of_a_step(open_fresh_rocks, reopen_rocks);
+    }
+
     /// Ensures that after the last step the store is ready, that a following insert appends directly, and
     /// that paths from the store verify against its root.
     #[test]
@@ -3530,6 +3663,57 @@ mod tests {
     #[test]
     fn test_ready_checks_the_header_root_rocksdb() {
         check_ready_checks_the_header_root(open_fresh_rocks, reopen_rocks);
+    }
+
+    /// Checks that a block deferred during the count of the size check keeps the step from making its tree
+    /// ready. The step began its count while no block waited, so only its look before the install sees the
+    /// block, which is stored while the tree is behind. Once the block is committed, the steps add it to the
+    /// checked tree without a second count, and the result equals the maps inserts write.
+    fn check_deferred_block_during_the_count<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let store = reopen_behind(open(), &blocks[..20], &reopen);
+        let next = blocks[20].clone();
+        let mut deferred = false;
+        *store.after_commitments_count.lock() = Some(Box::new(move |store| {
+            if !deferred {
+                deferred = true;
+                store.pause_atomic_writes().unwrap();
+                store.insert_deferring_block_tree(&next).unwrap();
+            }
+        }));
+        while size_checks(&store) == 0 {
+            assert!(!store.advance_commitments_tree(STEP_HEIGHTS).unwrap().ready);
+        }
+        // The maps reach the latest block and the size check passed, but the deferred block waits.
+        for _ in 0..3 {
+            let progress = store.advance_commitments_tree(STEP_HEIGHTS).unwrap();
+            assert!(!progress.ready);
+            assert_eq!((progress.watermark_height, progress.tip_height), (Some(19), Some(19)));
+            assert!(!is_ready(&store));
+        }
+        store.commit_paused_writes_and_publish_block_tree(&blocks[20]).unwrap();
+        catch_up(&store, STEP_HEIGHTS).unwrap();
+        assert_eq!(size_checks(&store), 1);
+        assert_eq!(snapshot(&store), inserted_snapshot(&blocks[..=20], Some(ANCHOR_HEIGHT)));
+    }
+
+    /// Ensures a block deferred during the count of the size check keeps the tree behind until it is
+    /// committed, with in-memory storage.
+    #[test]
+    fn test_deferred_block_during_the_count() {
+        check_deferred_block_during_the_count(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
+    }
+
+    /// Ensures a block deferred during the count of the size check keeps the tree behind until it is
+    /// committed, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_deferred_block_during_the_count_rocksdb() {
+        check_deferred_block_during_the_count(open_fresh_rocks, reopen_rocks);
     }
 
     /// Ensures every read of the record commitments tree fails while the tree is behind, before and after

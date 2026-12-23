@@ -65,9 +65,9 @@ pub enum InclusionVersion {
         /// The number of record commitments in blocks up to and including `N::INCLUSION_UPGRADE_HEIGHT()`.
         /// A `credits.aleo` record at a lower leaf index can only be spent by `credits.aleo/upgrade`.
         ///
-        /// It is a public input of each record spent by a `credits.aleo` transition, and of no other input. It may be
-        /// `None` if no `credits.aleo` transition spends a record: verifier inputs for such a record are rejected
-        /// without it.
+        /// It is a public input of each record spent by a `credits.aleo` transition. A record spent by another
+        /// program has zero in that public input. It may be `None` if no `credits.aleo` transition spends a
+        /// record: verifier inputs for such a record are rejected without it.
         upgrade_leaf_index: Option<u32>,
     },
 }
@@ -718,9 +718,7 @@ mod tests {
         Vec<<CurrentNetwork as Environment>::Field>,
     )> {
         let commitment = Field::rand(rng);
-        let gamma = Group::rand(rng);
-        let serial_number =
-            Record::<CurrentNetwork, Plaintext<CurrentNetwork>>::serial_number_from_gamma(&gamma, commitment)?;
+        let (gamma, serial_number) = sample_serial_number(commitment, rng)?;
         let (path, root) = sample_commitments_path(commitment, leaf_index, rng)?;
 
         // `Transition::is_upgrade` requires two outputs.
