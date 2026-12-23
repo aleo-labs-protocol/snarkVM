@@ -656,6 +656,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     continue 'outer;
                 }
 
+                // The speculative balance of the signer of a proof-less execution after its fee.
+                let mut proofless_balance_after_fee = None;
                 // Determine whether to skip this transaction.
                 let is_unverified = match self.should_abort_transaction(
                     &transaction,
@@ -689,17 +691,22 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             continue 'outer;
                         }
                         // Abort a proof-less execution whose signer cannot pay the fee from the speculative
-                        // balance, before its compute spend is counted. `finalize_proofless_execution` reads the
-                        // same balance.
-                        if let Transaction::ProoflessExecution(_, signed) = &transaction
-                            && self.proofless_execution_balance_after_fee(signed).map_err(|e| e.to_string())?.is_none()
-                        {
-                            aborted.push((
-                                transaction.clone(),
-                                "Insufficient public balance for the proof-less execution fee".to_string(),
-                            ));
-                            // Continue to the next transaction.
-                            continue 'outer;
+                        // balance, before its compute spend is counted. `finalize_proofless_execution` debits the
+                        // fee from this balance.
+                        //
+                        // Hazard: a write to the finalize store between this read and that call would make the
+                        // balance stale.
+                        if let Transaction::ProoflessExecution(_, signed) = &transaction {
+                            proofless_balance_after_fee =
+                                self.proofless_execution_balance_after_fee(signed).map_err(|e| e.to_string())?;
+                            if proofless_balance_after_fee.is_none() {
+                                aborted.push((
+                                    transaction.clone(),
+                                    "Insufficient public balance for the proof-less execution fee".to_string(),
+                                ));
+                                // Continue to the next transaction.
+                                continue 'outer;
+                            }
                         }
                         // If the consensus version is >= V16, ensure that the
                         // transaction is not exceeding block spend limits.
@@ -922,7 +929,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     Transaction::ProoflessExecution(_, signed) => {
                         // Finalize the proof-less execution in a nested checkpoint.
                         let confirmed = match self
-                            .finalize_proofless_execution(&process, signed, state)
+                            .finalize_proofless_execution(&process, signed, state, proofless_balance_after_fee)
                             .map_err(|e| e.to_string())?
                         {
                             IntentOutcome::Accepted(operations) => ConfirmedTransaction::accepted_proofless_execution(
@@ -1291,7 +1298,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         Transaction::ProoflessExecution(_, signed),
                         finalize,
                     ) => {
-                        match self.finalize_proofless_execution(&process, signed, state).map_err(|e| e.to_string())? {
+                        match self
+                            .finalize_proofless_execution(&process, signed, state, None)
+                            .map_err(|e| e.to_string())?
+                        {
                             // Ensure the finalize operations match the expected.
                             IntentOutcome::Accepted(operations) if &operations == finalize => Ok(()),
                             // Note: This will abort the entire atomic batch.
@@ -1304,7 +1314,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         Transaction::ProoflessExecution(id, signed),
                         finalize,
                     ) => {
-                        match self.finalize_proofless_execution(&process, signed, state).map_err(|e| e.to_string())? {
+                        match self
+                            .finalize_proofless_execution(&process, signed, state, None)
+                            .map_err(|e| e.to_string())?
+                        {
                             // Ensure the finalize operations match the expected.
                             IntentOutcome::Rejected(operation) if std::slice::from_ref(&operation) == finalize => {
                                 let reason = self.proofless_execution_rejection_reason(signed);

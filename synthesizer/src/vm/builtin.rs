@@ -127,7 +127,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             body.function_name()
         );
         let description = format!("built-in '{}'", body.function_name());
-        self.finalize_intent(&body.header, body.minimum_base_fee()?, &description, || match &body.action {
+        self.finalize_intent(&body.header, body.minimum_base_fee()?, &description, None, || match &body.action {
             BuiltinAction::ProtocolVote(vote) => self.finalize_builtin_protocol_vote(vote, state, committee),
         })
     }

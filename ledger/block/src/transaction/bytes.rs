@@ -158,6 +158,34 @@ impl<N: Network> FromBytes for Transaction<N> {
     fn read_le_unchecked<R: Read>(reader: R) -> IoResult<Self> {
         Self::read_le_with_unchecked(reader, true)
     }
+
+    /// Returns the transaction that `bytes` hold. Bytes after a proof-less execution are an error. Bytes
+    /// after a deployment, an execution or a fee transaction are ignored.
+    fn from_bytes_le(mut bytes: &[u8]) -> Result<Self> {
+        let transaction = Self::read_le(&mut bytes)?;
+        transaction.ensure_no_trailing_bytes(bytes)?;
+        Ok(transaction)
+    }
+
+    /// Returns the transaction that `bytes` hold without checking the data, trusting the stored transaction
+    /// ID. Bytes after the transaction are handled as in `from_bytes_le`.
+    fn from_bytes_le_unchecked(mut bytes: &[u8]) -> Result<Self> {
+        let transaction = Self::read_le_unchecked(&mut bytes)?;
+        transaction.ensure_no_trailing_bytes(bytes)?;
+        Ok(transaction)
+    }
+}
+
+impl<N: Network> Transaction<N> {
+    /// Ensures that `remaining`, the bytes after this transaction in a buffer, are empty if this is a
+    /// proof-less execution.
+    fn ensure_no_trailing_bytes(&self, remaining: &[u8]) -> Result<()> {
+        ensure!(
+            !self.is_proofless_execution() || remaining.is_empty(),
+            "Trailing bytes in proof-less execution transaction"
+        );
+        Ok(())
+    }
 }
 
 impl<N: Network> ToBytes for Transaction<N> {
@@ -255,6 +283,41 @@ mod tests {
             let expected_bytes = expected.to_bytes_le()?;
             assert_eq!(expected, Transaction::read_le(&expected_bytes[..])?);
             assert_eq!(expected, Transaction::read_le_unchecked(&expected_bytes[..])?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_from_bytes_le_with_trailing_bytes() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        // A deployment, an execution and a fee transaction decode from a buffer that holds more bytes.
+        for expected in [
+            crate::transaction::test_helpers::sample_deployment_transaction(2, Uniform::rand(rng), false, true, rng),
+            crate::transaction::test_helpers::sample_execution_transaction_with_fee(true, rng, 0),
+            crate::transaction::test_helpers::sample_execution_transaction_with_fee(false, rng, 0),
+            crate::transaction::test_helpers::sample_fee_public_transaction(rng),
+        ] {
+            let mut bytes = expected.to_bytes_le()?;
+            assert_eq!(expected, Transaction::from_bytes_le(&bytes)?);
+            assert_eq!(expected, Transaction::from_bytes_le_unchecked(&bytes)?);
+            bytes.extend_from_slice(&[0, 1]);
+            assert_eq!(expected, Transaction::from_bytes_le(&bytes)?);
+            assert_eq!(expected, Transaction::from_bytes_le_unchecked(&bytes)?);
+        }
+
+        // A proof-less execution does not. A read from a stream leaves the bytes in the stream.
+        let expected = crate::transaction::test_helpers::sample_proofless_execution_transaction(rng);
+        let mut bytes = expected.to_bytes_le()?;
+        assert_eq!(expected, Transaction::from_bytes_le(&bytes)?);
+        assert_eq!(expected, Transaction::from_bytes_le_unchecked(&bytes)?);
+        bytes.extend_from_slice(&[0, 1]);
+        assert!(Transaction::<CurrentNetwork>::from_bytes_le(&bytes).is_err());
+        assert!(Transaction::<CurrentNetwork>::from_bytes_le_unchecked(&bytes).is_err());
+        for unchecked in [false, true] {
+            let mut stream = bytes.as_slice();
+            assert_eq!(expected, Transaction::read_le_with_unchecked(&mut stream, unchecked)?);
+            assert_eq!(stream, &[0, 1]);
         }
         Ok(())
     }

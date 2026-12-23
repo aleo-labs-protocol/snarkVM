@@ -186,6 +186,31 @@ pub(super) fn confirmed_operations(
     block.transactions().get(&transaction.id()).unwrap().finalize_operations().clone()
 }
 
+/// The number of blocks that the block store keeps in memory: `get_block` reads a block from storage
+/// once this many blocks follow it.
+const BLOCK_CACHE_SIZE: u32 = 10;
+
+/// Asserts that block storage returns `transaction`, which `block` confirms, under its ID: alone, in
+/// its confirmed form, and in the transactions of `block`.
+fn assert_stored(env: &Env, block: &Block<CurrentNetwork>, transaction: &Transaction<CurrentNetwork>) {
+    let store = env.vm.block_store();
+    let id = transaction.id();
+    let confirmed = block.transactions().get(&id).unwrap();
+    assert!(store.contains_transaction_id(&id).unwrap());
+    assert_eq!(store.get_transaction(&id).unwrap().as_ref(), Some(transaction));
+    assert_eq!(store.get_unconfirmed_transaction(&id).unwrap().as_ref(), Some(transaction));
+    assert_eq!(store.get_confirmed_transaction(&id).unwrap().as_ref(), Some(confirmed));
+    assert_eq!(store.find_block_hash(&id).unwrap(), Some(block.hash()));
+    assert_eq!(store.get_block_transactions(&block.hash()).unwrap().as_ref(), Some(block.transactions()));
+    assert_eq!(env.vm.transaction_store().get_transaction(&id).unwrap().as_ref(), Some(transaction));
+}
+
+/// Adds blocks until `get_block` reads `block` from storage, and asserts that it returns `block`.
+fn assert_block_read_from_storage(env: &Env, block: &Block<CurrentNetwork>, rng: &mut TestRng) {
+    env.advance_to(block.height() + BLOCK_CACHE_SIZE + 1, rng);
+    assert_eq!(env.vm.block_store().get_block(&block.hash()).unwrap().as_ref(), Some(block));
+}
+
 /// Asserts that a block which lists the given confirmed transactions fails `check_speculate` and
 /// `add_next_block`, and leaves the tip unchanged. Returns the error of each, in that order.
 fn assert_block_refused(
@@ -279,20 +304,31 @@ fn test_proofless_execution_transfer_public_accepted() {
     assert_eq!(vm.transaction_store().get_transaction(&id).unwrap(), Some(transaction.clone()));
     assert!(vm.finalize_store().get_rejected_reason(&id).unwrap().is_none());
 
+    assert!(!vm.block_store().contains_rejected_or_aborted_transaction_id(&id).unwrap());
+    assert_stored(&env, &block, &transaction);
+
     // The transaction is in the ledger: a second inclusion is refused, then aborted.
     let error = vm.check_transaction(&transaction, None, rng).unwrap_err().to_string();
     assert!(error.contains("already exists"), "{error}");
-    let block = env.add_block(std::slice::from_ref(&transaction), rng);
-    assert_eq!(outcome(&block, &transaction), "aborted");
+    let aborting_block = env.add_block(std::slice::from_ref(&transaction), rng);
+    assert_eq!(outcome(&aborting_block, &transaction), "aborted");
     assert_eq!(env.public_balance(recipient), amount);
+    // The block that aborts the ID does not hide the block that confirms it.
+    assert!(vm.block_store().contains_rejected_or_aborted_transaction_id(&id).unwrap());
+    assert_stored(&env, &block, &transaction);
 
     // A transfer to the signer debits the fee, then writes the debit and the credit of the amount.
     let signer_before = env.public_balance(signer);
-    let transaction = transfer(&env, 1, signer, amount, 2, rng);
-    let block = env.add_block(std::slice::from_ref(&transaction), rng);
-    assert_eq!(outcome(&block, &transaction), "accepted");
-    assert_eq!(block.transactions().get(&transaction.id()).unwrap().num_finalize(), 3);
-    assert_eq!(env.public_balance(signer), signer_before - total_fee(&transaction));
+    let self_transfer = transfer(&env, 1, signer, amount, 2, rng);
+    let self_transfer_block = env.add_block(std::slice::from_ref(&self_transfer), rng);
+    assert_eq!(outcome(&self_transfer_block, &self_transfer), "accepted");
+    assert_eq!(self_transfer_block.transactions().get(&self_transfer.id()).unwrap().num_finalize(), 3);
+    assert_eq!(env.public_balance(signer), signer_before - total_fee(&self_transfer));
+
+    // Storage returns the block that confirms the aborted ID, and the block that aborts it.
+    assert_block_read_from_storage(&env, &aborting_block, rng);
+    assert_eq!(vm.block_store().get_block(&block.hash()).unwrap(), Some(block.clone()));
+    assert_stored(&env, &block, &transaction);
 }
 
 #[test]
@@ -428,10 +464,10 @@ fn test_proofless_execution_transfer_public_rejected_on_overdraft() {
         env.vm.finalize_store().get_rejected_reason(&transaction.id()).unwrap(),
         Some(RejectedReason::VM(Some((credits, edition)), Some(Identifier::from_str("transfer_public").unwrap())))
     );
-    // The stores return the rejected transaction under its own ID.
-    assert_eq!(env.vm.block_store().get_transaction(&transaction.id()).unwrap(), Some(transaction.clone()));
-    assert_eq!(env.vm.block_store().get_confirmed_transaction(&transaction.id()).unwrap().as_ref(), Some(confirmed));
-    assert!(env.vm.block_store().contains_transaction_id(&transaction.id()).unwrap());
+    // The stores return the rejected transaction under its own ID, and know that it was rejected.
+    let id = transaction.id();
+    assert_stored(&env, &block, &transaction);
+    assert!(env.vm.block_store().contains_rejected_or_aborted_transaction_id(&id).unwrap());
 
     // A block that lists the rejected proof-less execution as accepted is refused.
     let operations = confirmed_operations(&block, &transaction);
@@ -442,6 +478,31 @@ fn test_proofless_execution_transfer_public_rejected_on_overdraft() {
         vec![ConfirmedTransaction::accepted_proofless_execution(0, rejected_as_accepted, fake_operations).unwrap()],
         rng,
     );
+
+    // A second inclusion is refused, then aborted. The block that aborts the ID does not hide the block
+    // that rejects it.
+    let error = env.vm.check_transaction(&transaction, None, rng).unwrap_err().to_string();
+    assert!(error.contains("already exists"), "{error}");
+    let aborting_block = env.add_block(std::slice::from_ref(&transaction), rng);
+    assert_eq!(outcome(&aborting_block, &transaction), "aborted");
+    assert_eq!(env.public_balance(signer), signer_before - fee);
+    assert_stored(&env, &block, &transaction);
+    assert!(env.vm.block_store().contains_rejected_or_aborted_transaction_id(&id).unwrap());
+    assert_block_read_from_storage(&env, &aborting_block, rng);
+    assert_eq!(env.vm.block_store().get_block(&block.hash()).unwrap(), Some(block.clone()));
+
+    // Without the blocks after the rejection, the ID is still that of a rejected transaction.
+    env.vm.block_store().remove_last_n(env.height() - block.height()).unwrap();
+    assert_eq!(env.height(), block.height());
+    assert_stored(&env, &block, &transaction);
+    assert!(env.vm.block_store().contains_rejected_or_aborted_transaction_id(&id).unwrap());
+    // Without the block of the rejection, the ID is unknown.
+    env.vm.block_store().remove_last_n(1).unwrap();
+    assert!(!env.vm.block_store().contains_rejected_or_aborted_transaction_id(&id).unwrap());
+    assert!(!env.vm.block_store().contains_transaction_id(&id).unwrap());
+    assert_eq!(env.vm.block_store().get_transaction(&id).unwrap(), None);
+    assert_eq!(env.vm.block_store().get_confirmed_transaction(&id).unwrap(), None);
+    assert_eq!(env.vm.block_store().find_block_hash(&id).unwrap(), None);
 }
 
 #[test]
