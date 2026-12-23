@@ -347,8 +347,8 @@ fn builtin_domain_signatures_are_not_authorizations() -> Result<()> {
 }
 
 /// The encoding names any program function. A call that a proof-less execution may not make has an
-/// encoding, in bytes and in JSON, and a reader returns it. The stateless checks of the call, a signer
-/// and the minimum base fee refuse it.
+/// encoding, in bytes and in JSON, and a reader returns it. The stateless checks, a signer and the minimum
+/// base fee refuse it.
 #[test]
 fn calls_outside_the_allowed_set_have_an_encoding() -> Result<()> {
     let (vector, key) = vector_body()?;
@@ -399,7 +399,8 @@ fn calls_outside_the_allowed_set_have_an_encoding() -> Result<()> {
 
 /// The encoding holds any public inputs. A call of an allowed function whose inputs differ from the
 /// inputs of the function in number, order or type has an encoding, and a reader returns it. The
-/// stateless checks of the call refuse it.
+/// stateless checks accept it: the program defines the inputs of the function, and the VM refuses the call
+/// when it evaluates the body of the function.
 #[test]
 fn wrong_inputs_have_an_encoding() -> Result<()> {
     let (vector, key) = vector_body()?;
@@ -419,8 +420,8 @@ fn wrong_inputs_have_an_encoding() -> Result<()> {
         let call = ProoflessCall { inputs, ..vector.call.clone() };
         let body = ProoflessBody { call, ..vector.clone() };
         assert_eq!(body.call.function()?, ProoflessFunction::TransferPublic);
-        assert!(body.validate().is_err(), "{:?}", body.call.inputs);
-        assert!(sign(body.clone(), &key, SIGNATURE_RNG_SEED).is_err());
+        body.validate()?;
+        sign(body.clone(), &key, SIGNATURE_RNG_SEED)?.verify()?;
 
         let unsigned = body.to_bytes_le()?;
         assert_eq!(ProoflessBody::from_bytes_le(&unsigned)?, body);
@@ -428,7 +429,6 @@ fn wrong_inputs_have_an_encoding() -> Result<()> {
         let wire = frame(&unsigned, &signed_bytes)?;
         let transaction = CurrentTransaction::from_bytes_le(&wire)?;
         assert_eq!(transaction.proofless_execution().map(|signed| &signed.body), Some(&body));
-        assert!(transaction.proofless_execution().unwrap().verify().is_err());
         assert_eq!(CurrentTransaction::from_str(&transaction.to_string())?, transaction);
     }
     Ok(())

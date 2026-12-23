@@ -14,12 +14,14 @@
 // limitations under the License.
 
 //! The VM side of proof-less executions: the checks a proof-less execution must pass to enter a
-//! block, and its finalization. A proof-less execution runs the finalize scope of the program
-//! function that it calls.
+//! block, and its finalization. The VM evaluates the body of the program function that a proof-less
+//! execution calls, as the program defines it, and then runs the finalize scope of the function on the
+//! arguments that the body passes to it.
 
 use super::*;
 
-use snarkvm_ledger_block::{ProoflessBody, ProoflessCall, ProoflessExecution, ProoflessFunction};
+use console::program::Future;
+use snarkvm_ledger_block::{ProoflessBody, ProoflessExecution, ProoflessFunction};
 use snarkvm_synthesizer_process::ProcessExclusiveGuard;
 
 /// The outcome of finalizing a proof-less execution in the block's speculative state.
@@ -102,7 +104,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             !self.restrictions.is_call_restricted(program_id, function_name, &call.inputs, tip_height),
             "Proof-less execution calls '{program_id}/{function_name}' with a restriction at height {tip_height}"
         );
-        self.ensure_proofless_call_edition(call)?;
+        // The body of the function accepts the call. No proof shows it, so the VM evaluates the body.
+        self.evaluate_proofless_call(body)?;
         ensure!(
             self.block_store().get_block_hash(0)? == Some(body.genesis),
             "Proof-less execution is for genesis block '{}'",
@@ -142,22 +145,46 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             compute_spend,
             consensus_version,
         )?;
-        // `ProoflessExecution::verify` checks the network, the nonzero expiry height, the fee sum, the inputs of
-        // the call and the signature.
+        // `ProoflessExecution::verify` checks the network, the nonzero expiry height, the fee sum and the signature.
         signed.verify()
     }
 
-    /// Ensures that the call is for the edition of its program that the process holds, which is the
-    /// edition whose finalize scope the VM runs.
-    pub(super) fn ensure_proofless_call_edition(&self, call: &ProoflessCall<N>) -> Result<()> {
-        let edition = *self.process().get_stack(call.program_id)?.program_edition();
-        ensure!(
-            call.edition == edition,
-            "Proof-less execution calls '{}' at edition {}, but the program is at edition {edition}",
-            call.program_id,
-            call.edition
-        );
-        Ok(())
+    /// Evaluates the body of the function that the body calls, for a call by the signer of the body, and
+    /// returns the arguments that the function passes to its finalize scope.
+    ///
+    /// This is what a proof shows for an execution: the inputs match the inputs of the function, and the
+    /// body accepts them. So every path that admits a proof-less execution or finalizes it calls this:
+    /// `check_transaction`, `should_abort_transaction` and `finalize_proofless_execution`.
+    ///
+    /// It refuses a call that a proof-less execution may not make, a call for another edition of the program
+    /// than the one in the process, whose finalize scope the VM runs, and a call that
+    /// `Stack::evaluate_function_without_request` refuses.
+    pub(super) fn evaluate_proofless_call(&self, body: &ProoflessBody<N>) -> Result<Vec<Value<N>>> {
+        let call = &body.call;
+        call.function()?;
+
+        macro_rules! logic {
+            ($process:expr, $network:path, $aleo:path) => {{
+                let program_id = cast_ref!((call.program_id) as ProgramID<$network>);
+                let function_name = cast_ref!((call.function_name) as Identifier<$network>);
+                let signer = cast_ref!((body.signer) as Address<$network>);
+                let inputs = cast_ref!((call.inputs) as Vec<Plaintext<$network>>);
+
+                let stack = $process.get_stack(program_id)?;
+                let edition = *stack.program_edition();
+                ensure!(
+                    call.edition == edition,
+                    "Proof-less execution calls '{program_id}' at edition {}, but the program is at edition {edition}",
+                    call.edition
+                );
+                let future = stack.evaluate_function_without_request::<$aleo>(function_name, *signer, inputs).map_err(
+                    |error| anyhow!("Proof-less execution of '{program_id}/{function_name}' failed - {error}"),
+                )?;
+                let future = cast_ref!(future as Future<N>);
+                Ok(future.arguments().iter().map(Value::from).collect())
+            }};
+        }
+        process!(self, logic)
     }
 
     /// Returns the total fee of the signed proof-less execution, after checking its base fee
@@ -220,7 +247,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             Self::is_proofless_function_active_at(function, height),
             "Proof-less executions are inactive at height {height}"
         );
-        self.ensure_proofless_call_edition(&body.call)?;
+        // Evaluate the body of the function before the fee debit: a call that its body refuses pays no fee.
+        let arguments = self.evaluate_proofless_call(body)?;
 
         let Some(balance_after_fee) = self.proofless_execution_balance_after_fee(signed)? else {
             bail!("The signer of the proof-less execution of '{program_id}/{function_name}' cannot pay the fee")
@@ -234,7 +262,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             store.update_key_value(ProgramID::credits(), account, signer_key, amount_value(balance_after_fee))?;
 
         store.atomic_checkpoint();
-        match self.finalize_proofless_call(process, state, body, function) {
+        match self.finalize_proofless_call(process, state, body, function, arguments) {
             // An accepted call must write. An accepted and a rejected proof-less execution keep the same ID, so
             // only their finalize operations tell them apart.
             Ok(Some(call_operations)) if call_operations.is_empty() => {
@@ -259,10 +287,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         }
     }
 
-    /// Runs the finalize scope of the `credits.aleo` function that the body calls, for a call by the
-    /// signer of the body. Returns `None` if the scope fails; the scope then leaves no write.
+    /// Runs the finalize scope of the function that the body calls on `arguments`, which are the
+    /// arguments that the body of the function passes to it (see `evaluate_proofless_call`). Returns
+    /// `None` if the scope fails; the scope then leaves no write.
     ///
-    /// The body of the function does not run. `ProoflessExecution::verify` checks its assertions.
     /// A `bond_validator` that would grow the committee past its maximum size also returns `None`, as
     /// `prepare_for_execution` rejects its execution.
     fn finalize_proofless_call(
@@ -271,6 +299,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         state: FinalizeGlobalState,
         body: &ProoflessBody<N>,
         function: ProoflessFunction,
+        arguments: Vec<Value<N>>,
     ) -> Result<Option<Vec<FinalizeOperation<N>>>> {
         let (program_id, function_name) = (&body.call.program_id, &body.call.function_name);
         if function == ProoflessFunction::BondValidator
@@ -280,15 +309,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             trace!("Failed to finalize the proof-less execution of '{program_id}/{function_name}' - {error}");
             return Ok(None);
         }
-        // The arguments are the operands of the `async` instruction in the body of the function: the signer,
-        // then the inputs of the function. `claim_unbond_public` does not pass its signer.
-        let signer = match function {
-            ProoflessFunction::ClaimUnbondPublic => None,
-            _ => Some(Value::from(Literal::Address(body.signer))),
-        };
-        let arguments: Vec<_> =
-            signer.into_iter().chain(body.call.inputs.iter().cloned().map(Value::Plaintext)).collect();
-        match process.finalize_credits_function(state, self.finalize_store(), function_name, arguments) {
+        let store = self.finalize_store();
+        match process.finalize_function_without_transition(state, store, program_id, function_name, arguments) {
             Ok(operations) => Ok(Some(operations)),
             Err(error) => {
                 trace!("Failed to finalize the proof-less execution of '{program_id}/{function_name}' - {error}");

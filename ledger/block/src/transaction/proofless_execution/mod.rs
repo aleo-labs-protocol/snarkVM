@@ -19,7 +19,7 @@ pub(super) mod serialize;
 use super::*;
 use console::{
     account::{PrivateKey, ProoflessDomain, Signature},
-    program::{Identifier, Literal, Plaintext, ProgramID},
+    program::{Identifier, Plaintext, ProgramID},
     types::Address,
 };
 
@@ -52,11 +52,6 @@ const LEGACY_SIGNER_KIND: u8 = 0;
 const LEGACY_SIGNATURE_SIZE: usize = 128;
 /// The byte size of the authorization envelope: the kind byte, the address and the signature.
 const LEGACY_AUTHORIZATION_SIZE: usize = 1 + 32 + LEGACY_SIGNATURE_SIZE;
-/// The least amount, in microcredits, that the bodies of `credits.aleo/bond_validator` and
-/// `credits.aleo/bond_public` accept.
-const MIN_BOND_AMOUNT: u64 = 1_000_000;
-/// The greatest commission, in percent, that the body of `credits.aleo/bond_validator` accepts.
-const MAX_COMMISSION: u8 = 100;
 
 /// A program function that a proof-less execution may call. Each is a function of `credits.aleo`.
 ///
@@ -141,44 +136,11 @@ impl ProoflessFunction {
             Self::TransferPublic => TRANSFER_PUBLIC_COMPUTE_CHARGE,
         }
     }
-
-    /// Checks the inputs of a call of this function by `signer`, without ledger state: the inputs
-    /// match the inputs of the function in number, order and type, and they pass the assertions in
-    /// the body of the function, which no proof enforces here.
-    ///
-    /// The inputs and the body of each of these functions and this method must agree.
-    pub fn check_inputs<N: Network>(&self, signer: &Address<N>, inputs: &[Plaintext<N>]) -> Result<()> {
-        use Literal::{Address as A, Boolean as B, U8, U64};
-
-        let literals = inputs
-            .iter()
-            .map(|input| match input {
-                Plaintext::Literal(literal, _) => Ok(literal),
-                _ => bail!("An input of 'credits.aleo/{}' is not a literal", self.name()),
-            })
-            .collect::<Result<Vec<_>>>()?;
-        match (self, literals.as_slice()) {
-            (Self::BondValidator, [A(withdrawal), U64(amount), U8(commission)]) => {
-                ensure!(signer != withdrawal, "The withdrawal address of a validator must not be the validator");
-                ensure!(**amount >= MIN_BOND_AMOUNT, "The bond amount is below {MIN_BOND_AMOUNT} microcredits");
-                ensure!(**commission <= MAX_COMMISSION, "The commission exceeds {MAX_COMMISSION} percent");
-            }
-            (Self::BondPublic, [A(validator), A(_), U64(amount)]) => {
-                ensure!(**amount >= MIN_BOND_AMOUNT, "The bond amount is below {MIN_BOND_AMOUNT} microcredits");
-                ensure!(signer != validator, "A validator must bond to itself with 'bond_validator'");
-            }
-            (Self::UnbondPublic, [A(_), U64(_)])
-            | (Self::ClaimUnbondPublic, [A(_)])
-            | (Self::SetValidatorState, [B(_)])
-            | (Self::TransferPublic, [A(_), U64(_)]) => {}
-            _ => bail!("The inputs do not match the inputs of 'credits.aleo/{}'", self.name()),
-        }
-        Ok(())
-    }
 }
 
 /// A call of a program function: the program and its edition, the function, and the inputs of the
-/// function in order. Every input is public. The signer of the body is the caller.
+/// function in order. Every input is public. The signer of the body is the signer and the caller of
+/// the function.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProoflessCall<N: Network> {
     pub program_id: ProgramID<N>,
@@ -205,12 +167,6 @@ impl<N: Network> ProoflessCall<N> {
     pub fn function(&self) -> Result<ProoflessFunction> {
         ProoflessFunction::find(&self.program_id, &self.function_name)
             .ok_or_else(|| anyhow!("A proof-less execution may not call '{}/{}'", self.program_id, self.function_name))
-    }
-
-    /// Checks the call without ledger state: a proof-less execution may call the function, and the
-    /// inputs pass `ProoflessFunction::check_inputs` for a call by `signer`.
-    pub fn validate(&self, signer: &Address<N>) -> Result<()> {
-        self.function()?.check_inputs(signer, &self.inputs)
     }
 }
 
@@ -287,11 +243,16 @@ impl<N: Network> ProoflessBody<N> {
         Ok(())
     }
 
-    /// Checks everything that does not depend on ledger state: `validate_header`, and the call (see
-    /// [`ProoflessCall::validate`]).
+    /// Checks everything that does not depend on ledger state: `validate_header`, and that a proof-less
+    /// execution may call the function.
+    ///
+    /// This does not check the inputs of the call, nor what the body of the function asserts about them:
+    /// the program defines both, and the VM evaluates the body of the function against the program that it
+    /// holds (see `VM::check_transaction`).
     pub fn validate(&self) -> Result<()> {
         self.validate_header()?;
-        self.call.validate(&self.signer)
+        self.call.function()?;
+        Ok(())
     }
 }
 

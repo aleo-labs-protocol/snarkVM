@@ -1323,10 +1323,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     body.call.program_id
                 ));
             }
-            // Abort a proof-less execution whose body fails the checks that need no ledger state, or whose call
-            // is not for the edition of the program. The checks of the call are the inputs of the function and
-            // the assertions in the body of the function, which finalize does not run.
-            if let Err(error) = body.validate().and_then(|()| self.ensure_proofless_call_edition(&body.call)) {
+            // Abort a proof-less execution whose body fails the checks that need no ledger state, whose call is
+            // not for the edition of the program, or whose function refuses the call: the inputs do not match
+            // the inputs of the function, or an instruction in the body of the function fails.
+            if let Err(error) = body.validate().and_then(|()| self.evaluate_proofless_call(body)) {
                 return ShouldAbortResult::Abort(format!("Invalid proof-less execution - {error}"));
             }
             // Abort a proof-less execution whose ID is already in this block or in the ledger. It adds no compute

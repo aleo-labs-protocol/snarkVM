@@ -13,14 +13,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The wire contract of the proof-less executions of the six allowed `credits.aleo` functions, and
-//! their tie to `credits.aleo`: the encoding of every call, the frames a reader must refuse, and the
-//! assertions of the function bodies that `ProoflessFunction::check_inputs` checks.
+//! The wire contract of the proof-less executions of the six allowed `credits.aleo` functions: the
+//! encoding of every call, the frames a reader must refuse, and what the stateless checks leave to the VM.
 
 use snarkvm_console::{
     account::{PrivateKey, ProoflessDomain, Signature},
     network::{MainnetV0, prelude::*},
-    program::{FinalizeType, Identifier, Literal, Plaintext, ProgramID, TRANSACTION_DEPTH, ValueType},
+    program::{Identifier, Literal, Plaintext, ProgramID, TRANSACTION_DEPTH},
     types::{Address, Boolean, Field, U8, U64},
 };
 use snarkvm_ledger_block::{
@@ -31,7 +30,7 @@ use snarkvm_ledger_block::{
     ProoflessFunction,
     Transaction,
 };
-use snarkvm_synthesizer_program::{Command, FinalizeOperation, Instruction, Program};
+use snarkvm_synthesizer_program::FinalizeOperation;
 
 use serde_json::{Value, json};
 
@@ -342,120 +341,42 @@ fn bad_frames_are_refused() -> Result<()> {
     Ok(())
 }
 
+/// The stateless checks do not cover what the body of a function asserts about its inputs: the program
+/// defines it, and the VM evaluates the body. So a call that the body of its function refuses validates,
+/// signs and reads here.
 #[test]
-fn stateless_assertions_are_checked() -> Result<()> {
+fn the_stateless_checks_leave_the_body_of_the_function_to_the_vm() -> Result<()> {
     let signer = signer();
     let (withdrawal, validator) = (address(4), address(5));
     let key = key(SIGNER_KEY_SEED);
-    let read = |body: &CurrentBody| -> Result<CurrentTransaction> {
-        let signed = sign_unchecked(body)?;
-        ProoflessExecution::<CurrentNetwork>::from_bytes_le(&signed)?;
-        CurrentTransaction::from_bytes_le_unchecked(&frame(&body.to_bytes_le()?, &signed)?)?;
-        CurrentTransaction::from_bytes_le(&frame(&body.to_bytes_le()?, &signed)?)
-    };
     let bond_validator = |withdrawal, microcredits, commission| {
-        call("bond_validator", vec![
-            Literal::Address(withdrawal),
-            amount(microcredits),
-            Literal::U8(U8::new(commission)),
-        ])
+        let commission = Literal::U8(U8::new(commission));
+        call("bond_validator", vec![Literal::Address(withdrawal), amount(microcredits), commission])
     };
     let bond_public = |validator, withdrawal, microcredits| {
         call("bond_public", vec![Literal::Address(validator), Literal::Address(withdrawal), amount(microcredits)])
     };
 
-    // The least amount, the greatest commission, and a delegator who is its own withdrawal address.
-    let accepted = [
+    let calls = [
+        // Calls that the bodies of `bond_validator` and `bond_public` accept.
         bond_validator(withdrawal, 1_000_000, 100),
         bond_public(validator, signer, 1_000_000),
-        bond_public(validator, validator, u64::MAX),
-        // The bodies of these functions assert nothing.
-        call("unbond_public", vec![Literal::Address(signer), amount(0)]),
-        call("claim_unbond_public", vec![Literal::Address(signer)]),
-        call("set_validator_state", vec![Literal::Boolean(Boolean::new(false))]),
-        call("transfer_public", vec![Literal::Address(signer), amount(0)]),
+        // One call for each assertion in those bodies, which the body refuses.
+        bond_validator(signer, 1_000_000, 0),
+        bond_validator(withdrawal, 999_999, 0),
+        bond_validator(withdrawal, 1_000_000, 101),
+        bond_public(validator, withdrawal, 999_999),
+        bond_public(signer, withdrawal, 1_000_000),
     ];
-    for call in accepted {
+    for call in calls {
         let body = body(call)?;
-        body.call.validate(&signer)?;
         body.validate()?;
-        ProoflessExecution::sign_legacy(body.clone(), &key, &mut TestRng::from_seed(1))?.verify()?;
-        read(&body)?;
-    }
-
-    // One refused call for each assertion in the bodies of `bond_validator` and `bond_public`.
-    let refused = [
-        (bond_validator(signer, 1_000_000, 0), "withdrawal address of a validator"),
-        (bond_validator(withdrawal, 999_999, 0), "bond amount is below"),
-        (bond_validator(withdrawal, 1_000_000, 101), "commission exceeds"),
-        (bond_public(validator, withdrawal, 999_999), "bond amount is below"),
-        (bond_public(signer, withdrawal, 1_000_000), "bond to itself"),
-    ];
-    for (call, expected) in refused {
-        let body = body(call)?;
-        let check = |result: Result<()>, what: &str| {
-            let error = result.unwrap_err().to_string();
-            assert!(error.contains(expected), "{what} of {:?}: {error}", body.call);
-        };
-        check(body.call.validate(&signer), "validate");
-        check(body.validate(), "body validate");
-        check(ProoflessExecution::sign_legacy(body.clone(), &key, &mut TestRng::from_seed(1)).map(|_| ()), "sign");
-        // A reader returns the call, whose signature is valid, and the full verification refuses it.
-        let transaction = read(&body)?;
-        let signed = transaction.proofless_execution().expect("The transaction is a proof-less execution");
-        signed.verify_authorization()?;
-        check(signed.verify(), "verify");
-    }
-    Ok(())
-}
-
-/// The bodies of the staking functions, which run in a proof for an execution, and never for a
-/// proof-less execution. `ProoflessFunction::check_inputs` checks their inputs and their assertions, and
-/// the VM passes the operands of their `async` instruction to the finalize scope. If a body changes, both
-/// must follow it.
-#[test]
-fn function_bodies_are_the_ones_that_check_inputs_mirrors() -> Result<()> {
-    type Body = (&'static str, &'static [&'static str], &'static [&'static str]);
-    let expected: [Body; 6] = [
-        ("bond_validator", &["address.public", "u64.public", "u8.public"], &[
-            "assert.neq self.signer r0;",
-            "gte r1 1_000_000u64 into r3;",
-            "assert.eq r3 true;",
-            "gt r2 100u8 into r4;",
-            "assert.neq r4 true;",
-            "async bond_validator self.signer r0 r1 r2 into r5;",
-        ]),
-        ("bond_public", &["address.public", "address.public", "u64.public"], &[
-            "gte r2 1_000_000u64 into r3;",
-            "assert.eq r3 true;",
-            "assert.neq self.caller r0;",
-            "async bond_public self.caller r0 r1 r2 into r4;",
-        ]),
-        ("unbond_public", &["address.public", "u64.public"], &["async unbond_public self.caller r0 r1 into r2;"]),
-        ("claim_unbond_public", &["address.public"], &["async claim_unbond_public r0 into r1;"]),
-        ("set_validator_state", &["boolean.public"], &["async set_validator_state self.caller r0 into r1;"]),
-        ("transfer_public", &["address.public", "u64.public"], &["async transfer_public self.caller r0 r1 into r2;"]),
-    ];
-    assert_eq!(expected.map(|(name, ..)| name), ProoflessFunction::ALL.map(|function| function.name()));
-
-    let program = Program::<CurrentNetwork>::credits()?;
-    for (name, inputs, instructions) in expected {
-        let function = program.get_function(&Identifier::from_str(name)?)?;
-        let inputs = inputs.iter().map(|input| ValueType::from_str(input)).collect::<Result<Vec<_>>>()?;
-        assert_eq!(function.input_types(), inputs, "The inputs of '{name}' changed");
-        let instructions =
-            instructions.iter().map(|instruction| Instruction::from_str(instruction)).collect::<Result<Vec<_>>>()?;
-        assert_eq!(function.instructions(), instructions, "The body of '{name}' changed");
-        let future = ValueType::from_str(&format!("credits.aleo/{name}.future"))?;
-        assert_eq!(function.output_types(), vec![future], "The outputs of '{name}' changed");
-
-        // The finalize scope takes the operands of the `async` instruction, as public plaintexts, and
-        // awaits no future.
-        let finalize = function.finalize_logic().expect("The function has a finalize scope");
-        let Some(Instruction::Async(call)) = instructions.last() else { panic!("'{name}' does not end in 'async'") };
-        assert_eq!(finalize.inputs().len(), call.operands().len());
-        assert!(finalize.input_types().iter().all(|input| matches!(input, FinalizeType::Plaintext(_))));
-        assert!(!finalize.commands().iter().any(|command| matches!(command, Command::Await(_))));
+        let signed = ProoflessExecution::sign_legacy(body.clone(), &key, &mut TestRng::from_seed(1))?;
+        signed.verify()?;
+        let signed_bytes = signed.to_bytes_le()?;
+        assert_eq!(ProoflessExecution::from_bytes_le(&signed_bytes)?, signed);
+        let wire = frame(&body.to_bytes_le()?, &signed_bytes)?;
+        assert_eq!(CurrentTransaction::from_bytes_le(&wire)?, CurrentTransaction::from_proofless_execution(signed)?);
     }
     Ok(())
 }

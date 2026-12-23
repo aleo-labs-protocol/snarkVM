@@ -305,47 +305,43 @@ fn test_proofless_staking_refused_before_activation() {
 
 #[test]
 #[ignore = "slow"]
-fn test_proofless_staking_stateless_assertions_refused() {
+fn test_proofless_staking_body_assertions_refused() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let signer = env.address(1);
     let (_, other) = account(rng);
     let state_before = state(&env);
 
-    // One call for each assertion in the bodies of `bond_validator` and `bond_public`. No proof
-    // enforces them for a proof-less execution, so inclusion refuses the call and a block aborts it.
+    // One call for each assertion in the bodies of `bond_validator` and `bond_public`. No proof shows that the
+    // body accepts a proof-less execution, so the VM evaluates the body: inclusion refuses the call for the
+    // instruction that fails, and a block aborts it.
     let refused = [
         (
             CreditsCall::BondValidator { withdrawal: signer, amount: MIN_VALIDATOR_STAKE, commission: 0 },
-            "withdrawal address of a validator",
+            "Instruction (assert.neq self.signer r0;) at index 0 failed",
         ),
-        (CreditsCall::BondValidator { withdrawal: other, amount: CREDIT - 1, commission: 0 }, "bond amount is below"),
+        (
+            CreditsCall::BondValidator { withdrawal: other, amount: CREDIT - 1, commission: 0 },
+            "Instruction (assert.eq r3 true;) at index 2 failed",
+        ),
         (
             CreditsCall::BondValidator { withdrawal: other, amount: MIN_VALIDATOR_STAKE, commission: 101 },
-            "commission exceeds",
+            "Instruction (assert.neq r4 true;) at index 4 failed",
         ),
         (
             CreditsCall::BondPublic { validator: env.address(2), withdrawal: other, amount: CREDIT - 1 },
-            "bond amount is below",
+            "Instruction (assert.eq r3 true;) at index 1 failed",
         ),
         (
             CreditsCall::BondPublic { validator: signer, withdrawal: other, amount: MIN_DELEGATOR_STAKE },
-            "bond to itself",
+            "Instruction (assert.neq self.caller r0;) at index 2 failed",
         ),
     ];
     for (call, expected) in refused {
-        // A signer cannot sign the call, so sign another one and replace it, with the ID of the new body.
-        let valid = CreditsCall::SetValidatorState { is_open: true };
-        let Transaction::ProoflessExecution(id, mut signed) = proofless_execution(&env, &env.keys[1], &valid, 0, rng)
-        else {
-            panic!("Expected a proof-less execution")
-        };
-        signed.body.call = call.to_call();
-        signed.body.base_fee = signed.body.minimum_base_fee().unwrap();
-        let id = Transaction::ProoflessExecution(id, signed.clone()).to_root().unwrap().into();
-        let transaction = Transaction::ProoflessExecution(id, signed);
+        // The stateless checks do not evaluate the body, so the signer signs the call.
+        let transaction = proofless_execution(&env, &env.keys[1], &call, 0, rng);
 
-        // The checks at inclusion refuse it for the assertion, before they reach the signature.
+        // The checks at inclusion refuse it for the assertion.
         let error = env.vm.check_transaction(&transaction, None, rng).unwrap_err().to_string();
         assert!(error.contains(expected), "{expected}: {error}");
         // Speculation aborts it without the checks at inclusion, and with them.
