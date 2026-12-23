@@ -1928,3 +1928,50 @@ fn test_protocol_vote_before_the_version_is_aborted_by_speculation_alone() {
     assert_eq!(aborted[0].0.id(), vote.id());
     assert!(aborted[0].1.contains("Built-in 'protocol_vote' transactions are inactive"), "{}", aborted[0].1);
 }
+
+/// A vote whose submitter cannot pay the fee from the speculative balance is aborted, and not rejected: the
+/// fee of a rejected vote could not be charged. A block that lists such a vote as rejected is refused.
+#[test]
+#[ignore = "slow"]
+fn test_protocol_vote_unpayable_fee_aborted() {
+    let rng = &mut TestRng::default();
+    let mut env = env_at_activation(rng);
+    // The submitter is a new account, which holds the fee of one vote.
+    env.keys.push(PrivateKey::new(rng).unwrap());
+    let (submitter, payer) = (4, env.address(4));
+    let vote = disable(&env);
+    let fee = *submit_entries(&env, submitter, vote, entries(&env, &QUORUM, &vote, rng), 0, rng).fee_amount().unwrap();
+    let funding =
+        proofless_execution(&env, &env.keys[0], &CreditsCall::TransferPublic { recipient: payer, amount: fee }, 0, rng);
+    let block = env.add_block(std::slice::from_ref(&funding), rng);
+    assert_eq!(outcome(&block, &funding), "accepted");
+    assert_eq!(env.public_balance(payer), fee);
+
+    // The confirmed balance of the submitter covers either fee, so the checks at inclusion accept both votes. In
+    // the block, the first spends the balance, and the second cannot pay its fee: speculation aborts it.
+    let vote = disable(&env);
+    let first = submit_entries(&env, submitter, vote, entries(&env, &QUORUM, &vote, rng), 1, rng);
+    let unpayable = submit_entries(&env, submitter, vote, entries(&env, &QUORUM, &vote, rng), 2, rng);
+    assert_eq!(*first.fee_amount().unwrap(), fee);
+    assert_eq!(*unpayable.fee_amount().unwrap(), fee);
+    let candidates = [first.clone(), unpayable.clone()];
+    for transaction in &candidates {
+        env.vm.check_transaction(transaction, None, rng).unwrap();
+    }
+    let (_, confirmed, aborted) = speculate_with_spend_limit(&env, &candidates, u64::MAX);
+    assert_eq!(confirmed.len(), 1);
+    assert_eq!(aborted, vec![(unpayable.clone(), "Insufficient public balance for the built-in fee".to_string())]);
+    let block = env.add_block(&candidates, rng);
+    assert_eq!(outcome(&block, &first), "accepted");
+    assert_eq!(outcome(&block, &unpayable), "aborted");
+    assert_eq!(env.public_balance(payer), 0);
+    assert_eq!(switch_nonce(&env), 1);
+
+    // A block that lists an unpayable vote as rejected is refused, by `check_speculate` and by `add_next_block`.
+    let fee_debit = confirmed_of(&block, &first).finalize_operations()[0];
+    let vote = enable(&env);
+    let unpayable = submit_entries(&env, submitter, vote, entries(&env, &QUORUM, &vote, rng), 3, rng);
+    let rejected = ConfirmedTransaction::rejected_builtin(0, unpayable, vec![fee_debit]).unwrap();
+    let (check_error, add_error) = block_errors(&env, vec![rejected], rng);
+    assert!(!check_error.is_empty() && !add_error.is_empty());
+}
