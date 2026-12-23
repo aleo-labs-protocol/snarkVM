@@ -21,7 +21,7 @@ use super::*;
 use console::program::{Identifier, Literal, Plaintext, Value};
 
 /// The consensus version from which the proof switch is enforced and `protocol_vote` built-in
-/// transactions are accepted. It is the version of the other built-in transactions.
+/// transactions are accepted.
 pub const PROOF_SWITCH_CONSENSUS_VERSION: ConsensusVersion = ConsensusVersion::V25;
 
 /// The consensus version from which a `protocol_vote` built-in transaction carries the deployment
@@ -493,7 +493,10 @@ impl<N: Network> ProtocolVote<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ConfirmedTransaction;
+    use crate::{
+        ConfirmedTransaction,
+        transaction::intent::{LEGACY_AUTHORIZATION_SIZE, LEGACY_SIGNATURE_SIZE, OPERATION_COST},
+    };
     use console::{account::PrivateKey, network::MainnetV0};
     use snarkvm_synthesizer_program::FinalizeOperation;
 
@@ -712,15 +715,15 @@ mod tests {
             transaction.builtin().unwrap().body.to_bytes_le().unwrap().len()
         };
         assert_eq!(body_size(&full) - body_size(&small), MAX_PROTOCOL_VOTE_ENTRIES * (1 + 32 + LEGACY_SIGNATURE_SIZE));
-        assert!(full.builtin().unwrap().body.base_fee > small.builtin().unwrap().body.base_fee);
+        assert!(full.builtin().unwrap().body.header.base_fee > small.builtin().unwrap().body.header.base_fee);
         assert_eq!(
-            small.builtin().unwrap().body.base_fee,
+            small.builtin().unwrap().body.header.base_fee,
             OPERATION_COST + 34 + body_size(&small) as u64 + LEGACY_AUTHORIZATION_SIZE as u64 + charge(&small)
         );
         let full_size = 34 + body_size(&full) as u64 + LEGACY_AUTHORIZATION_SIZE as u64;
         assert!(full_size > CurrentNetwork::EXECUTION_STORAGE_PENALTY_THRESHOLD);
         assert_eq!(
-            full.builtin().unwrap().body.base_fee,
+            full.builtin().unwrap().body.header.base_fee,
             OPERATION_COST
                 + full_size * full_size / CurrentNetwork::EXECUTION_STORAGE_FEE_SCALING_FACTOR
                 + charge(&full)
@@ -729,17 +732,17 @@ mod tests {
         // The full vote is 10,669 bytes, and its minimum base fee is 197,532 microcredits.
         assert_eq!(full.to_bytes_le().unwrap().len() as u64, full_size);
         assert_eq!(full_size, 10_669);
-        assert_eq!(full.builtin().unwrap().body.base_fee, 197_532);
+        assert_eq!(full.builtin().unwrap().body.header.base_fee, 197_532);
         // A vote with 40 entries is 6,805 bytes, and its minimum base fee is 119,237 microcredits.
         let (forty, _) = vote_transaction(40, rng);
         assert_eq!(forty.to_bytes_le().unwrap().len(), 6_805);
         assert_eq!(charge(&forty), 108_976);
-        assert_eq!(forty.builtin().unwrap().body.base_fee, 119_237);
+        assert_eq!(forty.builtin().unwrap().body.header.base_fee, 119_237);
 
         // Sixty-five entries are refused by the constructor and by the reader.
         let (one_more, _) = vote_transaction(1, rng);
-        let BuiltinAction::ProtocolVote(one) = &one_more.builtin().unwrap().body.action else { unreachable!() };
-        let BuiltinAction::ProtocolVote(sixty_four) = &full.builtin().unwrap().body.action else { unreachable!() };
+        let BuiltinAction::ProtocolVote(one) = &one_more.builtin().unwrap().body.action;
+        let BuiltinAction::ProtocolVote(sixty_four) = &full.builtin().unwrap().body.action;
         let mut entries = sixty_four.entries.clone();
         entries.extend(one.entries.iter().cloned());
         assert!(ProtocolVote::new(sixty_four.vote, entries.clone()).is_err());
@@ -752,7 +755,7 @@ mod tests {
 
         // A reserved signer kind on an entry is refused in bytes and in JSON.
         let mut bytes = full.to_bytes_le().unwrap();
-        // The first entry's kind byte follows the header (34), the call version, the network, the
+        // The first entry's kind byte follows the header (34), the body version, the network, the
         // genesis hash, the tag, the five vote fields (16) and the count.
         let kind_offset = 34 + 1 + 2 + 32 + 1 + 16 + 1;
         assert_eq!(bytes[kind_offset], LEGACY_SIGNER_KIND);
@@ -773,7 +776,7 @@ mod tests {
         let (transaction, _) = vote_transaction(2, rng);
         let body = &transaction.builtin().unwrap().body;
 
-        // The control key follows the call version, the network, the genesis hash, the tag and the
+        // The control key follows the body version, the network, the genesis hash, the tag and the
         // network ID of the vote.
         let system_offset = 1 + 2 + 32 + 1 + 2;
         let bytes = body.to_bytes_le().unwrap();
@@ -1033,7 +1036,7 @@ mod tests {
             assert_eq!(bytes.len(), switch_size + 4);
             assert_eq!(charge(&transaction), charge(&other));
             // The minimum base fee follows the size.
-            assert_eq!(signed.body.base_fee, base_fee);
+            assert_eq!(signed.body.header.base_fee, base_fee);
             assert_eq!(signed.body.minimum_base_fee().unwrap(), base_fee);
         }
     }
@@ -1047,7 +1050,7 @@ mod tests {
         let transaction = transaction_of(freeze, 2, rng);
         let body = &transaction.builtin().unwrap().body;
 
-        // The control key follows the call version, the network, the genesis hash, the tag and the
+        // The control key follows the body version, the network, the genesis hash, the tag and the
         // network ID of the vote. The action and the duration follow it.
         let key_offset = 1 + 2 + 32 + 1 + 2;
         let bytes = body.to_bytes_le().unwrap();

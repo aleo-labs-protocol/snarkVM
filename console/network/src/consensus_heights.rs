@@ -106,9 +106,9 @@ pub enum ConsensusVersion {
     ///      committed subdag is aborted without being verified.
     ///      Accepts a `credits.aleo/fee_public` transition authorized by the payer's account signature in
     ///      place of a Varuna proof; a proof-authorized one stays valid.
-    ///      Activates built-in transactions, including the protocol vote, and the proof switch: while
-    ///      `aleo_protocol_controls.aleo/freeze[1u8]` is in force, no Varuna proof is accepted, executions
-    ///      paying a signed fee are rejected with the fee charged, and other executions are aborted.
+    ///      Activates proof-less executions, the built-in transaction of the protocol vote, and the proof
+    ///      switch: while `aleo_protocol_controls.aleo/freeze[1u8]` is in force, no Varuna proof is accepted,
+    ///      executions paying a signed fee are rejected with the fee charged, and other executions are aborted.
     V25 = 25,
 }
 

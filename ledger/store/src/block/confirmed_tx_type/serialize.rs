@@ -58,6 +58,18 @@ impl<N: Network> Serialize for ConfirmedTxType<N> {
                     confirmed_tx_type.serialize_field("index", index)?;
                     confirmed_tx_type.end()
                 }
+                Self::AcceptedProoflessExecution(index) => {
+                    let mut confirmed_tx_type = serializer.serialize_struct("ConfirmedTxType", 2)?;
+                    confirmed_tx_type.serialize_field("type", "AcceptedProoflessExecution")?;
+                    confirmed_tx_type.serialize_field("index", index)?;
+                    confirmed_tx_type.end()
+                }
+                Self::RejectedProoflessExecution(index) => {
+                    let mut confirmed_tx_type = serializer.serialize_struct("ConfirmedTxType", 2)?;
+                    confirmed_tx_type.serialize_field("type", "RejectedProoflessExecution")?;
+                    confirmed_tx_type.serialize_field("index", index)?;
+                    confirmed_tx_type.end()
+                }
             },
             false => ToBytesSerializer::serialize_with_size_encoding(self, serializer),
         }
@@ -101,6 +113,14 @@ impl<'de, N: Network> Deserialize<'de> for ConfirmedTxType<N> {
                             .map_err(de::Error::custom)?,
                     )),
                     "RejectedBuiltin" => Ok(Self::RejectedBuiltin(
+                        DeserializeExt::take_from_value::<D>(&mut confirmed_tx_type, "index")
+                            .map_err(de::Error::custom)?,
+                    )),
+                    "AcceptedProoflessExecution" => Ok(Self::AcceptedProoflessExecution(
+                        DeserializeExt::take_from_value::<D>(&mut confirmed_tx_type, "index")
+                            .map_err(de::Error::custom)?,
+                    )),
+                    "RejectedProoflessExecution" => Ok(Self::RejectedProoflessExecution(
                         DeserializeExt::take_from_value::<D>(&mut confirmed_tx_type, "index")
                             .map_err(de::Error::custom)?,
                     )),

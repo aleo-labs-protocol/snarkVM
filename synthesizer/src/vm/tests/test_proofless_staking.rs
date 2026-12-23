@@ -13,33 +13,33 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The staking built-in transactions through the VM: `bond_validator`, `bond_public`,
+//! The proof-less staking calls through the VM: `bond_validator`, `bond_public`,
 //! `unbond_public`, `claim_unbond_public` and `set_validator_state`. Each runs the finalize scope of
 //! the `credits.aleo` function of the same name, so the tests compare it with an execution of that
 //! function, and check the three finalize outcomes and the checks at inclusion.
 
 use super::{
-    test_builtin::{
+    test_deployment_freeze::{Env, outcome},
+    test_proofless_execution::{
+        CreditsCall,
         PRIORITY_FEE,
         TRANSFER_PUBLIC_SPEND,
-        action_body,
         activation_height,
+        call_body,
         confirmed_operations,
         env_before_activation,
         sign,
         speculate_with_spend_limit,
         total_fee,
     },
-    test_deployment_freeze::{Env, outcome},
     *,
 };
 
-use crate::vm::BUILTIN_CONSENSUS_VERSION;
+use crate::vm::PROOFLESS_EXECUTION_CONSENSUS_VERSION;
 
-use snarkvm_ledger_block::BuiltinAction;
 use snarkvm_ledger_committee::{MIN_DELEGATOR_STAKE, MIN_VALIDATOR_STAKE};
 
-type CurrentAction = BuiltinAction<CurrentNetwork>;
+type CurrentCall = CreditsCall;
 type CurrentAddress = Address<CurrentNetwork>;
 type CurrentKey = PrivateKey<CurrentNetwork>;
 
@@ -55,7 +55,7 @@ const COMMITTEE_SIZE_KEY: &str = "aleo1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq
 /// The key of `credits.aleo/metadata` that holds the number of delegators.
 const DELEGATORS_KEY: &str = "aleo1qgqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqanmpl0";
 
-/// The compute spend of each staking built-in at the built-in version, in the order of the function tags.
+/// The compute spend of each proof-less staking call at the proof-less execution version.
 const BOND_VALIDATOR_SPEND: u64 = 4_702;
 const BOND_PUBLIC_SPEND: u64 = 4_102;
 const UNBOND_PUBLIC_SPEND: u64 = 9_397;
@@ -69,42 +69,30 @@ fn account(rng: &mut TestRng) -> (CurrentKey, CurrentAddress) {
     (key, address)
 }
 
-/// Returns a signed built-in of `action` from `key`, valid for ten blocks from the env's next block.
-pub(super) fn builtin(
+/// Returns a signed proof-less execution of `call` from `key`, valid for ten blocks from the env's next block.
+pub(super) fn proofless_execution(
     env: &Env,
     key: &CurrentKey,
-    action: &CurrentAction,
+    call: &CurrentCall,
     salt: u8,
     rng: &mut TestRng,
 ) -> Transaction<CurrentNetwork> {
-    sign(action_body(env, Address::try_from(key).unwrap(), action.clone(), 10, salt), key, rng)
+    sign(call_body(env, Address::try_from(key).unwrap(), *call, 10, salt), key, rng)
 }
 
-/// Returns the inputs of the `credits.aleo` function that `action` mirrors.
-fn inputs(action: &CurrentAction) -> Vec<String> {
-    match *action {
-        BuiltinAction::BondValidator { withdrawal, amount, commission } => {
-            vec![withdrawal.to_string(), format!("{amount}u64"), format!("{commission}u8")]
-        }
-        BuiltinAction::BondPublic { validator, withdrawal, amount } => {
-            vec![validator.to_string(), withdrawal.to_string(), format!("{amount}u64")]
-        }
-        BuiltinAction::UnbondPublic { staker, amount } => vec![staker.to_string(), format!("{amount}u64")],
-        BuiltinAction::ClaimUnbondPublic { staker } => vec![staker.to_string()],
-        BuiltinAction::SetValidatorState { is_open } => vec![is_open.to_string()],
-        BuiltinAction::TransferPublic { recipient, amount } => vec![recipient.to_string(), format!("{amount}u64")],
-        BuiltinAction::ProtocolVote(..) => panic!("A protocol vote mirrors no function of 'credits.aleo'"),
-    }
+/// Returns the inputs of the `credits.aleo` function of `call`, as an execution takes them.
+fn inputs(call: &CurrentCall) -> Vec<String> {
+    call.inputs().iter().map(ToString::to_string).collect()
 }
 
-/// Adds a block in which validator 0 transfers each amount to its address, with built-ins.
+/// Adds a block in which validator 0 transfers each amount to its address, with proof-less executions.
 fn fund(env: &Env, amounts: &[(CurrentAddress, u64)], rng: &mut TestRng) {
     let transfers: Vec<_> = amounts
         .iter()
         .enumerate()
         .map(|(salt, (recipient, amount))| {
-            let action = BuiltinAction::TransferPublic { recipient: *recipient, amount: *amount };
-            builtin(env, &env.keys[0], &action, u8::try_from(salt).unwrap(), rng)
+            let call = CreditsCall::TransferPublic { recipient: *recipient, amount: *amount };
+            proofless_execution(env, &env.keys[0], &call, u8::try_from(salt).unwrap(), rng)
         })
         .collect();
     let block = env.add_block(&transfers, rng);
@@ -197,26 +185,26 @@ fn spend(env: &Env, transaction: &Transaction<CurrentNetwork>) -> u64 {
     transaction_compute_spend_in_microcredits(env.vm.process(), transaction, consensus_version).unwrap()
 }
 
-/// Adds a block with a built-in of `action` from `key`, and asserts that it is accepted with the given
+/// Adds a block with a proof-less execution of `call` from `key`, and asserts that it is accepted with the given
 /// number of finalize operations, the fee debit included. Returns the fee.
-fn accept(env: &Env, key: &CurrentKey, action: &CurrentAction, operations: usize, rng: &mut TestRng) -> u64 {
-    let transaction = builtin(env, key, action, 0, rng);
+fn accept(env: &Env, key: &CurrentKey, call: &CurrentCall, operations: usize, rng: &mut TestRng) -> u64 {
+    let transaction = proofless_execution(env, key, call, 0, rng);
     env.vm.check_transaction(&transaction, None, rng).unwrap();
     let block = env.add_block(std::slice::from_ref(&transaction), rng);
-    assert_eq!(outcome(&block, &transaction), "accepted", "{}", action.function_name());
+    assert_eq!(outcome(&block, &transaction), "accepted", "{}", call.function_name());
     let confirmed = block.transactions().get(&transaction.id()).unwrap();
-    assert!(matches!(confirmed, ConfirmedTransaction::AcceptedBuiltin(0, _, _)));
-    assert_eq!(confirmed.num_finalize(), operations, "{}", action.function_name());
+    assert!(matches!(confirmed, ConfirmedTransaction::AcceptedProoflessExecution(0, _, _)));
+    assert_eq!(confirmed.num_finalize(), operations, "{}", call.function_name());
     assert!(env.vm.finalize_store().get_rejected_reason(&transaction.id()).unwrap().is_none());
     total_fee(&transaction)
 }
 
-/// Adds a block with a built-in of `action` from `key`, and asserts that inclusion accepts it and
+/// Adds a block with a proof-less execution of `call` from `key`, and asserts that inclusion accepts it and
 /// finalize rejects it: only the fee debit persists, and the reason names the `credits.aleo`
 /// function. Returns the fee.
-fn reject(env: &Env, key: &CurrentKey, action: &CurrentAction, rng: &mut TestRng) -> u64 {
-    let function = action.function_name();
-    let transaction = builtin(env, key, action, 0, rng);
+fn reject(env: &Env, key: &CurrentKey, call: &CurrentCall, rng: &mut TestRng) -> u64 {
+    let function = call.function_name();
+    let transaction = proofless_execution(env, key, call, 0, rng);
     let fee = total_fee(&transaction);
     env.vm.check_transaction(&transaction, None, rng).unwrap();
     let state_before = state(env);
@@ -224,7 +212,7 @@ fn reject(env: &Env, key: &CurrentKey, action: &CurrentAction, rng: &mut TestRng
     let block = env.add_block(std::slice::from_ref(&transaction), rng);
     assert_eq!(outcome(&block, &transaction), "rejected", "{function}");
     let confirmed = block.transactions().get(&transaction.id()).unwrap();
-    assert!(matches!(confirmed, ConfirmedTransaction::RejectedBuiltin(0, _, _)));
+    assert!(matches!(confirmed, ConfirmedTransaction::RejectedProoflessExecution(0, _, _)));
     assert_eq!(confirmed.num_finalize(), 1);
     assert_eq!(confirmed.to_unconfirmed_transaction_id().unwrap(), transaction.id());
     // The state is the one before the block, but for the fee.
@@ -241,30 +229,30 @@ fn reject(env: &Env, key: &CurrentKey, action: &CurrentAction, rng: &mut TestRng
     fee
 }
 
-/// Returns one staking action of each kind from validator 1, which passes the checks at inclusion.
-fn sample_actions(env: &Env, rng: &mut TestRng) -> [CurrentAction; 5] {
+/// Returns one staking call of each kind from validator 1, which passes the checks at inclusion.
+fn sample_calls(env: &Env, rng: &mut TestRng) -> [CurrentCall; 5] {
     let (_, other) = account(rng);
     [
-        BuiltinAction::BondValidator { withdrawal: other, amount: CREDIT, commission: 100 },
-        BuiltinAction::BondPublic { validator: env.address(2), withdrawal: other, amount: CREDIT },
-        BuiltinAction::UnbondPublic { staker: env.address(1), amount: CREDIT },
-        BuiltinAction::ClaimUnbondPublic { staker: env.address(1) },
-        BuiltinAction::SetValidatorState { is_open: false },
+        CreditsCall::BondValidator { withdrawal: other, amount: CREDIT, commission: 100 },
+        CreditsCall::BondPublic { validator: env.address(2), withdrawal: other, amount: CREDIT },
+        CreditsCall::UnbondPublic { staker: env.address(1), amount: CREDIT },
+        CreditsCall::ClaimUnbondPublic { staker: env.address(1) },
+        CreditsCall::SetValidatorState { is_open: false },
     ]
 }
 
 #[test]
-fn test_builtin_staking_compute_spend() {
+fn test_proofless_staking_compute_spend() {
     let rng = &mut TestRng::default();
     let (_, address) = account(rng);
-    let actions = [
-        BuiltinAction::BondValidator { withdrawal: address, amount: CREDIT, commission: 0 },
-        BuiltinAction::BondPublic { validator: address, withdrawal: address, amount: CREDIT },
-        BuiltinAction::UnbondPublic { staker: address, amount: CREDIT },
-        BuiltinAction::ClaimUnbondPublic { staker: address },
-        BuiltinAction::SetValidatorState { is_open: true },
+    let calls = [
+        CreditsCall::BondValidator { withdrawal: address, amount: CREDIT, commission: 0 },
+        CreditsCall::BondPublic { validator: address, withdrawal: address, amount: CREDIT },
+        CreditsCall::UnbondPublic { staker: address, amount: CREDIT },
+        CreditsCall::ClaimUnbondPublic { staker: address },
+        CreditsCall::SetValidatorState { is_open: true },
     ];
-    let spends = actions.map(|action| builtin_compute_spend_in_microcredits(&action));
+    let spends = calls.map(|call| call.compute_spend());
     let expected = [
         BOND_VALIDATOR_SPEND,
         BOND_PUBLIC_SPEND,
@@ -273,24 +261,28 @@ fn test_builtin_staking_compute_spend() {
         SET_VALIDATOR_STATE_SPEND,
     ];
     assert_eq!(spends, expected);
-    // Each spend is within the transaction spend limit, so the checks at inclusion accept the action.
-    let limit = consensus_config_value_by_version!(CurrentNetwork, TRANSACTION_SPEND_LIMIT, BUILTIN_CONSENSUS_VERSION);
+    // Each spend is within the transaction spend limit, so the checks at inclusion accept the call.
+    let limit = consensus_config_value_by_version!(
+        CurrentNetwork,
+        TRANSACTION_SPEND_LIMIT,
+        PROOFLESS_EXECUTION_CONSENSUS_VERSION
+    );
     assert!(spends.iter().all(|spend| *spend <= limit.unwrap()));
 }
 
 #[test]
 #[ignore = "slow"]
-fn test_builtin_staking_refused_before_activation() {
+fn test_proofless_staking_refused_before_activation() {
     let rng = &mut TestRng::default();
     let env = Env::new(rng);
     env.advance_to(activation_height() - 2, rng);
     let state_before = state(&env);
 
-    // The block builder refuses each staking built-in for the block before the activation.
-    let transactions: Vec<_> = sample_actions(&env, rng)
+    // The block builder refuses each proof-less staking call for the block before the activation.
+    let transactions: Vec<_> = sample_calls(&env, rng)
         .into_iter()
         .enumerate()
-        .map(|(salt, action)| builtin(&env, &env.keys[1], &action, u8::try_from(salt).unwrap(), rng))
+        .map(|(salt, call)| proofless_execution(&env, &env.keys[1], &call, u8::try_from(salt).unwrap(), rng))
         .collect();
     for transaction in &transactions {
         let error = env.vm.check_transaction(transaction, None, rng).unwrap_err().to_string();
@@ -304,55 +296,52 @@ fn test_builtin_staking_refused_before_activation() {
     }
     assert_eq!(state(&env), state_before);
 
-    // The same actions, signed for the activation block, pass the checks at inclusion there.
-    for (salt, action) in sample_actions(&env, rng).into_iter().enumerate() {
-        let transaction = builtin(&env, &env.keys[1], &action, u8::try_from(salt).unwrap(), rng);
+    // The same calls, signed for the activation block, pass the checks at inclusion there.
+    for (salt, call) in sample_calls(&env, rng).into_iter().enumerate() {
+        let transaction = proofless_execution(&env, &env.keys[1], &call, u8::try_from(salt).unwrap(), rng);
         env.vm.check_transaction(&transaction, None, rng).unwrap();
     }
 }
 
 #[test]
 #[ignore = "slow"]
-fn test_builtin_staking_stateless_assertions_refused() {
+fn test_proofless_staking_body_assertions_refused() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let signer = env.address(1);
     let (_, other) = account(rng);
     let state_before = state(&env);
 
-    // One action for each assertion in the bodies of `bond_validator` and `bond_public`. No proof
-    // enforces them for a built-in, so inclusion refuses the action and a block aborts it.
+    // One call for each assertion in the bodies of `bond_validator` and `bond_public`. No proof shows that the
+    // body accepts a proof-less execution, so the VM evaluates the body: inclusion refuses the call for the
+    // instruction that fails, and a block aborts it.
     let refused = [
         (
-            BuiltinAction::BondValidator { withdrawal: signer, amount: MIN_VALIDATOR_STAKE, commission: 0 },
-            "withdrawal address of a validator",
-        ),
-        (BuiltinAction::BondValidator { withdrawal: other, amount: CREDIT - 1, commission: 0 }, "bond amount is below"),
-        (
-            BuiltinAction::BondValidator { withdrawal: other, amount: MIN_VALIDATOR_STAKE, commission: 101 },
-            "commission exceeds",
+            CreditsCall::BondValidator { withdrawal: signer, amount: MIN_VALIDATOR_STAKE, commission: 0 },
+            "Instruction (assert.neq self.signer r0;) at index 0 failed",
         ),
         (
-            BuiltinAction::BondPublic { validator: env.address(2), withdrawal: other, amount: CREDIT - 1 },
-            "bond amount is below",
+            CreditsCall::BondValidator { withdrawal: other, amount: CREDIT - 1, commission: 0 },
+            "Instruction (assert.eq r3 true;) at index 2 failed",
         ),
         (
-            BuiltinAction::BondPublic { validator: signer, withdrawal: other, amount: MIN_DELEGATOR_STAKE },
-            "bond to itself",
+            CreditsCall::BondValidator { withdrawal: other, amount: MIN_VALIDATOR_STAKE, commission: 101 },
+            "Instruction (assert.neq r4 true;) at index 4 failed",
+        ),
+        (
+            CreditsCall::BondPublic { validator: env.address(2), withdrawal: other, amount: CREDIT - 1 },
+            "Instruction (assert.eq r3 true;) at index 1 failed",
+        ),
+        (
+            CreditsCall::BondPublic { validator: signer, withdrawal: other, amount: MIN_DELEGATOR_STAKE },
+            "Instruction (assert.neq self.caller r0;) at index 2 failed",
         ),
     ];
-    for (action, expected) in refused {
-        // A signer cannot sign the action, so sign another one and replace it, with the ID of the new body.
-        let valid = BuiltinAction::SetValidatorState { is_open: true };
-        let Transaction::Builtin(id, mut signed) = builtin(&env, &env.keys[1], &valid, 0, rng) else {
-            panic!("Expected a built-in transaction")
-        };
-        signed.body.action = action;
-        signed.body.base_fee = signed.body.minimum_base_fee().unwrap();
-        let id = Transaction::Builtin(id, signed.clone()).to_root().unwrap().into();
-        let transaction = Transaction::Builtin(id, signed);
+    for (call, expected) in refused {
+        // The stateless checks do not evaluate the body, so the signer signs the call.
+        let transaction = proofless_execution(&env, &env.keys[1], &call, 0, rng);
 
-        // The checks at inclusion refuse it for the assertion, before they reach the signature.
+        // The checks at inclusion refuse it for the assertion.
         let error = env.vm.check_transaction(&transaction, None, rng).unwrap_err().to_string();
         assert!(error.contains(expected), "{expected}: {error}");
         // Speculation aborts it without the checks at inclusion, and with them.
@@ -367,7 +356,7 @@ fn test_builtin_staking_stateless_assertions_refused() {
 }
 
 /// Two networks with the same staking state. One takes each `credits.aleo` function as an execution
-/// with a proof, the other as a built-in.
+/// with a proof, the other as a proof-less execution.
 struct Pair {
     executed: Env,
     direct: Env,
@@ -377,28 +366,28 @@ struct Pair {
 }
 
 impl Pair {
-    /// Runs the `credits.aleo` function of `action` from `key` in the next block of each network: as an
-    /// execution on one, as a built-in on the other. Asserts that both are accepted with the same
-    /// compute spend and the same finalize operations for the action, and leave the same state.
-    fn step(&mut self, key: &CurrentKey, action: &CurrentAction, expected_spend: u64, rng: &mut TestRng) {
-        let function = action.function_name();
+    /// Runs the `credits.aleo` function of `call` from `key` in the next block of each network: as an
+    /// execution on one, as a proof-less execution on the other. Asserts that both are accepted with the same
+    /// compute spend and the same finalize operations for the call, and leave the same state.
+    fn step(&mut self, key: &CurrentKey, call: &CurrentCall, expected_spend: u64, rng: &mut TestRng) {
+        let function = call.function_name();
         let payer = Address::try_from(key).unwrap();
         assert_eq!(self.executed.height(), self.direct.height());
-        let execution = self.executed.credits(key, function, &inputs(action), rng);
-        let builtin = builtin(&self.direct, key, action, 0, rng);
+        let execution = self.executed.credits(key, function, &inputs(call), rng);
+        let proofless_execution = proofless_execution(&self.direct, key, call, 0, rng);
 
-        // The compute spend of the built-in is the one of the execution.
-        assert_eq!(spend(&self.direct, &builtin), spend(&self.executed, &execution), "{function}");
-        assert_eq!(spend(&self.direct, &builtin), expected_spend, "{function}");
+        // The compute spend of the proof-less execution is the one of the execution.
+        assert_eq!(spend(&self.direct, &proofless_execution), spend(&self.executed, &execution), "{function}");
+        assert_eq!(spend(&self.direct, &proofless_execution), expected_spend, "{function}");
 
         let executed_block = self.executed.add_block(std::slice::from_ref(&execution), rng);
-        let direct_block = self.direct.add_block(std::slice::from_ref(&builtin), rng);
+        let direct_block = self.direct.add_block(std::slice::from_ref(&proofless_execution), rng);
         assert_eq!(outcome(&executed_block, &execution), "accepted", "{function}");
-        assert_eq!(outcome(&direct_block, &builtin), "accepted", "{function}");
+        assert_eq!(outcome(&direct_block, &proofless_execution), "accepted", "{function}");
 
-        // An execution debits the fee after the function, and a built-in before the action.
+        // An execution debits the fee after the function, and a proof-less execution before the call.
         let executed_operations = confirmed_operations(&executed_block, &execution);
-        let direct_operations = confirmed_operations(&direct_block, &builtin);
+        let direct_operations = confirmed_operations(&direct_block, &proofless_execution);
         let (executed_fee, executed_action) = executed_operations.split_last().unwrap();
         let (direct_fee, direct_action) = direct_operations.split_first().unwrap();
         // Both fee debits update the public balance of the payer.
@@ -409,7 +398,7 @@ impl Pair {
             panic!("Unexpected fee operation {direct_fee:?}")
         };
         assert_eq!((account_id, payer_id), (direct_account_id, direct_payer_id), "{function}");
-        // The action writes the same keys in the same order, with the same values. The value of a
+        // The call writes the same keys in the same order, with the same values. The value of a
         // public balance differs by the fees; the comparison of the states below covers it.
         assert!(!direct_action.is_empty());
         assert_eq!(executed_action.len(), direct_action.len(), "{function}");
@@ -431,7 +420,7 @@ impl Pair {
 
         // The states are the same, once each payer gets its fees back.
         *self.executed_fees.entry(payer).or_default() += *execution.fee_amount().unwrap();
-        *self.direct_fees.entry(payer).or_default() += total_fee(&builtin);
+        *self.direct_fees.entry(payer).or_default() += total_fee(&proofless_execution);
         assert_eq!(
             state_without_fees(&self.executed, &self.executed_fees),
             state_without_fees(&self.direct, &self.direct_fees),
@@ -442,14 +431,14 @@ impl Pair {
 
 #[test]
 #[ignore = "slow"]
-fn test_builtin_staking_matches_execution() {
+fn test_proofless_staking_matches_execution() {
     let rng = &mut TestRng::default();
     let (validator_key, validator) = account(rng);
     let (_, validator_withdrawal) = account(rng);
     let (delegator_key, delegator) = account(rng);
     let (delegator_withdrawal_key, delegator_withdrawal) = account(rng);
 
-    // Fund the new accounts on both networks, with the same built-ins.
+    // Fund the new accounts on both networks, with the same proof-less executions.
     let funding = [
         (validator, MIN_VALIDATOR_STAKE + 100 * CREDIT),
         (delegator, MIN_DELEGATOR_STAKE + 100 * CREDIT),
@@ -467,33 +456,33 @@ fn test_builtin_staking_matches_execution() {
     let any_key = pair.direct.keys[1];
 
     // A new validator bonds, and joins the committee.
-    let action =
-        BuiltinAction::BondValidator { withdrawal: validator_withdrawal, amount: MIN_VALIDATOR_STAKE, commission: 10 };
-    pair.step(&validator_key, &action, BOND_VALIDATOR_SPEND, rng);
+    let call =
+        CreditsCall::BondValidator { withdrawal: validator_withdrawal, amount: MIN_VALIDATOR_STAKE, commission: 10 };
+    pair.step(&validator_key, &call, BOND_VALIDATOR_SPEND, rng);
     assert!(entry(&pair.direct, "committee", validator).is_some());
     // A new delegator bonds to it.
-    let action = BuiltinAction::BondPublic { validator, withdrawal: delegator_withdrawal, amount: MIN_DELEGATOR_STAKE };
-    pair.step(&delegator_key, &action, BOND_PUBLIC_SPEND, rng);
+    let call = CreditsCall::BondPublic { validator, withdrawal: delegator_withdrawal, amount: MIN_DELEGATOR_STAKE };
+    pair.step(&delegator_key, &call, BOND_PUBLIC_SPEND, rng);
     assert!(entry(&pair.direct, "bonded", delegator).is_some());
     // The validator closes to new stakers.
-    pair.step(&validator_key, &BuiltinAction::SetValidatorState { is_open: false }, SET_VALIDATOR_STATE_SPEND, rng);
+    pair.step(&validator_key, &CreditsCall::SetValidatorState { is_open: false }, SET_VALIDATOR_STATE_SPEND, rng);
     // The withdrawal address of the delegator unbonds the whole stake of the delegator.
     let claim_height = pair.direct.height() + 1 + UNBONDING_BLOCKS;
-    let action = BuiltinAction::UnbondPublic { staker: delegator, amount: MIN_DELEGATOR_STAKE };
-    pair.step(&delegator_withdrawal_key, &action, UNBOND_PUBLIC_SPEND, rng);
+    let call = CreditsCall::UnbondPublic { staker: delegator, amount: MIN_DELEGATOR_STAKE };
+    pair.step(&delegator_withdrawal_key, &call, UNBOND_PUBLIC_SPEND, rng);
     assert!(entry(&pair.direct, "unbonding", delegator).is_some());
     // At the unbonding height, another account claims for the delegator.
     pair.executed.advance_to(claim_height - 1, rng);
     pair.direct.advance_to(claim_height - 1, rng);
-    pair.step(&any_key, &BuiltinAction::ClaimUnbondPublic { staker: delegator }, CLAIM_UNBOND_PUBLIC_SPEND, rng);
+    pair.step(&any_key, &CreditsCall::ClaimUnbondPublic { staker: delegator }, CLAIM_UNBOND_PUBLIC_SPEND, rng);
     assert!(entry(&pair.direct, "unbonding", delegator).is_none());
     // An account transfers to a new account, which inserts its balance, then to itself and to an account
     // that holds a balance, which update theirs.
     let (_, recipient) = account(rng);
     let payer = Address::try_from(&any_key).unwrap();
     for recipient in [recipient, payer, delegator] {
-        let action = BuiltinAction::TransferPublic { recipient, amount: CREDIT };
-        pair.step(&any_key, &action, TRANSFER_PUBLIC_SPEND, rng);
+        let call = CreditsCall::TransferPublic { recipient, amount: CREDIT };
+        pair.step(&any_key, &call, TRANSFER_PUBLIC_SPEND, rng);
     }
     assert!(entry(&pair.direct, "account", recipient).is_some());
     assert_eq!(pair.direct_fees.len(), 4);
@@ -501,7 +490,7 @@ fn test_builtin_staking_matches_execution() {
 
 #[test]
 #[ignore = "slow"]
-fn test_builtin_staking_cycle() {
+fn test_proofless_staking_cycle() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let (validator_key, validator) = account(rng);
@@ -514,9 +503,9 @@ fn test_builtin_staking_cycle() {
     let delegators = metadata(&env, DELEGATORS_KEY);
 
     // Fund the new accounts. The withdrawal address of the delegator gets the fee of one unbond.
-    let unbond = BuiltinAction::UnbondPublic { staker: delegator, amount: MIN_DELEGATOR_STAKE };
-    let unbond_fee = total_fee(&builtin(&env, &delegator_withdrawal_key, &unbond, 0, rng));
-    assert_eq!(unbond_fee, 1_000 + 389 + UNBOND_PUBLIC_SPEND + PRIORITY_FEE);
+    let unbond = CreditsCall::UnbondPublic { staker: delegator, amount: MIN_DELEGATOR_STAKE };
+    let unbond_fee = total_fee(&proofless_execution(&env, &delegator_withdrawal_key, &unbond, 0, rng));
+    assert_eq!(unbond_fee, 1_000 + 423 + UNBOND_PUBLIC_SPEND + PRIORITY_FEE);
     let funding = [
         (validator, MIN_VALIDATOR_STAKE + CREDIT),
         (validator_withdrawal, CREDIT),
@@ -524,14 +513,14 @@ fn test_builtin_staking_cycle() {
         (delegator_withdrawal, unbond_fee),
     ];
     fund(&env, &funding, rng);
-    let mut fees = funding.iter().map(|_| 1_000 + 389 + TRANSFER_PUBLIC_SPEND + PRIORITY_FEE).sum::<u64>();
+    let mut fees = funding.iter().map(|_| 1_000 + 425 + TRANSFER_PUBLIC_SPEND + PRIORITY_FEE).sum::<u64>();
     assert_eq!(supply(&env) + fees, supply_before);
 
     // A new validator bonds, and joins the committee, open to stakers.
-    let action =
-        BuiltinAction::BondValidator { withdrawal: validator_withdrawal, amount: MIN_VALIDATOR_STAKE, commission: 10 };
-    let fee = accept(&env, &validator_key, &action, 7, rng);
-    assert_eq!(fee, 1_000 + 390 + BOND_VALIDATOR_SPEND + PRIORITY_FEE);
+    let call =
+        CreditsCall::BondValidator { withdrawal: validator_withdrawal, amount: MIN_VALIDATOR_STAKE, commission: 10 };
+    let fee = accept(&env, &validator_key, &call, 7, rng);
+    assert_eq!(fee, 1_000 + 428 + BOND_VALIDATOR_SPEND + PRIORITY_FEE);
     fees += fee;
     assert_eq!(entry(&env, "committee", validator), value("{ is_open: true, commission: 10u8 }"));
     assert_eq!(
@@ -544,9 +533,9 @@ fn test_builtin_staking_cycle() {
     assert_eq!(balance(&env, validator), CREDIT - fee);
 
     // A delegator bonds to the new validator.
-    let action = BuiltinAction::BondPublic { validator, withdrawal: delegator_withdrawal, amount: MIN_DELEGATOR_STAKE };
-    let fee = accept(&env, &delegator_key, &action, 6, rng);
-    assert_eq!(fee, 1_000 + 422 + BOND_PUBLIC_SPEND + PRIORITY_FEE);
+    let call = CreditsCall::BondPublic { validator, withdrawal: delegator_withdrawal, amount: MIN_DELEGATOR_STAKE };
+    let fee = accept(&env, &delegator_key, &call, 6, rng);
+    assert_eq!(fee, 1_000 + 456 + BOND_PUBLIC_SPEND + PRIORITY_FEE);
     fees += fee;
     assert_eq!(
         entry(&env, "bonded", delegator),
@@ -559,11 +548,11 @@ fn test_builtin_staking_cycle() {
     assert_eq!(balance(&env, delegator), CREDIT - fee);
 
     // The validator closes to new stakers, and opens again.
-    let fee = accept(&env, &validator_key, &BuiltinAction::SetValidatorState { is_open: false }, 2, rng);
-    assert_eq!(fee, 1_000 + 349 + SET_VALIDATOR_STATE_SPEND + PRIORITY_FEE);
+    let fee = accept(&env, &validator_key, &CreditsCall::SetValidatorState { is_open: false }, 2, rng);
+    assert_eq!(fee, 1_000 + 387 + SET_VALIDATOR_STATE_SPEND + PRIORITY_FEE);
     fees += fee;
     assert_eq!(entry(&env, "committee", validator), value("{ is_open: false, commission: 10u8 }"));
-    fees += accept(&env, &validator_key, &BuiltinAction::SetValidatorState { is_open: true }, 2, rng);
+    fees += accept(&env, &validator_key, &CreditsCall::SetValidatorState { is_open: true }, 2, rng);
     assert_eq!(entry(&env, "committee", validator), value("{ is_open: true, commission: 10u8 }"));
 
     // The withdrawal address of the delegator unbonds the whole stake of the delegator, with its last microcredit.
@@ -579,8 +568,8 @@ fn test_builtin_staking_cycle() {
     assert_eq!(balance(&env, delegator_withdrawal), 0);
 
     // The withdrawal address of the validator unbonds the whole stake of the validator, which leaves the committee.
-    let action = BuiltinAction::UnbondPublic { staker: validator, amount: MIN_VALIDATOR_STAKE };
-    fees += accept(&env, &validator_withdrawal_key, &action, 6, rng);
+    let call = CreditsCall::UnbondPublic { staker: validator, amount: MIN_VALIDATOR_STAKE };
+    fees += accept(&env, &validator_withdrawal_key, &call, 6, rng);
     assert_eq!(entry(&env, "committee", validator), None);
     assert_eq!(entry(&env, "bonded", validator), None);
     assert_eq!(metadata(&env, COMMITTEE_SIZE_KEY), committee_size);
@@ -590,7 +579,7 @@ fn test_builtin_staking_cycle() {
     );
 
     // One block before the unbonding height, a claim is rejected, and its fee is charged.
-    let claim = BuiltinAction::ClaimUnbondPublic { staker: delegator };
+    let claim = CreditsCall::ClaimUnbondPublic { staker: delegator };
     env.advance_to(claim_height - 2, rng);
     fees += reject(&env, &any_key, &claim, rng);
     assert_eq!(env.height(), claim_height - 1);
@@ -598,10 +587,10 @@ fn test_builtin_staking_cycle() {
     // At the unbonding height, the withdrawal address cannot pay the fee out of the claim: the checks at
     // inclusion read its balance before the block, so its claim is aborted. The claim of another account
     // is accepted.
-    let unpayable = builtin(&env, &delegator_withdrawal_key, &claim, 0, rng);
+    let unpayable = proofless_execution(&env, &delegator_withdrawal_key, &claim, 0, rng);
     let error = env.vm.check_transaction(&unpayable, None, rng).unwrap_err().to_string();
     assert!(error.contains("insufficient public balance"), "{error}");
-    let payable = builtin(&env, &any_key, &claim, 0, rng);
+    let payable = proofless_execution(&env, &any_key, &claim, 0, rng);
     let block = env.add_block(&[unpayable.clone(), payable.clone()], rng);
     assert_eq!(block.height(), claim_height);
     assert_eq!(outcome(&block, &unpayable), "aborted");
@@ -613,7 +602,7 @@ fn test_builtin_staking_cycle() {
     assert_eq!(entry(&env, "withdraw", delegator), None);
 
     // The next block accepts the claim of the validator's stake.
-    fees += accept(&env, &any_key, &BuiltinAction::ClaimUnbondPublic { staker: validator }, 4, rng);
+    fees += accept(&env, &any_key, &CreditsCall::ClaimUnbondPublic { staker: validator }, 4, rng);
     assert_eq!(env.height(), claim_height + 1);
     assert_eq!(entry(&env, "unbonding", validator), None);
     assert_eq!(entry(&env, "withdraw", validator), None);
@@ -622,13 +611,13 @@ fn test_builtin_staking_cycle() {
     // The balances add up: every microcredit is in a public balance, or it was a fee.
     assert_eq!(supply(&env) + fees, supply_before);
     let validator_fees = balance(&env, validator_withdrawal) - MIN_VALIDATOR_STAKE;
-    assert_eq!(validator_fees, CREDIT - (1_000 + 389 + UNBOND_PUBLIC_SPEND + PRIORITY_FEE));
+    assert_eq!(validator_fees, CREDIT - (1_000 + 423 + UNBOND_PUBLIC_SPEND + PRIORITY_FEE));
     assert_eq!(entries(&env, "unbonding").len(), 0);
 }
 
 #[test]
 #[ignore = "slow"]
-fn test_builtin_staking_rejected_and_aborted() {
+fn test_proofless_staking_rejected_and_aborted() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let (delegator_key, delegator) = account(rng);
@@ -636,31 +625,31 @@ fn test_builtin_staking_rejected_and_aborted() {
     fund(&env, &[(delegator, MIN_DELEGATOR_STAKE + CREDIT)], rng);
 
     // A new delegator bonds less than the least stake of a delegator.
-    let action = BuiltinAction::BondPublic { validator: env.address(1), withdrawal, amount: MIN_DELEGATOR_STAKE - 1 };
-    reject(&env, &delegator_key, &action, rng);
+    let call = CreditsCall::BondPublic { validator: env.address(1), withdrawal, amount: MIN_DELEGATOR_STAKE - 1 };
+    reject(&env, &delegator_key, &call, rng);
 
     // A delegator bonds to a closed validator.
-    accept(&env, &env.keys[3], &BuiltinAction::SetValidatorState { is_open: false }, 2, rng);
-    let action = BuiltinAction::BondPublic { validator: env.address(3), withdrawal, amount: MIN_DELEGATOR_STAKE };
-    reject(&env, &delegator_key, &action, rng);
+    accept(&env, &env.keys[3], &CreditsCall::SetValidatorState { is_open: false }, 2, rng);
+    let call = CreditsCall::BondPublic { validator: env.address(3), withdrawal, amount: MIN_DELEGATOR_STAKE };
+    reject(&env, &delegator_key, &call, rng);
 
     // An account that is not a withdrawal address of the staker or of its validator unbonds.
-    let action = BuiltinAction::UnbondPublic { staker: env.address(2), amount: CREDIT };
-    reject(&env, &env.keys[1], &action, rng);
+    let call = CreditsCall::UnbondPublic { staker: env.address(2), amount: CREDIT };
+    reject(&env, &env.keys[1], &call, rng);
 
     // A claim before the unbonding height.
-    let action = BuiltinAction::UnbondPublic { staker: env.address(2), amount: CREDIT };
-    accept(&env, &env.keys[2], &action, 4, rng);
+    let call = CreditsCall::UnbondPublic { staker: env.address(2), amount: CREDIT };
+    accept(&env, &env.keys[2], &call, 4, rng);
     assert!(entry(&env, "unbonding", env.address(2)).is_some());
-    reject(&env, &env.keys[1], &BuiltinAction::ClaimUnbondPublic { staker: env.address(2) }, rng);
+    reject(&env, &env.keys[1], &CreditsCall::ClaimUnbondPublic { staker: env.address(2) }, rng);
 
     // An account that is not a validator sets a validator state.
-    reject(&env, &delegator_key, &BuiltinAction::SetValidatorState { is_open: true }, rng);
+    reject(&env, &delegator_key, &CreditsCall::SetValidatorState { is_open: true }, rng);
 
     // The finalize scope reads the balance after the fee debit. A bond of the balance less the fee, plus one
     // microcredit, is rejected. A bond of the balance less the fee is accepted, and leaves a balance of zero.
-    let bond = |amount: u64| BuiltinAction::BondPublic { validator: env.address(1), withdrawal, amount };
-    let fee = total_fee(&builtin(&env, &delegator_key, &bond(MIN_DELEGATOR_STAKE), 0, rng));
+    let bond = |amount: u64| CreditsCall::BondPublic { validator: env.address(1), withdrawal, amount };
+    let fee = total_fee(&proofless_execution(&env, &delegator_key, &bond(MIN_DELEGATOR_STAKE), 0, rng));
     let amount = balance(&env, delegator) - fee + 1;
     assert!(amount > MIN_DELEGATOR_STAKE);
     reject(&env, &delegator_key, &bond(amount), rng);
@@ -672,14 +661,14 @@ fn test_builtin_staking_rejected_and_aborted() {
         value(&format!("{{ validator: {}, microcredits: {amount}u64 }}", env.address(1)))
     );
 
-    // An account that cannot pay the fee: the checks at inclusion refuse the built-in, and the block aborts
+    // An account that cannot pay the fee: the checks at inclusion refuse the proof-less execution, and the block aborts
     // it, with no write.
     let state_before = state(&env);
     let (poor_key, _) = account(rng);
     let refused = [
-        (builtin(&env, &poor_key, &bond(MIN_DELEGATOR_STAKE), 0, rng), "has no public balance"),
+        (proofless_execution(&env, &poor_key, &bond(MIN_DELEGATOR_STAKE), 0, rng), "has no public balance"),
         (
-            builtin(&env, &delegator_key, &BuiltinAction::SetValidatorState { is_open: true }, 0, rng),
+            proofless_execution(&env, &delegator_key, &CreditsCall::SetValidatorState { is_open: true }, 0, rng),
             "insufficient public balance",
         ),
     ];
@@ -698,12 +687,12 @@ fn test_builtin_staking_rejected_and_aborted() {
 
 #[test]
 #[ignore = "slow"]
-fn test_builtin_bond_validator_within_committee_size() {
+fn test_proofless_execution_bond_validator_within_committee_size() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let max_committee_size =
         usize::from(consensus_config_value!(CurrentNetwork, MAX_CERTIFICATES, activation_height()).unwrap());
-    let bond = |withdrawal, amount| BuiltinAction::BondValidator { withdrawal, amount, commission: 0 };
+    let bond = |withdrawal, amount| CreditsCall::BondValidator { withdrawal, amount, commission: 0 };
 
     // The genesis validators fund new validators in turn. Each new validator has a withdrawal address.
     let num_new_validators = max_committee_size + 1 - entries(&env, "committee").len();
@@ -712,9 +701,8 @@ fn test_builtin_bond_validator_within_committee_size() {
         .iter()
         .enumerate()
         .map(|(index, ((_, address), _))| {
-            let action =
-                BuiltinAction::TransferPublic { recipient: *address, amount: MIN_VALIDATOR_STAKE + 2 * CREDIT };
-            builtin(&env, &env.keys[index % env.keys.len()], &action, u8::try_from(index).unwrap(), rng)
+            let call = CreditsCall::TransferPublic { recipient: *address, amount: MIN_VALIDATOR_STAKE + 2 * CREDIT };
+            proofless_execution(&env, &env.keys[index % env.keys.len()], &call, u8::try_from(index).unwrap(), rng)
         })
         .collect();
     let block = env.add_block(&transfers, rng);
@@ -723,7 +711,7 @@ fn test_builtin_bond_validator_within_committee_size() {
     // All but two of the new validators bond. The committee is then one member short of the maximum size.
     let bonds: Vec<_> = validators[2..]
         .iter()
-        .map(|((key, _), withdrawal)| builtin(&env, key, &bond(*withdrawal, MIN_VALIDATOR_STAKE), 0, rng))
+        .map(|((key, _), withdrawal)| proofless_execution(&env, key, &bond(*withdrawal, MIN_VALIDATOR_STAKE), 0, rng))
         .collect();
     let block = env.add_block(&bonds, rng);
     assert!(bonds.iter().all(|transaction| outcome(&block, transaction) == "accepted"));

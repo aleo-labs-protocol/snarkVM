@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{builtin::serialize::check_fields, *};
+use super::{intent::serialize::check_fields, *};
 
 impl<N: Network> Serialize for Transaction<N> {
     /// Serializes the transaction to a JSON-string or buffer.
@@ -53,6 +53,14 @@ impl<N: Network> Serialize for Transaction<N> {
                     transaction.serialize_field("type", "builtin")?;
                     transaction.serialize_field("id", &id)?;
                     transaction.serialize_field("builtin", &signed.to_json().map_err(ser::Error::custom)?)?;
+                    transaction.end()
+                }
+                Self::ProoflessExecution(id, signed) => {
+                    let mut transaction = serializer.serialize_struct("Transaction", 3)?;
+                    transaction.serialize_field("type", "proofless_execution")?;
+                    transaction.serialize_field("id", &id)?;
+                    transaction
+                        .serialize_field("proofless_execution", &signed.to_json().map_err(ser::Error::custom)?)?;
                     transaction.end()
                 }
             },
@@ -107,13 +115,26 @@ impl<'de, N: Network> Deserialize<'de> for Transaction<N> {
                 Some("builtin") => {
                     // Refuse fields that the built-in encoding does not define.
                     check_fields::<D::Error>(&transaction, |field| matches!(field, "type" | "id" | "builtin"))?;
-                    // Retrieve the signed built-in call.
+                    // Retrieve the built-in transaction.
                     let signed = SignedBuiltin::from_json::<D>(DeserializeExt::take_from_value::<D>(
                         &mut transaction,
                         "builtin",
                     )?)?;
                     // Construct the transaction.
                     Transaction::from_builtin(signed).map_err(de::Error::custom)?
+                }
+                Some("proofless_execution") => {
+                    // Refuse fields that the proof-less execution encoding does not define.
+                    check_fields::<D::Error>(&transaction, |field| {
+                        matches!(field, "type" | "id" | "proofless_execution")
+                    })?;
+                    // Retrieve the proof-less execution.
+                    let signed = ProoflessExecution::from_json::<D>(DeserializeExt::take_from_value::<D>(
+                        &mut transaction,
+                        "proofless_execution",
+                    )?)?;
+                    // Construct the transaction.
+                    Transaction::from_proofless_execution(signed).map_err(de::Error::custom)?
                 }
                 _ => return Err(de::Error::custom("Invalid transaction type")),
             };
@@ -147,6 +168,7 @@ mod tests {
             crate::transaction::test_helpers::sample_execution_transaction_with_fee(true, rng, 0),
             crate::transaction::test_helpers::sample_execution_transaction_with_fee(false, rng, 0),
             crate::transaction::test_helpers::sample_builtin_transaction(rng),
+            crate::transaction::test_helpers::sample_proofless_execution_transaction(rng),
         ]
         .into_iter()
         {
@@ -175,6 +197,7 @@ mod tests {
             crate::transaction::test_helpers::sample_execution_transaction_with_fee(true, rng, 0),
             crate::transaction::test_helpers::sample_execution_transaction_with_fee(false, rng, 0),
             crate::transaction::test_helpers::sample_builtin_transaction(rng),
+            crate::transaction::test_helpers::sample_proofless_execution_transaction(rng),
         ]
         .into_iter()
         {

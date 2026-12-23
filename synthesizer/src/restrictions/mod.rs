@@ -253,20 +253,21 @@ impl<N: Network> Restrictions<N> {
 
     /// Returns `true` if a call to the given function with the given inputs is restricted from being
     /// executed: its program, the function, or an input argument. `inputs` holds the inputs of the
-    /// function in order, each a public literal. No output argument matches.
+    /// function in order, each public. As for a transition, only an input that is a literal matches an
+    /// argument restriction. No output argument matches.
     pub fn is_call_restricted(
         &self,
         program_id: &ProgramID<N>,
         function_name: &Identifier<N>,
-        inputs: &[Literal<N>],
+        inputs: &[Plaintext<N>],
         block_height: u32,
     ) -> bool {
         self.is_program_restricted(program_id, block_height)
             || self.is_function_restricted(program_id, function_name, block_height)
             || self.is_any_argument_restricted(program_id, function_name, block_height, |locator| {
-                match locator.is_input() {
-                    true => inputs.get(locator.index() as usize),
-                    false => None,
+                match (locator.is_input(), inputs.get(locator.index() as usize)) {
+                    (true, Some(Plaintext::Literal(literal, _))) => Some(literal),
+                    _ => None,
                 }
             })
     }
@@ -460,18 +461,24 @@ mod tests {
             ),
         );
 
+        // The inputs of a call, as plaintexts.
+        let (literal_input, other_input) = (Plaintext::from(literal.clone()), Plaintext::from(other.clone()));
         // A restricted function is restricted with any inputs, within the range.
         assert!(!restrictions.is_call_restricted(&program_id, &foo, &[], 5));
         assert!(restrictions.is_call_restricted(&program_id, &foo, &[], 10));
         assert!(!restrictions.is_call_restricted(&program_id, &foo, &[], 20));
         // A restricted input is restricted at its index, and only for its function.
-        assert!(restrictions.is_call_restricted(&program_id, &bar, &[other.clone(), literal.clone()], 15));
-        assert!(!restrictions.is_call_restricted(&program_id, &bar, &[other.clone(), literal.clone()], 25));
-        assert!(!restrictions.is_call_restricted(&program_id, &bar, &[literal.clone(), other.clone()], 15));
-        assert!(!restrictions.is_call_restricted(&program_id, &bar, std::slice::from_ref(&literal), 15));
-        assert!(!restrictions.is_call_restricted(&program_id, &baz, &[other.clone(), literal.clone()], 15));
+        let inputs = [other_input.clone(), literal_input.clone()];
+        assert!(restrictions.is_call_restricted(&program_id, &bar, &inputs, 15));
+        assert!(!restrictions.is_call_restricted(&program_id, &bar, &inputs, 25));
+        assert!(!restrictions.is_call_restricted(&program_id, &bar, &[literal_input.clone(), other_input.clone()], 15));
+        assert!(!restrictions.is_call_restricted(&program_id, &bar, std::slice::from_ref(&literal_input), 15));
+        assert!(!restrictions.is_call_restricted(&program_id, &baz, &inputs, 15));
+        // An input that is not a literal matches no restriction.
+        let array = Plaintext::Array(vec![literal_input.clone()], Default::default());
+        assert!(!restrictions.is_call_restricted(&program_id, &bar, &[other_input.clone(), array], 15));
         // No output matches.
-        assert!(!restrictions.is_call_restricted(&program_id, &bar, std::slice::from_ref(&other), 15));
+        assert!(!restrictions.is_call_restricted(&program_id, &bar, std::slice::from_ref(&other_input), 15));
         // A restricted program is restricted for every function.
         restrictions.programs.insert(program_id, range);
         assert!(restrictions.is_call_restricted(&program_id, &baz, &[], 15));

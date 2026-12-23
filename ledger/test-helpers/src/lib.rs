@@ -29,8 +29,8 @@ extern crate snarkvm_console as console;
 use console::{
     account::{Address, PrivateKey},
     prelude::*,
-    program::{Ciphertext, Literal, Plaintext, ProgramOwner, Record, Value},
-    types::Field,
+    program::{Ciphertext, Identifier, Literal, Plaintext, ProgramID, ProgramOwner, Record, Value},
+    types::{Boolean, Field, U8, U64},
 };
 use snarkvm_algorithms::snark::varuna::VarunaVersion;
 use snarkvm_ledger_block::{
@@ -42,6 +42,12 @@ use snarkvm_ledger_block::{
     Fee,
     Input,
     Output,
+    ProofSwitchVote,
+    ProofSystem,
+    ProoflessBody,
+    ProoflessCall,
+    ProoflessExecution,
+    ProtocolVote,
     Rejected,
     SignedBuiltin,
     Transaction,
@@ -803,13 +809,82 @@ pub fn sample_fee_public_signature_transaction(rng: &mut TestRng) -> Transaction
     Transaction::from_fee(fee).unwrap()
 }
 
-/// Samples a built-in `transfer_public` transaction from a random signer to a random recipient, for a random genesis
+/// Returns a proof-less call of `credits.aleo/{function_name}` at edition `0`, the edition of `credits.aleo`, with
+/// the given inputs.
+#[inline]
+pub fn sample_credits_call(function_name: &str, inputs: Vec<Literal<CurrentNetwork>>) -> ProoflessCall<CurrentNetwork> {
+    let function_name = Identifier::from_str(function_name).unwrap();
+    let inputs = inputs.into_iter().map(Plaintext::from).collect();
+    ProoflessCall::new(ProgramID::credits(), 0, function_name, inputs).unwrap()
+}
+
+/// Returns a proof-less call of `credits.aleo/bond_validator`.
+#[inline]
+pub fn sample_bond_validator_call(
+    withdrawal: Address<CurrentNetwork>,
+    amount: u64,
+    commission: u8,
+) -> ProoflessCall<CurrentNetwork> {
+    let inputs = vec![Literal::Address(withdrawal), Literal::U64(U64::new(amount)), Literal::U8(U8::new(commission))];
+    crate::sample_credits_call("bond_validator", inputs)
+}
+
+/// Returns a proof-less call of `credits.aleo/bond_public`.
+#[inline]
+pub fn sample_bond_public_call(
+    validator: Address<CurrentNetwork>,
+    withdrawal: Address<CurrentNetwork>,
+    amount: u64,
+) -> ProoflessCall<CurrentNetwork> {
+    let inputs = vec![Literal::Address(validator), Literal::Address(withdrawal), Literal::U64(U64::new(amount))];
+    crate::sample_credits_call("bond_public", inputs)
+}
+
+/// Returns a proof-less call of `credits.aleo/unbond_public`.
+#[inline]
+pub fn sample_unbond_public_call(staker: Address<CurrentNetwork>, amount: u64) -> ProoflessCall<CurrentNetwork> {
+    crate::sample_credits_call("unbond_public", vec![Literal::Address(staker), Literal::U64(U64::new(amount))])
+}
+
+/// Returns a proof-less call of `credits.aleo/claim_unbond_public`.
+#[inline]
+pub fn sample_claim_unbond_public_call(staker: Address<CurrentNetwork>) -> ProoflessCall<CurrentNetwork> {
+    crate::sample_credits_call("claim_unbond_public", vec![Literal::Address(staker)])
+}
+
+/// Returns a proof-less call of `credits.aleo/set_validator_state`.
+#[inline]
+pub fn sample_set_validator_state_call(is_open: bool) -> ProoflessCall<CurrentNetwork> {
+    crate::sample_credits_call("set_validator_state", vec![Literal::Boolean(Boolean::new(is_open))])
+}
+
+/// Returns a proof-less call of `credits.aleo/transfer_public`.
+#[inline]
+pub fn sample_transfer_public_call(recipient: Address<CurrentNetwork>, amount: u64) -> ProoflessCall<CurrentNetwork> {
+    crate::sample_credits_call("transfer_public", vec![Literal::Address(recipient), Literal::U64(U64::new(amount))])
+}
+
+/// Samples a built-in transaction of `protocol_vote` from a random signer, with two entries, for a random genesis
 /// hash and global state root.
 #[inline]
 pub fn sample_builtin_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
+    let vote = ProofSwitchVote {
+        network_id: CurrentNetwork::ID,
+        system: ProofSystem::Varuna,
+        action: ProofSwitchVote::ACTION_DISABLE,
+        nonce: rng.random(),
+        expires: rng.random(),
+    };
+    let fields = vote.to_fields::<CurrentNetwork>().unwrap();
+    let entries = (0..2)
+        .map(|_| {
+            let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+            (Address::try_from(&key).unwrap(), key.sign(&fields, rng).unwrap())
+        })
+        .collect();
     let genesis = Field::<CurrentNetwork>::rand(rng).into();
     let state_root = Field::<CurrentNetwork>::rand(rng).into();
-    let action = BuiltinAction::TransferPublic { recipient: Uniform::rand(rng), amount: rng.random() };
+    let action = BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(vote, entries).unwrap()));
     crate::sample_builtin_transaction_of(genesis, state_root, action, rng)
 }
 
@@ -836,6 +911,41 @@ pub fn sample_builtin_transaction_of(
     )
     .unwrap();
     Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, rng).unwrap()).unwrap()
+}
+
+/// Samples a proof-less execution of `credits.aleo/transfer_public` from a random signer to a random recipient, for
+/// a random genesis hash and global state root.
+#[inline]
+pub fn sample_proofless_execution_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
+    let genesis = Field::<CurrentNetwork>::rand(rng).into();
+    let state_root = Field::<CurrentNetwork>::rand(rng).into();
+    let call = crate::sample_transfer_public_call(Uniform::rand(rng), rng.random());
+    crate::sample_proofless_execution_transaction_of(genesis, state_root, call, rng)
+}
+
+/// Samples a proof-less execution of `call` from a random signer, for the given genesis hash and global state
+/// root. It expires at a random height of at least 1,000, and it pays a random priority fee and the minimum base fee.
+#[inline]
+pub fn sample_proofless_execution_transaction_of(
+    genesis: <CurrentNetwork as Network>::BlockHash,
+    state_root: <CurrentNetwork as Network>::StateRoot,
+    call: ProoflessCall<CurrentNetwork>,
+    rng: &mut TestRng,
+) -> Transaction<CurrentNetwork> {
+    let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+    let expires_at = rng.random_range(1_000..u32::MAX);
+    let priority_fee = rng.random_range(0..1_000_000);
+    let body = ProoflessBody::new(
+        genesis,
+        state_root,
+        expires_at,
+        priority_fee,
+        rng.random(),
+        Address::try_from(&key).unwrap(),
+        call,
+    )
+    .unwrap();
+    Transaction::from_proofless_execution(ProoflessExecution::sign_legacy(body, &key, rng).unwrap()).unwrap()
 }
 
 /****************************************** Transactions ******************************************/

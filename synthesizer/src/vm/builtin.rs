@@ -13,42 +13,31 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The VM side of built-in transactions: the checks a signed built-in call must pass to enter a
-//! block, and its finalization. A staking or transfer action runs the finalize scope of the
-//! `credits.aleo` function of the same name. A protocol vote is tallied against the committee and
-//! settles into `aleo_protocol_controls.aleo/freeze[k]` and `nonce[k]`, where `k` is the key of the
-//! control that the vote is on: the deployment freeze, or the switch of the proof system that the
-//! vote names.
+//! The VM side of built-in transactions: the checks a signed built-in transaction must pass to enter a
+//! block, and its finalization. The node runs the action of a built-in transaction in its own code. A
+//! protocol vote, the only action, is tallied against the committee and settles into
+//! `aleo_protocol_controls.aleo/freeze[k]` and `nonce[k]`, where `k` is the key of the control that the
+//! vote is on: the deployment freeze, or the switch of the proof system that the vote names.
+//!
+//! A built-in transaction is a proof-less transaction. The checks of the header of its body, its fee
+//! and the frame of its finalization are those of every proof-less transaction (see the methods named
+//! for the intent in `proofless_execution.rs`).
 
-use super::*;
+use super::{proofless_execution::IntentOutcome, *};
 
-use console::types::Boolean;
 use snarkvm_ledger_block::{BuiltinAction, ProtocolVote, SignedBuiltin};
-use snarkvm_synthesizer_process::{
-    ProcessExclusiveGuard,
-    aleo_protocol_controls::{
-        DEPLOYMENT_FREEZE_KEY,
-        FREEZE_MAPPING,
-        FreezeVote,
-        FreezeWindow,
-        NONCE_MAPPING,
-        ProofSwitchVote,
-        ProtocolVoteMessage,
-        apply_freeze_vote,
-        control_key,
-        protocol_controls_program_id,
-    },
+use snarkvm_synthesizer_process::aleo_protocol_controls::{
+    DEPLOYMENT_FREEZE_KEY,
+    FREEZE_MAPPING,
+    FreezeVote,
+    FreezeWindow,
+    NONCE_MAPPING,
+    ProofSwitchVote,
+    ProtocolVoteMessage,
+    apply_freeze_vote,
+    control_key,
+    protocol_controls_program_id,
 };
-
-use std::collections::HashSet;
-
-/// The outcome of finalizing a built-in transaction in the block's speculative state.
-pub(super) enum BuiltinOutcome<N: Network> {
-    /// The fee is debited and the action is applied. The operations start with the fee debit.
-    Accepted(Vec<FinalizeOperation<N>>),
-    /// The fee is debited and the action is refused. The operation is the fee debit.
-    Rejected(FinalizeOperation<N>),
-}
 
 impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// Returns `true` if the block at `block_height` may contain a built-in transaction with `action`.
@@ -91,7 +80,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// the signer can pay its fee from the confirmed state.
     ///
     /// The transaction ID is unique in the ledger and the transaction is within the size limit;
-    /// the callers check both.
+    /// the callers check both. The restrictions list names program functions, so it does not apply to
+    /// an action.
     fn check_builtin_at(&self, transaction: &Transaction<N>, signed: &SignedBuiltin<N>, height: u32) -> Result<()> {
         let body = &signed.body;
         ensure!(
@@ -99,118 +89,40 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             "Built-in '{}' transactions are inactive at height {height}",
             body.function_name()
         );
-        // The restrictions list applies to the `credits.aleo` function that the action mirrors, as it applies to
-        // the transitions of an execution: at the height of the tip that the block at `height` extends. It does
-        // not apply to a protocol vote.
-        if let Some(inputs) = builtin_inputs(&body.action) {
-            let (program_id, function_name) = (ProgramID::credits(), Identifier::from_str(body.function_name())?);
-            let tip_height =
-                height.checked_sub(1).ok_or_else(|| anyhow!("Built-in transactions are not in genesis"))?;
-            ensure!(
-                !self.restrictions.is_call_restricted(&program_id, &function_name, &inputs, tip_height),
-                "Built-in transaction calls '{program_id}/{function_name}' with a restriction at height {tip_height}"
-            );
-        }
-        ensure!(
-            self.block_store().get_block_hash(0)? == Some(body.genesis),
-            "Built-in transaction is for genesis block '{}'",
-            body.genesis
-        );
-        ensure!(height < body.expires_at, "Built-in transaction expired at height {}", body.expires_at);
-        ensure!(
-            self.block_store().find_block_height_from_state_root(body.state_root)?.is_some_and(|h| h < height),
-            "Built-in transaction references the unknown state root '{}'",
-            body.state_root
-        );
-        ensure!(*transaction.id() == transaction.to_root()?, "Incorrect built-in transaction ID");
-        let total_fee = Self::builtin_fee(signed)?;
-        // The confirmed public balance of the signer covers the fee, as `check_fee` requires of the payer of a
-        // public fee. Speculation aborts the transaction if the speculative balance falls short of the fee, and
-        // otherwise finalize debits the fee from it.
-        let Some(Value::Plaintext(Plaintext::Literal(Literal::U64(balance), _))) =
-            self.finalize_store().get_value_confirmed(
-                ProgramID::credits(),
-                Identifier::from_str("account")?,
-                &Plaintext::from(Literal::Address(body.signer)),
-            )?
-        else {
-            bail!("Built-in transaction signer '{}' has no public balance", body.signer)
-        };
-        ensure!(
-            *balance >= total_fee,
-            "Built-in transaction signer has an insufficient public balance - has {}, requires {total_fee} microcredits",
-            *balance
-        );
-        // The compute spend is within the transaction spend limit, as `check_fee` checks for an execution.
-        let consensus_version = N::CONSENSUS_VERSION(height)?;
         let compute_spend = builtin_compute_spend_in_microcredits(&body.action);
-        Self::ensure_within_transaction_spend_limit(
-            "Transaction",
-            &transaction.id(),
-            compute_spend,
-            consensus_version,
-        )?;
-        // `SignedBuiltin::verify` checks the network, the nonzero expiry height, the fee sum and the signature.
+        self.check_intent_at(transaction, &body.header, body.minimum_base_fee()?, compute_spend, height)?;
+        // `SignedBuiltin::verify` checks the network, the nonzero expiry height, the fee sum, the action and the
+        // signature.
         signed.verify()
     }
 
-    /// Returns the total fee of the signed built-in transaction, after checking its base fee
-    /// covers the minimum.
-    pub(super) fn builtin_fee(signed: &SignedBuiltin<N>) -> Result<u64> {
-        let body = &signed.body;
-        let minimum = body.minimum_base_fee()?;
-        ensure!(
-            body.base_fee >= minimum,
-            "Built-in transaction has an insufficient base fee - has {}, requires {minimum} microcredits",
-            body.base_fee
-        );
-        body.total_fee()
-    }
-
-    /// Returns the rejected reason stored for a rejected built-in transaction: the program whose
-    /// function the action mirrors, at its latest edition, and the function name.
+    /// Returns the rejected reason stored for a rejected built-in transaction: the program that holds
+    /// the state of the action, at its latest edition, and the name of the action.
     pub(super) fn builtin_rejection_reason(&self, signed: &SignedBuiltin<N>) -> Result<RejectedReason<N>> {
-        let program_id = builtin_program_id(&signed.body.action);
+        let program_id = match &signed.body.action {
+            BuiltinAction::ProtocolVote(..) => protocol_controls_program_id(),
+        };
         let edition = self.process().get_latest_edition_for_program(&program_id);
         Ok(RejectedReason::VM(Some((program_id, edition)), Some(signed.body.function_name().parse()?)))
-    }
-
-    /// Returns the speculative `credits.aleo/account` balance of the address, or zero if it has none.
-    fn builtin_balance(&self, key: &Plaintext<N>) -> Result<u64> {
-        let account = Identifier::from_str("account")?;
-        match self.finalize_store().get_value_speculative(ProgramID::credits(), account, key)? {
-            None => Ok(0),
-            Some(Value::Plaintext(Plaintext::Literal(Literal::U64(balance), _))) => Ok(*balance),
-            Some(_) => bail!("Invalid balance in 'credits.aleo/account' for key '{key}'"),
-        }
     }
 
     /// Returns the speculative public balance of the signer after the fee of the signed built-in
     /// transaction, or `None` if the balance cannot pay the fee.
     pub(super) fn builtin_balance_after_fee(&self, signed: &SignedBuiltin<N>) -> Result<Option<u64>> {
-        let signer_key = Plaintext::from(Literal::Address(signed.body.signer));
-        let signer_balance = self.builtin_balance(&signer_key)?;
-        Ok(signer_balance.checked_sub(Self::builtin_fee(signed)?))
+        self.intent_balance_after_fee(&signed.body.header, signed.body.minimum_base_fee()?)
     }
 
-    /// Debits the fee from the signer, then applies the action in a nested checkpoint of the
-    /// block's atomic scope. A refused action rewinds to the fee debit. An action that is accepted
-    /// without a write is an error, and so is a signer that cannot pay the fee: `atomic_speculate_inner`
-    /// aborts such a transaction before it counts its compute spend, and does not call this for it.
-    ///
-    /// The fee debit is in the store before the action runs. The finalize scope of a staking or transfer
-    /// action reads the signer's balance from the store, so it sees the balance after the fee.
+    /// Debits the fee from the signer, then applies the action, as `finalize_intent` describes.
     ///
     /// `committee` holds the committee that the tally of a protocol vote builds (see
     /// `tally_protocol_vote`). The caller passes `None` for the first built-in of a block, and the
     /// same value for every later built-in of that block.
     pub(super) fn finalize_builtin(
         &self,
-        process: &ProcessExclusiveGuard<'_, N>,
         signed: &SignedBuiltin<N>,
         state: FinalizeGlobalState,
         committee: &mut Option<Committee<N>>,
-    ) -> Result<BuiltinOutcome<N>> {
+    ) -> Result<IntentOutcome<N>> {
         let height = state.block_height();
         let body = &signed.body;
         ensure!(
@@ -218,86 +130,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             "Built-in '{}' transactions are inactive at height {height}",
             body.function_name()
         );
-
-        let Some(balance_after_fee) = self.builtin_balance_after_fee(signed)? else {
-            bail!("The signer of built-in '{}' cannot pay the fee", body.function_name())
-        };
-        let account = Identifier::from_str("account")?;
-        let signer_key = Plaintext::from(Literal::Address(body.signer));
-
-        let store = self.finalize_store();
-        ensure!(store.is_atomic_in_progress(), "Built-in finalization requires an atomic block scope");
-        let fee_operation =
-            store.update_key_value(ProgramID::credits(), account, signer_key, amount_value(balance_after_fee))?;
-
-        store.atomic_checkpoint();
-        let action = match &body.action {
+        let description = format!("built-in '{}'", body.function_name());
+        self.finalize_intent(&body.header, body.minimum_base_fee()?, &description, || match &body.action {
             BuiltinAction::ProtocolVote(vote) => self.finalize_builtin_protocol_vote(vote, state, committee),
-            action => self.finalize_builtin_credits_function(process, state, body.signer, action),
-        };
-        match action {
-            // An accepted action must write. An accepted and a rejected built-in keep the same ID, so only
-            // their finalize operations tell them apart.
-            Ok(Some(action_operations)) if action_operations.is_empty() => {
-                store.atomic_rewind();
-                bail!("Built-in '{}' was accepted without a write", body.function_name())
-            }
-            Ok(Some(action_operations)) => {
-                store.clear_latest_checkpoint();
-                let mut operations = Vec::with_capacity(1 + action_operations.len());
-                operations.push(fee_operation);
-                operations.extend(action_operations);
-                Ok(BuiltinOutcome::Accepted(operations))
-            }
-            Ok(None) => {
-                store.atomic_rewind();
-                Ok(BuiltinOutcome::Rejected(fee_operation))
-            }
-            Err(error) => {
-                store.atomic_rewind();
-                Err(error)
-            }
-        }
-    }
-
-    /// Runs the finalize scope of the `credits.aleo` function that the action mirrors, for a
-    /// call by `signer`. Returns `None` if the scope fails; the scope then leaves no write.
-    ///
-    /// The body of the function does not run. `SignedBuiltin::verify` checks its assertions.
-    /// A `bond_validator` that would grow the committee past its maximum size also returns `None`, as
-    /// `prepare_for_execution` rejects its execution.
-    fn finalize_builtin_credits_function(
-        &self,
-        process: &ProcessExclusiveGuard<'_, N>,
-        state: FinalizeGlobalState,
-        signer: Address<N>,
-        action: &BuiltinAction<N>,
-    ) -> Result<Option<Vec<FinalizeOperation<N>>>> {
-        if let BuiltinAction::BondValidator { .. } = action
-            && let Err(error) =
-                self.ensure_committee_size_after_bonds(state, self.finalize_store(), HashSet::from([signer]))
-        {
-            trace!("Failed to finalize the built-in 'credits.aleo/bond_validator' - {error}");
-            return Ok(None);
-        }
-        // The arguments are the operands of the `async` instruction in the body of the function: the signer,
-        // then the inputs of the function. `claim_unbond_public` does not pass its signer.
-        let Some(inputs) = builtin_inputs(action) else {
-            bail!("Built-in '{}' mirrors no `credits.aleo` function", action.function_name())
-        };
-        let signer = match action {
-            BuiltinAction::ClaimUnbondPublic { .. } => None,
-            _ => Some(Value::from(Literal::Address(signer))),
-        };
-        let arguments: Vec<_> = signer.into_iter().chain(inputs.into_iter().map(Value::from)).collect();
-        let function_name = Identifier::from_str(action.function_name())?;
-        match process.finalize_credits_function(state, self.finalize_store(), &function_name, arguments) {
-            Ok(operations) => Ok(Some(operations)),
-            Err(error) => {
-                trace!("Failed to finalize the built-in 'credits.aleo/{function_name}' - {error}");
-                Ok(None)
-            }
-        }
+        })
     }
 }
 
@@ -505,38 +341,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         self.protocol_vote_committee_builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(committee)
     }
-}
-
-/// Returns the ID of the program whose function `action` mirrors.
-fn builtin_program_id<N: Network>(action: &BuiltinAction<N>) -> ProgramID<N> {
-    match action.is_protocol_vote() {
-        true => protocol_controls_program_id(),
-        false => ProgramID::credits(),
-    }
-}
-
-/// Returns the inputs of the `credits.aleo` function that `action` mirrors, in order, or `None` for a
-/// protocol vote. The signer is the caller of the function, and no input.
-fn builtin_inputs<N: Network>(action: &BuiltinAction<N>) -> Option<Vec<Literal<N>>> {
-    let amount = |amount: &u64| Literal::U64(U64::new(*amount));
-    let inputs = match action {
-        BuiltinAction::BondValidator { withdrawal, amount: microcredits, commission } => {
-            vec![Literal::Address(*withdrawal), amount(microcredits), Literal::U8(U8::new(*commission))]
-        }
-        BuiltinAction::BondPublic { validator, withdrawal, amount: microcredits } => {
-            vec![Literal::Address(*validator), Literal::Address(*withdrawal), amount(microcredits)]
-        }
-        BuiltinAction::UnbondPublic { staker, amount: microcredits } => {
-            vec![Literal::Address(*staker), amount(microcredits)]
-        }
-        BuiltinAction::ClaimUnbondPublic { staker } => vec![Literal::Address(*staker)],
-        BuiltinAction::SetValidatorState { is_open } => vec![Literal::Boolean(Boolean::new(*is_open))],
-        BuiltinAction::TransferPublic { recipient, amount: microcredits } => {
-            vec![Literal::Address(*recipient), amount(microcredits)]
-        }
-        BuiltinAction::ProtocolVote(..) => return None,
-    };
-    Some(inputs)
 }
 
 /// Returns the `u64` mapping value for `amount`.

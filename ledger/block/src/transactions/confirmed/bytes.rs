@@ -108,16 +108,17 @@ impl<N: Network> FromBytes for ConfirmedTransaction<N> {
                 // Return the confirmed transaction.
                 Self::rejected_execute(index, transaction, rejected, finalize).map_err(error)
             }
-            4 | 5 => {
+            4..=7 => {
                 // Read the index.
                 let index = u32::read_le(&mut reader)?;
                 // Read the transaction.
                 let transaction = Transaction::<N>::read_le_with_unchecked(&mut reader, unchecked)?;
                 // Read the number of finalize operations.
                 let num_finalize = NumFinalizeSize::read_le(&mut reader)?;
-                // Ensure the number of finalize operations is within bounds. A rejected built-in has one.
+                // Ensure the number of finalize operations is within bounds. A rejected built-in transaction and a
+                // rejected proof-less execution have one.
                 let limit = match variant {
-                    4 => N::MAX_COMMANDS,
+                    4 | 6 => N::MAX_COMMANDS,
                     _ => 1,
                 };
                 if usize::from(num_finalize) > limit {
@@ -131,10 +132,12 @@ impl<N: Network> FromBytes for ConfirmedTransaction<N> {
                 // Return the confirmed transaction.
                 match variant {
                     4 => Self::accepted_builtin(index, transaction, finalize).map_err(error),
-                    _ => Self::rejected_builtin(index, transaction, finalize).map_err(error),
+                    5 => Self::rejected_builtin(index, transaction, finalize).map_err(error),
+                    6 => Self::accepted_proofless_execution(index, transaction, finalize).map_err(error),
+                    _ => Self::rejected_proofless_execution(index, transaction, finalize).map_err(error),
                 }
             }
-            6.. => Err(error(format!("Failed to decode confirmed transaction variant {variant}"))),
+            8.. => Err(error(format!("Failed to decode confirmed transaction variant {variant}"))),
         }
     }
 
@@ -206,11 +209,15 @@ impl<N: Network> ToBytes for ConfirmedTransaction<N> {
                 finalize.iter().try_for_each(|finalize| finalize.write_le(&mut writer))
             }
             Self::AcceptedBuiltin(index, transaction, finalize)
-            | Self::RejectedBuiltin(index, transaction, finalize) => {
+            | Self::RejectedBuiltin(index, transaction, finalize)
+            | Self::AcceptedProoflessExecution(index, transaction, finalize)
+            | Self::RejectedProoflessExecution(index, transaction, finalize) => {
                 // Write the variant.
                 match self {
                     Self::AcceptedBuiltin(..) => 4u8.write_le(&mut writer)?,
-                    _ => 5u8.write_le(&mut writer)?,
+                    Self::RejectedBuiltin(..) => 5u8.write_le(&mut writer)?,
+                    Self::AcceptedProoflessExecution(..) => 6u8.write_le(&mut writer)?,
+                    _ => 7u8.write_le(&mut writer)?,
                 }
                 // Write the index.
                 index.write_le(&mut writer)?;

@@ -364,28 +364,29 @@ impl<'a, N: Network> ProcessExclusiveGuard<'a, N> {
         })
     }
 
-    /// Runs the finalize scope of `credits.aleo/{function_name}` on the given arguments, without a transition,
+    /// Runs the finalize scope of `{program_id}/{function_name}` on the given arguments, without a transition,
     /// and returns its finalize operations. If the scope fails, the store is left as it was.
     ///
-    /// The scope runs as it does for an execution whose root transition is `credits.aleo/{function_name}` with a
-    /// future of these arguments, so the operations are those of that transition on the same state.
-    /// This method does **not** check the assertions in the body of the function.
+    /// The scope runs as it does for an execution whose root transition is `{program_id}/{function_name}`
+    /// with a future of these arguments, so the operations are those of that transition on the same state.
+    /// This method does **not** evaluate the body of the function: the arguments are those that the body
+    /// passes to the scope (see `Stack::evaluate_function_without_request`).
     /// This method should **only** be called by `VM::finalize()`.
     #[inline]
-    pub fn finalize_credits_function<P: FinalizeStorage<N>>(
+    pub fn finalize_function_without_transition<P: FinalizeStorage<N>>(
         &self,
         state: FinalizeGlobalState,
         store: &FinalizeStore<N, P>,
+        program_id: &ProgramID<N>,
         function_name: &Identifier<N>,
         arguments: Vec<Value<N>>,
     ) -> Result<Vec<FinalizeOperation<N>>, IndexedFinalizeError<N, Command<N>>> {
-        let timer = timing_span!("Program::finalize_credits_function").entered();
+        let timer = timing_span!("Program::finalize_function_without_transition").entered();
 
         atomic_batch_scope!(store, IndexedFinalizeError::<N, Command<N>>, {
             // Retrieve the stack.
-            let program_id = ProgramID::credits();
             let stack = self.process.get_stack(program_id).into_indexed(
-                Some((program_id, self.get_latest_edition_for_program(&program_id))),
+                Some((*program_id, self.get_latest_edition_for_program(program_id))),
                 Some(*function_name),
                 None::<(usize, Command<N>)>,
             )?;
@@ -1156,16 +1157,19 @@ mod tests {
         Value::from(Literal::U64(U64::new(value)))
     }
 
-    /// For each staking function, `finalize_credits_function` on the arguments of the future returns the
-    /// finalize operations that `finalize_execution` returns for the transition, on the same state.
+    /// For each function that a proof-less execution may call, `Stack::evaluate_function_without_request` returns
+    /// the future of the transition of an execution of the same call, and `finalize_function_without_transition`
+    /// on the arguments of that future returns the finalize operations that `finalize_execution` returns for the
+    /// transition, on the same state.
     #[test]
-    fn test_finalize_credits_function_matches_finalize_execution() {
+    fn test_finalize_function_without_transition_matches_finalize_execution() {
         const VALIDATOR_STAKE: u64 = 10_000_000_000_000;
         const DELEGATOR_STAKE: u64 = 10_000_000_000;
         const UNBOND_HEIGHT: u32 = 100;
 
         let rng = &mut TestRng::default();
         let process = Process::<CurrentNetwork>::load().unwrap();
+        let credits = ProgramID::credits();
 
         // Sample the accounts: a validator, a delegator, and a withdrawal address for each.
         let keys: Vec<_> = (0..4).map(|_| PrivateKey::<CurrentNetwork>::new(rng).unwrap()).collect();
@@ -1195,10 +1199,30 @@ mod tests {
             let future = transition.outputs().last().and_then(|output| output.future()).unwrap();
             let future_arguments: Vec<_> = future.arguments().iter().map(Value::from).collect();
             assert_eq!(future_arguments, arguments, "The arguments of the future of '{function}'");
+            // The body of the function, evaluated without a request, creates the same future.
+            let plaintexts: Vec<_> = inputs
+                .iter()
+                .map(|input| match input {
+                    Value::Plaintext(plaintext) => plaintext.clone(),
+                    _ => panic!("An input of '{function}' is not a plaintext"),
+                })
+                .collect();
+            let evaluated = process
+                .get_stack(credits)
+                .unwrap()
+                .evaluate_function_without_request::<CurrentAleo>(&function_name, addresses[signer], &plaintexts)
+                .unwrap();
+            assert_eq!(&evaluated, future, "The future of '{function}'");
+            let evaluated_arguments = evaluated.arguments().iter().map(Value::from).collect();
 
             let executed = process.lock().finalize_execution(state, &executed_store, &execution, None);
-            let direct =
-                process.lock().finalize_credits_function(state, &direct_store, &function_name, arguments.to_vec());
+            let direct = process.lock().finalize_function_without_transition(
+                state,
+                &direct_store,
+                &credits,
+                &function_name,
+                evaluated_arguments,
+            );
             (executed.map_err(|error| error.to_string()), direct.map_err(|error| error.to_string()))
         };
         // Asserts that both paths accept, with the same operations, and leave the same state.
@@ -1262,10 +1286,24 @@ mod tests {
         let key = Plaintext::from(Literal::Address(delegator_withdrawal));
         let balance = direct_store.get_value_confirmed(ProgramID::credits(), account, &key).unwrap();
         assert_eq!(balance, Some(u64_value(DELEGATOR_STAKE)));
+
+        // The withdrawal address of the delegator transfers a part of it to the validator.
+        let amount = u64_value(5);
+        accept(
+            3,
+            "transfer_public",
+            &[address_value(validator), amount.clone()],
+            &[address_value(delegator_withdrawal), address_value(validator), amount],
+            UNBOND_HEIGHT + 361,
+            2,
+            rng,
+        );
+        let balance = direct_store.get_value_confirmed(ProgramID::credits(), account, &key).unwrap();
+        assert_eq!(balance, Some(u64_value(DELEGATOR_STAKE - 5)));
     }
 
     #[test]
-    fn test_finalize_credits_function_refuses_and_rewinds() {
+    fn test_finalize_function_without_transition_refuses_and_rewinds() {
         let rng = &mut TestRng::default();
         let process = Process::<CurrentNetwork>::load().unwrap();
         let state = sample_finalize_state(1);
@@ -1276,7 +1314,13 @@ mod tests {
 
         let run = |function: &str, arguments: Vec<Value<CurrentNetwork>>| {
             let function_name = Identifier::from_str(function).unwrap();
-            let result = process.lock().finalize_credits_function(state, &store, &function_name, arguments);
+            let result = process.lock().finalize_function_without_transition(
+                state,
+                &store,
+                &ProgramID::credits(),
+                &function_name,
+                arguments,
+            );
             result.map_err(|error| error.to_string())
         };
         let transfer = |amount: u64| vec![address_value(sender), address_value(receiver), u64_value(amount)];

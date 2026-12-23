@@ -13,9 +13,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod builtin;
-pub use builtin::*;
-
 mod deployment;
 pub use deployment::*;
 
@@ -24,6 +21,15 @@ pub use execution::*;
 
 mod fee;
 pub use fee::*;
+
+mod builtin;
+pub use builtin::*;
+
+mod intent;
+pub use intent::IntentHeader;
+
+mod proofless_execution;
+pub use proofless_execution::*;
 
 mod bytes;
 mod merkle;
@@ -58,8 +64,12 @@ pub enum Transaction<N: Network> {
     Execute(N::TransactionID, ExecutionID<N>, Box<Execution<N>>, Option<Fee<N>>),
     /// The fee transaction represents a fee paid to the network, used for rejected transactions.
     Fee(N::TransactionID, Fee<N>),
-    /// The built-in transaction authorizes a native public call and its fee with one account signature.
+    /// The built-in transaction authorizes an action that the node runs in its own code, and its fee, with one
+    /// account signature.
     Builtin(N::TransactionID, Box<SignedBuiltin<N>>),
+    /// The proof-less execution authorizes a call of a program function and its fee with one account signature,
+    /// in place of a proof.
+    ProoflessExecution(N::TransactionID, Box<ProoflessExecution<N>>),
 }
 
 impl<N: Network> Transaction<N> {
@@ -112,13 +122,23 @@ impl<N: Network> Transaction<N> {
         Ok(Self::Fee(id.into(), fee))
     }
 
-    /// Initializes a new built-in transaction from a signed intent, verifying its signature.
+    /// Initializes a new built-in transaction from a signed intent, verifying it and its signature.
     pub fn from_builtin(signed: SignedBuiltin<N>) -> Result<Self> {
         signed.verify()?;
         // Compute the transaction ID.
         let id = *Self::builtin_tree(&signed.body)?.root();
         // Construct the built-in transaction.
         Ok(Self::Builtin(id.into(), Box::new(signed)))
+    }
+
+    /// Initializes a new proof-less execution from a signed intent, verifying its signature. This does not
+    /// check the call (see `ProoflessExecution::verify_authorization`); `VM::check_transaction` does.
+    pub fn from_proofless_execution(signed: ProoflessExecution<N>) -> Result<Self> {
+        signed.verify_authorization()?;
+        // Compute the transaction ID.
+        let id = *Self::proofless_execution_tree(&signed.body)?.root();
+        // Construct the proof-less execution.
+        Ok(Self::ProoflessExecution(id.into(), Box::new(signed)))
     }
 }
 
@@ -145,6 +165,12 @@ impl<N: Network> Transaction<N> {
     #[inline]
     pub const fn is_builtin(&self) -> bool {
         matches!(self, Self::Builtin(..))
+    }
+
+    /// Returns `true` if the transaction is a proof-less execution.
+    #[inline]
+    pub const fn is_proofless_execution(&self) -> bool {
+        matches!(self, Self::ProoflessExecution(..))
     }
 }
 
@@ -211,6 +237,15 @@ impl<N: Network> Transaction<N> {
         }
     }
 
+    /// Returns `Some(signed)` if the transaction is a proof-less execution. Otherwise, returns `None`.
+    #[inline]
+    pub fn proofless_execution(&self) -> Option<&ProoflessExecution<N>> {
+        match self {
+            Self::ProoflessExecution(_, signed) => Some(signed),
+            _ => None,
+        }
+    }
+
     /// Returns the protocol vote if the transaction is a `protocol_vote` built-in transaction. Otherwise, returns
     /// `None`.
     #[inline]
@@ -218,23 +253,33 @@ impl<N: Network> Transaction<N> {
         match self {
             Self::Builtin(_, signed) => match &signed.body.action {
                 BuiltinAction::ProtocolVote(vote) => Some(vote),
-                _ => None,
             },
             _ => None,
         }
     }
 
     /// Returns the global state roots that the transaction refers to: those of its execution and of its fee, or
-    /// the one in its built-in body.
+    /// the one in the body of its built-in transaction or proof-less execution.
     pub fn global_state_roots(&self) -> impl Iterator<Item = N::StateRoot> + use<N> {
         let roots = match self {
             Self::Deploy(_, _, _, _, fee) | Self::Fee(_, fee) => [Some(fee.global_state_root()), None],
             Self::Execute(_, _, execution, fee) => {
                 [Some(execution.global_state_root()), fee.as_ref().map(Fee::global_state_root)]
             }
-            Self::Builtin(_, signed) => [Some(signed.body.state_root), None],
+            Self::Builtin(_, signed) => [Some(signed.body.header.state_root), None],
+            Self::ProoflessExecution(_, signed) => [Some(signed.body.header.state_root), None],
         };
         roots.into_iter().flatten()
+    }
+
+    /// Returns the header of the body, if the transaction is a proof-less transaction: one that an account
+    /// signature authorizes in place of a proof.
+    pub fn intent_header(&self) -> Option<&IntentHeader<N>> {
+        match self {
+            Self::Deploy(..) | Self::Execute(..) | Self::Fee(..) => None,
+            Self::Builtin(_, signed) => Some(&signed.body.header),
+            Self::ProoflessExecution(_, signed) => Some(&signed.body.header),
+        }
     }
 }
 
@@ -275,7 +320,7 @@ impl<N: Network> Transaction<N> {
         match self {
             Self::Deploy(id, ..) => *id,
             Self::Execute(id, ..) => *id,
-            Self::Fee(id, ..) | Self::Builtin(id, ..) => *id,
+            Self::Fee(id, ..) | Self::Builtin(id, ..) | Self::ProoflessExecution(id, ..) => *id,
         }
     }
 
@@ -286,7 +331,8 @@ impl<N: Network> Transaction<N> {
             Self::Execute(_, _, _, Some(fee)) => fee.amount(),
             Self::Execute(_, _, _, None) => Ok(U64::zero()),
             Self::Fee(_, fee) => fee.amount(),
-            Self::Builtin(_, signed) => Ok(U64::new(signed.body.total_fee()?)),
+            Self::Builtin(_, signed) => Ok(U64::new(signed.body.header.total_fee()?)),
+            Self::ProoflessExecution(_, signed) => Ok(U64::new(signed.body.header.total_fee()?)),
         }
     }
 
@@ -297,7 +343,8 @@ impl<N: Network> Transaction<N> {
             Self::Execute(_, _, _, Some(fee)) => fee.base_amount(),
             Self::Execute(_, _, _, None) => Ok(U64::zero()),
             Self::Fee(_, fee) => fee.base_amount(),
-            Self::Builtin(_, signed) => Ok(U64::new(signed.body.base_fee)),
+            Self::Builtin(_, signed) => Ok(U64::new(signed.body.header.base_fee)),
+            Self::ProoflessExecution(_, signed) => Ok(U64::new(signed.body.header.base_fee)),
         }
     }
 
@@ -308,17 +355,19 @@ impl<N: Network> Transaction<N> {
             Self::Execute(_, _, _, Some(fee)) => fee.priority_amount(),
             Self::Execute(_, _, _, None) => Ok(U64::zero()),
             Self::Fee(_, fee) => fee.priority_amount(),
-            Self::Builtin(_, signed) => Ok(U64::new(signed.body.priority_fee)),
+            Self::Builtin(_, signed) => Ok(U64::new(signed.body.header.priority_fee)),
+            Self::ProoflessExecution(_, signed) => Ok(U64::new(signed.body.header.priority_fee)),
         }
     }
 
-    /// Returns the fee transition. A built-in transaction pays its fee without a transition.
+    /// Returns the fee transition. A built-in transaction and a proof-less execution pay their fee without a
+    /// transition.
     pub fn fee_transition(&self) -> Option<Fee<N>> {
         match self {
             Self::Deploy(_, _, _, _, fee) => Some(fee.clone()),
             Self::Execute(_, _, _, fee) => fee.clone(),
             Self::Fee(_, fee) => Some(fee.clone()),
-            Self::Builtin(..) => None,
+            Self::Builtin(..) | Self::ProoflessExecution(..) => None,
         }
     }
 }
@@ -336,8 +385,8 @@ impl<N: Network> Transaction<N> {
             }
             // Check the fee.
             Self::Fee(_, fee) => fee.id() == transition_id,
-            // A built-in transaction has no transitions.
-            Self::Builtin(..) => false,
+            // A built-in transaction and a proof-less execution have no transitions.
+            Self::Builtin(..) | Self::ProoflessExecution(..) => false,
         }
     }
 
@@ -373,8 +422,8 @@ impl<N: Network> Transaction<N> {
                 true => Some(fee.transition()),
                 false => None,
             },
-            // A built-in transaction has no transitions.
-            Self::Builtin(..) => None,
+            // A built-in transaction and a proof-less execution have no transitions.
+            Self::Builtin(..) | Self::ProoflessExecution(..) => None,
         }
     }
 
@@ -408,7 +457,7 @@ impl<N: Network> Transaction<N> {
                 IterWrap::Execute(execution.transitions().chain(fee.as_ref().map(|fee| fee.transition())))
             }
             Self::Fee(_, fee) => IterWrap::Fee(Some(fee.transition()).into_iter()),
-            Self::Builtin(..) => IterWrap::Fee(None.into_iter()),
+            Self::Builtin(..) | Self::ProoflessExecution(..) => IterWrap::Fee(None.into_iter()),
         }
     }
 
@@ -476,7 +525,7 @@ impl<N: Network> Transaction<N> {
                 IterWrap::Execute(execution.into_transitions().chain(fee.map(|fee| fee.into_transition())))
             }
             Self::Fee(_, fee) => IterWrap::Fee(Some(fee.into_transition()).into_iter()),
-            Self::Builtin(..) => IterWrap::Fee(None.into_iter()),
+            Self::Builtin(..) | Self::ProoflessExecution(..) => IterWrap::Fee(None.into_iter()),
         }
     }
 
@@ -514,7 +563,12 @@ impl<N: Network> Transaction<N> {
 #[cfg(test)]
 pub mod test_helpers {
     use super::*;
-    use console::{account::PrivateKey, network::MainnetV0, program::ProgramOwner, types::Address};
+    use console::{
+        account::PrivateKey,
+        network::MainnetV0,
+        program::{Identifier, Literal, Plaintext, ProgramID, ProgramOwner},
+        types::Address,
+    };
 
     pub(crate) use super::execution::test_helpers::sample_execution;
 
@@ -660,8 +714,22 @@ pub mod test_helpers {
         Transaction::from_fee(fee).unwrap()
     }
 
-    /// Samples a built-in `transfer_public` transaction from a random signer to a random recipient.
+    /// Samples a built-in transaction of `protocol_vote` from a random signer, with two entries.
     pub fn sample_builtin_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
+        let vote = ProofSwitchVote {
+            network_id: CurrentNetwork::ID,
+            system: ProofSystem::Varuna,
+            action: ProofSwitchVote::ACTION_DISABLE,
+            nonce: rng.random(),
+            expires: rng.random(),
+        };
+        let fields = vote.to_fields::<CurrentNetwork>().unwrap();
+        let entries = (0..2)
+            .map(|_| {
+                let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+                (Address::try_from(&key).unwrap(), key.sign(&fields, rng).unwrap())
+            })
+            .collect();
         let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
         let body = BuiltinBody::new(
             Field::<CurrentNetwork>::rand(rng).into(),
@@ -670,10 +738,32 @@ pub mod test_helpers {
             rng.random_range(0..1_000_000),
             rng.random(),
             Address::try_from(&key).unwrap(),
-            BuiltinAction::TransferPublic { recipient: Uniform::rand(rng), amount: rng.random() },
+            BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(vote, entries).unwrap())),
         )
         .unwrap();
         Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, rng).unwrap()).unwrap()
+    }
+
+    /// Samples a proof-less execution of `credits.aleo/transfer_public` from a random signer to a random
+    /// recipient.
+    pub fn sample_proofless_execution_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
+        let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+        let inputs = vec![
+            Plaintext::from(Literal::Address(Uniform::rand(rng))),
+            Plaintext::from(Literal::U64(U64::new(rng.random()))),
+        ];
+        let function_name = Identifier::from_str("transfer_public").unwrap();
+        let body = ProoflessBody::new(
+            Field::<CurrentNetwork>::rand(rng).into(),
+            Field::<CurrentNetwork>::rand(rng).into(),
+            rng.random_range(1..u32::MAX),
+            rng.random_range(0..1_000_000),
+            rng.random(),
+            Address::try_from(&key).unwrap(),
+            ProoflessCall::new(ProgramID::credits(), 0, function_name, inputs).unwrap(),
+        )
+        .unwrap();
+        Transaction::from_proofless_execution(ProoflessExecution::sign_legacy(body, &key, rng).unwrap()).unwrap()
     }
 }
 
@@ -760,7 +850,11 @@ mod tests {
 
         let builtin = test_helpers::sample_builtin_transaction(rng);
         let roots: Vec<_> = builtin.global_state_roots().collect();
-        assert_eq!(roots, [builtin.builtin().unwrap().body.state_root]);
+        assert_eq!(roots, [builtin.builtin().unwrap().body.header.state_root]);
+
+        let proofless = test_helpers::sample_proofless_execution_transaction(rng);
+        let roots: Vec<_> = proofless.global_state_roots().collect();
+        assert_eq!(roots, [proofless.proofless_execution().unwrap().body.header.state_root]);
 
         for transaction in [
             test_helpers::sample_deployment_transaction(1, 0, false, false, rng),
