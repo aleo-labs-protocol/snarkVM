@@ -23,7 +23,7 @@ pub struct InclusionAssignment<N: Network> {
     serial_number: Field<N>,
     is_record_block_height_reached: bool,
     upgrade_block_height: u32,
-    local_state_root: N::TransactionID,
+    local_state_root: Field<N>,
     is_global: bool,
 }
 
@@ -36,7 +36,7 @@ impl<N: Network> InclusionAssignment<N> {
         serial_number: Field<N>,
         is_record_block_height_reached: bool,
         upgrade_block_height: u32,
-        local_state_root: N::TransactionID,
+        local_state_root: Field<N>,
         is_global: bool,
     ) -> Self {
         Self {
@@ -83,7 +83,7 @@ impl<N: Network> InclusionAssignment<N> {
         let gamma = circuit::Group::<A>::new(circuit::Mode::Private, self.gamma);
 
         // Inject the local state root as `Mode::Public`.
-        let local_state_root = circuit::Field::<A>::new(circuit::Mode::Public, *self.local_state_root);
+        let local_state_root = circuit::Field::<A>::new(circuit::Mode::Public, self.local_state_root);
         // Inject the 'is_global' flag as `Mode::Private`.
         let is_global = circuit::Boolean::<A>::new(circuit::Mode::Private, self.is_global);
 
