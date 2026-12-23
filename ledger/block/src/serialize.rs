@@ -41,7 +41,34 @@ impl<'de, N: Network> Deserialize<'de> for Block<N> {
     /// Deserializes the block from a JSON-string or buffer.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         if deserializer.is_human_readable() {
-            let mut block = serde_json::Value::deserialize(deserializer)?;
+            // Receipts must see their original object keys, including duplicates.
+            struct BlockVisitor<N: Network>(core::marker::PhantomData<N>);
+
+            impl<'de, N: Network> Visitor<'de> for BlockVisitor<N> {
+                type Value = (serde_json::Value, Transactions<N>);
+
+                fn expecting(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+                    f.write_str("a block with a transaction list")
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut fields = serde_json::Map::new();
+                    let mut transactions = None;
+                    while let Some(key) = map.next_key::<String>()? {
+                        if key == "transactions" {
+                            if transactions.is_some() {
+                                return Err(de::Error::duplicate_field("transactions"));
+                            }
+                            transactions = Some(map.next_value()?);
+                        } else if fields.insert(key.clone(), map.next_value()?).is_some() {
+                            return Err(de::Error::custom(format!("Duplicate block field '{key}'")));
+                        }
+                    }
+                    Ok((fields.into(), transactions.ok_or_else(|| de::Error::missing_field("transactions"))?))
+                }
+            }
+            let (mut block, transactions) =
+                deserializer.deserialize_map(BlockVisitor::<N>(core::marker::PhantomData))?;
             let block_hash: N::BlockHash = DeserializeExt::take_from_value::<D>(&mut block, "block_hash")?;
 
             // Recover the block.
@@ -52,7 +79,7 @@ impl<'de, N: Network> Deserialize<'de> for Block<N> {
                 DeserializeExt::take_from_value::<D>(&mut block, "ratifications")?,
                 DeserializeExt::take_from_value::<D>(&mut block, "solutions")?,
                 DeserializeExt::take_from_value::<D>(&mut block, "aborted_solution_ids")?,
-                DeserializeExt::take_from_value::<D>(&mut block, "transactions")?,
+                transactions,
                 DeserializeExt::take_from_value::<D>(&mut block, "aborted_transaction_ids")?,
             )
             .map_err(de::Error::custom)?;

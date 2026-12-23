@@ -26,7 +26,7 @@ impl<N: Network> Subdag<N> {
         // Read the version.
         let version = u8::read_le(&mut reader)?;
         // Ensure the version is valid.
-        if version != 1 {
+        if version != 1 && version != 2 {
             return Err(error(format!("Invalid subdag version ({version})")));
         }
 
@@ -38,6 +38,7 @@ impl<N: Network> Subdag<N> {
         }
         // Read the round certificates.
         let mut subdag = BTreeMap::new();
+        let mut typed = false;
         // The writer emits rounds in `BTreeMap` order, so an encoding whose rounds
         // are not strictly ascending is a second encoding of the same subdag: the
         // map would sort and deduplicate it back into the canonical one.
@@ -60,7 +61,8 @@ impl<N: Network> Subdag<N> {
             // Read the certificates.
             let mut certificates = IndexSet::with_capacity(num_certificates as usize);
             for _ in 0..num_certificates {
-                let cert = BatchCertificate::read_le_with_cache(&mut reader, unchecked, cache)?;
+                let cert = BatchCertificate::read_for_subdag(&mut reader, unchecked, cache)?;
+                typed |= cert.genesis_hash().is_some();
                 certificates.insert(cert);
             }
             // Ensure no certificate was repeated within the round.
@@ -71,8 +73,17 @@ impl<N: Network> Subdag<N> {
             subdag.insert(round, certificates);
         }
 
+        if typed != (version == 2) {
+            return Err(error("Noncanonical subdag version"));
+        }
         // Return the subdag.
-        if unchecked { Ok(Self::from_unchecked(subdag)) } else { Self::from(subdag).map_err(error) }
+        if unchecked {
+            let subdag = Self::from_unchecked(subdag);
+            subdag.check_typed_certificate_structure().map_err(error)?;
+            Ok(subdag)
+        } else {
+            Self::from(subdag).map_err(error)
+        }
     }
 }
 impl<N: Network> FromBytes for Subdag<N> {
@@ -91,7 +102,8 @@ impl<N: Network> ToBytes for Subdag<N> {
     /// Writes the subdag to the buffer.
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         // Write the version.
-        1u8.write_le(&mut writer)?;
+        let typed = self.subdag.values().flatten().any(|c| c.genesis_hash().is_some());
+        (if typed { 2u8 } else { 1u8 }).write_le(&mut writer)?;
         // Write the number of rounds.
         u32::try_from(self.subdag.len()).map_err(error)?.write_le(&mut writer)?;
         // Write the round certificates.
@@ -113,6 +125,61 @@ impl<N: Network> ToBytes for Subdag<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_transparent_certificate_preserves_its_signed_round() -> Result<()> {
+        use console::{
+            account::{P521SigningKey, PrivateKey, ValidatorSigningKey},
+            network::TestnetV0,
+        };
+
+        type N = TestnetV0;
+        let rng = &mut TestRng::fixed(66);
+        let mut scalar = [0; 66];
+        scalar[65] = 12;
+        let author = ValidatorSigningKey::P521(
+            Box::new(P521SigningKey::from_slice(&scalar)?),
+            console::account::KemBinding::ml_kem_768([13; 64]),
+        );
+        let endorser = ValidatorSigningKey::Legacy(PrivateKey::<N>::try_from(Field::from_u64(13))?);
+        let genesis: <N as Network>::BlockHash = Field::<N>::from_u64(14).into();
+        let header = BatchHeader::new_with_signer(
+            &author,
+            genesis,
+            10,
+            15,
+            Field::from_u64(16),
+            IndexSet::new(),
+            [Field::from_u64(17)].into_iter().collect(),
+            rng,
+        )?;
+        let mut header_bytes = header.to_bytes_le()?;
+        let author_offset = 1 + genesis.to_bytes_le()?.len() + Field::<N>::size_in_bytes();
+        assert_eq!(header_bytes[author_offset], 1);
+        for invalid in [0, 2, 128] {
+            header_bytes[author_offset] = invalid;
+            assert!(BatchHeader::<N>::from_bytes_le_unchecked(&header_bytes).is_err());
+        }
+        let vote = header.sign_endorsement(&endorser, genesis, rng)?;
+        let certificate = BatchCertificate::from_with_signatures(header, genesis, [vote])?;
+        let certificates: IndexSet<_> = [certificate].into_iter().collect();
+
+        let subdag = Subdag::from(BTreeMap::from([(10, certificates.clone())]))?;
+        let bytes = subdag.to_bytes_le()?;
+        assert_eq!(bytes[0], 2);
+        let mut alternate = bytes.clone();
+        alternate[0] = 1;
+        assert!(Subdag::<N>::from_bytes_le(&alternate).is_err());
+        assert_eq!(Subdag::<N>::from_bytes_le(&bytes)?, subdag);
+        assert_eq!(Subdag::<N>::from_bytes_le_unchecked(&bytes)?, subdag);
+
+        let wrong_round = Subdag::from_unchecked(BTreeMap::from([(12, certificates)]));
+        let bytes = wrong_round.to_bytes_le()?;
+        assert!(Subdag::<N>::from_bytes_le(&bytes).is_err());
+        assert!(Subdag::<N>::from_bytes_le_unchecked(&bytes).is_err());
+        assert!(serde_json::from_value::<Subdag<N>>(serde_json::to_value(wrong_round)?).is_err());
+        Ok(())
+    }
 
     #[test]
     fn test_bytes() {

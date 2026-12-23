@@ -35,7 +35,19 @@ impl<'de, N: Network> Deserialize<'de> for Subdag<N> {
         if deserializer.is_human_readable() {
             let mut value = serde_json::Value::deserialize(deserializer)?;
 
-            Ok(Self::from(DeserializeExt::take_from_value::<D>(&mut value, "subdag")?).map_err(de::Error::custom)?)
+            let rounds: BTreeMap<u64, Vec<BatchCertificate<N>>> =
+                DeserializeExt::take_from_value::<D>(&mut value, "subdag")?;
+            let typed = rounds.values().flatten().any(|certificate| certificate.genesis_hash().is_some());
+            let mut subdag = BTreeMap::new();
+            for (round, certificates) in rounds {
+                let count = certificates.len();
+                let certificates: IndexSet<_> = certificates.into_iter().collect();
+                if typed && certificates.len() != count {
+                    return Err(de::Error::custom(format!("Duplicate certificate in subdag round {round}")));
+                }
+                subdag.insert(round, certificates);
+            }
+            Self::from(subdag).map_err(de::Error::custom)
         } else {
             FromBytesUncheckedDeserializer::<Self>::deserialize_with_size_encoding(deserializer, "subdag")
         }

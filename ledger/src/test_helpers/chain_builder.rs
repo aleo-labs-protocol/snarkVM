@@ -426,7 +426,7 @@ impl<N: Network> TestChainBuilder<N> {
                 // Check if this batch was an anchor.
                 if round.is_multiple_of(2) {
                     let leader = committee.get_leader(round).unwrap();
-                    if leader == Address::try_from(private_key_1).unwrap() {
+                    if leader == Address::try_from(private_key_1).expect("Validator key").into() {
                         created_anchor = true;
                     }
                 }

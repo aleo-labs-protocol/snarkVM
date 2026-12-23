@@ -145,7 +145,7 @@ fn test_atomicity_check_uses_prefix_latest_block() {
     // making it a late-arriving *leader* certificate that will appear in block 2's subdag.
     let leader = builder.ledger().get_committee_lookback_for_round(2).unwrap().unwrap().get_leader(2).unwrap();
     let skip_idx = (0..builder.private_keys().len())
-        .find(|&idx| builder.validator_address(idx) == leader)
+        .find(|&idx| leader == builder.validator_address(idx).into())
         .expect("Leader not found for round 2");
     let block1 = builder
         .generate_block_with_opts(GenerateBlockOptions { skip_nodes: vec![skip_idx], ..Default::default() }, rng)

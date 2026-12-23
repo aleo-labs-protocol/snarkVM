@@ -430,6 +430,10 @@ mod tests {
             indexmap!( ArgumentLocator::new(true, index) => indexmap!( literal.clone() => range )),
         );
 
+        let inputs = [Plaintext::from(literal.clone())];
+        assert!(restrictions.is_call_restricted(&program_id, &function_id, &inputs, 10));
+        assert!(!restrictions.is_call_restricted(&program_id, &function_id, &inputs, 20));
+        assert!(!restrictions.is_call_restricted(&program_id, &function_id, &["41i8".parse().expect("valid i8")], 10));
         let input = Input::Public(rng.random(), Some(literal.into()));
         let transition =
             Transition::new(program_id, function_id, vec![input], vec![], rng.random(), rng.random(), rng.random())
@@ -439,6 +443,12 @@ mod tests {
         assert!(restrictions.is_argument_restricted(&transition, 15));
         assert!(!restrictions.is_argument_restricted(&transition, 20));
         assert!(!restrictions.is_argument_restricted(&transition, 25));
+        for tip in [9, 10, 19, 20] {
+            assert_eq!(
+                restrictions.is_call_restricted(&program_id, &function_id, &inputs, tip),
+                restrictions.is_argument_restricted(&transition, tip),
+            );
+        }
     }
 
     #[test]

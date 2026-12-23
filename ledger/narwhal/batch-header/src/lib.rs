@@ -24,8 +24,21 @@ mod serialize;
 mod string;
 mod to_id;
 
+#[doc(hidden)]
+pub use bytes::BatchFrame;
+
 use console::{
-    account::{Address, ComputeKeyCache, PrivateKey, Signature},
+    account::{
+        Address,
+        ComputeKeyCache,
+        PrivateKey,
+        Signature,
+        TAddress,
+        ValidatorIdentity,
+        ValidatorSignature,
+        ValidatorSigningContext,
+        ValidatorSigningKey,
+    },
     prelude::*,
     types::Field,
 };
@@ -39,7 +52,7 @@ pub struct BatchHeader<N: Network> {
     /// committee ID, and previous batch certificate IDs.
     batch_id: Field<N>,
     /// The author of the batch.
-    author: Address<N>,
+    author: ValidatorIdentity<N>,
     /// The round number.
     round: u64,
     /// The timestamp.
@@ -51,7 +64,9 @@ pub struct BatchHeader<N: Network> {
     /// The batch certificate IDs of the previous round.
     previous_certificate_ids: IndexSet<Field<N>>,
     /// The signature of the batch ID from the creator.
-    signature: Signature<N>,
+    signature: ValidatorSignature<N>,
+    /// The genesis hash signed by a transparent author.
+    genesis: Option<N::BlockHash>,
 }
 
 impl<N: Network> BatchHeader<N> {
@@ -91,27 +106,7 @@ impl<N: Network> BatchHeader<N> {
         previous_certificate_ids: IndexSet<Field<N>>,
         rng: &mut R,
     ) -> Result<Self> {
-        match round {
-            0 | 1 => {
-                // If the round is zero or one, then there should be no previous certificate IDs.
-                ensure!(previous_certificate_ids.is_empty(), "Invalid round number, must not have certificates");
-            }
-            // If the round is not zero and not one, then there should be at least one previous certificate ID.
-            _ => ensure!(!previous_certificate_ids.is_empty(), "Invalid round number, must have certificates"),
-        }
-
-        // Ensure that the number of transmissions is within bounds.
-        ensure!(
-            transmission_ids.len() <= Self::MAX_TRANSMISSIONS_PER_BATCH,
-            "Invalid number of transmission IDs ({})",
-            transmission_ids.len()
-        );
-        // Ensure that the number of previous certificate IDs is within bounds.
-        ensure!(
-            previous_certificate_ids.len() <= N::LATEST_MAX_CERTIFICATES() as usize,
-            "Invalid number of previous certificate IDs ({})",
-            previous_certificate_ids.len()
-        );
+        Self::check_batch_bounds(round, &transmission_ids, &previous_certificate_ids)?;
 
         // Retrieve the address.
         let author = Address::try_from(private_key)?;
@@ -127,16 +122,16 @@ impl<N: Network> BatchHeader<N> {
         // Sign the preimage.
         let signature = private_key.sign(&[batch_id], rng)?;
         // Return the batch header.
-        Ok(Self {
-            batch_id,
+        Ok(Self::from_unchecked(
             author,
+            batch_id,
             round,
             timestamp,
             committee_id,
             transmission_ids,
             previous_certificate_ids,
             signature,
-        })
+        ))
     }
 
     /// Initializes a new batch header.
@@ -175,27 +170,7 @@ impl<N: Network> BatchHeader<N> {
         signature: Signature<N>,
         cache: Option<&ComputeKeyCache<N>>,
     ) -> Result<Self> {
-        match round {
-            0 | 1 => {
-                // If the round is zero or one, then there should be no previous certificate IDs.
-                ensure!(previous_certificate_ids.is_empty(), "Invalid round number, must not have certificates");
-            }
-            // If the round is not zero and not one, then there should be at least one previous certificate ID.
-            _ => ensure!(!previous_certificate_ids.is_empty(), "Invalid round number, must have certificates"),
-        }
-
-        // Ensure that the number of transmissions is within bounds.
-        ensure!(
-            transmission_ids.len() <= Self::MAX_TRANSMISSIONS_PER_BATCH,
-            "Invalid number of transmission IDs ({})",
-            transmission_ids.len()
-        );
-        // Ensure that the number of previous certificate IDs is within bounds.
-        ensure!(
-            previous_certificate_ids.len() <= N::LATEST_MAX_CERTIFICATES() as usize,
-            "Invalid number of previous certificate IDs ({})",
-            previous_certificate_ids.len()
-        );
+        Self::check_batch_bounds(round, &transmission_ids, &previous_certificate_ids)?;
 
         // Compute the batch ID.
         let batch_id = Self::compute_batch_id(
@@ -238,7 +213,162 @@ impl<N: Network> BatchHeader<N> {
         signature: Signature<N>,
     ) -> Self {
         // Return the batch header.
-        Self { author, batch_id, round, timestamp, committee_id, transmission_ids, previous_certificate_ids, signature }
+        Self {
+            author: ValidatorIdentity::Legacy(author),
+            batch_id,
+            round,
+            timestamp,
+            committee_id,
+            transmission_ids,
+            previous_certificate_ids,
+            signature: ValidatorSignature::Legacy(signature),
+            genesis: None,
+        }
+    }
+}
+
+impl<N: Network> BatchHeader<N> {
+    fn check_batch_bounds(
+        round: u64,
+        transmission_ids: &IndexSet<TransmissionID<N>>,
+        previous_certificate_ids: &IndexSet<Field<N>>,
+    ) -> Result<()> {
+        match round {
+            0 | 1 => {
+                // If the round is zero or one, then there should be no previous certificate IDs.
+                ensure!(previous_certificate_ids.is_empty(), "Invalid round number, must not have certificates");
+            }
+            // If the round is not zero and not one, then there should be at least one previous certificate ID.
+            _ => ensure!(!previous_certificate_ids.is_empty(), "Invalid round number, must have certificates"),
+        }
+
+        // Ensure that the number of transmissions is within bounds.
+        ensure!(
+            transmission_ids.len() <= Self::MAX_TRANSMISSIONS_PER_BATCH,
+            "Invalid number of transmission IDs ({})",
+            transmission_ids.len()
+        );
+        // Ensure that the number of previous certificate IDs is within bounds.
+        ensure!(
+            previous_certificate_ids.len() <= N::LATEST_MAX_CERTIFICATES() as usize,
+            "Invalid number of previous certificate IDs ({})",
+            previous_certificate_ids.len()
+        );
+
+        Ok(())
+    }
+
+    /// Creates a batch header using a legacy or transparent validator.
+    pub fn new_with_signer<R: Rng + CryptoRng>(
+        key: &ValidatorSigningKey<N>,
+        genesis: N::BlockHash,
+        round: u64,
+        timestamp: i64,
+        committee_id: Field<N>,
+        transmission_ids: IndexSet<TransmissionID<N>>,
+        previous_certificate_ids: IndexSet<Field<N>>,
+        rng: &mut R,
+    ) -> Result<Self> {
+        if let ValidatorSigningKey::Legacy(key) = key {
+            return Self::new(key, round, timestamp, committee_id, transmission_ids, previous_certificate_ids, rng);
+        }
+
+        Self::check_batch_bounds(round, &transmission_ids, &previous_certificate_ids)?;
+        let author = key.identity()?;
+        let batch_preimage = Self::encode_batch_contents(
+            Some(genesis),
+            author,
+            round,
+            timestamp,
+            committee_id,
+            &transmission_ids,
+            &previous_certificate_ids,
+        )?;
+        let batch_id = N::hash_bhp1024(&batch_preimage.to_bits_le())?;
+        let signature = key.sign(&ValidatorSigningContext::BatchAuthor { batch_id }, rng)?;
+        Ok(Self {
+            author,
+            batch_id,
+            round,
+            timestamp,
+            committee_id,
+            transmission_ids,
+            previous_certificate_ids,
+            signature,
+            genesis: Some(genesis),
+        })
+    }
+
+    /// Creates and verifies a transparent batch header from its signed data.
+    fn from_transparent(
+        author: ValidatorIdentity<N>,
+        genesis: N::BlockHash,
+        round: u64,
+        timestamp: i64,
+        committee_id: Field<N>,
+        transmission_ids: IndexSet<TransmissionID<N>>,
+        previous_certificate_ids: IndexSet<Field<N>>,
+        signature: ValidatorSignature<N>,
+    ) -> Result<Self> {
+        ensure!(signature.as_legacy().is_none(), "Invalid transparent batch author signature");
+        Self::check_batch_bounds(round, &transmission_ids, &previous_certificate_ids)?;
+        let batch_preimage = Self::encode_batch_contents(
+            Some(genesis),
+            author,
+            round,
+            timestamp,
+            committee_id,
+            &transmission_ids,
+            &previous_certificate_ids,
+        )?;
+        let batch_id = N::hash_bhp1024(&batch_preimage.to_bits_le())?;
+        let identity = signature.verify(&ValidatorSigningContext::BatchAuthor { batch_id })?;
+        ensure!(identity == author, "Batch author does not match its signing key");
+        Ok(Self {
+            author,
+            batch_id,
+            round,
+            timestamp,
+            committee_id,
+            transmission_ids,
+            previous_certificate_ids,
+            signature,
+            genesis: Some(genesis),
+        })
+    }
+
+    /// Signs an endorsement of this batch.
+    pub fn sign_endorsement<R: Rng + CryptoRng>(
+        &self,
+        key: &ValidatorSigningKey<N>,
+        genesis: N::BlockHash,
+        rng: &mut R,
+    ) -> Result<ValidatorSignature<N>> {
+        self.check_genesis(genesis)?;
+        key.sign(&ValidatorSigningContext::BatchEndorsement { batch_id: self.batch_id }, rng)
+    }
+
+    /// Verifies an endorsement and returns its exact validator identity.
+    pub fn verify_endorsement(
+        &self,
+        signature: &ValidatorSignature<N>,
+        genesis: N::BlockHash,
+    ) -> Result<ValidatorIdentity<N>> {
+        self.check_genesis(genesis)?;
+        signature.verify(&ValidatorSigningContext::BatchEndorsement { batch_id: self.batch_id })
+    }
+
+    /// Verifies the author of a batch against the supplied genesis.
+    pub fn verify_author(&self, genesis: N::BlockHash) -> Result<()> {
+        self.check_genesis(genesis)?;
+        ensure!(self.to_id()? == self.batch_id, "Invalid batch ID");
+        self.signature.verify_for(&self.author, &ValidatorSigningContext::BatchAuthor { batch_id: self.batch_id })
+    }
+
+    /// Checks that this batch's author belongs to the supplied chain.
+    pub fn check_genesis(&self, genesis: N::BlockHash) -> Result<()> {
+        ensure!(self.genesis_hash().is_none_or(|signed_genesis| signed_genesis == genesis), "Incorrect batch genesis");
+        Ok(())
     }
 }
 
@@ -249,7 +379,7 @@ impl<N: Network> BatchHeader<N> {
     }
 
     /// Returns the author.
-    pub const fn author(&self) -> Address<N> {
+    pub const fn author(&self) -> ValidatorIdentity<N> {
         self.author
     }
 
@@ -278,9 +408,32 @@ impl<N: Network> BatchHeader<N> {
         &self.previous_certificate_ids
     }
 
-    /// Returns the signature.
-    pub const fn signature(&self) -> &Signature<N> {
+    /// Returns the author's legacy Schnorr signature, if present.
+    pub fn signature(&self) -> Option<&Signature<N>> {
+        self.signature.as_legacy()
+    }
+
+    /// Returns the author's signature with its signing scheme.
+    pub const fn validator_signature(&self) -> &ValidatorSignature<N> {
         &self.signature
+    }
+
+    /// Returns the exact transparent origin of the author, if present.
+    pub fn author_origin(&self) -> Option<&TAddress> {
+        match &self.author {
+            ValidatorIdentity::Transparent(origin) => Some(origin),
+            _ => None,
+        }
+    }
+
+    /// Returns the author's typed identity.
+    pub fn author_identity(&self) -> ValidatorIdentity<N> {
+        self.author
+    }
+
+    /// Returns the genesis hash carried by the versioned batch header.
+    pub fn genesis_hash(&self) -> Option<N::BlockHash> {
+        self.genesis
     }
 }
 

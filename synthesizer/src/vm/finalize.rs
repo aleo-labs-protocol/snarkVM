@@ -1747,7 +1747,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             consensus_config_value_by_version!(N, TRANSACTION_SPEND_LIMIT, consensus_version).unwrap();
 
         // Abort duplicate, overspending, invalid, or disallowed transactions before verification.
+        let mut intent_ids = HashSet::new();
         for transaction in transactions.iter() {
+            if transaction.is_proofless() && !intent_ids.insert(transaction.id()) {
+                aborted_transactions.push((*transaction, "Duplicate proof-less transaction ID".to_string()));
+                continue;
+            }
             match self.should_abort_transaction(
                 transaction,
                 &candidate_transaction_details,
@@ -1858,7 +1863,63 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             })
             .collect();
 
-        self.ensure_committee_size_after_bonds(state, store, bond_validator_addresses)
+        let program_id = ProgramID::credits();
+        let bond_public = Identifier::from_str("bond_public")?;
+        let is_bond_public = |transition: &snarkvm_ledger_block::Transition<N>| {
+            transition.program_id() == &program_id && transition.function_name() == &bond_public
+        };
+        if N::identities_active(state.block_height())
+            && (!bond_validator_addresses.is_empty() || execution.transitions().any(is_bond_public))
+        {
+            let validator_key: Identifier<N> = "validator".parse()?;
+            let program_edition = self.process().get_latest_edition_for_program(&program_id);
+            for transition in execution.transitions() {
+                let address_count = match (transition.is_bond_validator(), is_bond_public(transition)) {
+                    (true, _) => 1,
+                    (_, true) => 2,
+                    _ => continue,
+                };
+                let Some(arguments) = transition.outputs().first().and_then(|output| match output {
+                    Output::Future(_, Some(future)) => future.arguments().get(..address_count),
+                    _ => None,
+                }) else {
+                    indexed_finalize_bail!(
+                        Some((program_id, program_edition)),
+                        Some(*transition.function_name()),
+                        "Missing legacy staking finalize arguments"
+                    );
+                };
+                for (index, argument) in arguments.iter().enumerate() {
+                    let Argument::Plaintext(Plaintext::Literal(Literal::Address(address), _)) = argument else {
+                        indexed_finalize_bail!(
+                            Some((program_id, program_edition)),
+                            Some(*transition.function_name()),
+                            "Invalid legacy staking address"
+                        );
+                    };
+                    if index == 0
+                        && let Some(Value::Plaintext(Plaintext::Struct(fields, _))) = store.get_value_speculative(
+                            program_id,
+                            "bonded".parse()?,
+                            &Plaintext::from(Literal::Address(*address)),
+                        )?
+                        && matches!(fields.get(&validator_key), Some(Plaintext::Literal(Literal::Transparent(_), _)))
+                    {
+                        indexed_finalize_bail!(
+                            Some((program_id, program_edition)),
+                            Some(*transition.function_name()),
+                            "Legacy staking address '{address}' already has a native staking position"
+                        );
+                    }
+                }
+            }
+        }
+
+        self.ensure_committee_size_after_bonds(
+            state,
+            store,
+            bond_validator_addresses.into_iter().map(snarkvm_ledger_block::BuiltinAddress::Legacy).collect(),
+        )
     }
 
     /// Ensures that the `credits.aleo/bond_validator` calls of the given validators do not grow the
@@ -1868,7 +1929,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         &self,
         state: FinalizeGlobalState,
         store: &FinalizeStore<N, C::FinalizeStorage>,
-        bond_validator_addresses: HashSet<Address<N>>,
+        bond_validator_addresses: HashSet<snarkvm_ledger_block::BuiltinAddress<N>>,
     ) -> Result<(), IndexedFinalizeError<N, Command<N>>> {
         // Construct the program ID.
         let program_id = ProgramID::from_str("credits.aleo")?;
@@ -1886,7 +1947,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     .into_iter()
                     .map(|(key, _)| match key {
                         // Extract the address from the key.
-                        Plaintext::Literal(Literal::Address(address), _) => Ok(address),
+                        Plaintext::Literal(Literal::Address(address), _) => {
+                            Ok(snarkvm_ledger_block::BuiltinAddress::Legacy(address))
+                        }
+                        Plaintext::Literal(Literal::Transparent(address), _)
+                            if N::identities_active(state.block_height()) =>
+                        {
+                            Ok(snarkvm_ledger_block::BuiltinAddress::Transparent(address))
+                        }
                         _ => Err(anyhow!("Invalid committee key (missing address) - {key}")),
                     })
                     .collect::<Result<HashSet<_>>>()
@@ -2027,7 +2095,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     // Check that `committee` is consistent with `stake_per_validator`.
                     for (validator_address, amount) in &stake_per_validator {
                         // Retrieve the expected validator stake from the committee.
-                        let Some((expected_amount, _, _)) = committee.members().get(*validator_address) else {
+                        let Some((expected_amount, _, _)) =
+                            committee.members().get(&console::account::ValidatorIdentity::Legacy(**validator_address))
+                        else {
                             bail!(
                                 "Ratify::Genesis(..) found a validator in the bonded balances that is not in the committee"
                             )
@@ -2051,7 +2121,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             IndexMap::with_capacity(bonded_balances.len()),
                         ),
                         |(mut stakers, mut withdrawal_addresses), (staker, (validator, withdrawal_address, amount))| {
-                            stakers.insert(*staker, (*validator, *amount));
+                            stakers.insert((*staker).into(), ((*validator).into(), *amount));
                             withdrawal_addresses.insert(*staker, *withdrawal_address);
                             (stakers, withdrawal_addresses)
                         },
@@ -2086,7 +2156,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         store.update_key_value(
                             program_id,
                             metadata_mapping,
-                            Plaintext::from_str("aleo1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq3ljyzc")?,
+                            Plaintext::from_str(COMMITTEE_COUNT_KEY)?,
                             Value::from_str(&format!("{}u32", committee.num_members()))?,
                         )?,
                     ]);
@@ -2097,7 +2167,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         store.update_key_value(
                             program_id,
                             metadata_mapping,
-                            Plaintext::from_str("aleo1qgqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqanmpl0")?,
+                            Plaintext::from_str(DELEGATOR_COUNT_KEY)?,
                             Value::from_str(&format!(
                                 "{}u32",
                                 bonded_balances.len().saturating_sub(committee.num_members())
@@ -2171,16 +2241,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     let current_committee_map = store.get_mapping_speculative(program_id, committee_mapping)?;
                     // Retrieve the delegator mapping from storage.
                     let current_delegator_map = store.get_mapping_speculative(program_id, delegated_mapping)?;
-                    // Convert the committee mapping into a committee.
-                    let current_committee = committee_and_delegated_maps_into_committee(
-                        state.block_round(),
-                        current_committee_map,
-                        current_delegator_map,
-                    )?;
                     // Retrieve the bonded mapping from storage.
                     let current_bonded_map = store.get_mapping_speculative(program_id, bonded_mapping)?;
-                    // Convert the bonded map into stakers.
-                    let current_stakers = bonded_map_into_stakers(current_bonded_map)?;
+                    let (current_committee, current_stakers) = StakingMappings {
+                        committee: current_committee_map,
+                        delegated: current_delegator_map,
+                        bonded: current_bonded_map,
+                    }
+                    .into_stakes(state.block_round(), N::identities_active(state.block_height()))?;
 
                     // Ensure the committee matches the bonded mapping.
                     ensure_stakers_matches(&current_committee, &current_stakers)?;
@@ -2195,8 +2263,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     let next_committee = to_next_committee(&current_committee, state.block_round(), &next_delegated)?;
 
                     // Construct the next committee map, the next bonded map, and the next delegated map.
-                    let (next_committee_map, next_bonded_map, next_delegated_map) =
+                    let (committee, bonded, delegated) =
                         to_next_committee_bonded_delegated_map(&next_committee, &next_stakers, &next_delegated);
+                    let next_maps = StakingMappings { committee, bonded, delegated };
 
                     // Insert the next committee into storage.
                     store.committee_store().insert(state.block_height(), next_committee)?;
@@ -2208,8 +2277,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         let height = state.block_height();
                         let written = (|| -> Result<()> {
                             let history = History::new(N::ID, store.storage_mode());
-                            history.store_mapping(height, MappingName::Delegated, &next_delegated_map)?;
-                            history.store_mapping(height, MappingName::Bonded, &next_bonded_map)?;
+                            history.store_mapping(height, MappingName::Delegated, &next_maps.delegated)?;
+                            history.store_mapping(height, MappingName::Bonded, &next_maps.bonded)?;
                             let metadata_mapping = Identifier::from_str("metadata")?;
                             let metadata_map = store.get_mapping_speculative(program_id, metadata_mapping)?;
                             history.store_mapping(height, MappingName::Metadata, &metadata_map)?;
@@ -2231,13 +2300,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     // Store the finalize operations for updating the committee and bonded mapping.
                     finalize_operations.extend(&[
                         // Replace the committee mapping in storage.
-                        store.replace_mapping(program_id, committee_mapping, next_committee_map)?,
+                        store.replace_mapping(program_id, committee_mapping, next_maps.committee)?,
                         // Replace the delegated mapping in storage.
-                        store.replace_mapping(program_id, delegated_mapping, next_delegated_map)?,
+                        store.replace_mapping(program_id, delegated_mapping, next_maps.delegated)?,
                         // Replace the bonded mapping in storage.
-                        store.replace_mapping(program_id, bonded_mapping, next_bonded_map)?,
+                        store.replace_mapping(program_id, bonded_mapping, next_maps.bonded)?,
                     ]);
-
                     // Set the block reward ratification flag.
                     is_block_reward_ratified = true;
                 }
@@ -2833,6 +2901,285 @@ finalize transfer_public:
             confirmed_transactions[0],
             reject(0, &bond_validator_transaction, confirmed_transactions[0].finalize_operations())
         );
+    }
+
+    #[cfg(all(feature = "dev-network", not(feature = "rocks")))]
+    #[test]
+    fn test_mixed_staking_caps_follow_candidate_order() -> Result<()> {
+        use console::{
+            account::{MlDsa65SigningKey, TAddress},
+            types::U32,
+        };
+        use snarkvm_ledger_block::{BuiltinAddress, IntentAction, IntentBody, SignedIntent};
+
+        let rng = &mut TestRng::fixed(240);
+        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        let cap = consensus_config_value!(CurrentNetwork, MAX_CERTIFICATES, height).context("Missing committee cap")?;
+        let legacy = ProgramID::credits();
+        let metadata = "metadata".parse()?;
+        let committee = "committee".parse()?;
+        let account = "account".parse()?;
+        let legacy_delegators: Plaintext<CurrentNetwork> = DELEGATOR_COUNT_KEY.parse()?;
+        let legacy_key = PrivateKey::<CurrentNetwork>::new(rng)?;
+        let legacy_address = Address::try_from(&legacy_key)?;
+        let withdrawal = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng)?)?;
+        let native_key = MlDsa65SigningKey::from_seed(&[43; 32]);
+        let native_address = TAddress::from_ml_dsa_65_public_key(&native_key.public_key())?;
+        let native_target = TAddress::from_ml_dsa_65_public_key(&MlDsa65SigningKey::from_seed(&[44; 32]).public_key())?;
+
+        for delegation in [false, true] {
+            let prepare_vm = |rng: &mut TestRng| -> Result<VM<CurrentNetwork, LedgerType>> {
+                let vm = test_helpers::sample_vm_with_genesis_block();
+                let store = vm.finalize_store();
+                let balance = Value::from(Plaintext::from(Literal::U64(U64::new(2 * MIN_VALIDATOR_STAKE))));
+                store.update_key_value(
+                    legacy,
+                    account,
+                    Plaintext::from(Literal::Address(legacy_address)),
+                    balance.clone(),
+                )?;
+                store.update_key_value(legacy, account, transparent_staker_key(native_address), balance)?;
+                if delegation {
+                    let count = Value::from(Plaintext::from(Literal::U32(U32::new(MAX_DELEGATORS - 1))));
+                    store.update_key_value(legacy, metadata, legacy_delegators.clone(), count)?;
+                } else {
+                    let member =
+                        Value::from("{ is_open: true, commission: 0u8 }".parse::<Plaintext<CurrentNetwork>>()?);
+                    let occupied = store.get_mapping_confirmed(legacy, committee)?.len();
+                    for _ in occupied..usize::from(cap - 1) {
+                        let address = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng)?)?;
+                        store.update_key_value(
+                            legacy,
+                            committee,
+                            Plaintext::from(Literal::Address(address)),
+                            member.clone(),
+                        )?;
+                    }
+                    let key = "aleo1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq3ljyzc".parse()?;
+                    let count = Value::from(Plaintext::from(Literal::U32(U32::new(u32::from(cap - 1)))));
+                    store.update_key_value(legacy, metadata, key, count)?;
+                }
+                Ok(vm)
+            };
+            let vm = prepare_vm(rng)?;
+            let (function, inputs, action) = if delegation {
+                let legacy_committee = vm.finalize_store().get_mapping_confirmed(legacy, committee)?;
+                let (validator, _) = legacy_committee.first().context("Missing open genesis validator")?;
+                (
+                    "bond_public",
+                    [validator.to_string(), withdrawal.to_string(), format!("{MIN_DELEGATOR_STAKE}u64")],
+                    IntentAction::bond_public(
+                        BuiltinAddress::Transparent(native_target),
+                        BuiltinAddress::Transparent(native_address),
+                        MIN_DELEGATOR_STAKE,
+                    ),
+                )
+            } else {
+                (
+                    "bond_validator",
+                    [withdrawal.to_string(), format!("{MIN_VALIDATOR_STAKE}u64"), "0u8".to_owned()],
+                    IntentAction::bond_validator(BuiltinAddress::Transparent(native_target), MIN_VALIDATOR_STAKE, 0),
+                )
+            };
+            let inputs = inputs.iter().map(|value| value.parse()).collect::<Result<Vec<Value<CurrentNetwork>>>>()?;
+            let legacy_tx = vm.execute(&legacy_key, ("credits.aleo", function), inputs.iter(), None, 1, None, rng)?;
+            let mut body = IntentBody {
+                network: CurrentNetwork::ID,
+                genesis: vm.block_store().get_block_hash(0)?.context("Missing genesis")?,
+                state_root: vm.block_store().current_state_root(),
+                expires_at: height + 1,
+                base_fee: 0,
+                priority_fee: 1,
+                salt: [u8::from(delegation); 32],
+                signer: BuiltinAddress::Transparent(native_address),
+                action,
+            };
+            body.base_fee = body.minimum_base_fee()?;
+            let signed = SignedIntent::sign_ml_dsa_65(body, &native_key)?;
+            let native_tx = Transaction::from_intent(signed)?;
+
+            for (vm, native_first) in [(vm, false), (prepare_vm(rng)?, true)] {
+                vm.check_transaction(&legacy_tx, None, rng)?;
+                vm.check_proofless_execution_for_next_block(
+                    &native_tx,
+                    native_tx.proofless_execution().context("Expected a staking call")?,
+                    None,
+                    height - 1,
+                )?;
+                let (first, second) = if native_first { (&native_tx, &legacy_tx) } else { (&legacy_tx, &native_tx) };
+                let state = sample_finalize_state(height);
+                let solutions = Solutions::from(None);
+                let (ratifications, confirmed, aborted, ratified_ops) = vm.atomic_speculate(
+                    state,
+                    CurrentNetwork::BLOCK_TIME as i64,
+                    None,
+                    vec![],
+                    solutions.clone(),
+                    vec![first.clone(), second.clone()],
+                    BlockControls::default(),
+                )?;
+                assert!(aborted.is_empty());
+                let [accepted, rejected] = confirmed.as_slice() else {
+                    bail!("Expected both candidates to be confirmed")
+                };
+                assert!(accepted.is_accepted());
+                assert_eq!(accepted.id(), first.id());
+                assert!(rejected.is_rejected());
+                assert_eq!(rejected.to_unconfirmed_transaction_id()?, second.id());
+                assert_eq!(rejected.num_finalize(), 1);
+
+                let transactions = confirmed.into_iter().collect();
+                assert_eq!(vm.finalize(state, &ratifications, &solutions, &transactions)?, ratified_ops);
+                let store = vm.finalize_store();
+                if delegation {
+                    let value = store.get_value_confirmed(legacy, metadata, &legacy_delegators)?;
+                    assert_eq!(value, Some(Value::from(Literal::U32(U32::new(MAX_DELEGATORS)))));
+                } else {
+                    assert_eq!(store.get_mapping_confirmed(legacy, committee)?.len(), usize::from(cap));
+                }
+                let mapping = if delegation { "bonded".parse()? } else { committee };
+                assert_eq!(
+                    store.get_value_confirmed(legacy, mapping, &transparent_staker_key(native_address))?.is_some(),
+                    native_first
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "dev-network", not(feature = "rocks")))]
+    #[test]
+    #[ignore = "slow"]
+    fn test_mixed_legacy_bond_exclusivity_follows_candidate_order() -> Result<()> {
+        use console::account::{MlDsa65SigningKey, TAddress};
+        use snarkvm_ledger_block::{BuiltinAddress, IntentAction, IntentBody, SignedIntent};
+
+        let rng = &mut TestRng::fixed(1200);
+        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        let legacy = ProgramID::credits();
+        let account = "account".parse()?;
+        let bonded = "bonded".parse()?;
+        let staker_key = PrivateKey::<CurrentNetwork>::new(rng)?;
+        let staker = Address::try_from(&staker_key)?;
+        let withdrawal = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng)?)?;
+        let validator_key = MlDsa65SigningKey::from_seed(&[45; 32]);
+        let validator = TAddress::from_ml_dsa_65_public_key(&validator_key.public_key())?;
+        let validator_withdrawal =
+            TAddress::from_ml_dsa_65_public_key(&MlDsa65SigningKey::from_seed(&[46; 32]).public_key())?;
+        let legacy_staker_key = Plaintext::from(Literal::Address(staker));
+        let native_staker_key = mixed_staker_key(BuiltinAddress::Legacy(staker))?;
+
+        for delegate in [false, true] {
+            let vm = test_helpers::sample_vm_with_genesis_block();
+            let store = vm.finalize_store();
+            let balance = Value::from(Literal::U64(U64::new(2 * MIN_VALIDATOR_STAKE)));
+            store.update_key_value(legacy, account, legacy_staker_key.clone(), balance.clone())?;
+            store.update_key_value(legacy, account, transparent_staker_key(validator), balance)?;
+
+            let (function, inputs) = if delegate {
+                let committee = store.get_mapping_confirmed(legacy, "committee".parse()?)?;
+                let (validator, _) = committee.first().context("Missing genesis validator")?;
+                ("bond_public", [validator.to_string(), withdrawal.to_string(), format!("{MIN_DELEGATOR_STAKE}u64")])
+            } else {
+                ("bond_validator", [withdrawal.to_string(), format!("{MIN_VALIDATOR_STAKE}u64"), "0u8".to_owned()])
+            };
+            let inputs = inputs.iter().map(|input| input.parse()).collect::<Result<Vec<Value<CurrentNetwork>>>>()?;
+            let legacy_tx = vm.execute(&staker_key, ("credits.aleo", function), inputs.iter(), None, 1, None, rng)?;
+            vm.check_transaction(&legacy_tx, None, rng)?;
+
+            let genesis = vm.block_store().get_block_hash(0)?.context("Missing genesis")?;
+            let body = |signer, action, salt| -> Result<IntentBody<CurrentNetwork>> {
+                let mut body = IntentBody {
+                    network: CurrentNetwork::ID,
+                    genesis,
+                    state_root: vm.block_store().current_state_root(),
+                    expires_at: height + 1,
+                    base_fee: 0,
+                    priority_fee: 1,
+                    salt: [salt; 32],
+                    signer,
+                    action,
+                };
+                body.base_fee = body.minimum_base_fee()?;
+                Ok(body)
+            };
+            let registration = Transaction::from_intent(SignedIntent::sign_ml_dsa_65(
+                body(
+                    BuiltinAddress::Transparent(validator),
+                    IntentAction::bond_validator(
+                        BuiltinAddress::Transparent(validator_withdrawal),
+                        MIN_VALIDATOR_STAKE,
+                        12,
+                    ),
+                    1,
+                )?,
+                &validator_key,
+            )?)?;
+            let native_tx = Transaction::from_intent(SignedIntent::sign_legacy(
+                body(
+                    BuiltinAddress::Legacy(staker),
+                    IntentAction::bond_public(
+                        BuiltinAddress::Transparent(validator),
+                        BuiltinAddress::Legacy(staker),
+                        MIN_DELEGATOR_STAKE,
+                    ),
+                    2,
+                )?,
+                &staker_key,
+                rng,
+            )?)?;
+            let unbond_tx = Transaction::from_intent(SignedIntent::sign_legacy(
+                body(
+                    BuiltinAddress::Legacy(staker),
+                    IntentAction::unbond_public(BuiltinAddress::Legacy(staker), MIN_DELEGATOR_STAKE),
+                    3,
+                )?,
+                &staker_key,
+                rng,
+            )?)?;
+
+            for (native_first, unbond_before_legacy) in [(false, false), (true, true), (true, false)] {
+                let (first, second) = if native_first { (&native_tx, &legacy_tx) } else { (&legacy_tx, &native_tx) };
+                let mut candidates = vec![registration.clone(), first.clone()];
+                if unbond_before_legacy {
+                    candidates.push(unbond_tx.clone());
+                }
+                candidates.push(second.clone());
+                let candidate_count = candidates.len();
+                let state = sample_finalize_state(height);
+                let solutions = Solutions::from(None);
+                let (ratifications, confirmed, aborted, ratified_ops) = vm.atomic_speculate(
+                    state,
+                    CurrentNetwork::BLOCK_TIME as i64,
+                    None,
+                    vec![],
+                    solutions.clone(),
+                    candidates,
+                    BlockControls::default(),
+                )?;
+                assert!(aborted.is_empty());
+                assert_eq!(confirmed.len(), candidate_count);
+                assert!(confirmed[0].is_accepted());
+                assert!(confirmed[1].is_accepted());
+                assert_eq!(confirmed[1].id(), first.id());
+                if unbond_before_legacy {
+                    assert!(confirmed[2].is_accepted());
+                    assert_eq!(confirmed[2].id(), unbond_tx.id());
+                }
+                let rejected = confirmed.last().context("Missing second bond receipt")?;
+                assert!(rejected.is_rejected());
+                assert_eq!(rejected.to_unconfirmed_transaction_id()?, second.id());
+                assert_eq!(rejected.num_finalize(), 1);
+
+                if native_first && !unbond_before_legacy {
+                    let transactions = confirmed.into_iter().collect();
+                    assert_eq!(vm.finalize(state, &ratifications, &solutions, &transactions)?, ratified_ops);
+                    assert_eq!(legacy_staker_key, native_staker_key);
+                    assert!(store.get_value_confirmed(legacy, bonded, &legacy_staker_key)?.is_some());
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

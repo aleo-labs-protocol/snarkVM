@@ -18,18 +18,34 @@ use super::*;
 impl<N: Network> Committee<N> {
     /// Returns the committee ID.
     pub fn to_id(&self) -> Result<Field<N>> {
-        Self::compute_committee_id(self.starting_round, &self.members, self.total_stake)
+        Self::compute_typed_committee_id(self.starting_round, &self.members, self.total_stake)
     }
 }
 
 impl<N: Network> Committee<N> {
-    /// Returns the commmitee ID.
+    /// Computes the ID of a legacy committee.
     pub fn compute_committee_id(
         starting_round: u64,
         members: &IndexMap<Address<N>, (u64, bool, u8)>,
         total_stake: u64,
     ) -> Result<Field<N>> {
+        Self::compute_typed_committee_id(
+            starting_round,
+            &members.iter().map(|(key, state)| ((*key).into(), *state)).collect(),
+            total_stake,
+        )
+    }
+
+    pub(super) fn compute_typed_committee_id(
+        starting_round: u64,
+        members: &IndexMap<ValidatorIdentity<N>, (u64, bool, u8)>,
+        total_stake: u64,
+    ) -> Result<Field<N>> {
+        let mixed = members.keys().any(|id| matches!(id, ValidatorIdentity::Transparent(_)));
         let mut preimage = Vec::new();
+        if mixed {
+            preimage.extend_from_slice(b"aleo/committee/v2");
+        }
         // Insert the starting_round.
         starting_round.write_le(&mut preimage)?;
         // Write the number of members.
@@ -37,7 +53,7 @@ impl<N: Network> Committee<N> {
         // Write the members.
         for (address, (stake, is_open, commission)) in members {
             // Write the address.
-            address.write_le(&mut preimage)?;
+            Self::write_member(address, mixed, &mut preimage)?;
             // Write the stake.
             stake.write_le(&mut preimage)?;
             // Write the is_open flag.
@@ -47,6 +63,7 @@ impl<N: Network> Committee<N> {
         }
         // Insert the total stake.
         total_stake.write_le(&mut preimage)?;
+
         // Hash the preimage.
         N::hash_bhp1024(&preimage.to_bits_le())
     }

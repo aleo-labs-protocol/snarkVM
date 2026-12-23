@@ -23,11 +23,11 @@ mod serialize;
 mod string;
 
 use console::{
-    account::{Address, ComputeKeyCache, Signature},
+    account::{ComputeKeyCache, Signature, TAddress, ValidatorIdentity, ValidatorSignature},
     prelude::*,
     types::Field,
 };
-use snarkvm_ledger_narwhal_batch_header::BatchHeader;
+use snarkvm_ledger_narwhal_batch_header::{BatchFrame, BatchHeader};
 use snarkvm_ledger_narwhal_transmission_id::TransmissionID;
 
 use core::hash::{Hash, Hasher};
@@ -41,7 +41,9 @@ pub struct BatchCertificate<N: Network> {
     /// The batch header.
     batch_header: BatchHeader<N>,
     /// The signatures for the batch ID from the committee.
-    signatures: IndexSet<Signature<N>>,
+    signatures: IndexSet<ValidatorSignature<N>>,
+    /// The local chain selector. A version-2 header also commits to this hash in the batch ID.
+    genesis: Option<N::BlockHash>,
     /// The recovered address of each signer, in the same order as `signatures`.
     ///
     /// This is derived data, cached because recovering a signer address is expensive: it is a
@@ -52,7 +54,9 @@ pub struct BatchCertificate<N: Network> {
     /// validate them, and lazily on first use otherwise (see `signers`). It is never
     /// serialized, and it takes no part in `PartialEq`, `Eq`, or `Hash`, all of which are
     /// keyed on the batch ID alone.
-    signers: OnceLock<Vec<Address<N>>>,
+    signers: OnceLock<Vec<ValidatorIdentity<N>>>,
+    /// Set only after verifying all endorsements on this immutable batch.
+    verified_endorsements: OnceLock<()>,
 }
 
 impl<N: Network> BatchCertificate<N> {
@@ -68,6 +72,87 @@ impl<N: Network> BatchCertificate<N> {
         Self::from_internal(batch_header, signatures, None)
     }
 
+    /// Creates a certificate from endorsements of any supported signing scheme.
+    pub fn from_with_signatures(
+        batch_header: BatchHeader<N>,
+        genesis: N::BlockHash,
+        signatures: impl IntoIterator<Item = ValidatorSignature<N>>,
+    ) -> Result<Self> {
+        let mut endorsements = IndexSet::new();
+        for signature in signatures {
+            ensure!(endorsements.len() < Self::max_signatures() as usize, "Invalid number of signatures");
+            ensure!(endorsements.insert(signature), "Duplicate signature in batch certificate");
+        }
+
+        if batch_header.genesis_hash().is_none() && endorsements.iter().all(|signature| signature.as_legacy().is_some())
+        {
+            let signatures = endorsements.iter().filter_map(ValidatorSignature::as_legacy).copied().collect();
+            return Self::from(batch_header, signatures);
+        }
+        batch_header.verify_author(genesis)?;
+        Self::from_transparent(batch_header, genesis, endorsements, None, true)
+    }
+
+    /// Checks the participants of a v2 certificate and caches their identities.
+    fn from_transparent(
+        batch_header: BatchHeader<N>,
+        genesis: N::BlockHash,
+        signatures: IndexSet<ValidatorSignature<N>>,
+        cache: Option<&ComputeKeyCache<N>>,
+        verify: bool,
+    ) -> Result<Self> {
+        ensure!(!signatures.is_empty(), "Batch certificate must contain signatures");
+        ensure!(signatures.len() <= Self::max_signatures() as usize, "Invalid number of signatures");
+        ensure!(
+            batch_header.genesis_hash().is_some() || signatures.iter().any(|signature| signature.as_legacy().is_none()),
+            "A v2 certificate must contain a transparent signature"
+        );
+        batch_header.check_genesis(genesis)?;
+
+        let mut unique = HashSet::with_capacity(signatures.len() + 1);
+        unique.insert(batch_header.author());
+        let mut signers = Vec::with_capacity(signatures.len());
+        for signature in &signatures {
+            let identity = signature.identity()?;
+            ensure!(unique.insert(identity), "Duplicate or self endorsement in batch certificate");
+            signers.push(identity);
+        }
+        let certificate = Self {
+            batch_header,
+            signatures,
+            genesis: Some(genesis),
+            signers: OnceLock::from(signers),
+            verified_endorsements: OnceLock::new(),
+        };
+        if verify {
+            certificate.verify_endorsements(genesis, cache)?;
+        }
+        Ok(certificate)
+    }
+
+    fn verify_endorsements(&self, genesis: N::BlockHash, cache: Option<&ComputeKeyCache<N>>) -> Result<()> {
+        if self.verified_endorsements.get().is_some() {
+            return Ok(());
+        }
+        let signatures = self.signatures.iter().collect::<Vec<_>>();
+        cfg_iter!(signatures).try_for_each(|signature| -> Result<()> {
+            match (cache, signature.as_legacy()) {
+                (Some(cache), Some(signature)) => {
+                    ensure!(
+                        cache.verify_and_recover_signer(signature, &[self.batch_id()]).is_some(),
+                        "Invalid batch certificate signature"
+                    );
+                }
+                _ => {
+                    self.batch_header.verify_endorsement(signature, genesis)?;
+                }
+            }
+            Ok(())
+        })?;
+        let _ = self.verified_endorsements.set(());
+        Ok(())
+    }
+
     /// Initializes a new batch certificate, verifying its signatures through `cache` if there is one.
     ///
     /// The caller counts the verifications in `cache` once the certificate passes its remaining checks.
@@ -76,6 +161,7 @@ impl<N: Network> BatchCertificate<N> {
         signatures: IndexSet<Signature<N>>,
         cache: Option<&ComputeKeyCache<N>>,
     ) -> Result<Self> {
+        ensure!(batch_header.genesis_hash().is_none(), "A transparent header requires a v2 certificate");
         // Ensure that the number of signatures is within bounds.
         ensure!(signatures.len() <= Self::max_signatures() as usize, "Invalid number of signatures");
 
@@ -91,6 +177,7 @@ impl<N: Network> BatchCertificate<N> {
                     Some(cache) => cache.verify_and_recover_signer(signature, &[batch_id]),
                     None => signature.verify_and_recover_signer(&[batch_id]),
                 }
+                .map(ValidatorIdentity::Legacy)
                 .ok_or_else(|| anyhow!("Invalid batch certificate signature"))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -111,6 +198,7 @@ impl<N: Network> BatchCertificate<N> {
         // Cache the addresses recovered above. `from_unchecked` always returns an empty cache,
         // so this cannot fail.
         let _ = certificate.signers.set(signers);
+        let _ = certificate.verified_endorsements.set(());
         Ok(certificate)
     }
 
@@ -120,7 +208,14 @@ impl<N: Network> BatchCertificate<N> {
         ensure!(!signatures.is_empty(), "Batch certificate must contain signatures");
         // Return the batch certificate. Note the signer cache starts out empty here, and is
         // populated on first use by `signers`.
-        Ok(Self { batch_header, signatures, signers: OnceLock::new() })
+        ensure!(batch_header.genesis_hash().is_none(), "A transparent header requires a v2 certificate");
+        Ok(Self {
+            batch_header,
+            signatures: signatures.into_iter().map(ValidatorSignature::Legacy).collect(),
+            genesis: None,
+            signers: OnceLock::new(),
+            verified_endorsements: OnceLock::new(),
+        })
     }
 }
 
@@ -155,7 +250,7 @@ impl<N: Network> BatchCertificate<N> {
     }
 
     /// Returns the author.
-    pub const fn author(&self) -> Address<N> {
+    pub const fn author(&self) -> ValidatorIdentity<N> {
         self.batch_header().author()
     }
 
@@ -184,28 +279,83 @@ impl<N: Network> BatchCertificate<N> {
         self.batch_header().previous_certificate_ids()
     }
 
-    /// Returns the signatures of the batch ID from the committee.
-    pub fn signatures(&self) -> Box<dyn '_ + ExactSizeIterator<Item = &Signature<N>>> {
-        Box::new(self.signatures.iter())
+    /// Returns the legacy endorsements of this batch.
+    pub fn legacy_signatures(&self) -> Box<dyn '_ + ExactSizeIterator<Item = &Signature<N>>> {
+        let remaining = if self.genesis.is_none() {
+            self.signatures.len()
+        } else {
+            self.signatures.iter().filter(|signature| signature.as_legacy().is_some()).count()
+        };
+        Box::new(LegacySignatures { signatures: self.signatures.iter(), remaining })
     }
 
-    /// Returns the address of each signer, in the same order as `signatures`.
-    ///
-    /// Note that this does **not** include the certificate's author, whose signature is not
-    /// part of `signatures`; use `author` for that.
-    ///
-    /// Prefer this over mapping `Signature::to_address` over `signatures`. Recovering a signer
-    /// address is a fixed-base scalar multiplication, and certificates are checked, stored, and
-    /// inspected many times over their lifetime, so recomputing it at each site is significant
-    /// wasted work. Certificates built by `from` already have this populated.
-    ///
-    /// The lazy path takes a lock for the duration of the recovery. It is a leaf: nothing else
-    /// is acquired underneath it, and the work is pure computation, so it cannot participate in
-    /// a lock cycle.
-    pub fn signers(&self) -> &[Address<N>] {
-        self.signers.get_or_init(|| self.signatures.iter().map(|signature| signature.to_address()).collect())
+    /// Returns all endorsements of this batch in wire order.
+    pub fn validator_signatures(&self) -> impl ExactSizeIterator<Item = &ValidatorSignature<N>> {
+        self.signatures.iter()
+    }
+
+    /// Returns the author's typed identity.
+    pub fn author_identity(&self) -> ValidatorIdentity<N> {
+        self.batch_header.author_identity()
+    }
+
+    /// Returns the exact transparent origin of the author, if present.
+    pub fn author_origin(&self) -> Option<&TAddress> {
+        self.batch_header.author_origin()
+    }
+
+    /// Returns the full signer identities in endorsement order.
+    pub fn signer_identities(&self) -> impl ExactSizeIterator<Item = ValidatorIdentity<N>> + '_ {
+        self.signers().iter().copied()
+    }
+
+    /// Returns the version-2 certificate's chain selector.
+    pub const fn genesis_hash(&self) -> Option<N::BlockHash> {
+        self.genesis
+    }
+
+    /// Verifies the header, batch ID and all endorsements, including deferred storage and subdag reads.
+    pub fn verify_signatures(&self, genesis: N::BlockHash) -> Result<()> {
+        ensure!(self.genesis.is_none_or(|g| g == genesis), "Incorrect certificate genesis");
+        ensure!(self.signatures.len() <= Self::max_signatures() as usize, "Invalid number of signatures");
+        self.batch_header.verify_author(genesis)?;
+        if self.verified_endorsements.get().is_none() {
+            let mut unique = HashSet::with_capacity(self.signatures.len() + 1);
+            unique.insert(self.author());
+            ensure!(self.signer_identities().all(|id| unique.insert(id)), "Duplicate or self endorsement");
+            self.verify_endorsements(genesis, None)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the claimed identities in `validator_signatures` order, excluding the author.
+    /// A deferred read still requires `verify_signatures` before trusting these identities.
+    pub fn signers(&self) -> &[ValidatorIdentity<N>] {
+        self.signers
+            .get_or_init(|| self.legacy_signatures().map(|s| ValidatorIdentity::Legacy(s.to_address())).collect())
     }
 }
+
+struct LegacySignatures<'a, N: Network> {
+    signatures: indexmap::set::Iter<'a, ValidatorSignature<N>>,
+    remaining: usize,
+}
+
+impl<'a, N: Network> Iterator for LegacySignatures<'a, N> {
+    type Item = &'a Signature<N>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let signature = self.signatures.find_map(ValidatorSignature::as_legacy)?;
+        self.remaining -= 1;
+        Some(signature)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl<N: Network> ExactSizeIterator for LegacySignatures<'_, N> {}
 
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)]
@@ -323,8 +473,8 @@ mod tests {
     type CurrentNetwork = MainnetV0;
 
     /// Recovers the signer addresses the naive way, which is what `signers` replaces.
-    fn recompute_signers(certificate: &BatchCertificate<CurrentNetwork>) -> Vec<Address<CurrentNetwork>> {
-        certificate.signatures().map(|signature| signature.to_address()).collect()
+    fn recompute_signers(certificate: &BatchCertificate<CurrentNetwork>) -> Vec<ValidatorIdentity<CurrentNetwork>> {
+        certificate.legacy_signatures().map(|signature| ValidatorIdentity::Legacy(signature.to_address())).collect()
     }
 
     #[test]
@@ -420,5 +570,204 @@ mod tests {
         let cloned = unpopulated.clone();
         assert!(cloned.signers.get().is_none(), "cloning must not populate the cache");
         assert_eq!(cloned.signers(), expected);
+    }
+}
+
+#[cfg(test)]
+mod validator_tests {
+    use super::*;
+    use console::{
+        account::{MlDsa65SigningKey, P521SigningKey, PrivateKey, ValidatorSigningContext, ValidatorSigningKey},
+        network::TestnetV0,
+    };
+
+    type N = TestnetV0;
+
+    fn signing_keys() -> Result<[ValidatorSigningKey<N>; 6]> {
+        let p521 = |scalar| {
+            let mut key = [0; 66];
+            key[65] = scalar;
+            Ok::<_, Error>(ValidatorSigningKey::P521(
+                Box::new(P521SigningKey::from_slice(&key)?),
+                console::account::KemBinding::ml_kem_768([13; 64]),
+            ))
+        };
+        let ml_dsa = |seed| {
+            ValidatorSigningKey::MlDsa65(
+                Box::new(MlDsa65SigningKey::from_seed(&[seed; 32])),
+                console::account::KemBinding::ml_kem_768([13; 64]),
+            )
+        };
+        let legacy = |seed| PrivateKey::try_from(Field::from_u64(seed)).map(ValidatorSigningKey::Legacy);
+        Ok([legacy(3)?, p521(4)?, ml_dsa(5), legacy(6)?, p521(7)?, ml_dsa(8)])
+    }
+
+    #[test]
+    fn test_validator_certificate_signing_and_encoding() -> Result<()> {
+        let rng = &mut TestRng::fixed(75);
+        let keys = signing_keys()?;
+        let genesis = Field::<N>::from_u64(11).into();
+        let committee_id = Field::from_u64(17);
+        for (author_index, author) in keys[..3].iter().enumerate() {
+            let header = BatchHeader::new_with_signer(
+                author,
+                genesis,
+                1,
+                193,
+                committee_id,
+                IndexSet::new(),
+                IndexSet::new(),
+                rng,
+            );
+            let header = header?;
+            assert_eq!(header.author_identity(), author.identity()?);
+            assert_eq!(header.to_bytes_le()?[0], if author_index == 0 { 1 } else { 2 });
+            if let ValidatorIdentity::Transparent(id) = author.identity()? {
+                let mut expected = vec![2];
+                genesis.write_le(&mut expected)?;
+                header.batch_id().write_le(&mut expected)?;
+                expected.push(1);
+                expected.extend_from_slice(id.as_bytes());
+                expected.extend_from_slice(&1u64.to_le_bytes());
+                expected.extend_from_slice(&193i64.to_le_bytes());
+                committee_id.write_le(&mut expected)?;
+                expected.extend_from_slice(&[0; 6]);
+                header.validator_signature().write_le(&mut expected)?;
+                assert_eq!(header.to_bytes_le()?, expected);
+            }
+            let same_scheme = &keys[author_index + 3..=author_index + 3];
+            let all_schemes = &keys[3..];
+            for voters in [same_scheme, all_schemes] {
+                let endorsements =
+                    voters.iter().map(|key| header.sign_endorsement(key, genesis, rng)).collect::<Result<Vec<_>>>()?;
+                let certificate =
+                    BatchCertificate::from_with_signatures(header.clone(), genesis, endorsements.clone())?;
+                let identities = voters.iter().map(ValidatorSigningKey::identity).collect::<Result<Vec<_>>>()?;
+                let bytes = certificate.to_bytes_le()?;
+                let version = if author_index == 0 && voters.len() == 1 { 1 } else { 2 };
+                assert_eq!(bytes[0], version);
+                if version == 1 {
+                    let mut legacy = vec![1u8];
+                    header.write_le(&mut legacy)?;
+                    1u16.write_le(&mut legacy)?;
+                    endorsements[0]
+                        .as_legacy()
+                        .ok_or_else(|| anyhow!("Expected Schnorr endorsement"))?
+                        .write_le(&mut legacy)?;
+                    assert_eq!(bytes, legacy);
+                } else {
+                    let mut expected = vec![2];
+                    genesis.write_le(&mut expected)?;
+                    header.write_le(&mut expected)?;
+                    u16::try_from(voters.len())?.write_le(&mut expected)?;
+                    for sig in &endorsements {
+                        if let Some(schnorr) = sig.as_legacy() {
+                            expected.push(0);
+                            schnorr.write_le(&mut expected)?;
+                        } else {
+                            sig.write_le(&mut expected)?;
+                        }
+                    }
+                    assert_eq!(bytes, expected);
+                }
+                let bincode = bincode::serialize(&certificate)?;
+                let json = serde_json::to_string(&certificate)?;
+                for decoded in [
+                    BatchCertificate::from_bytes_le(&bytes)?,
+                    BatchCertificate::from_bytes_le_unchecked(&bytes)?,
+                    bincode::deserialize(&bincode)?,
+                    serde_json::from_str(&json)?,
+                ] {
+                    assert_eq!(decoded.batch_header(), &header);
+                    assert_eq!(decoded.signer_identities().collect::<Vec<_>>(), identities);
+                    assert_eq!(decoded.to_bytes_le()?, bytes);
+                    decoded.verify_signatures(genesis)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_validator_certificate_rejects_invalid_votes_and_wire_data() -> Result<()> {
+        let rng = &mut TestRng::fixed(76);
+        let [legacy, p521, ml_dsa, _, _, _] = signing_keys()?;
+        let genesis = Field::<N>::from_u64(19).into();
+        let other_genesis: <N as Network>::BlockHash = Field::<N>::from_u64(20).into();
+        let committee_id = Field::from_u64(21);
+        let round = 13;
+        let parents = [Field::from_u64(22), Field::from_u64(23)].into_iter().collect();
+        let transmissions = [
+            TransmissionID::Transaction(Field::<N>::from_u64(24).into(), 100),
+            TransmissionID::Transaction(Field::<N>::from_u64(25).into(), 101),
+        ]
+        .into_iter()
+        .collect();
+        let header =
+            BatchHeader::new_with_signer(&p521, genesis, round, 28, committee_id, transmissions, parents, rng)?;
+        let mut bytes = header.to_bytes_le()?;
+        bytes[1..33].copy_from_slice(&other_genesis.to_bytes_le()?);
+        assert!(BatchHeader::<N>::from_bytes_le(&bytes).is_err());
+        let unchecked = BatchHeader::<N>::from_bytes_le_unchecked(&bytes)?;
+        assert!(unchecked.verify_author(other_genesis).is_err());
+        let vote = header.sign_endorsement(&ml_dsa, genesis, rng)?;
+        let legacy_vote = header.sign_endorsement(&legacy, genesis, rng)?;
+        let batch_id = header.batch_id();
+
+        assert!(header.verify_endorsement(header.validator_signature(), genesis).is_err());
+        assert!(header.verify_endorsement(&vote, other_genesis).is_err());
+        let self_vote = header.sign_endorsement(&p521, genesis, rng)?;
+        assert!(BatchCertificate::from_with_signatures(header.clone(), genesis, [self_vote]).is_err());
+        assert!(BatchCertificate::from_with_signatures(header.clone(), genesis, [vote.clone(), vote.clone()]).is_err());
+        let second_legacy_vote = header.sign_endorsement(&legacy, genesis, rng)?;
+        assert_ne!(legacy_vote, second_legacy_vote);
+        assert!(
+            BatchCertificate::from_with_signatures(header.clone(), genesis, [
+                legacy_vote.clone(),
+                second_legacy_vote.clone()
+            ])
+            .is_err()
+        );
+
+        let wrong_contents =
+            ml_dsa.sign(&ValidatorSigningContext::BatchEndorsement { batch_id: batch_id + Field::one() }, rng)?;
+        assert!(header.verify_endorsement(&wrong_contents, genesis).is_err());
+
+        let certificate = BatchCertificate::from_with_signatures(header, genesis, [legacy_vote, vote.clone()])?;
+        assert!(certificate.verify_signatures(other_genesis).is_err());
+        let bytes = certificate.to_bytes_le()?;
+        assert!(bytes.ends_with(&vote.to_bytes_le()?));
+        assert_eq!(BatchCertificate::<N>::from_bytes_le(&bytes)?.to_bytes_le()?, bytes);
+        let estimate_width = vote.to_bytes_le()?.len();
+        let mut wrong_scheme = bytes.clone();
+        wrong_scheme[bytes.len() - estimate_width] = 2;
+        let mut wrong_key = bytes.clone();
+        wrong_key[bytes.len() - estimate_width + 1] ^= 1;
+        let mut duplicate_signer = bytes.clone();
+        duplicate_signer.truncate(bytes.len() - estimate_width);
+        second_legacy_vote.write_le(&mut duplicate_signer)?;
+        assert!(BatchCertificate::<N>::from_bytes_le(&wrong_key).is_err());
+        let unchecked = BatchCertificate::<N>::from_bytes_le_unchecked(&wrong_key)?;
+        assert!(unchecked.verify_signatures(genesis).is_err());
+        assert_eq!(unchecked.signers().len(), 2);
+        assert_eq!(unchecked.validator_signatures().len(), 2);
+        let json = serde_json::to_value(&certificate)?;
+        assert!(json["signatures"][0].as_str().is_some_and(|s| s.starts_with("sign1")));
+        assert!(json["signatures"][1].as_str().is_some_and(|s| s.starts_with("signid1")));
+        assert!(json["batch_header"]["signature"].is_string());
+        for bad in [&wrong_scheme[..], &duplicate_signer[..], &bytes[..bytes.len() - 1]] {
+            assert!(BatchCertificate::<N>::from_bytes_le(bad).is_err());
+            assert!(BatchCertificate::<N>::from_bytes_le_unchecked(bad).is_err());
+            assert!(bincode::deserialize::<BatchCertificate<N>>(&bincode::serialize(bad)?).is_err());
+        }
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(BatchCertificate::<N>::from_bytes_le(&trailing).is_err());
+        assert!(BatchCertificate::<N>::from_bytes_le_unchecked(&trailing).is_err());
+        assert!(bincode::deserialize::<BatchCertificate<N>>(&bincode::serialize(&trailing)?).is_err());
+        let mut json = serde_json::to_value(&certificate)?;
+        json["signatures"][1] = json["signatures"][0].clone();
+        assert!(serde_json::from_value::<BatchCertificate<N>>(json).is_err());
+        Ok(())
     }
 }

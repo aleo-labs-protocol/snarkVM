@@ -13,7 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use console::{account::Address, network::prelude::*};
+use console::{
+    account::{Address, ValidatorIdentity},
+    network::prelude::*,
+};
 use snarkvm_ledger_committee::{Committee, MIN_DELEGATOR_STAKE};
 use snarkvm_utilities::locks::Mutex;
 
@@ -43,10 +46,10 @@ const MAX_COINBASE_REWARD: u64 = snarkvm_ledger_block::MAX_COINBASE_REWARD; // C
 /// where f = max{m: integer | m < N/3}, N being the total amount staked.
 /// Therefore, 1 Byzantine validator out of 4 equal-staked validators will be tolerated.
 pub fn staking_rewards<N: Network>(
-    stakers: &IndexMap<Address<N>, (Address<N>, u64)>,
+    stakers: &IndexMap<ValidatorIdentity<N>, (ValidatorIdentity<N>, u64)>,
     committee: &Committee<N>,
     block_reward: u64,
-) -> IndexMap<Address<N>, (Address<N>, u64)> {
+) -> IndexMap<ValidatorIdentity<N>, (ValidatorIdentity<N>, u64)> {
     // If the list of stakers is empty, there is no stake, or the block reward is 0, return the stakers.
     if stakers.is_empty() || committee.total_stake() == 0 || block_reward == 0 {
         return stakers.clone();
@@ -74,7 +77,8 @@ pub fn staking_rewards<N: Network>(
     // Track validators not in committee as well as their stake.
     // Pre-allocating with an expected capacity prevents reallocation while the mutex is held.
     let hashset_capacity = committee.members().len();
-    let missing_validators = Mutex::new(std::collections::HashSet::<Address<N>>::with_capacity(hashset_capacity));
+    let missing_validators =
+        Mutex::new(std::collections::HashSet::<ValidatorIdentity<N>>::with_capacity(hashset_capacity));
     let invalid_validator_stake = AtomicU64::new(0);
 
     // Compute the updated stakers.
@@ -174,9 +178,9 @@ pub fn staking_rewards<N: Network>(
 /// `next_stakers` is the map already produced by [`staking_rewards`]. A staker who receives
 /// nothing, or who is absent from `next_stakers`, is stored with reward `0`.
 pub fn staking_rewards_historical_mapping<N: Network>(
-    stakers: &IndexMap<Address<N>, (Address<N>, u64)>,
-    next_stakers: &IndexMap<Address<N>, (Address<N>, u64)>,
-) -> IndexMap<Address<N>, (Address<N>, u64)> {
+    stakers: &IndexMap<ValidatorIdentity<N>, (ValidatorIdentity<N>, u64)>,
+    next_stakers: &IndexMap<ValidatorIdentity<N>, (ValidatorIdentity<N>, u64)>,
+) -> IndexMap<ValidatorIdentity<N>, (ValidatorIdentity<N>, u64)> {
     stakers
         .iter()
         .map(|(staker, (validator, stake))| {
@@ -281,7 +285,7 @@ mod tests {
         let stakers = crate::committee::test_helpers::to_stakers(committee.members(), rng);
         // Generate stakers for a non-existent committee, to ensure they are not rewarded.
         let stakers_fake = crate::committee::test_helpers::to_stakers(fake_committee.members(), rng);
-        let all_stakers: IndexMap<Address<CurrentNetwork>, (Address<CurrentNetwork>, u64)> =
+        let all_stakers: IndexMap<ValidatorIdentity<CurrentNetwork>, (ValidatorIdentity<CurrentNetwork>, u64)> =
             stakers.clone().into_iter().chain(stakers_fake.clone()).collect();
 
         // Start a timer.
@@ -316,12 +320,12 @@ mod tests {
         // Sample a random block reward.
         let block_reward = rng.random_range(0..MAX_COINBASE_REWARD);
         // Create a map of validators to commissions
-        let commissions: IndexMap<Address<CurrentNetwork>, u8> =
+        let commissions: IndexMap<ValidatorIdentity<CurrentNetwork>, u8> =
             committee.members().iter().map(|(address, (_, _, commission))| (*address, *commission)).collect();
         // Print the commissions from the indexmap
         println!("commissions: {commissions:?}");
         // Create a map of validators to the sum of their commissions
-        let mut total_commissions: IndexMap<Address<CurrentNetwork>, u64> = Default::default();
+        let mut total_commissions: IndexMap<ValidatorIdentity<CurrentNetwork>, u64> = Default::default();
 
         // Start a timer.
         let timer = std::time::Instant::now();
@@ -531,9 +535,9 @@ mod tests {
     #[test]
     fn test_historical_mapping_uses_the_supplied_next_stake() {
         let rng = &mut TestRng::default();
-        let staker = Address::<CurrentNetwork>::rand(rng);
-        let missing = Address::<CurrentNetwork>::rand(rng);
-        let validator = Address::<CurrentNetwork>::rand(rng);
+        let staker = ValidatorIdentity::Legacy(Address::<CurrentNetwork>::rand(rng));
+        let missing = ValidatorIdentity::Legacy(Address::<CurrentNetwork>::rand(rng));
+        let validator = ValidatorIdentity::Legacy(Address::<CurrentNetwork>::rand(rng));
         let current = indexmap! { staker => (validator, 10u64), missing => (validator, 4) };
         // The next stake is supplied by the caller. This function does not recompute it.
         let next = indexmap! { staker => (validator, 15u64) };
