@@ -452,7 +452,7 @@ fn test_proof_switch_vote_threshold_and_failures() {
         too_many.push((Address::try_from(&key).unwrap(), sign_literal(&key, &good.literal(), rng)));
     }
     assert!(ProtocolVote::new(good, too_many.clone()).is_err());
-    let body = vote_body(&env, 0, ProtocolVote { vote: good, entries: too_many }, 12);
+    let body = vote_body(&env, 0, ProtocolVote { vote: good.into(), entries: too_many }, 12);
     assert!(SignedBuiltin::sign_legacy(body, &env.keys[0], rng).is_err());
 
     // The quorum passes, submitted by a validator who did not sign. The vote is in its last valid

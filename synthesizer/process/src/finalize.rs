@@ -404,7 +404,7 @@ impl<'a, N: Network> ProcessExclusiveGuard<'a, N> {
 /// The registers hold neither a transition ID nor a nonce, as those of a view do. Only `rand.chacha` reads them,
 /// and it fails without them. A scope with an `await` command is refused before it runs: there is no transition
 /// whose futures it could await.
-fn finalize_function_scope<N: Network>(
+pub(crate) fn finalize_function_scope<N: Network>(
     state: FinalizeGlobalState,
     store: &dyn FinalizeStoreTrait<N>,
     stack: &Stack<N>,

@@ -99,7 +99,7 @@ pub enum BuiltinAction<N: Network> {
     SetValidatorState { is_open: bool },
     /// Moves `amount` microcredits from the signer's public balance to `recipient`.
     TransferPublic { recipient: Address<N>, amount: u64 },
-    /// Submits validators' signatures over a proof switch vote, tallied against the committee.
+    /// Submits validators' signatures over a vote on a protocol control, tallied against the committee.
     ProtocolVote(Box<ProtocolVote<N>>),
 }
 
@@ -140,7 +140,7 @@ impl<N: Network> BuiltinAction<N> {
             | Self::ClaimUnbondPublic { .. }
             | Self::SetValidatorState { .. }
             | Self::TransferPublic { .. } => BUILTIN_CONSENSUS_VERSION,
-            Self::ProtocolVote(..) => PROOF_SWITCH_CONSENSUS_VERSION,
+            Self::ProtocolVote(vote) => vote.vote.consensus_version(),
         }
     }
 
