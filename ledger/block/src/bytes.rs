@@ -35,10 +35,16 @@ impl<N: Network> Block<N> {
         // Read the previous block hash.
         let previous_hash = FromBytes::read_le_with_unchecked(&mut reader, unchecked)?;
         // Read the header.
-        let header = FromBytes::read_le_with_unchecked(&mut reader, unchecked)?;
+        let header: Header<N> = FromBytes::read_le_with_unchecked(&mut reader, unchecked)?;
 
         // Read the authority.
         let authority = Authority::<N>::read_le_with_cache(&mut reader, unchecked, cache)?;
+        if let Authority::Quorum(subdag) = &authority
+            && subdag.has_typed_certificate()
+            && !N::identities_active(header.height())
+        {
+            return Err(error("Typed certificates require V25"));
+        }
 
         // Read the ratifications.
         let ratifications = Ratifications::read_le_with_unchecked(&mut reader, unchecked)?;

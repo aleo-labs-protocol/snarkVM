@@ -58,12 +58,15 @@ pub(crate) mod test_helpers {
         let committee = snarkvm_ledger_committee::test_helpers::sample_committee(rng);
         let mut public_balances = PublicBalances::new();
         for (address, _) in committee.members().iter() {
-            public_balances.insert(*address, rng.random());
+            public_balances.insert(address.legacy().expect("Legacy genesis"), rng.random());
         }
         let bonded_balances = committee
             .members()
             .iter()
-            .map(|(address, (amount, _, _))| (*address, (*address, *address, *amount)))
+            .map(|(address, (amount, _, _))| {
+                let address = address.legacy().expect("Legacy genesis");
+                (address, (address, address, *amount))
+            })
             .collect();
 
         vec![

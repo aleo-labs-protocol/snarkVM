@@ -18,7 +18,13 @@ use super::*;
 impl<N: Network> BatchHeader<N> {
     /// Returns the batch ID.
     pub fn to_id(&self) -> Result<Field<N>> {
-        Self::compute_batch_id(
+        N::hash_bhp1024(&self.unsigned_batch_bytes()?.to_bits_le())
+    }
+
+    /// Returns the canonical unsigned batch contents in author signing order.
+    pub fn unsigned_batch_bytes(&self) -> Result<Vec<u8>> {
+        Self::encode_batch_contents(
+            self.genesis,
             self.author,
             self.round,
             self.timestamp,
@@ -39,9 +45,37 @@ impl<N: Network> BatchHeader<N> {
         transmission_ids: &IndexSet<TransmissionID<N>>,
         previous_certificate_ids: &IndexSet<Field<N>>,
     ) -> Result<Field<N>> {
+        let preimage = Self::encode_batch_contents(
+            None,
+            author.into(),
+            round,
+            timestamp,
+            committee_id,
+            transmission_ids,
+            previous_certificate_ids,
+        )?;
+        N::hash_bhp1024(&preimage.to_bits_le())
+    }
+
+    /// Encodes the unsigned batch used for the ID and for consensus signatures from short identities.
+    pub(super) fn encode_batch_contents(
+        genesis: Option<N::BlockHash>,
+        author: Identity<N>,
+        round: u64,
+        timestamp: i64,
+        committee_id: Field<N>,
+        transmission_ids: &IndexSet<TransmissionID<N>>,
+        previous_certificate_ids: &IndexSet<Field<N>>,
+    ) -> Result<Vec<u8>> {
         let mut preimage = Vec::new();
+        if let Some(genesis) = genesis {
+            genesis.write_le(&mut preimage)?;
+        }
         // Insert the author.
-        author.write_le(&mut preimage)?;
+        match author {
+            Identity::Old(a) => a.write_le(&mut preimage)?,
+            Identity::New(_) => author.write_le(&mut preimage)?,
+        }
         // Insert the round number.
         round.write_le(&mut preimage)?;
         // Insert the timestamp.
@@ -61,7 +95,6 @@ impl<N: Network> BatchHeader<N> {
             // Insert the certificate ID.
             certificate_id.write_le(&mut preimage)?;
         }
-        // Hash the preimage.
-        N::hash_bhp1024(&preimage.to_bits_le())
+        Ok(preimage)
     }
 }
