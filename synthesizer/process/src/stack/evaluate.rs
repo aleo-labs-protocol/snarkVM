@@ -150,7 +150,7 @@ impl<N: Network> Stack<N> {
         let timer = timing_span!("Stack::evaluate_function_without_request").entered();
 
         let program_id = self.program.id();
-        let function = self.get_function(function_name)?;
+        let function = self.get_function_ref(function_name)?;
 
         // Ensure the function has a finalize scope: the effect of a call without a transition is its finalize.
         if function.finalize_logic().is_none() {

@@ -255,11 +255,15 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// Evaluates the body of the function that the proof-less execution calls, then debits the fee from
     /// the signer and runs the finalize scope of the function, as `finalize_intent` describes. A call that
     /// its body refuses is an error, and pays no fee.
+    ///
+    /// `balance_after_fee` is the result of `proofless_execution_balance_after_fee` for `signed`, if the
+    /// caller read it with no write to the finalize store since. `None` reads it here.
     pub(super) fn finalize_proofless_execution(
         &self,
         process: &ProcessExclusiveGuard<'_, N>,
         signed: &ProoflessExecution<N>,
         state: FinalizeGlobalState,
+        balance_after_fee: Option<u64>,
     ) -> Result<IntentOutcome<N>> {
         let height = state.block_height();
         let body = &signed.body;
@@ -273,7 +277,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let arguments = self.evaluate_proofless_call(body)?;
 
         let description = format!("proof-less execution of '{program_id}/{function_name}'");
-        self.finalize_intent(&body.header, body.minimum_base_fee()?, &description, || {
+        self.finalize_intent(&body.header, body.minimum_base_fee()?, &description, balance_after_fee, || {
             self.finalize_proofless_call(process, state, body, function, arguments)
         })
     }
@@ -289,16 +293,23 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// signer's balance from the store, so it sees the balance after the fee.
     ///
     /// `minimum_base_fee` is the minimum for the payload. `description` names the transaction in an
-    /// error.
+    /// error. `balance_after_fee` is the result of `intent_balance_after_fee` for `header` and
+    /// `minimum_base_fee`, if the caller read it with no write to the finalize store since. `None` reads
+    /// it here.
     pub(super) fn finalize_intent(
         &self,
         header: &IntentHeader<N>,
         minimum_base_fee: u64,
         description: &str,
+        balance_after_fee: Option<u64>,
         apply: impl FnOnce() -> Result<Option<Vec<FinalizeOperation<N>>>>,
     ) -> Result<IntentOutcome<N>> {
-        let Some(balance_after_fee) = self.intent_balance_after_fee(header, minimum_base_fee)? else {
-            bail!("The signer of the {description} cannot pay the fee")
+        let balance_after_fee = match balance_after_fee {
+            Some(balance_after_fee) => balance_after_fee,
+            None => match self.intent_balance_after_fee(header, minimum_base_fee)? {
+                Some(balance_after_fee) => balance_after_fee,
+                None => bail!("The signer of the {description} cannot pay the fee"),
+            },
         };
         let account = Identifier::from_str("account")?;
         let signer_key = Plaintext::from(Literal::Address(header.signer));
