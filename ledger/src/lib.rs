@@ -824,8 +824,11 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         };
         timing_event!("Initialize genesis");
 
-        // The ledger is built only after the checks below, so a failed check does not write the block tree
-        // back to its cache file. Opening the store tries to remove that file, so the next start rebuilds the tree.
+        // The ledger is built only after the checks below, in this function, so one of them that fails does
+        // not write the block tree back to its cache file. Opening the store tries to remove that file, so
+        // the next start rebuilds the tree. The checks of the callers come after the ledger is built: a load
+        // that fails one of them drops the ledger, and that drop caches the block tree again, and the record
+        // commitments tree if it is ready.
 
         // Ensure that the greatest stored height matches that of the block tree.
         let tree_derived_block_height = vm.block_store().current_block_height();

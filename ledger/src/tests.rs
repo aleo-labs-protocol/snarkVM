@@ -1106,11 +1106,56 @@ mod commitments_build {
         assert!(crate::COMMITMENTS_BUILD_GATE.with(|next| next.borrow_mut().take()).is_some());
         assert_eq!(gate.started.load(SeqCst), 0);
         assert_eq!(stored_maps(&chain), before);
+        // The load failed after it had built the ledger, whose drop cached the block tree. The record
+        // commitments tree is behind, and has no file.
+        let files = cache_files(&chain);
+        assert!(files[0].exists() && !files[1].exists());
 
         let ledger = CurrentLedger::load_unchecked(chain.genesis.clone(), chain.storage_mode.clone())?;
         assert!(ledger.commitments_build.thread.lock().is_some());
         wait_for_build(&ledger);
         assert!(progress(&ledger).ready);
+        Ok(())
+    }
+
+    /// Ensures a load that fails after it has built the ledger, as with another genesis block, leaves the
+    /// cache files of both trees: the drop of that ledger writes them, for the state that the load opened.
+    /// The watermark stays, and the next load, with the genesis block of the store, takes both trees from
+    /// the files and is ready.
+    #[test]
+    fn test_failed_load_after_the_ledger_is_built_writes_the_tree_cache_files() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let tip = FIRST_RECORD_HEIGHT;
+        let (ledger, chain) = sample_chain(tip, &[tip], rng);
+        let expected = snapshot(&ledger);
+        drop(ledger);
+        let watermark = stored_watermark(&chain);
+        assert!(watermark.is_some());
+
+        // The store holds another genesis block than the one of the load. The load opens the store, which
+        // takes both trees from their files and removes the files, and fails after that.
+        let files = cache_files(&chain);
+        assert!(files.iter().all(|file| file.exists()));
+        let store = ConsensusStore::<CurrentNetwork, LedgerType>::open(StorageMode::new_test(None))?;
+        let other_genesis = VM::from(store)?.genesis_beacon(&PrivateKey::new(rng)?, rng)?;
+        let (ledger, logged) = with_logs(|| CurrentLedger::load(other_genesis, chain.storage_mode.clone()));
+        let error = ledger.err().expect("The load must fail on the genesis block").to_string();
+        assert!(error.contains("Incorrect genesis block"), "{error}");
+        assert!(logged.contains(BLOCK_TREE_CACHED) && logged.contains(COMMITMENTS_TREE_CACHED), "{logged}");
+
+        // The drop of the ledger that the load built wrote both files again.
+        assert!(files.iter().all(|file| file.exists()));
+        assert_eq!(stored_watermark(&chain), watermark);
+
+        // They are the files of the state that the load opened: the next load uses both.
+        let (ledger, logged) = with_logs(|| CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone()));
+        let ledger = ledger?;
+        assert!(logged.contains(BLOCK_TREE_CACHED) && !logged.contains(BLOCK_TREE_CACHE_FAILED), "{logged}");
+        assert!(logged.contains(COMMITMENTS_TREE_CACHED) && !logged.contains(COMMITMENTS_TREE_REBUILT), "{logged}");
+        assert!(files.iter().all(|file| !file.exists()));
+        assert!(ledger.commitments_build.thread.lock().is_none());
+        assert!(progress(&ledger).ready);
+        assert_eq!(snapshot(&ledger), expected);
         Ok(())
     }
 
@@ -1725,7 +1770,10 @@ mod commitments_build {
         assert_eq!(stored_watermark(&chain), watermark);
         assert!(!files[1].exists());
 
-        // The failed load leaves no file of the block tree, so the next load builds that tree from the storage.
+        // This load failed in `load_unchecked_inner`, on the height of the block tree, before it built the
+        // ledger. So no drop of a ledger wrote the files again: the open removed the file of the block tree,
+        // and the next load builds that tree from the storage. A load that fails after it has built the
+        // ledger, as with another genesis block, leaves both files.
         assert!(!files[0].exists());
         let (ledger, logged) = with_logs(|| CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone()));
         let ledger = ledger?;
