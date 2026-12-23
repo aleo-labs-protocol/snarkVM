@@ -40,7 +40,7 @@ impl<N: Network> SolutionID<N> {
     pub fn new(epoch_hash: N::BlockHash, address: Address<N>, counter: u64) -> Result<Self> {
         // Construct the nonce as sha256d(epoch_hash_bytes_le[0..8] || address || counter).
         let mut bytes_le = Vec::new();
-        let lower_bytes = &epoch_hash.to_bytes_le()?[0..8];
+        let lower_bytes = &epoch_hash.to_legacy_field()?.to_bytes_le()?[0..8];
         bytes_le.extend_from_slice(lower_bytes);
         bytes_le.extend_from_slice(&address.to_bytes_le()?);
         bytes_le.extend_from_slice(&counter.to_bytes_le()?);

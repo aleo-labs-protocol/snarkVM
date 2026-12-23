@@ -323,7 +323,7 @@ impl<N: Network> ConfirmedTransaction<N> {
             Self::AcceptedExecute(_, transaction, _) => Ok(transaction.id()),
             Self::RejectedDeploy(_, fee_transaction, rejected, _)
             | Self::RejectedExecute(_, fee_transaction, rejected, _) => {
-                Ok(rejected.to_unconfirmed_id(&fee_transaction.fee_transition())?.into())
+                Ok(N::TransactionID::from_legacy_field(rejected.to_unconfirmed_id(&fee_transaction.fee_transition())?))
             }
         }
     }
@@ -550,9 +550,9 @@ mod test {
             let rng = &mut TestRng::default();
             let unconfirmed_transaction_id = confirmed.to_unconfirmed_transaction_id().unwrap();
             assert!(confirmed.contains_unconfirmed_transaction_id(&unconfirmed_transaction_id));
-            assert!(!confirmed.contains_unconfirmed_transaction_id(&<CurrentNetwork as Network>::TransactionID::from(
-                Field::rand(rng)
-            )));
+            assert!(!confirmed.contains_unconfirmed_transaction_id(
+                &<CurrentNetwork as Network>::TransactionID::from_legacy_field(Field::rand(rng))
+            ));
         };
 
         // Ensure that the unconfirmed transaction ID of an accepted deployment is equivalent to its confirmed transaction ID.
