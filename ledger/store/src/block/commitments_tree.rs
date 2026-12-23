@@ -4419,7 +4419,8 @@ mod tests {
     /// at its height, as in a paused batch after a removal: with as many record commitments, so that only
     /// the block differs, and with fewer. A file from before stays as it is. It is the tree of the stored
     /// blocks if the batch is never written, and is not loaded if it is. Nor is the file written for a tree
-    /// with another number of leaves than the stored watermark's.
+    /// with another number of leaves than the stored watermark's, or under a stored watermark with another
+    /// block hash than the tip leaf of the block tree.
     #[cfg(feature = "rocks")]
     #[test]
     fn test_cache_file_is_not_written_for_another_block_at_the_watermark() {
@@ -4479,6 +4480,16 @@ mod tests {
         let (store, storage_mode) = rocks_with(&blocks[..=22], Some(ANCHOR_HEIGHT));
         let leaves = leaves_of(&blocks[..=22]);
         store.trees.write().commitments = Some(tree_of(&leaves[..leaves.len() - 1]));
+        store.cache_block_tree().unwrap();
+        assert!(block_tree_cache_file(&storage_mode).exists());
+        assert!(!cache_file(&storage_mode).exists());
+
+        // The writer compares the watermark's block hash with the tip leaf too, which only a watermark that
+        // is not the store's shows: the trees are the trees of the stored blocks, whose state root the
+        // block tree has, and the stored watermark names another block at their tip.
+        let (store, storage_mode) = rocks_with(&blocks[..=22], Some(ANCHOR_HEIGHT));
+        let watermark = maps(&store.storage).watermark.unwrap();
+        set_watermark(&store.storage, Some(CommitmentsWatermark { block_hash: same_leaves.hash(), ..watermark }));
         store.cache_block_tree().unwrap();
         assert!(block_tree_cache_file(&storage_mode).exists());
         assert!(!cache_file(&storage_mode).exists());
