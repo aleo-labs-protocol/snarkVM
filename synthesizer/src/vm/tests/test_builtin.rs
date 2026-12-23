@@ -117,28 +117,32 @@ pub(super) fn confirmed_operations(
 }
 
 /// Asserts that a block which lists the given confirmed transactions fails `check_speculate` and
-/// `add_next_block`, and leaves the tip unchanged.
-fn assert_block_refused(env: &Env, confirmed: Vec<ConfirmedTransaction<CurrentNetwork>>, rng: &mut TestRng) {
+/// `add_next_block`, and leaves the tip unchanged. Returns the error of each, in that order.
+fn assert_block_refused(
+    env: &Env,
+    confirmed: Vec<ConfirmedTransaction<CurrentNetwork>>,
+    rng: &mut TestRng,
+) -> [String; 2] {
     let height = env.height();
     let state = env.next_state();
     let (ratifications, _, _, operations) =
         env.vm.speculate(state, CurrentNetwork::BLOCK_TIME as i64, None, vec![], &None.into(), [].iter(), rng).unwrap();
     let transactions = Transactions::from(&confirmed);
     let (block, state) = env.block_from_parts(ratifications, transactions, vec![], operations, rng);
-    assert!(
-        env.vm
-            .check_speculate(
-                state,
-                CurrentNetwork::BLOCK_TIME as i64,
-                block.ratifications(),
-                block.solutions(),
-                block.transactions(),
-                rng
-            )
-            .is_err()
-    );
-    assert!(env.vm.add_next_block(&block).is_err());
+    let check_error = env
+        .vm
+        .check_speculate(
+            state,
+            CurrentNetwork::BLOCK_TIME as i64,
+            block.ratifications(),
+            block.solutions(),
+            block.transactions(),
+            rng,
+        )
+        .unwrap_err();
+    let add_error = env.vm.add_next_block(&block).unwrap_err();
     assert_eq!(env.height(), height);
+    [format!("{check_error:#}"), format!("{add_error:#}")]
 }
 
 #[test]
@@ -553,6 +557,51 @@ fn test_builtin_expiry_and_state_root() {
     let block = env.add_block(&[low_fee.clone(), old_root.clone()], rng);
     assert_eq!(outcome(&block, &low_fee), "aborted");
     assert_eq!(outcome(&block, &old_root), "accepted");
+}
+
+#[test]
+#[ignore = "slow"]
+fn test_builtin_with_a_wrong_id_or_signature_refused() {
+    let rng = &mut TestRng::default();
+    let env = env_before_activation(rng);
+    let recipient = fresh_address(rng);
+    let valid = transfer(&env, 1, recipient, 1, 1, rng);
+    let larger = transfer(&env, 1, recipient, 1_000_000, 1, rng);
+
+    // A valid body and its signature under another ID.
+    let other_id = Field::<CurrentNetwork>::rand(rng).into();
+    let wrong_id = Transaction::Builtin(other_id, Box::new(valid.builtin().unwrap().clone()));
+    // A body under its own ID, with the signature of another body. A read that trusts the ID and the signature
+    // returns such transactions, so the VM refuses them.
+    let mut signed = valid.builtin().unwrap().clone();
+    signed.body = larger.builtin().unwrap().body.clone();
+    let wrong_signature = Transaction::Builtin(larger.id(), Box::new(signed));
+    assert_eq!(*wrong_signature.id(), wrong_signature.to_root().unwrap());
+
+    // Each case has a valid twin with the same body, and so with the same finalize operations.
+    for (forged, twin, expected_error) in [
+        (&wrong_id, &valid, "Incorrect built-in transaction ID"),
+        (&wrong_signature, &larger, "Invalid legacy built-in signature"),
+    ] {
+        // The checks at inclusion refuse it.
+        let error = env.vm.check_transaction(forged, None, rng).unwrap_err().to_string();
+        assert!(error.contains(expected_error), "{error}");
+        // A block that lists it as accepted is refused, by `check_speculate` and by `add_next_block` alone.
+        let (block, _) = env.next_block(std::slice::from_ref(twin), rng);
+        assert_eq!(outcome(&block, twin), "accepted");
+        let confirmed =
+            ConfirmedTransaction::accepted_builtin(0, forged.clone(), confirmed_operations(&block, twin)).unwrap();
+        for error in assert_block_refused(&env, vec![confirmed], rng) {
+            assert!(error.contains(expected_error), "{error}");
+        }
+    }
+
+    // Speculation aborts both, and the valid transfer is still accepted.
+    let block = env.add_block(&[wrong_id.clone(), wrong_signature.clone(), valid.clone()], rng);
+    assert_eq!(outcome(&block, &wrong_id), "aborted");
+    assert_eq!(outcome(&block, &wrong_signature), "aborted");
+    assert_eq!(outcome(&block, &valid), "accepted");
+    assert_eq!(env.public_balance(recipient), 1);
 }
 
 #[test]

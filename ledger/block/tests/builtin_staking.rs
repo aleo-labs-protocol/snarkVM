@@ -14,8 +14,8 @@
 // limitations under the License.
 
 //! The wire contract of the staking built-in transactions, and their tie to `credits.aleo`: the
-//! encodings of every action, the frames a reader must refuse, the assertions of the function
-//! bodies that `BuiltinAction::validate` checks, and the number of writes of each finalize scope.
+//! encodings of every action, the frames a reader must refuse, and the assertions of the function
+//! bodies that `BuiltinAction::validate` checks.
 
 use snarkvm_console::{
     account::{PrivateKey, Signature},
