@@ -137,11 +137,14 @@ fn commitments_path_nodes<A: Aleo, const DEPTH: u8>(
     nodes
 }
 
-/// Returns the leaf index of `path`, and enforces that bits `COMMITMENTS_DEPTH..64` of its `U64` leaf index are zero.
+/// Returns the lower 32 bits of the leaf index of `path`. `U32::from_bits_le` enforces that bits `32..64` of the
+/// `U64` leaf index are zero.
 ///
-/// The path walk reads only the lower `COMMITMENTS_DEPTH` bits of the leaf index. Without this check a prover could
-/// set the upper bits freely, and any comparison on the full `U64` would be the prover's choice.
+/// The path walk reads only the lower `COMMITMENTS_DEPTH` bits of the leaf index, so the returned index is the one the
+/// walk proves only while `COMMITMENTS_DEPTH` is 32. Without the zero check a prover could set the upper bits freely,
+/// and any comparison on the full `U64` would be the prover's choice.
 pub fn commitments_leaf_index<A: Aleo>(path: &CommitmentsPath<A>) -> U32<A> {
+    const _: () = assert!(COMMITMENTS_DEPTH as u32 == u32::BITS);
     U32::from_bits_le(&path.leaf_index().to_bits_le())
 }
 
@@ -324,6 +327,207 @@ mod tests {
         let nodes = commitments_path_nodes(&path, &Field::constant(commitments[0]));
         assert_ne!(nodes[LOCAL_COMMITMENTS_DEPTH as usize].eject_value(), *tree.root());
         Ok(())
+    }
+
+    /// Returns a path at `leaf_index` with random siblings, and the nodes of its walk from `commitment`.
+    fn sample_walk(
+        commitment: console::Field<CurrentNetwork>,
+        leaf_index: u32,
+        rng: &mut TestRng,
+    ) -> Result<(ConsoleCommitmentsPath<CurrentNetwork>, Vec<console::Field<CurrentNetwork>>)> {
+        let siblings = (0..COMMITMENTS_DEPTH).map(|_| console::Field::rand(rng)).collect::<Vec<_>>();
+        let mut nodes = vec![CurrentNetwork::hash_bhp1024(&[&[false], &commitment.to_bits_le()[..]].concat())?];
+        for (level, sibling) in siblings.iter().enumerate() {
+            let node = nodes[level];
+            let (left, right) = if (leaf_index >> level) & 1 == 0 { (node, *sibling) } else { (*sibling, node) };
+            nodes.push(CurrentNetwork::hash_bhp512(&[vec![true], left.to_bits_le(), right.to_bits_le()].concat())?);
+        }
+        Ok((ConsoleCommitmentsPath::try_from((console::U64::new(leaf_index.into()), siblings))?, nodes))
+    }
+
+    /// Returns `verify_commitments_path` of the private `path`, `commitment` and roots.
+    fn verify(
+        path: &ConsoleCommitmentsPath<CurrentNetwork>,
+        commitment: console::Field<CurrentNetwork>,
+        (commitments_root, local_commitments_root): (console::Field<CurrentNetwork>, console::Field<CurrentNetwork>),
+        is_global: bool,
+    ) -> bool {
+        let path = CommitmentsPath::<Circuit>::new(Mode::Private, path.clone());
+        let commitments_root = Field::new(Mode::Private, commitments_root);
+        let local_commitments_root = Field::new(Mode::Private, local_commitments_root);
+        let commitment = Field::new(Mode::Private, commitment);
+        let is_global = Boolean::new(Mode::Private, is_global);
+        let is_valid =
+            verify_commitments_path(&path, &commitments_root, &local_commitments_root, &commitment, &is_global)
+                .eject_value();
+        assert!(Circuit::is_satisfied());
+        Circuit::reset();
+        is_valid
+    }
+
+    /// A path with one sibling or one leaf index bit changed does not reach the root. A local spend reads only the
+    /// first `LOCAL_COMMITMENTS_DEPTH` levels, so its siblings and bits above them are free.
+    #[test]
+    fn test_crafted_paths() -> Result<()> {
+        let rng = &mut TestRng::default();
+        // Leaf indexes with bits 0, 9 and 31 set, and with them unset.
+        for leaf_index in [0x8000_0201u32, 0x7fff_fdfe] {
+            let commitment = console::Field::rand(rng);
+            let (path, nodes) = sample_walk(commitment, leaf_index, rng)?;
+            let roots = (nodes[COMMITMENTS_DEPTH as usize], nodes[LOCAL_COMMITMENTS_DEPTH as usize]);
+            assert!(verify(&path, commitment, roots, true));
+            assert!(verify(&path, commitment, roots, false));
+
+            // A wrong sibling.
+            for level in [0, 9, 10, 31] {
+                let mut siblings = path.siblings().to_vec();
+                siblings[level] = console::Field::rand(rng);
+                let crafted = ConsoleCommitmentsPath::try_from((path.leaf_index(), siblings))?;
+                assert!(!verify(&crafted, commitment, roots, true), "level {level}");
+                let is_local_level = level < LOCAL_COMMITMENTS_DEPTH as usize;
+                assert_eq!(verify(&crafted, commitment, roots, false), !is_local_level, "level {level}");
+            }
+            // A flipped bit, which swaps the node and the sibling at its level.
+            for bit in [0, 9, 10, 20, 31] {
+                let crafted = ConsoleCommitmentsPath::try_from((
+                    console::U64::new(*path.leaf_index() ^ (1 << bit)),
+                    path.siblings().to_vec(),
+                ))?;
+                assert!(!verify(&crafted, commitment, roots, true), "bit {bit}");
+                assert_eq!(verify(&crafted, commitment, roots, false), bit >= LOCAL_COMMITMENTS_DEPTH, "bit {bit}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The nodes of the console tree of depth `DEPTH` over `leaves`, as the doc of `verify_commitments_path` draws it:
+    /// `nodes[level][position]`. Below level `t` they form a complete tree over `2^t >= leaves.len()` leaf hashes,
+    /// padded with the empty hash `e` at level 0. Above it, position 0 is the spine and position 1 is `e`, up to the
+    /// root.
+    fn console_tree_nodes<const DEPTH: u8>(leaves: &[Vec<bool>]) -> Result<Vec<Vec<console::Field<CurrentNetwork>>>> {
+        let empty_hash = hash_children(console::Field::zero(), console::Field::zero())?;
+        let t = leaves.len().next_power_of_two().trailing_zeros() as usize;
+        let mut level = (0..1 << t)
+            .map(|position| match leaves.get(position) {
+                Some(leaf) => CurrentNetwork::hash_bhp1024(&[&[false], &leaf[..]].concat()),
+                None => Ok(empty_hash),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut nodes = vec![];
+        for depth in 0..DEPTH as usize {
+            let next = match depth < t {
+                true => level.chunks(2).map(|pair| hash_children(pair[0], pair[1])).collect::<Result<Vec<_>>>()?,
+                false => vec![hash_children(level[0], empty_hash)?, empty_hash],
+            };
+            nodes.push(std::mem::replace(&mut level, next));
+        }
+        // Level `DEPTH` holds only the root.
+        level.truncate(1);
+        nodes.push(level);
+        Ok(nodes)
+    }
+
+    /// Returns `NH(left, right)`.
+    fn hash_children(
+        left: console::Field<CurrentNetwork>,
+        right: console::Field<CurrentNetwork>,
+    ) -> Result<console::Field<CurrentNetwork>> {
+        CurrentNetwork::hash_bhp512(&[vec![true], left.to_bits_le(), right.to_bits_le()].concat())
+    }
+
+    /// Returns whether the walk of the circuit and the console path check take `commitment` along `siblings` at
+    /// `leaf_index` to `root`. Panics if they disagree.
+    fn walk_reaches<const DEPTH: u8>(
+        commitment: console::Field<CurrentNetwork>,
+        leaf_index: usize,
+        siblings: Vec<console::Field<CurrentNetwork>>,
+        root: console::Field<CurrentNetwork>,
+    ) -> Result<bool> {
+        let path = <<MerklePath<Circuit, DEPTH> as Inject>::Primitive>::try_from((
+            console::U64::new(leaf_index as u64),
+            siblings,
+        ))?;
+        let is_console_valid = CurrentNetwork::verify_merkle_path_bhp(&path, &root, &commitment.to_bits_le());
+        let nodes = commitments_path_nodes(&MerklePath::<Circuit, DEPTH>::constant(path), &Field::constant(commitment));
+        // `commitments_path_nodes` returns `DEPTH + 1` nodes.
+        let is_valid = nodes[DEPTH as usize].eject_value() == root;
+        Circuit::reset();
+        assert_eq!(is_valid, is_console_valid, "the circuit and the console disagree at leaf index {leaf_index}");
+        Ok(is_valid)
+    }
+
+    /// Checks every position of every console tree of depth `DEPTH`, for every number of leaves.
+    fn check_small_trees<const DEPTH: u8>(rng: &mut TestRng) -> Result<()> {
+        let capacity = 1usize << DEPTH;
+        let empty_hash = hash_children(console::Field::zero(), console::Field::zero())?;
+        for num_leaves in 0..=capacity {
+            let (commitments, leaves) = sample_commitments(num_leaves, rng);
+            let tree = CurrentNetwork::merkle_tree_bhp::<DEPTH>(&leaves)?;
+            let nodes = console_tree_nodes::<DEPTH>(&leaves)?;
+            let root = *tree.root();
+            assert_eq!(nodes[DEPTH as usize][0], root, "{num_leaves} leaves");
+            // The siblings of the node at `position` of `level` and of its ancestors; `e` off the drawn nodes.
+            let siblings = |level: usize, position: usize| {
+                (level..DEPTH as usize)
+                    .map(|depth| *nodes[depth].get((position >> (depth - level)) ^ 1).unwrap_or(&empty_hash))
+                    .collect::<Vec<_>>()
+            };
+
+            for leaf_index in 0..capacity {
+                let case = format!("depth {DEPTH}, {num_leaves} leaves, leaf index {leaf_index}");
+                match commitments.get(leaf_index) {
+                    // A real leaf reaches the root along its siblings, which are those of the console path.
+                    Some(commitment) => {
+                        let path = tree.prove(leaf_index, &commitment.to_bits_le())?;
+                        assert_eq!(path.siblings(), siblings(0, leaf_index), "{case}");
+                        assert!(
+                            walk_reaches::<DEPTH>(*commitment, leaf_index, siblings(0, leaf_index), root)?,
+                            "{case}"
+                        );
+                    }
+                    // No candidate reaches the root from a padding position: zero, the empty hash that the tree
+                    // stores there, and a commitment of the tree.
+                    None => {
+                        let candidates =
+                            [console::Field::zero(), empty_hash].into_iter().chain(commitments.first().copied());
+                        for candidate in candidates {
+                            assert!(
+                                !walk_reaches::<DEPTH>(candidate, leaf_index, siblings(0, leaf_index), root)?,
+                                "{case}"
+                            );
+                        }
+                    }
+                }
+            }
+
+            // No interior node reaches the root as a commitment. A path has `DEPTH` levels, so the node either keeps
+            // its position, below its own subtree, or moves down to level 0, with `e` above its ancestors.
+            for (level, level_nodes) in nodes.iter().enumerate().skip(1) {
+                for (position, node) in level_nodes.iter().enumerate() {
+                    let case = format!("depth {DEPTH}, {num_leaves} leaves, node {position} of level {level}");
+                    let below = position << level;
+                    assert!(!walk_reaches::<DEPTH>(*node, below, siblings(0, below), root)?, "{case}");
+                    let mut shifted = siblings(level, position);
+                    shifted.resize(DEPTH as usize, empty_hash);
+                    assert!(!walk_reaches::<DEPTH>(*node, position, shifted, root)?, "{case}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Exhausts the trees of depths 1 to 4: every number of leaves, every position, and every interior node. A real
+    /// leaf reaches the root. A padding position reaches it with no candidate. An interior node does not reach it as
+    /// a commitment: the walk starts from its leaf hash `BHP1024(false || node)`, and every node it then passes is a
+    /// node hash `BHP512(true || left || right)`, so reaching the root needs a leaf hash equal to a node hash, or a
+    /// collision.
+    #[test]
+    fn test_small_trees_exhaustively() -> Result<()> {
+        let rng = &mut TestRng::default();
+        check_small_trees::<1>(rng)?;
+        check_small_trees::<2>(rng)?;
+        check_small_trees::<3>(rng)?;
+        check_small_trees::<4>(rng)
     }
 
     #[test]
