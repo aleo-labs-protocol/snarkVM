@@ -64,6 +64,10 @@
 //! instance writes nothing, and its steps fail: it is *ready* only if it opens over checked maps that
 //! reach the latest block.
 //!
+//! A secondary instance that is *ready* keeps the tree of its open. After `catch_up_with_primary`,
+//! `current_commitments_root` still returns the root from the open, while the reads of the maps return
+//! the primary's newer entries. The block tree has the same limit.
+//!
 //! The open takes the latest block from the block tree, which a store may load from a cache file. A
 //! cache file of an earlier height gives a block tree that ends below the stored blocks. If the watermark
 //! is above that tree, and storage holds the watermark's block, the maps are not at fault: the open then
