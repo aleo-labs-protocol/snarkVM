@@ -27,6 +27,12 @@ use rayon::prelude::*;
 impl<N: Network> Block<N> {
     /// Ensures the block is well-formed and consistent with the previous block.
     ///
+    /// # Arguments
+    /// - `current_state_root` is the state root before this block.
+    /// - `expected_commitments_root` is the root of the record commitments tree after the transactions of this block,
+    ///   or `None` if the header must not have one. The caller computes it without the header: a caller that passes
+    ///   the header's own root compares the header with itself.
+    ///
     /// # Returns
     /// - On success, the sets of transaction and solution IDs that existed in this subDAG but were already included in the previous block.
     /// - On failure, the error that caused verification to fail, e.g., invalid block hash, invalid block authority, or invalid transmissions.
@@ -34,6 +40,7 @@ impl<N: Network> Block<N> {
         &self,
         previous_block: &Block<N>,
         current_state_root: N::StateRoot,
+        expected_commitments_root: Option<Field<N>>,
         previous_committee_lookback: &Committee<N>,
         current_committee_lookback: &Committee<N>,
         current_puzzle: &Puzzle<N>,
@@ -97,6 +104,7 @@ impl<N: Network> Block<N> {
             expected_ratifications_root,
             expected_solutions_root,
             expected_subdag_root,
+            expected_commitments_root,
             expected_round,
             expected_height,
             expected_cumulative_weight,

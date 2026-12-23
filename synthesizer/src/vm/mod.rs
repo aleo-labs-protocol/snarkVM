@@ -1144,6 +1144,7 @@ function compute:
             ratifications.to_ratifications_root().unwrap(),
             Field::zero(),
             Field::zero(),
+            None,
             metadata,
         )?;
 
