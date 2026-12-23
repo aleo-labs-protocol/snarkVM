@@ -20,4 +20,5 @@ mod ecdsa;
 mod ecdsa_p521;
 mod hash;
 mod is;
+mod mldsa65;
 mod serialize;

@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{borrow::Cow, collections::HashSet, sync::Arc};
+use std::{borrow::Cow, cell::Cell, collections::HashSet, rc::Rc, sync::Arc};
 
 use crate::{FinalizeGlobalState, FinalizeStoreTrait, Function, Operand, Program};
 use console::{
@@ -190,12 +190,16 @@ pub trait StackTrait<N: Network>: crate::sealed_execution::Sealed {
     /// is the cross-crate hook that lets `Call::finalize` (in `snarkvm-synthesizer-program`)
     /// dispatch view-call evaluation into `snarkvm-synthesizer-process` without depending on
     /// concrete `Stack` / `FinalizeRegisters` types.
+    ///
+    /// The view's stores add to `stored_bits`, the total declared size of the values that the transaction stores in
+    /// finalize registers.
     fn evaluate_view(
         &self,
         state: FinalizeGlobalState,
         store: &dyn FinalizeStoreTrait<N>,
         view_name: &Identifier<N>,
         inputs: Vec<Value<N>>,
+        stored_bits: &Rc<Cell<u64>>,
     ) -> Result<Vec<Value<N>>>;
 }
 
@@ -389,6 +393,9 @@ pub trait FinalizeRegistersState<N: Network>: crate::sealed_execution::Sealed + 
     /// Returns the nonce for the finalize registers, if one is associated with this scope.
     /// `None` on the view path (no transition → no nonce); always `Some(...)` on finalize.
     fn nonce(&self) -> Option<u64>;
+
+    /// Returns the total declared size in bits of the values stored so far, shared by every scope of the transaction.
+    fn stored_bits(&self) -> &Rc<Cell<u64>>;
 }
 
 /// This trait is sealed. Only snarkVM implements it.

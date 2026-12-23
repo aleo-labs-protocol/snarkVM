@@ -114,6 +114,12 @@ impl<N: Network, const VARIANT: u8> SnarkVerification<N, VARIANT> {
     pub fn contains_external_struct(&self) -> bool {
         false
     }
+
+    /// Returns `true` if the instruction contains an array type with a size that exceeds the given maximum.
+    #[inline]
+    pub fn exceeds_max_array_size(&self, _max_array_size: u32) -> bool {
+        false
+    }
 }
 
 /// Perform the snark verification based on the variant.
