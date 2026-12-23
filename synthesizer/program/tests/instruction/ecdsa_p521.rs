@@ -252,6 +252,7 @@ fn test_ecdsa_p521_sha512_reads_members_and_future_arguments() -> Result<()> {
             function_name,
             stack.get_finalize_types(&function_name)?,
             Some(0u64),
+            Default::default(),
         );
         registers.store(&stack, &Register::Locator(0), Value::Future(future))?;
         assert_eq!(run_finalize(&stack, &mut registers)?, *expected);

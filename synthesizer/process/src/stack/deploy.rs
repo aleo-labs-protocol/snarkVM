@@ -17,7 +17,11 @@ use std::collections::HashSet;
 
 use super::*;
 
-use console::program::LiteralType;
+use console::{
+    account::Signature,
+    program::LiteralType,
+    types::{Boolean, I8, I16, I32, I64, I128, IdentifierLiteral, Scalar, U8, U16, U32, U64, U128},
+};
 use snarkvm_synthesizer_program::Command;
 
 impl<N: Network> Stack<N> {
@@ -101,6 +105,218 @@ impl<N: Network> Stack<N> {
             bits <= max_bits,
             "Plaintext type '{pt}' exceeds the maximum allowed size in bits ({bits} > {max_bits})"
         );
+        Ok(())
+    }
+
+    /// Returns the encoded size in bits of a plaintext type, resolving each struct in the program that defines it.
+    /// `memoized` holds the struct sizes already computed for this stack.
+    pub(crate) fn plaintext_type_size_in_bits(
+        &self,
+        plaintext_type: &PlaintextType<N>,
+        memoized: &mut HashMap<PlaintextType<N>, (usize, usize)>,
+    ) -> Result<usize> {
+        plaintext_type.size_in_bits_with_context_memoized(
+            &StackRef::Internal(self),
+            &|context| *context.program_id(),
+            &|context, name| context.program().get_struct(name).cloned(),
+            &|context, locator| {
+                let external = context.get_external_stack(locator.program_id())?;
+                let definition = external.program().get_struct(locator.resource())?.clone();
+                Ok((StackRef::External(external), definition))
+            },
+            memoized,
+        )
+    }
+
+    /// Returns the `(size, height)` in bits of a future of the function at `locator`, as `Future::write_bits_le`
+    /// encodes it. Each argument type is resolved in the program that declares the function. `height` counts the levels of futures nested below this one, which `N::MAX_DATA_DEPTH`
+    /// bounds. `memoized_futures` holds the futures already sized, so that a future shared by many arguments is
+    /// expanded at most once.
+    pub(crate) fn future_type_size_in_bits(
+        &self,
+        locator: &Locator<N>,
+        depth: usize,
+        memoized: &mut HashMap<PlaintextType<N>, (usize, usize)>,
+        memoized_futures: &mut HashMap<Locator<N>, (usize, usize)>,
+    ) -> Result<(usize, usize)> {
+        let ensure_depth = |height: usize| {
+            ensure!(
+                depth.saturating_add(height) <= N::MAX_DATA_DEPTH,
+                "Finalize type depth exceeds maximum limit: {}",
+                N::MAX_DATA_DEPTH
+            );
+            Ok(())
+        };
+        ensure_depth(0)?;
+        if let Some(&(size, height)) = memoized_futures.get(locator) {
+            ensure_depth(height)?;
+            return Ok((size, height));
+        }
+
+        let stack = match locator.program_id() == self.program_id() {
+            true => StackRef::Internal(self),
+            false => StackRef::External(self.get_external_stack(locator.program_id())?),
+        };
+        let Some(finalize) = stack.program().get_function_ref(locator.resource())?.finalize_logic() else {
+            bail!("'{locator}' does not have a finalize scope")
+        };
+
+        // The program ID and the function name, each with a 16-bit length, and an 8-bit argument count.
+        let mut size = [
+            16,
+            locator.name().size_in_bits() as usize,
+            locator.network().size_in_bits() as usize,
+            16,
+            locator.resource().size_in_bits() as usize,
+            8,
+        ]
+        .into_iter()
+        .try_fold(0usize, |size, bits| size.checked_add(bits))
+        .ok_or_else(|| anyhow!("The size of future '{locator}' overflowed"))?;
+        let mut height = 0;
+        for input in finalize.inputs() {
+            // Each argument starts with a variant bit. A dynamic future adds 12 zero bits after it.
+            let (tag, payload) = match input.finalize_type() {
+                FinalizeType::Plaintext(plaintext_type) => {
+                    (1, stack.plaintext_type_size_in_bits(plaintext_type, memoized)?)
+                }
+                FinalizeType::Future(inner) => {
+                    let (payload, payload_height) =
+                        stack.future_type_size_in_bits(inner, depth + 1, memoized, memoized_futures)?;
+                    height = height.max(payload_height + 1);
+                    (1, payload)
+                }
+                FinalizeType::DynamicFuture => (13, DynamicFuture::<N>::size_in_bits()?),
+            };
+            let argument =
+                payload.checked_add(tag).ok_or_else(|| anyhow!("The size of future '{locator}' overflowed"))?;
+            // The tagged argument has a 16-bit length, or a 32-bit length above `u16::MAX` bits.
+            let length = match argument <= u16::MAX as usize {
+                true => 16,
+                false => 32,
+            };
+            size = size
+                .checked_add(length)
+                .and_then(|size| size.checked_add(argument))
+                .ok_or_else(|| anyhow!("The size of future '{locator}' overflowed"))?;
+        }
+        memoized_futures.insert(*locator, (size, height));
+        Ok((size, height))
+    }
+
+    /// Returns the size in bytes of `Argument::to_bytes_le` for an argument of the given type, in a future at nesting
+    /// `depth`, and the nesting of futures in the argument. `memoized` holds the struct sizes in bytes, and
+    /// `memoized_futures` the future sizes in bytes, already computed.
+    pub(crate) fn finalize_argument_size_in_bytes(
+        &self,
+        finalize_type: &FinalizeType<N>,
+        depth: usize,
+        memoized: &mut HashMap<(ProgramID<N>, Identifier<N>), (usize, usize)>,
+        memoized_futures: &mut HashMap<Locator<N>, (usize, usize)>,
+    ) -> Result<(usize, usize)> {
+        // The argument starts with a one-byte variant.
+        let (payload, height) = match finalize_type {
+            FinalizeType::Plaintext(plaintext_type) => {
+                (plaintext_encoded_size_in_bytes(self, plaintext_type, 0, memoized)?.0, 0)
+            }
+            FinalizeType::Future(locator) => {
+                let (size, height) = self.future_type_size_in_bytes(locator, depth, memoized, memoized_futures)?;
+                (size, height + 1)
+            }
+            // A dynamic future has a one-byte version and four field elements.
+            FinalizeType::DynamicFuture => (1 + 4 * Field::<N>::size_in_bytes(), 0),
+        };
+        let size =
+            payload.checked_add(1).ok_or_else(|| anyhow!("The size of argument '{finalize_type}' overflowed"))?;
+        Ok((size, height))
+    }
+
+    /// Returns the `(size, height)` in bytes of a future of the function at `locator`, as `Future::write_le`
+    /// encodes it. Each argument type is resolved in the program that declares the function.
+    fn future_type_size_in_bytes(
+        &self,
+        locator: &Locator<N>,
+        depth: usize,
+        memoized: &mut HashMap<(ProgramID<N>, Identifier<N>), (usize, usize)>,
+        memoized_futures: &mut HashMap<Locator<N>, (usize, usize)>,
+    ) -> Result<(usize, usize)> {
+        let ensure_depth = |height: usize| {
+            ensure!(
+                depth.saturating_add(height) <= N::MAX_DATA_DEPTH,
+                "Finalize type depth exceeds maximum limit: {}",
+                N::MAX_DATA_DEPTH
+            );
+            Ok(())
+        };
+        ensure_depth(0)?;
+        if let Some(&(size, height)) = memoized_futures.get(locator) {
+            ensure_depth(height)?;
+            return Ok((size, height));
+        }
+
+        let stack = match locator.program_id() == self.program_id() {
+            true => StackRef::Internal(self),
+            false => StackRef::External(self.get_external_stack(locator.program_id())?),
+        };
+        let Some(finalize) = stack.program().get_function_ref(locator.resource())?.finalize_logic() else {
+            bail!("'{locator}' does not have a finalize scope")
+        };
+
+        // The program name, the network and the function name, each with a one-byte length, and a one-byte
+        // argument count.
+        let mut size = 1 + [locator.name(), locator.network(), locator.resource()]
+            .into_iter()
+            .map(|identifier| 1 + identifier_size_in_bytes(identifier))
+            .sum::<usize>();
+        let mut height = 0;
+        for input in finalize.inputs() {
+            let (argument, argument_height) =
+                stack.finalize_argument_size_in_bytes(input.finalize_type(), depth + 1, memoized, memoized_futures)?;
+            height = height.max(argument_height);
+            // Each argument has a two-byte length.
+            size = size
+                .checked_add(2)
+                .and_then(|size| size.checked_add(argument))
+                .ok_or_else(|| anyhow!("The size of future '{locator}' overflowed"))?;
+        }
+        memoized_futures.insert(*locator, (size, height));
+        Ok((size, height))
+    }
+
+    /// Checks that each finalize input encodes to at most `u16::MAX` bytes as a future argument.
+    pub(crate) fn check_finalize_argument_sizes(&self) -> Result<()> {
+        let mut memoized = HashMap::new();
+        let mut memoized_futures = HashMap::new();
+        for finalize in self.program.functions().values().filter_map(Function::finalize_logic) {
+            for input in finalize.inputs() {
+                let (size, _) = self.finalize_argument_size_in_bytes(
+                    input.finalize_type(),
+                    0,
+                    &mut memoized,
+                    &mut memoized_futures,
+                )?;
+                ensure!(
+                    size <= u16::MAX as usize,
+                    "Finalize input '{}' of '{}/{}' encodes to {size} bytes as a future argument, more than the maximum of {} bytes",
+                    input.register(),
+                    self.program_id(),
+                    finalize.name(),
+                    u16::MAX
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that no finalize, constructor or view register is declared larger than
+    /// `N::MAX_FINALIZE_REGISTER_BITS`.
+    pub(crate) fn check_finalize_register_sizes(&self) -> Result<()> {
+        let constructor_types = self.constructor_types.read();
+        let finalize_types = self.finalize_types.read();
+        let view_types = self.view_types.read();
+        for types in constructor_types.iter().chain(finalize_types.values()).chain(view_types.values()) {
+            types.check_register_bits()?;
+        }
         Ok(())
     }
 
@@ -303,6 +519,10 @@ impl<N: Network> Stack<N> {
             let max_bits = consensus_config_value_by_version!(N, MAX_PLAINTEXT_TYPE_SIZE_IN_BITS, consensus_version)
                 .ok_or_else(|| anyhow!("Missing consensus config value: MAX_PLAINTEXT_TYPE_SIZE_IN_BITS"))?;
             self.check_deployment_register_sizes(max_bits)?;
+        }
+        if consensus_version >= ConsensusVersion::V25 {
+            self.check_finalize_register_sizes()?;
+            self.check_finalize_argument_sizes()?;
         }
 
         // Construct the call stacks and assignments used to verify the certificates.
@@ -654,6 +874,114 @@ fn plaintext_size_in_bits_raw<N: Network>(
             let total = element_size
                 .checked_mul(**array_type.length() as usize)
                 .ok_or_else(|| anyhow!("`plaintext_size_in_bits_raw` overflowed"))?;
+            // The array sits one level above its element.
+            Ok((total, element_height + 1))
+        }
+    }
+}
+
+/// Returns the length in bytes of an identifier without its length prefix.
+fn identifier_size_in_bytes<N: Network>(identifier: &Identifier<N>) -> usize {
+    usize::from(identifier.size_in_bits() / 8)
+}
+
+/// Returns the largest length in bytes of `Literal::write_le` for a literal of the given type, without its variant.
+/// Unlike `LiteralType::size_in_bytes`, it counts the encoding: a signature is 128 bytes, and string and identifier
+/// literals have their maximum length and their length prefix.
+fn literal_encoded_size_in_bytes<N: Network>(literal_type: &LiteralType) -> usize {
+    match literal_type {
+        LiteralType::Address => Address::<N>::size_in_bytes(),
+        LiteralType::Boolean => Boolean::<N>::size_in_bytes(),
+        LiteralType::Field => Field::<N>::size_in_bytes(),
+        LiteralType::Group => Group::<N>::size_in_bytes(),
+        LiteralType::I8 => I8::<N>::size_in_bytes(),
+        LiteralType::I16 => I16::<N>::size_in_bytes(),
+        LiteralType::I32 => I32::<N>::size_in_bytes(),
+        LiteralType::I64 => I64::<N>::size_in_bytes(),
+        LiteralType::I128 => I128::<N>::size_in_bytes(),
+        LiteralType::U8 => U8::<N>::size_in_bytes(),
+        LiteralType::U16 => U16::<N>::size_in_bytes(),
+        LiteralType::U32 => U32::<N>::size_in_bytes(),
+        LiteralType::U64 => U64::<N>::size_in_bytes(),
+        LiteralType::U128 => U128::<N>::size_in_bytes(),
+        LiteralType::Scalar => Scalar::<N>::size_in_bytes(),
+        LiteralType::Signature => Signature::<N>::size_in_bytes(),
+        // A string has a two-byte length.
+        LiteralType::String => 2 + N::MAX_STRING_BYTES as usize,
+        // An identifier literal has a one-byte length.
+        LiteralType::Identifier => 1 + IdentifierLiteral::<N>::size_in_bytes(),
+    }
+}
+
+/// Returns the `(size, height)` in bytes of `Plaintext::write_le` for a value of the given plaintext type, at nesting
+/// `depth`. Each struct is resolved in the program that declares it. `memoized` holds the size and height of each
+/// `(program, struct)` pair already sized.
+fn plaintext_encoded_size_in_bytes<N: Network>(
+    stack: &Stack<N>,
+    plaintext_type: &PlaintextType<N>,
+    depth: usize,
+    memoized: &mut HashMap<(ProgramID<N>, Identifier<N>), (usize, usize)>,
+) -> Result<(usize, usize)> {
+    ensure!(depth <= N::MAX_DATA_DEPTH, "Plaintext depth exceeds maximum limit: {}", N::MAX_DATA_DEPTH);
+
+    let overflow = || anyhow!("`plaintext_encoded_size_in_bytes` overflowed");
+    match plaintext_type {
+        // A literal has a one-byte plaintext variant and a two-byte literal variant.
+        PlaintextType::Literal(literal_type) => Ok((3 + literal_encoded_size_in_bytes::<N>(literal_type), 0)),
+        PlaintextType::Struct(struct_name) => {
+            let key = (*stack.program_id(), *struct_name);
+            if let Some(&(size, height)) = memoized.get(&key) {
+                ensure!(
+                    depth.saturating_add(height) <= N::MAX_DATA_DEPTH,
+                    "Plaintext depth exceeds maximum limit: {}",
+                    N::MAX_DATA_DEPTH
+                );
+                return Ok((size, height));
+            }
+
+            // A struct has a one-byte plaintext variant and a one-byte member count.
+            let members = stack.program().get_struct(struct_name)?.members();
+            let mut total = 2usize;
+            // Track the maximum height of any member's subtree.
+            let mut member_height = 0usize;
+            for (member_name, member_type) in members {
+                let (member_size, subtree_height) =
+                    plaintext_encoded_size_in_bytes(stack, member_type, depth + 1, memoized)?;
+                // Each member has its name with a one-byte length, and a two-byte length before its value.
+                total = total
+                    .checked_add(3 + identifier_size_in_bytes(member_name))
+                    .and_then(|total| total.checked_add(member_size))
+                    .ok_or_else(overflow)?;
+                member_height = member_height.max(subtree_height);
+            }
+
+            // The struct sits one level above its deepest member; a memberless struct recurses nowhere.
+            let height = match members.is_empty() {
+                true => 0,
+                false => member_height + 1,
+            };
+            memoized.insert(key, (total, height));
+            Ok((total, height))
+        }
+        PlaintextType::ExternalStruct(locator) => {
+            // Resolve the struct, and therefore its members, against the external program.
+            let external_stack = stack.get_external_stack(locator.program_id())?;
+            plaintext_encoded_size_in_bytes(
+                &external_stack,
+                &PlaintextType::Struct(*locator.resource()),
+                depth,
+                memoized,
+            )
+        }
+        PlaintextType::Array(array_type) => {
+            let (element_size, element_height) =
+                plaintext_encoded_size_in_bytes(stack, array_type.next_element_type(), depth + 1, memoized)?;
+            // An array has a one-byte plaintext variant and a four-byte length. Each element has a two-byte length.
+            let total = element_size
+                .checked_add(2)
+                .and_then(|element| element.checked_mul(**array_type.length() as usize))
+                .and_then(|elements| elements.checked_add(5))
+                .ok_or_else(overflow)?;
             // The array sits one level above its element.
             Ok((total, element_height + 1))
         }
