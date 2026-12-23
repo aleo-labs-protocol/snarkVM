@@ -570,6 +570,13 @@ jobs:
         with: { tool: cargo-hack@0.6.46 }
       # No `--no-dev-deps`: it rewrites the manifests, which breaks `--locked`.
       - run: cargo hack clippy --workspace --each-feature --exclude-features cuda,no-embedded-srs,dev_skip_checks --locked -- -D warnings
+      - name: Check the verifier's development feature guard
+        run: |
+          log="$RUNNER_TEMP/verifier-feature.log"
+          if cargo check --locked -p snarkvm-synthesizer-process --features dev_skip_checks > "$log" 2>&1; then
+            exit 1
+          fi
+          grep -F 'snarkvm-synthesizer-process requires dev-network for dev_skip_checks' "$log"
 
   # Suites that take too long for the schedule. On a release branch, on pull
   # requests to one, and on demand.

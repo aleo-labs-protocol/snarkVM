@@ -268,6 +268,18 @@ impl<N: Network, const VARIANT: u8> CastOperation<N, VARIANT> {
 
         // Load the operands values.
         let inputs: Vec<_> = self.operands.iter().map(|operand| registers.load(stack, operand)).try_collect()?;
+        // Struct and array construction preserves the address type of every element.
+        if !matches!(
+            self.cast_type,
+            CastType::Plaintext(
+                PlaintextType::Literal(LiteralType::Address)
+                    | PlaintextType::Struct(_)
+                    | PlaintextType::ExternalStruct(_)
+                    | PlaintextType::Array(_)
+            )
+        ) {
+            ensure!(!inputs.iter().any(Value::contains_identity), "Cannot convert a new identity");
+        }
 
         match &self.cast_type {
             CastType::GroupXCoordinate => {
@@ -669,6 +681,18 @@ impl<N: Network, const VARIANT: u8> CastOperation<N, VARIANT> {
 
         // Load the operands values.
         let inputs: Vec<_> = self.operands.iter().map(|operand| registers.load(stack, operand)).try_collect()?;
+        // Struct and array construction preserves the address type of every element.
+        if !matches!(
+            self.cast_type,
+            CastType::Plaintext(
+                PlaintextType::Literal(LiteralType::Address)
+                    | PlaintextType::Struct(_)
+                    | PlaintextType::ExternalStruct(_)
+                    | PlaintextType::Array(_)
+            )
+        ) {
+            ensure!(!inputs.iter().any(Value::contains_identity), "Cannot convert a new identity");
+        }
 
         match &self.cast_type {
             CastType::GroupXCoordinate => {

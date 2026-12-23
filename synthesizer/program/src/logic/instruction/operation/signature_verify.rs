@@ -249,7 +249,7 @@ fn message_bytes<N: Network>(opcode: Opcode, plaintext: &Plaintext<N>) -> Result
     }
 
     // Otherwise, read the bytes from the raw bits.
-    let bits = plaintext.to_bits_raw_le();
+    let bits = plaintext.to_bits_raw_for_bytes();
     ensure!(
         bits.len().is_multiple_of(8),
         "Instruction '{opcode}' expects the message to be a multiple of 8 bits, found {} bits",
@@ -687,6 +687,68 @@ mod tests {
             // The raw bits of the message are those of its 241 `u8`s, and the signature does not parse.
             assert!(!evaluate(variant, &signature, &public_key, &uneven)?);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_mixed_raw_addresses() -> Result<()> {
+        use console::{
+            account::{MlDsa65SigningKey, TAddress},
+            types::Address,
+        };
+        let old = Address::<CurrentNetwork>::rand(&mut TestRng::fixed(17));
+        let short = TAddress::from_ml_dsa_65_public_key(&MlDsa65SigningKey::from_seed(&[42; 32]).public_key())?;
+        let opcode = SignatureVerifyVariant::MLDSA65.opcode();
+        for n in 0..=8 {
+            let mut expected = Vec::new();
+            let mut elements = Vec::new();
+            for i in 0..8 {
+                if i < n {
+                    expected.extend_from_slice(short.as_bytes());
+                    elements.push(Plaintext::from(Literal::Transparent(short)));
+                } else {
+                    expected.push(0);
+                    old.write_le(&mut expected)?;
+                    expected.extend_from_slice(&[0; 32]);
+                    elements.push(Plaintext::from(Literal::Address(old)));
+                }
+            }
+            let input = Plaintext::Array(elements, Default::default());
+            if n == 0 {
+                expected = bytes_from_bits_le(&input.to_bits_raw_le());
+                assert_eq!(expected.len(), 253);
+            }
+            assert_eq!(message_bytes(opcode, &input)?, expected);
+            let hash = crate::evaluate_hash(
+                crate::HashVariant::HashKeccak256NativeRaw,
+                &Value::Plaintext(input),
+                &PlaintextType::from_str("[boolean; 256u32]")?,
+            )?;
+            assert_eq!(hash.to_bits_raw_le(), CurrentNetwork::hash_keccak256(&expected.to_bits_le())?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_raw_identity_slots_at_bit_offset() -> Result<()> {
+        let short = console::account::TAddress::try_from([1; 65])?;
+        let legacy = "aleo1rhgdu77hgyqd3xjj8ucu3jj9r2krwz6mnzyd80gncr5fxcwlh5rsvzp9px";
+        let input = Plaintext::<CurrentNetwork>::from_str(&format!(
+            "{{ flag: true, owners: [{short}, {legacy}], tail: [true, false, true, false, true] }}"
+        ))?;
+        // The slots begin at bits 1 and 521. The five tail bits begin at bit 1041.
+        let expected = hex::decode(concat!(
+            "0302020202020202020202020202020202020202020202020202020202020202020202020202020202020202",
+            "020202020202020202020202020202020202020202003aa0bdf7ae8300b035a57e6290958b34586f16b63011",
+            "a77b2780d127c3be7b0f00000000000000000000000000000000000000000000000000000000000000002a",
+        ))?;
+        assert_eq!(message_bytes(SignatureVerifyVariant::MLDSA65.opcode(), &input)?, expected);
+        let hash = crate::evaluate_hash(
+            crate::HashVariant::HashKeccak256NativeRaw,
+            &Value::Plaintext(input),
+            &PlaintextType::from_str("[boolean; 256u32]")?,
+        )?;
+        assert_eq!(hash.to_bits_raw_le(), CurrentNetwork::hash_keccak256(&expected.to_bits_le())?);
         Ok(())
     }
 

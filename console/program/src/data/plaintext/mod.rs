@@ -49,6 +49,14 @@ pub enum Plaintext<N: Network> {
 }
 
 impl<N: Network> Plaintext<N> {
+    pub fn contains_identity(&self) -> bool {
+        match self {
+            Self::Literal(value, _) => value.is_identity_literal(),
+            Self::Array(values, _) => values.iter().any(Self::contains_identity),
+            Self::Struct(values, _) => values.values().any(Self::contains_identity),
+        }
+    }
+
     /// Returns a new `Plaintext::Array` from `Vec<bool>`, checking that the length is correct.
     pub fn from_bit_array(bits: Vec<bool>, length: u32) -> Result<Self> {
         ensure!(bits.len() == length as usize, "Expected '{length}' bits, got '{}' bits", bits.len());

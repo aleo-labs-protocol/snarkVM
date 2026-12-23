@@ -95,6 +95,19 @@ impl<N: Network> SignatureVerification<N> {
     }
 }
 
+/// Evaluates sign.verify on the typed signature and identity operands used in finalize and views.
+pub fn evaluate_sign_verify<N: Network>(
+    signature: &Literal<N>,
+    address: &Literal<N>,
+    message: &Value<N>,
+) -> Result<bool> {
+    match (signature, address) {
+        (Literal::Signature(sig), Literal::Address(owner)) => evaluate_schnorr_verification(sig, owner, message),
+        (Literal::Signature(_), Literal::Transparent(_)) => Ok(false),
+        _ => bail!("Expected a signature and an address for sign.verify"),
+    }
+}
+
 /// Evaluate a Schnorr verification operation.
 ///
 /// This allows running the verification without the machinery of stacks and registers.
@@ -118,18 +131,10 @@ impl<N: Network> SignatureVerification<N> {
         }
 
         // Retrieve the inputs.
-        let signature = match registers.load_literal(stack, &self.operands[0])? {
-            Literal::Signature(signature) => signature,
-            _ => bail!("Expected the first operand to be a signature."),
-        };
-        let address = match registers.load_literal(stack, &self.operands[1])? {
-            Literal::Address(address) => address,
-            _ => bail!("Expected the second operand to be an address."),
-        };
+        let signature = registers.load_literal(stack, &self.operands[0])?;
+        let address = registers.load_literal(stack, &self.operands[1])?;
         let message = registers.load(stack, &self.operands[2])?;
-
-        // Verify the signature.
-        let output = evaluate_schnorr_verification(&signature, &address, &message)?;
+        let output = evaluate_sign_verify(&signature, &address, &message)?;
         let output = Literal::Boolean(Boolean::new(output));
 
         // Store the output.

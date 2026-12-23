@@ -18,6 +18,7 @@
 use crate::helpers::sample::{byte_array, has_cached_bits, sample_finalize_registers, shared_process};
 
 use console::{
+    account::{P521SigningKey, p521_builtin_public_key, sign_p521_builtin_call},
     network::MainnetV0,
     prelude::*,
     program::{Argument, Future, Identifier, Literal, Plaintext, ProgramID, Register, Value},
@@ -63,9 +64,14 @@ fn program(signature_type: &str, key_type: &str, message_type: &str) -> Result<P
 }
 
 /// Runs the opcode in the finalize scope of a program whose message has type `message_type`, and returns its output.
-fn finalize(message_type: &str, signature: &str, message: Plaintext<CurrentNetwork>) -> Result<bool> {
+fn finalize(
+    message_type: &str,
+    signature: &[u8],
+    public_key: &[u8],
+    message: Plaintext<CurrentNetwork>,
+) -> Result<bool> {
     let stack = Stack::new(shared_process(), &program("[u8; 132u32]", "[u8; 67u32]", message_type)?)?;
-    let inputs = [byte_array(&hex::decode(signature)?), byte_array(&hex::decode(PUBLIC_KEY)?), message];
+    let inputs = [byte_array(signature), byte_array(public_key), message];
     let mut registers = sample_finalize_registers(&stack, &Identifier::from_str("run")?, &inputs)?;
 
     let operands = (0..3).map(|locator| Operand::Register(Register::Locator(locator))).collect();
@@ -78,12 +84,14 @@ fn finalize(message_type: &str, signature: &str, message: Plaintext<CurrentNetwo
 
 #[test]
 fn test_ecdsa_p521_sha512_finalize() -> Result<()> {
+    let public_key = hex::decode(PUBLIC_KEY)?;
+    let low_s = hex::decode(SIGNATURE_LOW_S)?;
     let message = byte_array(&hex::decode(MESSAGE)?);
     // The signature verifies, and so does its high-s form.
-    assert!(finalize("[u8; 6u32]", SIGNATURE_LOW_S, message.clone())?);
-    assert!(finalize("[u8; 6u32]", SIGNATURE_HIGH_S, message)?);
+    assert!(finalize("[u8; 6u32]", &low_s, &public_key, message.clone())?);
+    assert!(finalize("[u8; 6u32]", &hex::decode(SIGNATURE_HIGH_S)?, &public_key, message)?);
     // Another message does not verify.
-    assert!(!finalize("[u8; 6u32]", SIGNATURE_LOW_S, byte_array(b"123401"))?);
+    assert!(!finalize("[u8; 6u32]", &low_s, &public_key, byte_array(b"123401"))?);
     Ok(())
 }
 
@@ -94,7 +102,26 @@ fn test_ecdsa_p521_sha512_hashes_raw_bits_of_any_plaintext() -> Result<()> {
         [0x3231u16, 0x3433, 0x3030].into_iter().map(|value| Plaintext::from(Literal::U16(U16::new(value)))).collect(),
         Default::default(),
     );
-    assert!(finalize("[u16; 3u32]", SIGNATURE_LOW_S, message)?);
+    assert!(finalize("[u16; 3u32]", &hex::decode(SIGNATURE_LOW_S)?, &hex::decode(PUBLIC_KEY)?, message)?);
+    Ok(())
+}
+
+#[test]
+fn test_ecdsa_p521_sha512_verifies_t_address_transcript() -> Result<()> {
+    let mut scalar = [0u8; 66];
+    scalar[65] = 1;
+    let key = P521SigningKey::from_slice(&scalar)?;
+    let public_key = p521_builtin_public_key(&key);
+    let body = b"123400";
+    let signature = sign_p521_builtin_call(&key, body)?;
+    // BLAKE2b-512 with Aleo_Sig_BuiltIn personalization over the public-only identity and body.
+    let transcript = hex::decode(
+        "eb50a735b3c65217a44276315509620804016875617445e98136689158e4a1a489588b32884f0d65225ca605707522d8699f30dcd46516842b7ef2372caf8ba0",
+    )?;
+    let message_type = format!("[u8; {}u32]", transcript.len());
+
+    assert!(finalize(&message_type, &signature, &public_key, byte_array(&transcript))?);
+    assert!(!finalize("[u8; 6u32]", &signature, &public_key, byte_array(body))?);
     Ok(())
 }
 

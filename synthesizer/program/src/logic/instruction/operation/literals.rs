@@ -103,7 +103,14 @@ impl<N: Network, O: Operation<N, Literal<N>, LiteralType, NUM_OPERANDS>, const N
             inputs.try_into().map_err(|_| anyhow!("Failed to prepare operands in evaluate"))?;
 
         // Evaluate the operation.
-        let output = O::evaluate(&inputs)?;
+        let output = match (O::OPCODE, inputs.as_slice()) {
+            (Opcode::Literal("ternary"), [Literal::Boolean(condition), a, b])
+                if a.to_type() == b.to_type() && (a.is_identity_literal() || b.is_identity_literal()) =>
+            {
+                if **condition { a.clone() } else { b.clone() }
+            }
+            _ => O::evaluate(&inputs)?,
+        };
 
         // Compute the output type.
         let output_type = RegisterType::Plaintext(PlaintextType::from(output.to_type()));

@@ -15,6 +15,16 @@
 
 use super::*;
 
+impl<N: Network> Value<N> {
+    /// Returns the message bits shared by byte-oriented raw hash and signature instructions.
+    pub fn to_bits_raw_for_bytes(&self) -> Vec<bool> {
+        match self {
+            Self::Plaintext(plaintext) => plaintext.to_bits_raw_for_bytes(),
+            _ => self.to_bits_raw_le(),
+        }
+    }
+}
+
 impl<N: Network> ToBitsRaw for Value<N> {
     /// Returns the stack value as a list of **little-endian** bits (without variant or identifier bits for the plaintext type).
     #[inline]

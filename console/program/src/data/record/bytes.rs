@@ -31,7 +31,13 @@ impl<N: Network, Private: Visibility> FromBytes for Record<N, Private> {
         // Read the owner.
         let owner = match *variant {
             0 | 2 => Owner::Public(Address::read_le(&mut reader)?),
-            1 | 3 => Owner::Private(Private::read_le(&mut reader)?),
+            1 | 3 => {
+                let owner = Private::read_le(&mut reader)?;
+                if owner.contains_record_identity() {
+                    return Err(error("A private record owner must be a legacy address"));
+                }
+                Owner::Private(owner)
+            }
             4.. => return Err(error(format!("Failed to decode record variant ({variant}) for the owner"))),
         };
 
@@ -155,6 +161,27 @@ mod tests {
     use snarkvm_console_network::MainnetV0;
 
     type CurrentNetwork = MainnetV0;
+
+    #[test]
+    fn test_identity_cannot_be_a_private_record_owner() -> Result<()> {
+        let mut bytes = [0; 65];
+        bytes[0] = 1;
+        let owner = Plaintext::from(Literal::Transparent(snarkvm_console_account::TAddress::try_from(bytes)?));
+        let record = Record::<CurrentNetwork, Plaintext<CurrentNetwork>> {
+            owner: Owner::Private(owner),
+            data: IndexMap::new(),
+            nonce: Group::zero(),
+            version: U8::zero(),
+        };
+        assert!(crate::Value::Record(record.clone()).contains_identity());
+        let mut encoded = vec![1u8];
+        let Owner::Private(owner) = record.owner() else { bail!("Expected a private owner") };
+        owner.write_le(&mut encoded)?;
+        encoded.push(0);
+        Group::<CurrentNetwork>::zero().write_le(&mut encoded)?;
+        assert!(Record::<CurrentNetwork, Plaintext<CurrentNetwork>>::from_bytes_le(&encoded).is_err());
+        Ok(())
+    }
 
     #[test]
     fn test_bytes() -> Result<()> {

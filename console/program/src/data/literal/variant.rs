@@ -19,6 +19,7 @@ impl<N: Network> Literal<N> {
     /// Returns the variant of the literal.
     pub fn variant(&self) -> u8 {
         match self {
+            Self::Transparent(..) => 18,
             Self::Address(..) => LiteralType::Address.type_id(),
             Self::Boolean(..) => LiteralType::Boolean.type_id(),
             Self::Field(..) => LiteralType::Field.type_id(),

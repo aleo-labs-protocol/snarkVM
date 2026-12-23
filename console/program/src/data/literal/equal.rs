@@ -28,6 +28,7 @@ impl<N: Network> core::hash::Hash for Literal<N> {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         match self {
             Self::Address(a) => a.hash(state),
+            Self::Transparent(a) => a.hash(state),
             Self::Boolean(a) => a.hash(state),
             Self::Field(a) => a.hash(state),
             Self::Group(a) => a.hash(state),
@@ -56,6 +57,7 @@ impl<N: Network> Equal for Literal<N> {
     fn is_equal(&self, other: &Self) -> Self::Output {
         match (self, other) {
             (Self::Address(a), Self::Address(b)) => a.is_equal(b),
+            (Self::Transparent(a), Self::Transparent(b)) => Boolean::new(a == b),
             (Self::Boolean(a), Self::Boolean(b)) => a.is_equal(b),
             (Self::Field(a), Self::Field(b)) => a.is_equal(b),
             (Self::Group(a), Self::Group(b)) => a.is_equal(b),
@@ -81,6 +83,7 @@ impl<N: Network> Equal for Literal<N> {
     fn is_not_equal(&self, other: &Self) -> Self::Output {
         match (self, other) {
             (Self::Address(a), Self::Address(b)) => a.is_not_equal(b),
+            (Self::Transparent(a), Self::Transparent(b)) => Boolean::new(a != b),
             (Self::Boolean(a), Self::Boolean(b)) => a.is_not_equal(b),
             (Self::Field(a), Self::Field(b)) => a.is_not_equal(b),
             (Self::Group(a), Self::Group(b)) => a.is_not_equal(b),

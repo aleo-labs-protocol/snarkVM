@@ -23,7 +23,8 @@ impl<N: Network> ToBits for Plaintext<N> {
                 // Compute the bits.
                 let bits = bits_le.get_or_init(|| {
                     let mut bits_le = PlaintextType::<N>::LITERAL_PREFIX_BITS.to_vec(); // Variant bits.
-                    literal.variant().write_bits_le(&mut bits_le);
+                    (if matches!(literal, Literal::Transparent(_)) { 0u8 } else { literal.variant() })
+                        .write_bits_le(&mut bits_le);
                     literal.size_in_bits().write_bits_le(&mut bits_le);
                     literal.write_bits_le(&mut bits_le);
                     bits_le
@@ -91,12 +92,21 @@ impl<N: Network> ToBits for Plaintext<N> {
 
     /// Returns this plaintext as a list of **big-endian** bits.
     fn write_bits_be(&self, vec: &mut Vec<bool>) {
+        self.write_bits_be_inner(vec, !self.contains_identity());
+    }
+}
+
+impl<N: Network> Plaintext<N> {
+    fn write_bits_be_inner(&self, vec: &mut Vec<bool>, cache: bool) {
+        // Identity-bearing values reserve the shared cache for little-endian mapping keys.
+        let temporary = OnceLock::new();
         match self {
             Self::Literal(literal, bits_be) => {
                 // Compute the bits.
-                let bits = bits_be.get_or_init(|| {
+                let bits = (if cache { bits_be } else { &temporary }).get_or_init(|| {
                     let mut bits_be = PlaintextType::<N>::LITERAL_PREFIX_BITS.to_vec(); // Variant bits.
-                    literal.variant().write_bits_be(&mut bits_be);
+                    (if matches!(literal, Literal::Transparent(_)) { 0u8 } else { literal.variant() })
+                        .write_bits_be(&mut bits_be);
                     literal.size_in_bits().write_bits_be(&mut bits_be);
                     literal.write_bits_be(&mut bits_be);
                     bits_be
@@ -106,7 +116,7 @@ impl<N: Network> ToBits for Plaintext<N> {
             }
             Self::Struct(struct_, bits_be) => {
                 // Compute the bits.
-                let bits = bits_be.get_or_init(|| {
+                let bits = (if cache { bits_be } else { &temporary }).get_or_init(|| {
                     let mut bits_be = PlaintextType::<N>::STRUCT_PREFIX_BITS.to_vec(); // Variant bits.
 
                     // Write the length of the struct.
@@ -121,7 +131,8 @@ impl<N: Network> ToBits for Plaintext<N> {
                         identifier.write_bits_be(&mut bits_be);
 
                         // Write the value of the member.
-                        let value_bits = value.to_bits_be();
+                        let mut value_bits = Vec::new();
+                        value.write_bits_be_inner(&mut value_bits, cache);
                         u16::try_from(value_bits.len())
                             .or_halt_with::<N>("Plaintext member exceeds u16::MAX bits")
                             .write_bits_be(&mut bits_be);
@@ -135,7 +146,7 @@ impl<N: Network> ToBits for Plaintext<N> {
             }
             Self::Array(array, bits_be) => {
                 // Compute the bits.
-                let bits = bits_be.get_or_init(|| {
+                let bits = (if cache { bits_be } else { &temporary }).get_or_init(|| {
                     let mut bits_be = PlaintextType::<N>::ARRAY_PREFIX_BITS.to_vec(); // Variant bits.
 
                     // Write the length of the array.
@@ -145,7 +156,8 @@ impl<N: Network> ToBits for Plaintext<N> {
 
                     // Write each element of the array.
                     for element in array {
-                        let element_bits = element.to_bits_be();
+                        let mut element_bits = Vec::new();
+                        element.write_bits_be_inner(&mut element_bits, cache);
 
                         // Write the size of the element.
                         u16::try_from(element_bits.len())

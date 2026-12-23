@@ -109,6 +109,7 @@ impl<A: Aleo> Inject for Literal<A> {
     /// Initializes a new literal from a primitive.
     fn new(mode: Mode, value: Self::Primitive) -> Self {
         match value {
+            Self::Primitive::Transparent(_) => A::halt("Native identity literals cannot enter a Varuna program"),
             Self::Primitive::Address(address) => Self::Address(Address::new(mode, address)),
             Self::Primitive::Boolean(boolean) => Self::Boolean(Boolean::new(mode, *boolean)),
             Self::Primitive::Field(field) => Self::Field(Field::new(mode, field)),

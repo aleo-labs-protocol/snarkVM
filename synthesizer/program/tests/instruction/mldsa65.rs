@@ -18,13 +18,14 @@
 use crate::helpers::sample::{byte_array, nested_byte_array, sample_finalize_registers, shared_process};
 
 use console::{
+    account::{MlDsa65SigningKey, sign_ml_dsa_65_builtin_call},
     algorithms::mldsa65_acvp_vector as vector,
     network::MainnetV0,
     prelude::*,
     program::{Identifier, Literal, Plaintext, Register, Value},
 };
 use snarkvm_synthesizer_process::Stack;
-use snarkvm_synthesizer_program::{Operand, Program, RegistersTrait as _, SignatureVerify, SignatureVerifyVariant};
+use snarkvm_synthesizer_program::{MLDSA65Verify, MLDSA65VerifyCtx, Operand, Program, RegistersTrait as _};
 
 type CurrentNetwork = MainnetV0;
 
@@ -46,29 +47,27 @@ finalize run:
     ))
 }
 
-/// Runs the `VARIANT` instruction on `inputs` in the finalize scope of `program`, and returns its output.
-fn run<const VARIANT: u8>(program: &Program<CurrentNetwork>, inputs: &[Plaintext<CurrentNetwork>]) -> Result<bool> {
-    let stack = Stack::new(shared_process(), program)?;
-    let mut registers = sample_finalize_registers(&stack, &Identifier::from_str("run")?, inputs)?;
+/// Runs the opcode in the finalize scope of a program whose message has type `message_type`, and returns its output.
+fn finalize(message_type: &str, message: Plaintext<CurrentNetwork>) -> Result<bool> {
+    finalize_signature(message_type, &vector("valid_signature"), &vector("valid_public_key"), message)
+}
 
-    let num_inputs = inputs.len() as u64;
-    let operands = (0..num_inputs).map(|locator| Operand::Register(Register::Locator(locator))).collect();
-    SignatureVerify::<CurrentNetwork, VARIANT>::new(operands, Register::Locator(num_inputs))?.finalize(
-        &stack,
-        None,
-        &mut registers,
-    )?;
-    match registers.load(&stack, &Operand::Register(Register::Locator(num_inputs)))? {
+fn finalize_signature(
+    message_type: &str,
+    signature: &[u8],
+    key: &[u8],
+    message: Plaintext<CurrentNetwork>,
+) -> Result<bool> {
+    let stack = Stack::new(shared_process(), &program("[u8; 3309u32]", "[u8; 1952u32]", message_type)?)?;
+    let inputs = [byte_array(signature), byte_array(key), message];
+    let mut registers = sample_finalize_registers(&stack, &Identifier::from_str("run")?, &inputs)?;
+
+    let operands = (0..3).map(|locator| Operand::Register(Register::Locator(locator))).collect();
+    MLDSA65Verify::new(operands, Register::Locator(3))?.finalize(&stack, None, &mut registers)?;
+    match registers.load(&stack, &Operand::Register(Register::Locator(3)))? {
         Value::Plaintext(Plaintext::Literal(Literal::Boolean(output), _)) => Ok(*output),
         output => bail!("Unexpected output '{output}'"),
     }
-}
-
-/// Runs `mldsa65.verify` on the NIST ACVP signature, with a message of type `message_type`, and returns its output.
-fn finalize(message_type: &str, message: Plaintext<CurrentNetwork>) -> Result<bool> {
-    let program = program("[u8; 3309u32]", "[u8; 1952u32]", message_type)?;
-    let inputs = [byte_array(&vector("valid_signature")), byte_array(&vector("valid_public_key")), message];
-    run::<{ SignatureVerifyVariant::MLDSA65 as u8 }>(&program, &inputs)
 }
 
 #[test]
@@ -167,11 +166,11 @@ function dummy:",
 }
 
 /// Returns a program whose `run` finalize scope calls `mldsa65.verify.ctx` with a context of the given type.
-fn program_with_context(context_type: &str) -> Result<Program<CurrentNetwork>> {
+fn program_with_context(context_type: &str, message_len: usize) -> Result<Program<CurrentNetwork>> {
     let inputs = format!(
         "    input r0 as [u8; 3309u32].public;
     input r1 as [u8; 1952u32].public;
-    input r2 as [u8; 565u32].public;
+    input r2 as [u8; {message_len}u32].public;
     input r3 as {context_type}.public;"
     );
     Program::from_str(&format!(
@@ -186,36 +185,59 @@ finalize run:
     ))
 }
 
+fn finalize_with_context(signature: &[u8], public_key: &[u8], message: &[u8], context: &[u8]) -> Result<bool> {
+    let program = program_with_context(&format!("[u8; {}u32]", context.len()), message.len())?;
+    let stack = Stack::new(shared_process(), &program)?;
+    let inputs = [byte_array(signature), byte_array(public_key), byte_array(message), byte_array(context)];
+    let mut registers = sample_finalize_registers(&stack, &Identifier::from_str("run")?, &inputs)?;
+
+    let operands = (0..4).map(|locator| Operand::Register(Register::Locator(locator))).collect();
+    MLDSA65VerifyCtx::new(operands, Register::Locator(4))?.finalize(&stack, None, &mut registers)?;
+    match registers.load(&stack, &Operand::Register(Register::Locator(4)))? {
+        Value::Plaintext(Plaintext::Literal(Literal::Boolean(output), _)) => Ok(*output),
+        output => bail!("Unexpected output '{output}'"),
+    }
+}
+
 #[test]
 fn test_mldsa65_verify_ctx_finalize() -> Result<()> {
-    let finalize = |context: &[u8]| -> Result<bool> {
-        let program = program_with_context(&format!("[u8; {}u32]", context.len()))?;
-        let inputs = [
-            byte_array(&vector("context_signature")),
-            byte_array(&vector("context_public_key")),
-            byte_array(&vector("context_message")),
-            byte_array(context),
-        ];
-        run::<{ SignatureVerifyVariant::MLDSA65Ctx as u8 }>(&program, &inputs)
-    };
-
     // The NIST ACVP signature verifies with its context, and with no other.
+    let signature = vector("context_signature");
+    let public_key = vector("context_public_key");
+    let message = vector("context_message");
     let context = vector("context_context");
-    assert!(finalize(&context)?);
+    assert!(finalize_with_context(&signature, &public_key, &message, &context)?);
     let mut flipped = context.clone();
     flipped[0] ^= 1;
-    assert!(!finalize(&flipped)?);
-    assert!(!finalize(&context[1..])?);
+    assert!(!finalize_with_context(&signature, &public_key, &message, &flipped)?);
+    assert!(!finalize_with_context(&signature, &public_key, &message, &context[1..])?);
+    Ok(())
+}
+
+#[test]
+fn test_mldsa65_verify_t_address_transcript() -> Result<()> {
+    let key = MlDsa65SigningKey::from_seed(&[42; 32]);
+    let public_key = key.public_key();
+    let body = b"123400";
+    let signature = sign_ml_dsa_65_builtin_call(&key, body)?;
+
+    // BLAKE2b-512 with Aleo_Sig_BuiltIn personalization over the public-only identity and body.
+    let digest = hex::decode(
+        "ef92f2a75e5128445951e7460ff4dab1ebdadce87d2bedd16a5d8bf59d4c9653249644e6acfc37abb94af20be7fa9c7f00471feb319771871dd0506abdd4e19b",
+    )?;
+    assert!(finalize_signature("[u8; 64u32]", &signature, &public_key, byte_array(&digest))?);
+    assert!(!finalize_signature("[u8; 6u32]", &signature, &public_key, byte_array(body))?);
+    assert!(!finalize_with_context(&signature, &public_key, &digest, b"Aleo_Sig_BuiltIn")?);
     Ok(())
 }
 
 #[test]
 fn test_mldsa65_verify_ctx_operand_types() -> Result<()> {
     for context_type in ["[u8; 1u32]", "[u8; 255u32]"] {
-        Stack::new(shared_process(), &program_with_context(context_type)?)?;
+        Stack::new(shared_process(), &program_with_context(context_type, 565)?)?;
     }
     for context_type in ["[u8; 256u32]", "[i8; 5u32]", "[[u8; 5u32]; 1u32]", "u8"] {
-        let Err(error) = Stack::new(shared_process(), &program_with_context(context_type)?) else {
+        let Err(error) = Stack::new(shared_process(), &program_with_context(context_type, 565)?) else {
             panic!("'{context_type}' should be rejected");
         };
         assert!(error.to_string().contains("expects the fourth input"), "Unexpected error: {error}");

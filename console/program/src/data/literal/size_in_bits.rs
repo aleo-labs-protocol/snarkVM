@@ -19,6 +19,7 @@ impl<N: Network> Literal<N> {
     /// Returns the number of bits of this literal.
     pub fn size_in_bits(&self) -> u16 {
         let size = match self {
+            Self::Transparent(..) => TAddress::SIZE_IN_BYTES * 8,
             Self::Address(..) => Address::<N>::size_in_bits(),
             Self::Boolean(..) => Boolean::<N>::size_in_bits(),
             Self::Field(..) => Field::<N>::size_in_bits(),

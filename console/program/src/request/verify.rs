@@ -22,6 +22,9 @@ impl<N: Network> Request<N> {
     ///     challenge' := HashToScalar(r * G, pk_sig, pr_sig, signer, \[tvk, tcm, function ID, is_root, program checksum?, input IDs\])
     /// The program checksum must be provided if the program has a constructor and should not be provided otherwise.
     pub fn verify(&self, input_types: &[ValueType<N>], is_root: bool, program_checksum: Option<Field<N>>) -> bool {
+        if self.inputs.iter().any(Value::contains_identity) {
+            return false;
+        }
         // Verify the transition public key, transition view key, and transition commitment are well-formed.
         {
             // Compute the transition commitment `tcm` as `Hash(tvk)`.

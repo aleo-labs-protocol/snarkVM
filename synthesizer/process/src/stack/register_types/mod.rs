@@ -99,6 +99,9 @@ impl<N: Network> RegisterTypes<N> {
     /// Returns the register type of the given operand.
     pub fn get_type_from_operand(&self, stack: &impl StackTrait<N>, operand: &Operand<N>) -> Result<RegisterType<N>> {
         Ok(match operand {
+            Operand::Literal(literal) if literal.is_identity_literal() => {
+                bail!("Identity literals are not supported in Varuna functions")
+            }
             Operand::Literal(literal) => RegisterType::Plaintext(PlaintextType::from(literal.to_type())),
             Operand::Register(register) => self.get_type(stack, register)?,
             Operand::ProgramID(_) | Operand::Signer | Operand::Caller => {

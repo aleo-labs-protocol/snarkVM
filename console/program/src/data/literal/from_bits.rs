@@ -50,6 +50,9 @@ impl<N: Network> Literal<N> {
                 }
             }
             17 => Literal::Identifier(Box::new(IdentifierLiteral::from_bits_le(literal)?)),
+            18 if literal.len() == TAddress::SIZE_IN_BYTES * 8 => {
+                Literal::Transparent(TAddress::from_bytes_le(&Vec::<u8>::from_bits_le(literal)?)?)
+            }
             18.. => bail!("Failed to initialize literal variant {variant} from bits (LE)"),
         };
         Ok(literal)
@@ -89,6 +92,9 @@ impl<N: Network> Literal<N> {
                 }
             }
             17 => Literal::Identifier(Box::new(IdentifierLiteral::from_bits_be(literal)?)),
+            18 if literal.len() == TAddress::SIZE_IN_BYTES * 8 => {
+                Literal::Transparent(TAddress::from_bytes_le(&Vec::<u8>::from_bits_be(literal)?)?)
+            }
             18.. => bail!("Failed to initialize literal variant {variant} from bits (BE)"),
         };
         Ok(literal)

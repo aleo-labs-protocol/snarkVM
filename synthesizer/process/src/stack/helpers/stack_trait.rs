@@ -24,12 +24,17 @@ impl<N: Network> snarkvm_synthesizer_program::sealed_execution::Sealed for Stack
 impl<N: Network> StackTrait<N> for Stack<N> {
     /// Checks that the given value matches the layout of the value type.
     fn matches_value_type(&self, value: &Value<N>, value_type: &ValueType<N>) -> Result<()> {
+        if !matches!(value, Value::Plaintext(_)) {
+            ensure!(!value.contains_identity(), "Varuna values cannot contain identity literals");
+        }
         // Ensure the value matches the declared value type in the register.
         match (value, value_type) {
             (Value::Plaintext(plaintext), ValueType::Constant(plaintext_type))
             | (Value::Plaintext(plaintext), ValueType::Public(plaintext_type))
             | (Value::Plaintext(plaintext), ValueType::Private(plaintext_type)) => {
-                self.matches_plaintext(plaintext, plaintext_type)
+                console_matches_plaintext_internal(self, plaintext, plaintext_type, 0, |literal| {
+                    !literal.is_identity_literal()
+                })
             }
             (Value::Record(record), ValueType::Record(record_name)) => self.matches_record(record, record_name),
             (Value::Record(record), ValueType::ExternalRecord(locator)) => {
@@ -472,6 +477,30 @@ mod tests {
     use snarkvm_synthesizer_program::Program;
 
     type CurrentNetwork = MainnetV0;
+
+    #[test]
+    fn test_nested_identity_scope() -> Result<()> {
+        use console::account::{MlDsa65SigningKey, TAddress};
+        let process = Process::<CurrentNetwork>::load()?;
+        let stack = process.get_stack("credits.aleo")?;
+        let old = Plaintext::from(Literal::Address(Address::rand(&mut TestRng::fixed(117))));
+        let short = TAddress::from_ml_dsa_65_public_key(&MlDsa65SigningKey::from_seed(&[54; 32]).public_key())?;
+        let new = Plaintext::from(Literal::Transparent(short));
+        let ty = PlaintextType::from_str("[[address; 2u32]; 2u32]")?;
+        for inner in [old.clone(), new] {
+            let mut row = vec![old.clone(); 2];
+            row[1] = inner;
+            let input = Plaintext::Array(vec![Plaintext::Array(row, Default::default()); 2], Default::default());
+            stack.matches_plaintext(&input, &ty)?;
+            let legacy = !input.contains_identity();
+            let value = Value::Plaintext(input);
+            for mode in [ValueType::Public(ty.clone()), ValueType::Constant(ty.clone()), ValueType::Private(ty.clone())]
+            {
+                assert_eq!(stack.matches_value_type(&value, &mode).is_ok(), legacy);
+            }
+        }
+        Ok(())
+    }
 
     // This test verifies that `contains_dynamic_call` returns `false` for a function
     // that contains only static `call` instructions (no `call.dynamic`).

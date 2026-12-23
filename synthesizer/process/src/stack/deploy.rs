@@ -96,11 +96,24 @@ impl<N: Network> Stack<N> {
         max_bits: usize,
         memoized: &mut HashMap<(ProgramID<N>, Identifier<N>), (usize, usize)>,
     ) -> Result<()> {
-        let bits = plaintext_size_in_bits_raw(self, pt, 0, memoized)?.0;
+        let bits = plaintext_size_in_bits_raw(self, pt, 0, memoized, false)?.0;
         ensure!(
             bits <= max_bits,
             "Plaintext type '{pt}' exceeds the maximum allowed size in bits ({bits} > {max_bits})"
         );
+        Ok(())
+    }
+
+    /// Checks that nested public values fit the u16 length prefixes of the plaintext encoding.
+    #[doc(hidden)]
+    pub fn check_public_encoding(
+        &self,
+        pt: &PlaintextType<N>,
+        member: bool,
+        memoized: &mut HashMap<(ProgramID<N>, Identifier<N>), (usize, usize)>,
+    ) -> Result<()> {
+        let (bits, _) = plaintext_size_in_bits_raw(self, pt, 0, memoized, true)?;
+        ensure!(!member || u16::try_from(bits).is_ok(), "Public member '{pt}' exceeds u16::MAX bits");
         Ok(())
     }
 
@@ -714,12 +727,19 @@ fn plaintext_size_in_bits_raw<N: Network>(
     plaintext_type: &PlaintextType<N>,
     depth: usize,
     memoized: &mut HashMap<(ProgramID<N>, Identifier<N>), (usize, usize)>,
+    encoded: bool,
 ) -> Result<(usize, usize)> {
     // Ensure that the depth is within the maximum limit.
     ensure!(depth <= N::MAX_DATA_DEPTH, "Plaintext depth exceeds maximum limit: {}", N::MAX_DATA_DEPTH);
 
     match plaintext_type {
-        PlaintextType::Literal(literal_type) => Ok((literal_type.size_in_bits::<N>() as usize, 0)),
+        PlaintextType::Literal(literal_type) => {
+            let size = match (encoded, literal_type) {
+                (true, LiteralType::Address) => 520,
+                _ => literal_type.size_in_bits::<N>() as usize,
+            };
+            Ok((size + if encoded { 26 } else { 0 }, 0))
+        }
         PlaintextType::Struct(struct_name) => {
             // If this struct has already been sized in the current traversal, reuse that result.
             let key = (*stack.program_id(), *struct_name);
@@ -734,12 +754,18 @@ fn plaintext_size_in_bits_raw<N: Network>(
 
             // Add up the sizes of the members, which are declared in the same program.
             let members = stack.program().get_struct(struct_name)?.members();
-            let mut total = 0usize;
+            let mut total = if encoded { 10usize } else { 0 };
             // Track the maximum height of any member's subtree.
             let mut member_height = 0usize;
-            for member_type in members.values() {
+            for (name, member_type) in members {
                 let (member_size, subtree_height) =
-                    plaintext_size_in_bits_raw(stack, member_type, depth + 1, memoized)?;
+                    plaintext_size_in_bits_raw(stack, member_type, depth + 1, memoized, encoded)?;
+                if encoded {
+                    ensure!(u16::try_from(member_size).is_ok(), "Member '{name}' exceeds u16::MAX bits");
+                    total = total
+                        .checked_add(24 + usize::from(name.size_in_bits()))
+                        .ok_or_else(|| anyhow!("Member size overflow"))?;
+                }
                 total =
                     total.checked_add(member_size).ok_or_else(|| anyhow!("`plaintext_size_in_bits_raw` overflowed"))?;
                 member_height = member_height.max(subtree_height);
@@ -756,14 +782,27 @@ fn plaintext_size_in_bits_raw<N: Network>(
         PlaintextType::ExternalStruct(locator) => {
             // Resolve the struct, and therefore its members, against the external program.
             let external_stack = stack.get_external_stack(locator.program_id())?;
-            plaintext_size_in_bits_raw(&external_stack, &PlaintextType::Struct(*locator.resource()), depth, memoized)
+            plaintext_size_in_bits_raw(
+                &external_stack,
+                &PlaintextType::Struct(*locator.resource()),
+                depth,
+                memoized,
+                encoded,
+            )
         }
         PlaintextType::Array(array_type) => {
             // Multiply the size of an element by the length of the array.
             let (element_size, element_height) =
-                plaintext_size_in_bits_raw(stack, array_type.next_element_type(), depth + 1, memoized)?;
+                plaintext_size_in_bits_raw(stack, array_type.next_element_type(), depth + 1, memoized, encoded)?;
+            let element_size = if encoded {
+                ensure!(u16::try_from(element_size).is_ok(), "Array element exceeds u16::MAX bits");
+                element_size + 16
+            } else {
+                element_size
+            };
             let total = element_size
                 .checked_mul(**array_type.length() as usize)
+                .and_then(|bits| bits.checked_add(if encoded { 34 } else { 0 }))
                 .ok_or_else(|| anyhow!("`plaintext_size_in_bits_raw` overflowed"))?;
             // The array sits one level above its element.
             Ok((total, element_height + 1))
