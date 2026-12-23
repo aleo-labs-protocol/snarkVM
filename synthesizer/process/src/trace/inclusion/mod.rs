@@ -364,16 +364,17 @@ impl<N: Network> Inclusion<N> {
 
         // Ensure the commitments root is not zero.
         if batch_verifier_inputs.is_empty() && *commitments_root == Field::zero() {
-            bail!("Inclusion expected the global state root in the execution to *not* be zero")
+            bail!("Inclusion expected the commitments root to *not* be zero")
         }
 
         Ok(batch_verifier_inputs)
     }
 
     /// Returns the `is_record_leaf_index_reached` flag and the threshold for the record inputs of `transition`.
-    /// A `credits.aleo` record from a block up to and including `N::INCLUSION_UPGRADE_HEIGHT()` can only be spent by
-    /// `credits.aleo/upgrade`, and `credits.aleo/upgrade` can only spend such a record. Other programs' records carry
-    /// no check.
+    /// The circuit checks the leaf index of a global record only. A global `credits.aleo` record from a block up to
+    /// and including `N::INCLUSION_UPGRADE_HEIGHT()` can only be spent by `credits.aleo/upgrade`, and
+    /// `credits.aleo/upgrade` can spend no other global record. A record output by an earlier transition of the same
+    /// execution carries no check, whichever function spends it. Other programs' records carry no check.
     fn upgrade_check_v2(
         transition: &Transition<N>,
         upgrade_leaf_index: impl FnOnce() -> Result<u32>,
@@ -1322,6 +1323,33 @@ mod tests {
         let verifier_inputs = inputs(&token_record, None)?;
         assert_eq!(verifier_inputs.len(), 1);
         assert_eq!(verifier_inputs[0][5], *Field::<CurrentNetwork>::from_u32(0));
+        Ok(())
+    }
+
+    /// The verifier rejects a zero root for an execution without record inputs. With a record input, it leaves a zero
+    /// root to the proof. Inclusion V1 and V2 agree.
+    #[test]
+    fn test_zero_root() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let public = sample_transition(vec![Input::Public(Field::rand(rng), None)], vec![], rng);
+        let record = sample_transition(vec![Input::Record(Field::rand(rng), Field::rand(rng))], vec![], rng);
+        for (inclusion_version, root_name) in [
+            (InclusionVersion::V1, "global state root"),
+            (InclusionVersion::V2 { upgrade_leaf_index: Some(7) }, "commitments root"),
+        ] {
+            let inputs = |transition: &Transition<CurrentNetwork>| {
+                Inclusion::prepare_verifier_inputs(
+                    Field::<CurrentNetwork>::zero().into(),
+                    inclusion_version,
+                    [transition].into_iter(),
+                )
+            };
+            let error = inputs(&public).unwrap_err();
+            assert!(error.to_string().contains(root_name), "{error}");
+            let verifier_inputs = inputs(&record)?;
+            assert_eq!(verifier_inputs.len(), 1, "{inclusion_version:?}");
+            assert!(verifier_inputs[0][1].is_zero(), "{inclusion_version:?}");
+        }
         Ok(())
     }
 
