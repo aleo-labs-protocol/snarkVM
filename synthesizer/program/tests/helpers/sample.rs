@@ -87,6 +87,7 @@ pub fn sample_finalize_registers(
         *function_name,
         stack.get_finalize_types(function_name)?.clone(),
         Some(0u64),
+        Default::default(),
     );
 
     // For each literal,
@@ -106,4 +107,9 @@ pub fn byte_array(bytes: &[u8]) -> Plaintext<CurrentNetwork> {
         bytes.iter().map(|byte| Plaintext::from(Literal::U8(U8::new(*byte)))).collect(),
         Default::default(),
     )
+}
+
+/// Returns `bytes` as a `[[u8; bytes.len() / parts]; parts]` plaintext.
+pub fn nested_byte_array(bytes: &[u8], parts: usize) -> Plaintext<CurrentNetwork> {
+    Plaintext::Array(bytes.chunks(bytes.len() / parts).map(byte_array).collect(), Default::default())
 }

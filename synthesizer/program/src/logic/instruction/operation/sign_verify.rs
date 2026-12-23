@@ -87,6 +87,12 @@ impl<N: Network> SignatureVerification<N> {
     pub fn contains_external_struct(&self) -> bool {
         false
     }
+
+    /// Returns `true` if the instruction contains an array type with a size that exceeds the given maximum.
+    #[inline]
+    pub fn exceeds_max_array_size(&self, _max_array_size: u32) -> bool {
+        false
+    }
 }
 
 /// Evaluate a Schnorr verification operation.

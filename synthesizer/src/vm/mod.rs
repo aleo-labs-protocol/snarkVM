@@ -636,7 +636,7 @@ pub(crate) mod test_helpers {
         program::{DynamicRecord, Entry, InputID, Request, Signature, Value, ValueType, compute_function_id},
         types::{Field, Scalar, U16},
     };
-    use snarkvm_ledger_block::{Block, Header, Input, Metadata, Transition};
+    use snarkvm_ledger_block::{Block, FeeAuthorization, Header, Input, Metadata, Transition};
     use snarkvm_ledger_store::StorageMode;
     use snarkvm_ledger_test_helpers::{large_transaction_program, small_transaction_program};
     use snarkvm_synthesizer_process::{execution_cost_for_authorization, execution_cost_for_call};
@@ -689,6 +689,40 @@ pub(crate) mod test_helpers {
             let block = sample_next_block(vm, &genesis_private_key, &[], rng).unwrap();
             vm.add_next_block(&block).unwrap();
         }
+    }
+
+    /// Returns the fee of the given `fee_public` authorization, authorized by the signature of its request, at the
+    /// tip of the VM and at any consensus version.
+    pub(crate) fn sign_fee_authorization(
+        vm: &VM<CurrentNetwork, LedgerType>,
+        authorization: Authorization<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Result<Fee<CurrentNetwork>> {
+        let request = authorization.peek_next()?;
+        prepare_fee_trace(vm, authorization, rng)?.sign_fee(&request)
+    }
+
+    /// Returns the fee of the given fee authorization, authorized by a proof, at the tip of the VM and at any
+    /// consensus version.
+    pub(crate) fn prove_fee_authorization(
+        vm: &VM<CurrentNetwork, LedgerType>,
+        authorization: Authorization<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Result<Fee<CurrentNetwork>> {
+        let consensus_version = CurrentNetwork::CONSENSUS_VERSION(vm.block_store().current_block_height())?;
+        prepare_fee_trace(vm, authorization, rng)?
+            .prove_fee::<AleoV0, _>(console::network::varuna_version_from_consensus(consensus_version), rng)
+    }
+
+    /// Executes the given fee authorization and prepares its trace at the tip of the VM.
+    fn prepare_fee_trace(
+        vm: &VM<CurrentNetwork, LedgerType>,
+        authorization: Authorization<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Result<Trace<CurrentNetwork>> {
+        let (_, mut trace) = vm.process().execute::<AleoV0, _>(authorization, rng)?;
+        trace.prepare(&Query::VM(vm.block_store().clone()))?;
+        Ok(trace)
     }
 
     /// The seed of the RNG that builds the chain of `sample_vm_past_v8`.
@@ -3017,7 +3051,7 @@ finalize transfer_public_to_private:
         // Get the proof.
         let proof = Proof::<CurrentNetwork>::from_str(fee.get("proof").unwrap().as_str().unwrap()).unwrap();
         // Construct the new fee.
-        let fee = Fee::from(transition, global_state_root, Some(proof)).unwrap();
+        let fee = Fee::from(transition, global_state_root, FeeAuthorization::Proof(Box::new(proof))).unwrap();
 
         // Construct the new transaction.
         let new_transaction = Transaction::from_execution(execution, Some(fee)).unwrap();

@@ -25,10 +25,10 @@ pub use translation::*;
 use circuit::Assignment;
 use console::{
     network::prelude::*,
-    program::{InputID, Locator},
+    program::{InputID, Locator, Request},
 };
 use snarkvm_algorithms::snark::varuna::VarunaVersion;
-use snarkvm_ledger_block::{Execution, Fee, Transition};
+use snarkvm_ledger_block::{Execution, Fee, FeeAuthorization, Transition};
 use snarkvm_ledger_query::QueryTrait;
 use snarkvm_synthesizer_snark::{Proof, ProvingKey, VerifyingKey};
 
@@ -294,7 +294,31 @@ impl<N: Network> Trace<N> {
             rng,
         )?;
         // Return the fee.
-        Ok(Fee::from_unchecked(fee_transition.clone(), global_state_root, Some(proof)))
+        Ok(Fee::from_unchecked(fee_transition.clone(), global_state_root, FeeAuthorization::Proof(Box::new(proof))))
+    }
+
+    /// Returns a new public fee authorized by the signature of `request`, for the current global state root.
+    ///
+    /// `request` is the signed request that produced the fee transition of this trace. No proof is computed.
+    pub fn sign_fee(&self, request: &Request<N>) -> Result<Fee<N>> {
+        // Ensure this is a public fee.
+        ensure!(self.is_fee_public(), "The trace cannot call 'sign_fee' for a transition other than 'fee_public'");
+        // Retrieve the global state root.
+        let global_state_root =
+            self.global_state_root.get().ok_or_else(|| anyhow!("Global state root has not been set"))?;
+        // Retrieve the fee transition.
+        let fee_transition = &self.transitions[0];
+        // Ensure the request produced the fee transition.
+        ensure!(
+            fee_transition.tcm() == request.tcm() && *fee_transition.tpk() == request.to_tpk(),
+            "The request does not match the fee transition"
+        );
+        // Return the fee.
+        Fee::from(
+            fee_transition.clone(),
+            *global_state_root,
+            FeeAuthorization::new_signature(*request.signature(), *request.tvk()),
+        )
     }
 
     /// Checks the proof for the execution.
