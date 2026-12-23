@@ -1522,8 +1522,9 @@ fn test_deployment_freeze_submit_votes_stake_changes() {
     assert_eq!(env.nonce(), 1);
 }
 
-/// Adds two blocks in which a new delegator is funded, and bonds the minimum delegation to validator `index`.
-fn bond_delegator(env: &Env, index: usize, rng: &mut TestRng) {
+/// Adds a block in which a new delegator is funded, and returns the delegator's bond of the minimum
+/// delegation to validator `index`.
+fn delegator_bond(env: &Env, index: usize, rng: &mut TestRng) -> Transaction<CurrentNetwork> {
     let delegator = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
     let delegator_address = Address::try_from(&delegator).unwrap();
     let amount = MIN_DELEGATOR_STAKE;
@@ -1535,12 +1536,17 @@ fn bond_delegator(env: &Env, index: usize, rng: &mut TestRng) {
     );
     let block = env.add_block(std::slice::from_ref(&fund), rng);
     assert_eq!(outcome(&block, &fund), "accepted");
-    let bond = env.credits(
+    env.credits(
         &delegator,
         "bond_public",
         &[env.address(index).to_string(), delegator_address.to_string(), format!("{amount}u64")],
         rng,
-    );
+    )
+}
+
+/// Adds two blocks in which a new delegator is funded, and bonds the minimum delegation to validator `index`.
+fn bond_delegator(env: &Env, index: usize, rng: &mut TestRng) {
+    let bond = delegator_bond(env, index, rng);
     let block = env.add_block(std::slice::from_ref(&bond), rng);
     assert_eq!(outcome(&block, &bond), "accepted");
 }
@@ -1830,6 +1836,45 @@ fn test_deployment_freeze_vote_stake_changes() {
     let start = block.height() + FREEZE_DELAY;
     assert_eq!(env.freeze_value(), Some(FreezeWindow { start, end: block.height() + 200 }));
     assert_eq!(env.nonce(), 1);
+}
+
+/// The built-in vote tallies the committee and the stake of the committed state after the previous
+/// block, so a bond earlier in the same block does not count. One block holds a delegator's bond to
+/// validator 3, then a vote signed by validators 0, 1 and 3, who are one microcredit below the
+/// threshold without the bond, then a vote signed by validators 0, 1 and 2, who are exactly at the
+/// threshold of the committed total. The first vote is rejected and the second passes. In the next
+/// block the bond is committed: validators 0, 1 and 2 fall short of the higher threshold, and
+/// validators 0, 1 and 3 pass.
+#[test]
+#[ignore = "slow"]
+fn test_deployment_freeze_vote_ignores_stake_changes_in_its_block() {
+    let rng = &mut TestRng::default();
+    let env = env_at_activation(rng);
+    let bond = delegator_bond(&env, 3, rng);
+    let vote = env.freeze_vote(Some(200));
+    let below_threshold = env.builtin_vote(&SHORT, vote, 1, rng);
+    let at_threshold = env.builtin_vote(&QUORUM, vote, 2, rng);
+
+    // The bond comes first in the block, and both votes follow it.
+    let block = env.add_block(&[bond.clone(), below_threshold.clone(), at_threshold.clone()], rng);
+    let index = |transaction: &Transaction<CurrentNetwork>| confirmed(&block, transaction).index();
+    assert!(index(&bond) < index(&below_threshold) && index(&below_threshold) < index(&at_threshold));
+    assert_eq!(outcome(&block, &bond), "accepted");
+    assert_eq!(outcome(&block, &below_threshold), "rejected");
+    assert_eq!(outcome(&block, &at_threshold), "accepted");
+    let start = block.height() + FREEZE_DELAY;
+    assert_eq!(env.freeze_value(), Some(FreezeWindow { start, end: block.height() + 200 }));
+    assert_eq!(env.nonce(), 1);
+
+    // The bond is now in the committed state, so the next block counts it.
+    let renewal = env.freeze_vote(Some(300));
+    let at_threshold = env.builtin_vote(&QUORUM, renewal, 3, rng);
+    let below_threshold = env.builtin_vote(&SHORT, renewal, 4, rng);
+    let block = env.add_block(&[at_threshold.clone(), below_threshold.clone()], rng);
+    assert_eq!(outcome(&block, &at_threshold), "rejected");
+    assert_eq!(outcome(&block, &below_threshold), "accepted");
+    assert_eq!(env.freeze_value(), Some(FreezeWindow { start, end: block.height() + 300 }));
+    assert_eq!(env.nonce(), 2);
 }
 
 /// The deployment freeze vote and the proof switch vote are two controls of one built-in. Both pass
