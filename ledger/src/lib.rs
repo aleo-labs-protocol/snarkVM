@@ -1161,6 +1161,18 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         Ok(Some(root))
     }
 
+    /// Fails if the header of `block` has a commitments root below `ConsensusVersion::V25`, or has none from it on.
+    fn check_commitments_root_presence(block: &Block<N>) -> Result<()> {
+        let needs_root = N::CONSENSUS_VERSION(block.height())? >= ConsensusVersion::V25;
+        match (block.header().commitments_root(), needs_root) {
+            (Some(found), false) => {
+                bail!("Commitments root is present in block {} (found '{found}', expected none)", block.height())
+            }
+            (None, true) => bail!("Commitments root is missing in block {}", block.height()),
+            (None, false) | (Some(_), true) => Ok(()),
+        }
+    }
+
     /// Returns the latest block.
     pub fn latest_block(&self) -> Block<N> {
         Block::clone(&self.latest_block_snapshot())
