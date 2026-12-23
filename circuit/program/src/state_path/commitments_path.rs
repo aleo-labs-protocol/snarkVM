@@ -101,7 +101,32 @@ pub fn verify_commitments_path<A: Aleo>(
     commitment: &Field<A>,
     is_global: &Boolean<A>,
 ) -> Boolean<A> {
-    let nodes = commitments_path_nodes(path, commitment);
+    verify_commitments_path_with_hashes(
+        path,
+        commitments_root,
+        local_commitments_root,
+        commitment,
+        is_global,
+        A::hash_bhp1024,
+        A::hash_bhp512,
+    )
+}
+
+/// Returns `true` if `path` takes `commitment` to the root that `is_global` selects, as `verify_commitments_path`
+/// does, with `hash_leaf` and `hash_node` in place of the leaf and node hashes.
+///
+/// Each hash receives the complete input of one hash call: the prefix bit, then the bits of the commitment for
+/// `hash_leaf`, or the bits of the left and right children for `hash_node`.
+pub fn verify_commitments_path_with_hashes<A: Aleo>(
+    path: &CommitmentsPath<A>,
+    commitments_root: &Field<A>,
+    local_commitments_root: &Field<A>,
+    commitment: &Field<A>,
+    is_global: &Boolean<A>,
+    hash_leaf: impl Fn(&[Boolean<A>]) -> Field<A>,
+    hash_node: impl Fn(&[Boolean<A>]) -> Field<A>,
+) -> Boolean<A> {
+    let nodes = commitments_path_nodes(path, commitment, hash_leaf, hash_node);
     // `commitments_path_nodes` returns `COMMITMENTS_DEPTH + 1` nodes, and `LOCAL_COMMITMENTS_DEPTH < COMMITMENTS_DEPTH`.
     let (local_node, node) = (&nodes[LOCAL_COMMITMENTS_DEPTH as usize], &nodes[COMMITMENTS_DEPTH as usize]);
     // Select the node and the root it must equal.
@@ -113,14 +138,17 @@ pub fn verify_commitments_path<A: Aleo>(
 /// Returns the nodes of the walk of `path` from the record commitment `commitment`: the leaf hash, then the node
 /// after each of the `DEPTH` levels.
 ///
-/// The hashes are those of `MerklePath::verify` with the BHP leaf and path hashers of `Aleo::verify_merkle_path_bhp`.
+/// With the BHP hashes of `Aleo::verify_merkle_path_bhp` as `hash_leaf` and `hash_node`, the walk is that of
+/// `MerklePath::verify`.
 fn commitments_path_nodes<A: Aleo, const DEPTH: u8>(
     path: &MerklePath<A, DEPTH>,
     commitment: &Field<A>,
+    hash_leaf: impl Fn(&[Boolean<A>]) -> Field<A>,
+    hash_node: impl Fn(&[Boolean<A>]) -> Field<A>,
 ) -> Vec<Field<A>> {
     let mut nodes = Vec::with_capacity(DEPTH as usize + 1);
     // Hash the leaf, prepended with a `false` bit.
-    let mut node = A::hash_bhp1024(&[&[Boolean::constant(false)], &commitment.to_bits_le()[..]].concat());
+    let mut node = hash_leaf(&[&[Boolean::constant(false)], &commitment.to_bits_le()[..]].concat());
     // The leaf index bits select the side of the current node at each level.
     let indicators = path.leaf_index().to_bits_le().into_iter().take(DEPTH as usize).map(|bit| !bit);
     for (indicator, sibling) in indicators.zip_eq(path.siblings()) {
@@ -131,7 +159,7 @@ fn commitments_path_nodes<A: Aleo, const DEPTH: u8>(
         let mut input = vec![Boolean::constant(true)];
         left.write_bits_le(&mut input);
         right.write_bits_le(&mut input);
-        node = A::hash_bhp512(&input);
+        node = hash_node(&input);
     }
     nodes.push(node);
     nodes
@@ -286,12 +314,12 @@ mod tests {
                 let local_path = tree.prove(index, &leaves[index])?;
                 let commitment = Field::<Circuit>::constant(*commitment);
                 let path = MerklePath::<Circuit, LOCAL_COMMITMENTS_DEPTH>::constant(local_path.clone());
-                let nodes = commitments_path_nodes(&path, &commitment);
+                let nodes = commitments_path_nodes(&path, &commitment, Circuit::hash_bhp1024, Circuit::hash_bhp512);
                 assert_eq!(nodes[LOCAL_COMMITMENTS_DEPTH as usize].eject_value(), *tree.root(), "{index}/{num_leaves}");
                 // The padded path of a few leaves reaches the same node.
                 if index == 0 || index + 1 == num_leaves {
                     let path = CommitmentsPath::<Circuit>::constant(sample_padded_path(&local_path, rng)?);
-                    let nodes = commitments_path_nodes(&path, &commitment);
+                    let nodes = commitments_path_nodes(&path, &commitment, Circuit::hash_bhp1024, Circuit::hash_bhp512);
                     assert_eq!(nodes[LOCAL_COMMITMENTS_DEPTH as usize].eject_value(), *tree.root());
                 }
                 Circuit::reset();
@@ -324,7 +352,12 @@ mod tests {
         let path = ConsoleLocalCommitmentsPath::<CurrentNetwork>::try_from((console::U64::new(0), siblings))?;
         assert!(!CurrentNetwork::verify_merkle_path_bhp(&path, tree.root(), &leaves[0]));
         let path = MerklePath::<Circuit, LOCAL_COMMITMENTS_DEPTH>::constant(path);
-        let nodes = commitments_path_nodes(&path, &Field::constant(commitments[0]));
+        let nodes = commitments_path_nodes(
+            &path,
+            &Field::constant(commitments[0]),
+            Circuit::hash_bhp1024,
+            Circuit::hash_bhp512,
+        );
         assert_ne!(nodes[LOCAL_COMMITMENTS_DEPTH as usize].eject_value(), *tree.root());
         Ok(())
     }
@@ -448,7 +481,12 @@ mod tests {
             siblings,
         ))?;
         let is_console_valid = CurrentNetwork::verify_merkle_path_bhp(&path, &root, &commitment.to_bits_le());
-        let nodes = commitments_path_nodes(&MerklePath::<Circuit, DEPTH>::constant(path), &Field::constant(commitment));
+        let nodes = commitments_path_nodes(
+            &MerklePath::<Circuit, DEPTH>::constant(path),
+            &Field::constant(commitment),
+            Circuit::hash_bhp1024,
+            Circuit::hash_bhp512,
+        );
         // `commitments_path_nodes` returns `DEPTH + 1` nodes.
         let is_valid = nodes[DEPTH as usize].eject_value() == root;
         Circuit::reset();
