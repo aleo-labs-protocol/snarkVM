@@ -23,7 +23,6 @@ use super::{
 use console::{
     account::{IntentDomain, PrivateKey},
     program::{Identifier, Plaintext, ProgramID},
-    types::Address,
 };
 
 /// The consensus version from which a block may contain signed executions.
@@ -176,7 +175,7 @@ impl<N: Network> SignedExecutionBody<N> {
         expires_at: u32,
         priority_fee: u64,
         salt: [u8; 32],
-        signer: Address<N>,
+        signer: impl Into<Identity<N>>,
         call: SignedCall<N>,
     ) -> Result<Self> {
         let header = IntentHeader::new(genesis, state_root, expires_at, priority_fee, salt, signer);
@@ -189,8 +188,19 @@ impl<N: Network> SignedExecutionBody<N> {
     /// the compute charge of the function (see [`SignedFunction::compute_charge`]). A call that a
     /// signed execution may not make has no minimum base fee.
     pub fn minimum_base_fee(&self) -> Result<u64> {
-        let compute_charge = self.call.function()?.compute_charge();
-        intent_minimum_base_fee::<N>(self.to_bytes_le()?.len(), compute_charge)
+        let scheme = match self.header.signer {
+            Identity::Old(_) => BuiltinScheme::Legacy,
+            Identity::New(_) => BuiltinScheme::MlDsa65,
+        };
+        self.minimum_base_fee_for(scheme)
+    }
+
+    pub fn minimum_base_fee_for(&self, scheme: BuiltinScheme) -> Result<u64> {
+        ensure!(
+            matches!(self.header.signer, Identity::Old(_)) == (scheme == BuiltinScheme::Legacy),
+            "Signer and signature scheme disagree"
+        );
+        intent_minimum_base_fee::<N>(self.to_bytes_le()?.len(), self.call.function()?.compute_charge(), scheme)
     }
 
     /// Returns the checked sum of the base and priority fees in microcredits.
@@ -221,10 +231,14 @@ impl<N: Network> SignedExecutionBody<N> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedExecution<N: Network> {
     pub body: SignedExecutionBody<N>,
-    authorization: IntentAuthorization<N>,
+    pub(super) authorization: IntentAuthorization<N>,
 }
 
 impl<N: Network> SignedExecution<N> {
+    pub fn minimum_base_fee(&self) -> Result<u64> {
+        self.body.minimum_base_fee_for(self.authorization.scheme())
+    }
+
     /// Signs a signed execution with the Aleo account key of the body's signer, under
     /// `IntentDomain::Execution` (see `IntentAuthorization::sign_legacy`).
     pub fn sign_legacy<R: Rng + CryptoRng>(

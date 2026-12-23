@@ -283,6 +283,15 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             .filter(|tx| tx.transaction().intent_header().is_some())
             .map(|tx| tx.id())
             .collect();
+        // A later abort can coexist with a confirmation. An ID that has only been aborted has
+        // a single reverse index, which must keep pointing to its first block across rollback.
+        for id in &aborted_intent_ids {
+            if self.block_store().contains_rejected_or_aborted_transaction_id(id)?
+                && !self.transaction_store().contains_transaction_id(id)?
+            {
+                listed_intent_ids.insert(*id);
+            }
+        }
         // Filter and order the aborted transaction ids according to candidate_transactions
         let aborted_transaction_ids: Vec<_> = candidate_transaction_ids
             .into_iter()
@@ -471,7 +480,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let timer = timing_span!("VM::finalize").entered();
 
         // Performs a **real-run** of finalize over the list of ratifications, solutions, and transactions.
-        let ratified_finalize_operations = self.atomic_finalize(state, ratifications, solutions, transactions)?;
+        let ratified_finalize_operations = self.atomic_finalize(state, ratifications, solutions, transactions, None)?;
 
         timing_event!("Finished real-run of finalize");
         drop(timer);
@@ -1076,12 +1085,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     ///
     /// Returns the finalize operations from pre-ratify and post-ratify.
     #[inline]
-    fn atomic_finalize(
+    pub(super) fn atomic_finalize(
         &self,
         state: FinalizeGlobalState,
         ratifications: &Ratifications<N>,
         solutions: &Solutions<N>,
         transactions: &Transactions<N>,
+        expected_finalize_root: Option<Field<N>>,
     ) -> Result<Vec<FinalizeOperation<N>>> {
         // The tests may run this method ad-hoc, outside of the context of add_next_block.
         #[cfg(not(test))]
@@ -1191,6 +1201,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             // Note: This will abort the entire atomic batch.
                             _ => return Err("Expected execute transaction".to_string()),
                         };
+                        if N::identities_active(state.block_height()) {
+                            self.prepare_for_execution(state, store, execution).map_err(|error| error.to_string())?;
+                        }
                         // The finalize operation here involves calling 'update_key_value',
                         // and update the respective leaves of the finalize tree.
                         match process.finalize_execution(state, store, execution, fee.as_ref()) {
@@ -1397,6 +1410,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 Ok(operations) => ratified_finalize_operations.extend(operations),
                 // Note: This will abort the entire atomic batch.
                 Err(e) => return Err(format!("Failed to post-ratify - {e}")),
+            }
+
+            if let Some(expected) = expected_finalize_root {
+                let actual =
+                    transactions.to_finalize_root(ratified_finalize_operations.clone()).map_err(|e| e.to_string())?;
+                if actual != expected {
+                    return Err("Mismatch in the credits block finalize root for short identities".to_string());
+                }
             }
 
             /* Start the commit process. */

@@ -118,7 +118,10 @@ impl<N: Network> FromBytes for ConfirmedTransaction<N> {
                 // Ensure the number of finalize operations is within bounds. A rejected built-in transaction and a
                 // rejected signed execution have one.
                 let limit = match variant {
-                    4 | 6 => N::MAX_COMMANDS,
+                    4 | 6 => {
+                        Self::check_intent_operation_count(&transaction, num_finalize as usize).map_err(error)?;
+                        N::MAX_COMMANDS
+                    }
                     _ => 1,
                 };
                 if usize::from(num_finalize) > limit {
@@ -149,6 +152,30 @@ impl<N: Network> FromBytes for ConfirmedTransaction<N> {
     /// Reads the confirmed transaction from a buffer without checking the data.
     fn read_le_unchecked<R: Read>(reader: R) -> IoResult<Self> {
         Self::read_le_with_unchecked(reader, true)
+    }
+
+    fn from_bytes_le(bytes: &[u8]) -> Result<Self> {
+        Ok(FramedConfirmedTransaction::read_le(bytes)?.0)
+    }
+
+    fn from_bytes_le_unchecked(bytes: &[u8]) -> Result<Self> {
+        Ok(FramedConfirmedTransaction::read_le_with_unchecked(bytes, true)?.0)
+    }
+}
+
+pub(super) struct FramedConfirmedTransaction<N: Network>(pub(super) ConfirmedTransaction<N>);
+
+impl<N: Network> FromBytes for FramedConfirmedTransaction<N> {
+    fn read_le<R: Read>(reader: R) -> IoResult<Self> {
+        Self::read_le_with_unchecked(reader, false)
+    }
+
+    fn read_le_with_unchecked<R: Read>(mut reader: R, unchecked: bool) -> IoResult<Self> {
+        let receipt = ConfirmedTransaction::read_le_with_unchecked(&mut reader, unchecked)?;
+        if receipt.transaction().is_signed() && reader.read(&mut [0])? != 0 {
+            return Err(error("Trailing bytes in built-in receipt"));
+        }
+        Ok(Self(receipt))
     }
 }
 
