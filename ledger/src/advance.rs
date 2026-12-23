@@ -240,7 +240,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             "The given block is not the direct successor of the latest block"
         );
         // A header has a commitments root from `ConsensusVersion::V25` on, and none below. A caller can advance
-        // without a check. The block store compares the root with the root of its tree.
+        // without a check. The block store compares the root with the root of its tree while that tree is ready.
         let needs_root = N::CONSENSUS_VERSION(block.height())? >= ConsensusVersion::V25;
         match (block.header().commitments_root(), needs_root) {
             (Some(found), false) => {
