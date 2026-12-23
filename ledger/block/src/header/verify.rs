@@ -19,6 +19,9 @@ use super::*;
 
 impl<N: Network> Header<N> {
     /// Ensures the block header is correct.
+    ///
+    /// `expected_commitments_root` is the commitments root that the header must have, or `None` if it must have
+    /// none. The caller computes it without the header.
     pub fn verify(
         &self,
         expected_previous_state_root: N::StateRoot,
