@@ -25,6 +25,7 @@ mod to_fields;
 mod verify;
 
 mod sign;
+pub use sign::ProoflessDomain;
 
 use crate::{ComputeKey, ComputeKeyCache, PrivateKey};
 

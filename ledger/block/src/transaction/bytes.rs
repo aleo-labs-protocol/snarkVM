@@ -95,16 +95,16 @@ impl<N: Network> FromBytes for Transaction<N> {
             3 => {
                 // Read the ID.
                 let id = N::TransactionID::read_le(&mut reader)?;
-                // Read the signed built-in call.
+                // Read the built-in transaction.
                 let signed = SignedBuiltin::read_unverified(&mut reader)?;
                 // Initialize the transaction. An unchecked read trusts the ID and the signature, as it trusts
-                // the ID and the proofs of the other transactions. The VM checks both for every built-in that it
-                // admits or finds in a block.
+                // the ID and the proofs of the other transactions. The VM checks both for every built-in
+                // transaction that it admits or finds in a block.
                 //
                 // Hazard: `BuiltinBody::validate` runs on every read, with no block height, including reads
-                // of stored blocks. So its rules, such as the minimum bond, the commission limit and
-                // `N::MAX_FEE`, are part of the stored format. A rule may be loosened, but a tightened rule
-                // would stop stored blocks from decoding.
+                // of stored blocks. So its rules (those of `IntentHeader::validate`, the tags that name an
+                // action and the limit of `MAX_PROTOCOL_VOTE_ENTRIES` entries) are part of the stored format.
+                // A rule may be loosened, but a tightened rule would stop stored blocks from decoding.
                 let transaction = match unchecked {
                     true => signed.body.validate().map(|()| Self::Builtin(id, Box::new(signed))),
                     false => Self::from_builtin(signed),
@@ -113,7 +113,30 @@ impl<N: Network> FromBytes for Transaction<N> {
                 // Return the ID and the transaction.
                 (id, transaction)
             }
-            4.. => return Err(error("Invalid transaction variant")),
+            4 => {
+                // Read the ID.
+                let id = N::TransactionID::read_le(&mut reader)?;
+                // Read the proof-less execution.
+                let signed = ProoflessExecution::read_unverified(&mut reader)?;
+                // Initialize the transaction. An unchecked read trusts the ID and the signature, as it trusts
+                // the ID and the proofs of the other transactions. The VM checks both for every proof-less execution
+                // that it admits or finds in a block.
+                //
+                // Hazard: `IntentHeader::validate` runs on every read, with no block height, including
+                // reads of stored blocks. So its rules (the network ID, the nonzero expiry height and
+                // `N::MAX_FEE`) and the limit of `N::MAX_INPUTS` inputs are part of the stored format. A rule may
+                // be loosened, but a tightened rule would stop stored blocks from decoding. A read does not check
+                // the call: which functions a proof-less execution may call is a rule of the VM, at the height of
+                // the block.
+                let transaction = match unchecked {
+                    true => signed.body.header.validate().map(|()| Self::ProoflessExecution(id, Box::new(signed))),
+                    false => Self::from_proofless_execution(signed),
+                }
+                .map_err(|e| error(e.to_string()))?;
+                // Return the ID and the transaction.
+                (id, transaction)
+            }
+            5.. => return Err(error("Invalid transaction variant")),
         };
 
         // Ensure the transaction ID matches.
@@ -189,7 +212,15 @@ impl<N: Network> ToBytes for Transaction<N> {
                 3u8.write_le(&mut writer)?;
                 // Write the ID.
                 id.write_le(&mut writer)?;
-                // Write the signed built-in call.
+                // Write the built-in transaction.
+                signed.write_le(&mut writer)
+            }
+            Self::ProoflessExecution(id, signed) => {
+                // Write the variant.
+                4u8.write_le(&mut writer)?;
+                // Write the ID.
+                id.write_le(&mut writer)?;
+                // Write the proof-less execution.
                 signed.write_le(&mut writer)
             }
         }
@@ -216,6 +247,7 @@ mod tests {
             crate::transaction::test_helpers::sample_execution_transaction_with_fee(true, rng, 0),
             crate::transaction::test_helpers::sample_execution_transaction_with_fee(false, rng, 0),
             crate::transaction::test_helpers::sample_builtin_transaction(rng),
+            crate::transaction::test_helpers::sample_proofless_execution_transaction(rng),
         ]
         .into_iter()
         {

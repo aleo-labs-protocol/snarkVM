@@ -18,7 +18,8 @@ pub use helpers::*;
 
 mod authorize;
 mod builtin;
-pub use snarkvm_ledger_block::BUILTIN_CONSENSUS_VERSION;
+mod proofless_execution;
+pub use snarkvm_ledger_block::PROOFLESS_EXECUTION_CONSENSUS_VERSION;
 mod deploy;
 mod deployment_freeze;
 mod execute;
@@ -91,6 +92,7 @@ use snarkvm_synthesizer_process::{
     deployment_cost,
     execute_compute_cost_in_microcredits,
     execution_cost,
+    proofless_execution_compute_spend_in_microcredits,
     transaction_compute_spend_in_microcredits,
 };
 use snarkvm_synthesizer_program::{
@@ -553,8 +555,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             block_synthesis_limit,
         )?;
 
-        // Check the built-in transactions while their IDs are not yet in the ledger.
+        // Check the built-in transactions and the proof-less executions while their IDs are not yet in the ledger.
         self.check_builtins_for_finalize(block.height(), block.transactions())?;
+        self.check_proofless_executions_for_finalize(block.height(), block.transactions())?;
 
         // While proofs are disabled, refuse a block that confirms a transaction on the strength of a proof.
         if self.are_proofs_disabled_at(block.height())? {
