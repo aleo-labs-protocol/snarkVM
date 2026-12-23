@@ -200,6 +200,50 @@ mod tests {
         Ok(())
     }
 
+    /// Checks that the shipped genesis block of `N` re-encodes to its shipped bytes, and that its hash and header
+    /// root are the pinned values. Under `dev-network`, whose genesis targets reject the block, it checks nothing.
+    fn check_shipped_genesis_block<N: Network>(expected_hash: &str, expected_header_root: &str) -> Result<()> {
+        // `dev-network` lowers the consensus heights and the genesis targets together.
+        if N::CONSENSUS_VERSION_HEIGHTS() != &N::_CONSENSUS_VERSION_HEIGHTS {
+            return Ok(());
+        }
+        let expected_bytes = N::genesis_bytes();
+
+        // Decode the block in both modes, and re-encode it.
+        let block = Block::<N>::read_le(expected_bytes)?;
+        assert_eq!(expected_bytes, &block.to_bytes_le()?[..]);
+        let unchecked_block = Block::<N>::read_le_unchecked(expected_bytes)?;
+        assert_eq!(block, unchecked_block);
+        assert_eq!(expected_bytes, &unchecked_block.to_bytes_le()?[..]);
+
+        // Re-encode the block through JSON and bincode.
+        assert_eq!(expected_bytes, &Block::<N>::from_str(&block.to_string())?.to_bytes_le()?[..]);
+        let bincode_block: Block<N> = bincode::deserialize(&bincode::serialize(&block)?)?;
+        assert_eq!(expected_bytes, &bincode_block.to_bytes_le()?[..]);
+
+        // Check the block hash and the header root.
+        let hash = block.hash().to_string();
+        let header_root = block.header().to_root()?.to_string();
+        assert_eq!((expected_hash, expected_header_root), (hash.as_str(), header_root.as_str()));
+        Ok(())
+    }
+
+    #[test]
+    fn test_mainnet_genesis_block_is_pinned() -> Result<()> {
+        check_shipped_genesis_block::<console::network::MainnetV0>(
+            "ab19dklwl9vp63zu3hwg57wyhvmqf92fx5g8x0t6dr72py8r87pxupqfne5t9",
+            "2227386594187512237581951525019978123088085426471246430815004990606438230585field",
+        )
+    }
+
+    #[test]
+    fn test_testnet_genesis_block_is_pinned() -> Result<()> {
+        check_shipped_genesis_block::<console::network::TestnetV0>(
+            "ab1sm6kyqle2ftg4z8gegafqrjy0jwjhzu6fmy73726dgszrtxhxvfqha0eee",
+            "92593686352167609601836635681279536597893866283652194007243150200553356109field",
+        )
+    }
+
     #[test]
     fn test_bincode() -> Result<()> {
         // Load the genesis block.

@@ -3322,6 +3322,60 @@ mod tests {
         assert_eq!(state_root, "sr1qyqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqquwxeur");
     }
 
+    /// The state path of a record in the shipped mainnet genesis block is pinned at every level, and is valid.
+    /// Under `dev-network`, whose genesis targets reject the block, it checks nothing.
+    #[test]
+    fn test_mainnet_genesis_state_path_is_pinned() {
+        // `dev-network` lowers the consensus heights and the genesis targets together.
+        if CurrentNetwork::CONSENSUS_VERSION_HEIGHTS() != &CurrentNetwork::_CONSENSUS_VERSION_HEIGHTS {
+            return;
+        }
+        let block = Block::<CurrentNetwork>::read_le(CurrentNetwork::genesis_bytes()).unwrap();
+        let commitments = block.transactions().commitments().copied().collect::<Vec<_>>();
+        assert_eq!(commitments.len(), 4);
+
+        let block_store = BlockStore::<CurrentNetwork, BlockMemory<_>>::open(StorageMode::new_test(None)).unwrap();
+        block_store.insert(&block).unwrap();
+
+        // Every record in the block has a valid global state path to the same state root.
+        let state_paths = block_store.get_state_paths_for_commitments(&commitments).unwrap();
+        for (state_path, commitment) in state_paths.iter().zip(&commitments) {
+            assert_eq!(state_path.transition_leaf().id(), *commitment);
+            assert_eq!(state_path.global_state_root(), state_paths[0].global_state_root());
+            assert_eq!(*state_path.block_path().leaf_index(), 0);
+            state_path.verify(true, Field::zero()).unwrap();
+        }
+
+        // The first record's state path is pinned from the leaf to the root. A valid path with these values has
+        // only one choice of siblings.
+        let state_path = &state_paths[0];
+        let pinned = [
+            state_path.transition_leaf().to_string(),
+            state_path.transition_root().to_string(),
+            state_path.tcm().to_string(),
+            state_path.transaction_leaf().to_string(),
+            state_path.transaction_id().to_string(),
+            state_path.header_leaf().to_string(),
+            state_path.header_root().to_string(),
+            state_path.previous_block_hash().to_string(),
+            state_path.block_hash().to_string(),
+            state_path.global_state_root().to_string(),
+        ];
+        let expected = [
+            r#"{"version":1,"index":2,"variant":3,"id":"2980260824382367089472695215221920780433204434112626301212361888499504860333field"}"#,
+            "2659824442165992696543782475482956338341177054243624688687264724740431924856field",
+            "6764444138107553003530087077302408042128424723440841158392346441165155360112field",
+            r#"{"variant":1,"index":0,"id":"1011007758801140764563311714835191722439771625521050229667815035766075420874field"}"#,
+            "at1uushc49p5ldhdqtkuw0gvfzrednnvzd55yrxkx5uqksjj5cqecpscgavk8",
+            r#"{"index":1,"id":"4035423126578141205530950321011047260434062165156342052517186048435222015114field"}"#,
+            "2227386594187512237581951525019978123088085426471246430815004990606438230585field",
+            "ab1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq5g436j",
+            "ab19dklwl9vp63zu3hwg57wyhvmqf92fx5g8x0t6dr72py8r87pxupqfne5t9",
+            "sr18tykp3znsstgwlj2j4nxhzftued7xwalrn7fse2srhfm7g2gmups7h8hrn",
+        ];
+        assert_eq!(pinned.iter().map(String::as_str).collect::<Vec<_>>(), expected);
+    }
+
     /// A genesis commitment checks the passed block tree's root.
     ///
     /// Height 0 stores `Field::one()`. That substitution applies only while the passed
