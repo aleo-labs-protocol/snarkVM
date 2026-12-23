@@ -28,6 +28,7 @@ use console::{
     algorithms::{ECDSAP521Sha512, MLDSA65},
     network::prelude::*,
     program::{
+        ArrayType,
         Boolean,
         Identifier,
         Literal,
@@ -39,6 +40,7 @@ use console::{
         RegisterType,
         Value,
     },
+    types::U32,
 };
 use snarkvm_utilities::bytes_from_bits_le;
 
@@ -98,20 +100,30 @@ impl SignatureVerifyVariant {
         }
     }
 
-    /// Returns the only accepted type of the signature operand.
-    pub fn signature_type<N: Network>(self) -> Result<PlaintextType<N>> {
-        PlaintextType::from_str(match self {
-            Self::P521Sha512 => "[u8; 132u32]",
-            Self::MLDSA65 | Self::MLDSA65Ctx => "[u8; 3309u32]",
-        })
+    /// Returns the number of bytes of the signature operand.
+    pub const fn signature_size_in_bytes(self) -> u32 {
+        match self {
+            Self::P521Sha512 => 132,
+            Self::MLDSA65 | Self::MLDSA65Ctx => 3309,
+        }
     }
 
-    /// Returns the only accepted type of the public key operand.
+    /// Returns the number of bytes of the public key operand.
+    pub const fn public_key_size_in_bytes(self) -> u32 {
+        match self {
+            Self::P521Sha512 => 67,
+            Self::MLDSA65 | Self::MLDSA65Ctx => 1952,
+        }
+    }
+
+    /// Returns the only accepted type of the signature operand, `[u8; N]` with N the signature size.
+    pub fn signature_type<N: Network>(self) -> Result<PlaintextType<N>> {
+        byte_array_type(self.signature_size_in_bytes())
+    }
+
+    /// Returns the only accepted type of the public key operand, `[u8; N]` with N the public key size.
     pub fn public_key_type<N: Network>(self) -> Result<PlaintextType<N>> {
-        PlaintextType::from_str(match self {
-            Self::P521Sha512 => "[u8; 67u32]",
-            Self::MLDSA65 | Self::MLDSA65Ctx => "[u8; 1952u32]",
-        })
+        byte_array_type(self.public_key_size_in_bytes())
     }
 
     /// Returns `true` if `signature` is valid on `message` under `public_key`, with the context string `context`.
@@ -216,15 +228,9 @@ impl<N: Network, const VARIANT: u8> SignatureVerify<N, VARIANT> {
     }
 }
 
-/// Returns the bytes of `plaintext`, if it has the exact type `expected`, a flat array of `u8`s.
-fn bytes_of_type<N: Network>(plaintext: &Plaintext<N>, expected: &PlaintextType<N>) -> Option<Vec<u8>> {
-    let (Plaintext::Array(elements, _), PlaintextType::Array(array_type)) = (plaintext, expected) else {
-        return None;
-    };
-    if elements.len() != **array_type.length() as usize {
-        return None;
-    }
-    plaintext.as_byte_array().ok()
+/// Returns the type `[u8; length]`.
+fn byte_array_type<N: Network>(length: u32) -> Result<PlaintextType<N>> {
+    Ok(PlaintextType::Array(ArrayType::new(PlaintextType::Literal(LiteralType::U8), vec![U32::new(length)])?))
 }
 
 /// Returns the bytes of the raw bits of `plaintext`, which must be byte-aligned.
@@ -281,6 +287,14 @@ pub fn evaluate_signature_verification<N: Network>(
     evaluate_plaintexts(variant, &operands.iter().map(|operand| plaintext(operand)).collect::<Vec<_>>())
 }
 
+/// Returns the number of elements of `plaintext`, if it is an array.
+fn array_length<N: Network>(plaintext: &Plaintext<N>) -> Option<usize> {
+    match plaintext {
+        Plaintext::Array(elements, _) => Some(elements.len()),
+        Plaintext::Literal(..) | Plaintext::Struct(..) => None,
+    }
+}
+
 /// Evaluates a signature verification of the given variant on operands that are plaintexts.
 /// An operand that is not a plaintext is `None`.
 fn evaluate_plaintexts<N: Network>(
@@ -294,19 +308,21 @@ fn evaluate_plaintexts<N: Network>(
         variant.num_operands(),
         operands.len()
     );
-    let read = |plaintext: Option<&Plaintext<N>>, expected: PlaintextType<N>, name: &str| {
+    // An operand of type `[u8; N]` is a plaintext array of exactly N `u8`s.
+    let read = |plaintext: Option<&Plaintext<N>>, size_in_bytes: u32, name: &str| {
         plaintext
-            .and_then(|plaintext| bytes_of_type(plaintext, &expected))
-            .ok_or_else(|| anyhow!("Instruction '{opcode}' expects the {name} to be a '{expected}'"))
+            .filter(|plaintext| array_length(plaintext).is_some_and(|length| length == size_in_bytes as usize))
+            .and_then(|plaintext| plaintext.as_byte_array().ok())
+            .ok_or_else(|| anyhow!("Instruction '{opcode}' expects the {name} to be a '[u8; {size_in_bytes}u32]'"))
     };
-    let signature = read(operands[0], variant.signature_type()?, "signature")?;
-    let public_key = read(operands[1], variant.public_key_type()?, "public key")?;
+    let signature = read(operands[0], variant.signature_size_in_bytes(), "signature")?;
+    let public_key = read(operands[1], variant.public_key_size_in_bytes(), "public key")?;
     let Some(message) = operands[2] else { bail!("Instruction '{opcode}' expects the message to be a plaintext") };
     let message = message_bytes(opcode, message)?;
     let context = match operands.get(3) {
         Some(context) => context
+            .filter(|context| array_length(context).is_some_and(|length| length <= MAX_CONTEXT_SIZE_IN_BYTES))
             .and_then(|context| context.as_byte_array().ok())
-            .filter(|context| context.len() <= MAX_CONTEXT_SIZE_IN_BYTES)
             .ok_or_else(|| {
                 anyhow!(
                     "Instruction '{opcode}' expects the context to be an array of at most {MAX_CONTEXT_SIZE_IN_BYTES} 'u8's"
@@ -397,7 +413,7 @@ impl<N: Network, const VARIANT: u8> SignatureVerify<N, VARIANT> {
         };
         let size_in_bits = Self::message_size_in_bits(stack, message_type)?;
         ensure!(
-            size_in_bits % 8 == 0,
+            size_in_bits.is_multiple_of(8),
             "Instruction '{}' expects the message to be a multiple of 8 bits, found {size_in_bits} bits",
             Self::opcode()
         );
@@ -548,15 +564,9 @@ mod tests {
         )
     }
 
-    /// Returns a value of the type `expected`, an array of `u8`s, flat or nested, with every byte set to `byte`.
-    fn filled(expected: &PlaintextType<CurrentNetwork>, byte: u8) -> Plaintext<CurrentNetwork> {
-        match expected {
-            PlaintextType::Array(array_type) => Plaintext::Array(
-                vec![filled(array_type.next_element_type(), byte); **array_type.length() as usize],
-                Default::default(),
-            ),
-            _ => Plaintext::from(Literal::U8(U8::new(byte))),
-        }
+    /// Returns an array of `length` zero bytes.
+    fn zeros(length: u32) -> Plaintext<CurrentNetwork> {
+        byte_array(&vec![0; length as usize])
     }
 
     /// Evaluates `variant` on the operands, with a context if the variant takes one.
@@ -569,20 +579,6 @@ mod tests {
         let context = Value::Plaintext(byte_array(b"context"));
         let operands = [signature, public_key, message, &context];
         evaluate_signature_verification(variant, &operands[..variant.num_operands()])
-    }
-
-    /// Returns the number of leaves of `plaintext`, read along its first elements.
-    /// For an array of `u8`s, flat or nested, this is its number of bytes.
-    fn num_leaves<N: Network>(mut plaintext: &Plaintext<N>) -> usize {
-        let mut num_leaves = 1usize;
-        while let Plaintext::Array(elements, _) = plaintext {
-            num_leaves = num_leaves.saturating_mul(elements.len());
-            match elements.first() {
-                Some(first) => plaintext = first,
-                None => break,
-            }
-        }
-        num_leaves
     }
 
     #[test]
@@ -615,26 +611,22 @@ mod tests {
     fn test_evaluate_operand_shapes() -> Result<()> {
         let message = Value::Plaintext(byte_array(b"message"));
         for (variant, _) in VARIANTS {
-            let signature_type = variant.signature_type()?;
-            let public_key_type = variant.public_key_type()?;
-            let signature = Value::Plaintext(filled(&signature_type, 0));
-            let public_key = Value::Plaintext(filled(&public_key_type, 0));
+            let (signature_size, public_key_size) =
+                (variant.signature_size_in_bytes(), variant.public_key_size_in_bytes());
+            let signature = Value::Plaintext(zeros(signature_size));
+            let public_key = Value::Plaintext(zeros(public_key_size));
 
             // Operands of the right shape whose bytes do not parse produce `false`.
             assert!(!evaluate(variant, &signature, &public_key, &message)?);
 
             // Operands of any other shape produce an error.
-            let flat = |plaintext_type: &PlaintextType<CurrentNetwork>| {
-                Value::Plaintext(byte_array(&vec![0; num_leaves(&filled(plaintext_type, 0)) + 1]))
-            };
-            let nested = |plaintext_type: &PlaintextType<CurrentNetwork>| {
-                Value::Plaintext(Plaintext::Array(vec![filled(plaintext_type, 0)], Default::default()))
-            };
+            let longer = |size: u32| Value::Plaintext(zeros(size + 1));
+            let nested = |size: u32| Value::Plaintext(Plaintext::Array(vec![zeros(size)], Default::default()));
             for (signature, public_key) in [
-                (&flat(&signature_type), &public_key),
-                (&nested(&signature_type), &public_key),
-                (&signature, &flat(&public_key_type)),
-                (&signature, &nested(&public_key_type)),
+                (&longer(signature_size), &public_key),
+                (&nested(signature_size), &public_key),
+                (&signature, &longer(public_key_size)),
+                (&signature, &nested(public_key_size)),
             ] {
                 assert!(evaluate(variant, signature, public_key, &message).is_err());
             }
@@ -649,8 +641,8 @@ mod tests {
     #[test]
     fn test_evaluate_context_shapes() -> Result<()> {
         let variant = SignatureVerifyVariant::MLDSA65Ctx;
-        let signature = Value::Plaintext(filled(&variant.signature_type()?, 0));
-        let public_key = Value::Plaintext(filled(&variant.public_key_type()?, 0));
+        let signature = Value::Plaintext(zeros(variant.signature_size_in_bytes()));
+        let public_key = Value::Plaintext(zeros(variant.public_key_size_in_bytes()));
         let message = Value::Plaintext(byte_array(b"message"));
         let evaluate = |context: &Value<CurrentNetwork>| {
             evaluate_signature_verification(variant, &[&signature, &public_key, &message, context])
@@ -680,8 +672,8 @@ mod tests {
         let uneven = Value::Plaintext(uneven);
         let message = Value::Plaintext(byte_array(b"message"));
         for (variant, _) in VARIANTS {
-            let signature = Value::Plaintext(filled(&variant.signature_type()?, 0));
-            let public_key = Value::Plaintext(filled(&variant.public_key_type()?, 0));
+            let signature = Value::Plaintext(zeros(variant.signature_size_in_bytes()));
+            let public_key = Value::Plaintext(zeros(variant.public_key_size_in_bytes()));
             assert!(evaluate(variant, &uneven, &public_key, &message).is_err());
             assert!(evaluate(variant, &signature, &uneven, &message).is_err());
             // The raw bits of the message are those of its 241 `u8`s, and the signature does not parse.
@@ -728,10 +720,10 @@ mod tests {
         ));
         let message = Value::Plaintext(byte_array(b"message"));
         for (variant, opcode) in VARIANTS {
-            let signature_type = variant.signature_type()?;
-            let public_key_type = variant.public_key_type()?;
-            let signature = Value::Plaintext(filled(&signature_type, 0));
-            let public_key = Value::Plaintext(filled(&public_key_type, 0));
+            let signature_type = variant.signature_type::<CurrentNetwork>()?;
+            let public_key_type = variant.public_key_type::<CurrentNetwork>()?;
+            let signature = Value::Plaintext(zeros(variant.signature_size_in_bytes()));
+            let public_key = Value::Plaintext(zeros(variant.public_key_size_in_bytes()));
 
             // The first operand that is not a plaintext produces the error.
             for (signature, public_key, message, expected) in [
