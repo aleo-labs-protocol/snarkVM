@@ -55,6 +55,8 @@ pub struct BatchCertificate<N: Network> {
     /// serialized, and it takes no part in `PartialEq`, `Eq`, or `Hash`, all of which are
     /// keyed on the batch ID alone.
     signers: OnceLock<Vec<ValidatorIdentity<N>>>,
+    /// Set only after validating the immutable header contents and author signature.
+    verified_author: OnceLock<()>,
     /// Set only after verifying all endorsements on this immutable batch.
     verified_endorsements: OnceLock<()>,
 }
@@ -122,10 +124,12 @@ impl<N: Network> BatchCertificate<N> {
             signatures,
             genesis: Some(genesis),
             signers: OnceLock::from(signers),
+            verified_author: OnceLock::new(),
             verified_endorsements: OnceLock::new(),
         };
         if verify {
             certificate.verify_endorsements(genesis, cache)?;
+            let _ = certificate.verified_author.set(());
         }
         Ok(certificate)
     }
@@ -214,6 +218,7 @@ impl<N: Network> BatchCertificate<N> {
             signatures: signatures.into_iter().map(ValidatorSignature::Legacy).collect(),
             genesis: None,
             signers: OnceLock::new(),
+            verified_author: OnceLock::new(),
             verified_endorsements: OnceLock::new(),
         })
     }
@@ -318,7 +323,10 @@ impl<N: Network> BatchCertificate<N> {
     pub fn verify_signatures(&self, genesis: N::BlockHash) -> Result<()> {
         ensure!(self.genesis.is_none_or(|g| g == genesis), "Incorrect certificate genesis");
         ensure!(self.signatures.len() <= Self::max_signatures() as usize, "Invalid number of signatures");
-        self.batch_header.verify_author(genesis)?;
+        if self.verified_author.get().is_none() {
+            self.batch_header.verify_author(genesis)?;
+            let _ = self.verified_author.set(());
+        }
         if self.verified_endorsements.get().is_none() {
             let mut unique = HashSet::with_capacity(self.signatures.len() + 1);
             unique.insert(self.author());
@@ -603,6 +611,55 @@ mod validator_tests {
     }
 
     #[test]
+    fn test_p521_high_s_containers() -> Result<()> {
+        let rng = &mut TestRng::fixed(98);
+        let [_, author, _, _, voter, _] = signing_keys()?;
+        let genesis = Field::<N>::from_u64(11).into();
+        let header = BatchHeader::new_with_signer(
+            &author,
+            genesis,
+            1,
+            193,
+            Field::from_u64(17),
+            IndexSet::new(),
+            IndexSet::new(),
+            rng,
+        )?;
+        let vote = header.sign_endorsement(&voter, genesis, rng)?;
+        let original = BatchCertificate::from_with_signatures(header.clone(), genesis, [vote.clone()])?;
+        let author_s = [
+            1, 119, 251, 35, 97, 176, 190, 217, 202, 7, 27, 111, 58, 157, 21, 110, 168, 49, 93, 129, 73, 232, 166, 79,
+            135, 139, 47, 60, 191, 123, 92, 158, 63, 134, 232, 98, 82, 189, 35, 218, 147, 72, 251, 110, 232, 165, 110,
+            98, 114, 183, 145, 233, 136, 34, 201, 253, 77, 169, 48, 178, 156, 168, 66, 27, 33, 76,
+        ];
+        let voter_s = [
+            1, 211, 9, 24, 188, 233, 182, 124, 153, 189, 220, 69, 216, 45, 40, 111, 76, 40, 129, 158, 85, 104, 226, 15,
+            118, 183, 108, 3, 168, 119, 113, 189, 51, 161, 232, 127, 10, 167, 235, 133, 176, 118, 240, 153, 231, 168,
+            13, 191, 163, 234, 65, 244, 124, 160, 121, 93, 251, 74, 208, 122, 135, 253, 170, 124, 137, 176,
+        ];
+        let mut bytes = header.to_bytes_le()?;
+        let start = bytes.len() - author_s.len();
+        bytes[start..].copy_from_slice(&author_s);
+        let alternate = BatchHeader::<N>::from_bytes_le(&bytes)?;
+        alternate.verify_author(genesis)?;
+        assert_ne!(alternate.validator_signature(), header.validator_signature());
+        assert_eq!(alternate.batch_id(), header.batch_id());
+
+        let mut bytes = BatchCertificate::from_with_signatures(alternate, genesis, [vote])?.to_bytes_le()?;
+        let start = bytes.len() - voter_s.len();
+        bytes[start..].copy_from_slice(&voter_s);
+        assert_ne!(original.to_bytes_le()?, bytes);
+        for certificate in
+            [BatchCertificate::<N>::from_bytes_le(&bytes)?, BatchCertificate::from_bytes_le_unchecked(&bytes)?]
+        {
+            certificate.verify_signatures(genesis)?;
+            assert_eq!(certificate.id(), original.id());
+            assert_eq!(certificate.to_bytes_le()?, bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_validator_certificate_signing_and_encoding() -> Result<()> {
         let rng = &mut TestRng::fixed(75);
         let keys = signing_keys()?;
@@ -682,6 +739,11 @@ mod validator_tests {
                     assert_eq!(decoded.signer_identities().collect::<Vec<_>>(), identities);
                     assert_eq!(decoded.to_bytes_le()?, bytes);
                     decoded.verify_signatures(genesis)?;
+                    assert!(decoded.verified_author.get().is_some());
+                    decoded.verify_signatures(genesis)?;
+                    if version == 2 {
+                        assert!(decoded.verify_signatures(Field::<N>::from_u64(12).into()).is_err());
+                    }
                 }
             }
         }

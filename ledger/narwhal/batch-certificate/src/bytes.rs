@@ -14,17 +14,23 @@
 // limitations under the License.
 
 use super::*;
+use snarkvm_ledger_narwhal_batch_header::SubdagKeys;
 
 impl<N: Network> BatchCertificate<N> {
     /// Reads the batch certificate either with or without checks on the data, decoding each
     /// compute key only if `cache` holds no earlier decode of the same bytes.
     pub fn read_le_with_cache<R: Read>(reader: R, unchecked: bool, cache: &mut ComputeKeyCache<N>) -> IoResult<Self> {
-        Self::read_le_internal(reader, unchecked, false, Some(cache))
+        Self::read_le_internal(reader, unchecked, false, Some(cache), None)
     }
 
     /// Defers version-2 verification until the enclosing subdag passes membership and stake checks.
-    pub fn read_for_subdag<R: Read>(reader: R, unchecked: bool, cache: &mut ComputeKeyCache<N>) -> IoResult<Self> {
-        Self::read_le_internal(reader, unchecked, true, Some(cache))
+    pub fn read_for_subdag<R: Read>(
+        reader: R,
+        unchecked: bool,
+        cache: &mut ComputeKeyCache<N>,
+        keys: Option<&mut SubdagKeys>,
+    ) -> IoResult<Self> {
+        Self::read_le_internal(reader, unchecked, true, Some(cache), keys)
     }
 
     /// Reads the batch certificate either with or without checks on the data, through `cache` if there is one.
@@ -33,6 +39,7 @@ impl<N: Network> BatchCertificate<N> {
         unchecked: bool,
         defer: bool,
         mut cache: Option<&mut ComputeKeyCache<N>>,
+        mut keys: Option<&mut SubdagKeys>,
     ) -> IoResult<Self> {
         // Read the version.
         let version = u8::read_le(&mut reader)?;
@@ -43,9 +50,13 @@ impl<N: Network> BatchCertificate<N> {
         };
 
         let batch_header = match cache.as_deref_mut() {
-            Some(cache) => {
-                BatchHeader::read_for_certificate(&mut reader, unchecked, defer && genesis.is_some(), cache)?
-            }
+            Some(cache) => BatchHeader::read_for_certificate(
+                &mut reader,
+                unchecked,
+                defer && genesis.is_some(),
+                cache,
+                keys.as_deref_mut(),
+            )?,
             None => BatchHeader::read_le_with_unchecked(&mut reader, unchecked)?,
         };
         let certificate = if let Some(genesis) = genesis {
@@ -53,7 +64,10 @@ impl<N: Network> BatchCertificate<N> {
             let mut signatures = IndexSet::with_capacity(num_signatures as usize);
             for _ in 0..num_signatures {
                 let signature = match cache.as_deref_mut() {
-                    Some(cache) => ValidatorSignature::read_le_with_cache(&mut reader, unchecked, cache)?,
+                    Some(cache) => match keys.as_deref_mut() {
+                        Some(keys) => keys.read(&mut reader, unchecked, cache)?,
+                        None => ValidatorSignature::read_le_with_cache(&mut reader, unchecked, cache)?,
+                    },
                     None => ValidatorSignature::read_le(&mut reader)?,
                 };
                 if !signatures.insert(signature) {
@@ -72,6 +86,8 @@ impl<N: Network> BatchCertificate<N> {
             }
             Self::from_internal(batch_header, signatures, cache.as_deref()).map_err(error)?
         };
+        // Both unchecked and deferred typed reads return above. A checked header has authenticated its author.
+        let _ = certificate.verified_author.set(());
         // Count the verified signatures in the cache.
         if let Some(cache) = cache {
             if let Some(signature) = certificate.batch_header().signature() {
@@ -141,18 +157,25 @@ impl<N: Network> FromBytes for BatchCertificate<N> {
 
     /// Reads the batch certificate from the buffer.
     fn read_le<R: Read>(reader: R) -> IoResult<Self> {
-        Self::read_le_internal(reader, false, false, None)
+        Self::read_le_internal(reader, false, false, None, None)
     }
 
     /// Reads the batch certificate from the buffer.
     fn read_le_unchecked<R: Read>(reader: R) -> IoResult<Self> {
-        Self::read_le_internal(reader, true, false, None)
+        Self::read_le_internal(reader, true, false, None, None)
     }
 }
 
 impl<N: Network> ToBytes for BatchCertificate<N> {
     /// Writes the batch certificate to the buffer.
-    fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
+    fn write_le<W: Write>(&self, writer: W) -> IoResult<()> {
+        self.write_for_subdag(writer, None)
+    }
+}
+
+impl<N: Network> BatchCertificate<N> {
+    #[doc(hidden)]
+    pub fn write_for_subdag(&self, mut writer: impl Write, mut keys: Option<&mut SubdagKeys>) -> IoResult<()> {
         // Write the version.
         if let Some(genesis) = self.genesis_hash() {
             2u8.write_le(&mut writer)?;
@@ -161,13 +184,16 @@ impl<N: Network> ToBytes for BatchCertificate<N> {
             1u8.write_le(&mut writer)?;
         }
         // Write the batch header.
-        self.batch_header.write_le(&mut writer)?;
+        self.batch_header.write_for_certificate(&mut writer, keys.as_deref_mut())?;
         // Write the number of signatures.
         u16::try_from(self.signatures.len()).map_err(error)?.write_le(&mut writer)?;
         // Write the signatures.
         if self.genesis_hash().is_some() {
             for signature in self.validator_signatures() {
-                signature.write_le(&mut writer)?;
+                match keys.as_deref_mut() {
+                    Some(keys) => keys.write(signature, &mut writer)?,
+                    None => signature.write_le(&mut writer)?,
+                }
             }
         } else {
             for signature in self.legacy_signatures() {

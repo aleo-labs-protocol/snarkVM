@@ -14,8 +14,18 @@
 // limitations under the License.
 
 use super::*;
+use snarkvm_ledger_narwhal_batch_header::SubdagKeys;
 
 impl<N: Network> Subdag<N> {
+    // Within one certificate, a key can occur only once.
+    fn wire_version(typed: usize) -> u8 {
+        match typed {
+            0 => 1,
+            1 => 2,
+            _ => 3,
+        }
+    }
+
     /// Reads the subDAG either with or without checks on the data, decoding each compute key
     /// only if `cache` holds no earlier decode of the same bytes.
     pub fn read_le_with_cache<R: Read>(
@@ -26,7 +36,7 @@ impl<N: Network> Subdag<N> {
         // Read the version.
         let version = u8::read_le(&mut reader)?;
         // Ensure the version is valid.
-        if version != 1 && version != 2 {
+        if !(1..=3).contains(&version) {
             return Err(error(format!("Invalid subdag version ({version})")));
         }
 
@@ -38,7 +48,8 @@ impl<N: Network> Subdag<N> {
         }
         // Read the round certificates.
         let mut subdag = BTreeMap::new();
-        let mut typed = false;
+        let mut typed = 0usize;
+        let mut keys = (version == 3).then(SubdagKeys::default);
         // The writer emits rounds in `BTreeMap` order, so an encoding whose rounds
         // are not strictly ascending is a second encoding of the same subdag: the
         // map would sort and deduplicate it back into the canonical one.
@@ -61,8 +72,8 @@ impl<N: Network> Subdag<N> {
             // Read the certificates.
             let mut certificates = IndexSet::with_capacity(num_certificates as usize);
             for _ in 0..num_certificates {
-                let cert = BatchCertificate::read_for_subdag(&mut reader, unchecked, cache)?;
-                typed |= cert.genesis_hash().is_some();
+                let cert = BatchCertificate::read_for_subdag(&mut reader, unchecked, cache, keys.as_mut())?;
+                typed += usize::from(cert.genesis_hash().is_some());
                 certificates.insert(cert);
             }
             // Ensure no certificate was repeated within the round.
@@ -73,7 +84,7 @@ impl<N: Network> Subdag<N> {
             subdag.insert(round, certificates);
         }
 
-        if typed != (version == 2) {
+        if Self::wire_version(typed) != version {
             return Err(error("Noncanonical subdag version"));
         }
         // Return the subdag.
@@ -102,8 +113,10 @@ impl<N: Network> ToBytes for Subdag<N> {
     /// Writes the subdag to the buffer.
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         // Write the version.
-        let typed = self.subdag.values().flatten().any(|c| c.genesis_hash().is_some());
-        (if typed { 2u8 } else { 1u8 }).write_le(&mut writer)?;
+        let typed = self.certificates().filter(|c| c.genesis_hash().is_some()).take(2).count();
+        let version = Self::wire_version(typed);
+        version.write_le(&mut writer)?;
+        let mut keys = (version == 3).then(SubdagKeys::default);
         // Write the number of rounds.
         u32::try_from(self.subdag.len()).map_err(error)?.write_le(&mut writer)?;
         // Write the round certificates.
@@ -115,7 +128,7 @@ impl<N: Network> ToBytes for Subdag<N> {
             // Write the certificates.
             for certificate in certificates {
                 // Write the certificate.
-                certificate.write_le(&mut writer)?;
+                certificate.write_for_subdag(&mut writer, keys.as_mut())?;
             }
         }
         Ok(())
@@ -125,6 +138,143 @@ impl<N: Network> ToBytes for Subdag<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "slow"]
+    fn test_compact_subdag_40_validators() -> Result<()> {
+        use console::{
+            account::{KemBinding, MlDsa65SigningKey, ValidatorSigningKey},
+            network::TestnetV0,
+        };
+        use std::time::Instant;
+        type N = TestnetV0;
+
+        let keys = (1u8..=40)
+            .map(|seed| {
+                ValidatorSigningKey::<N>::MlDsa65(Box::new(MlDsa65SigningKey::from_seed(&[seed; 32])), KemBinding::NONE)
+            })
+            .collect::<Vec<_>>();
+        let genesis = Field::<N>::from_u64(29).into();
+        let make_certificate = |index: usize, round, parents| -> Result<BatchCertificate<N>> {
+            let rng = &mut TestRng::fixed(u64::try_from(index)? + round * 40);
+            let header = BatchHeader::new_with_signer(
+                &keys[index],
+                genesis,
+                round,
+                15,
+                Field::from_u64(16),
+                IndexSet::new(),
+                parents,
+                rng,
+            )?;
+            // The author and 26 distinct peers make up a quorum of 40 equal stakes.
+            let votes = (1..=26)
+                .map(|offset| header.sign_endorsement(&keys[(index + offset) % keys.len()], genesis, rng))
+                .collect::<Result<Vec<_>>>()?;
+            BatchCertificate::from_with_signatures(header, genesis, votes)
+        };
+        let previous = (0..keys.len())
+            .into_par_iter()
+            .map(|i| make_certificate(i, 1, IndexSet::new()))
+            .collect::<Result<Vec<_>>>()?;
+        let leader = make_certificate(0, 2, previous.iter().map(BatchCertificate::id).collect())?;
+        let subdag =
+            Subdag::from(BTreeMap::from([(1, previous.into_iter().collect()), (2, [leader].into_iter().collect())]))?;
+        let mut full_size = 5 + 2 * 10;
+        for cert in subdag.certificates() {
+            full_size += cert.to_bytes_le()?.len();
+        }
+        let encoded = subdag.to_bytes_le()?;
+        assert_eq!(full_size - encoded.len(), (41 * 27 - 40) * (2017 - 3));
+        let start = Instant::now();
+        let decoded = Subdag::<N>::from_bytes_le(&encoded)?;
+        let decode_time = start.elapsed();
+        let certificates = decoded.certificates().collect::<Vec<_>>();
+        assert_eq!(certificates.len(), 41);
+        let start = Instant::now();
+        certificates.par_iter().try_for_each(|cert| cert.verify_signatures(genesis))?;
+        let verify_time = start.elapsed();
+        let start = Instant::now();
+        certificates.par_iter().try_for_each(|cert| cert.verify_signatures(genesis))?;
+        let cached_time = start.elapsed();
+        assert_eq!(decoded.to_bytes_le()?, encoded);
+        eprintln!(
+            "40 validators, 1107 signatures, {full_size} full bytes, {} compact bytes, decode {decode_time:?}, verify {verify_time:?}, cached {cached_time:?}",
+            encoded.len()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_compact_subdag_signatures() -> Result<()> {
+        use console::{
+            account::{KemBinding, MlDsa65SigningKey, P521SigningKey, ValidatorSigningKey},
+            network::TestnetV0,
+        };
+        type N = TestnetV0;
+        let rng = &mut TestRng::fixed(86);
+        let mut scalar = [0; 66];
+        scalar[65] = 12;
+        let keys = [
+            ValidatorSigningKey::<N>::MlDsa65(
+                Box::new(MlDsa65SigningKey::from_seed(&[42; 32])),
+                KemBinding::public_only([3; 64]),
+            ),
+            ValidatorSigningKey::P521(Box::new(P521SigningKey::from_slice(&scalar)?), KemBinding::NONE),
+        ];
+        let genesis = Field::<N>::from_u64(13).into();
+        let mut rounds = BTreeMap::new();
+        let mut previous = IndexSet::new();
+        let mut expanded = vec![2];
+        2u32.write_le(&mut expanded)?;
+        for round in 1u64..=2 {
+            let i = usize::from(round == 2);
+            let header = BatchHeader::new_with_signer(
+                &keys[i],
+                genesis,
+                round,
+                15,
+                Field::from_u64(16),
+                IndexSet::new(),
+                previous,
+                rng,
+            )?;
+            let vote = header.sign_endorsement(&keys[1 - i], genesis, rng)?;
+            let cert = BatchCertificate::from_with_signatures(header, genesis, [vote])?;
+            previous = [cert.id()].into_iter().collect();
+            round.write_le(&mut expanded)?;
+            1u16.write_le(&mut expanded)?;
+            cert.write_le(&mut expanded)?;
+            rounds.insert(round, [cert].into_iter().collect());
+        }
+        let subdag = Subdag::from(rounds)?;
+        let bytes = subdag.to_bytes_le()?;
+        assert_eq!(bytes[0], 3);
+        assert_eq!(expanded.len() - bytes.len(), 2017 + 132 - 6);
+        for decoded in [Subdag::<N>::from_bytes_le(&bytes)?, Subdag::<N>::from_bytes_le_unchecked(&bytes)?] {
+            assert_eq!(decoded.to_bytes_le()?, bytes);
+            for (cert, original) in decoded.certificates().zip_eq(subdag.certificates()) {
+                assert_eq!(cert.to_bytes_le()?, original.to_bytes_le()?);
+                cert.verify_signatures(genesis)?;
+            }
+        }
+        // A repeated full key is noncanonical. A reference is valid only after its first full signature.
+        expanded[0] = 3;
+        assert!(Subdag::<N>::from_bytes_le(&expanded).is_err());
+        let mut bad = bytes.clone();
+        let pos = bytes.len() - 3309 - 3;
+        assert_eq!(&bytes[pos..pos + 3], &[3, 0, 0]);
+        bad[pos + 1] = 2;
+        assert!(Subdag::<N>::from_bytes_le(&bad).is_err());
+        assert!(Subdag::<N>::from_bytes_le_unchecked(&bad).is_err());
+        assert!(Subdag::<N>::from_bytes_le(&bytes[..bytes.len() - 1]).is_err());
+        let mut bad = bytes.clone();
+        bad[pos + 3] ^= 1;
+        let bad = Subdag::<N>::from_bytes_le(&bad)?;
+        let last = bad.certificates().last().ok_or_else(|| anyhow!("Missing leader"))?;
+        assert!(last.verify_signatures(genesis).is_err());
+        Ok(())
+    }
 
     #[test]
     fn test_transparent_certificate_preserves_its_signed_round() -> Result<()> {
