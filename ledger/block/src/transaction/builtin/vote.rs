@@ -347,22 +347,6 @@ impl ProtocolVoteMessage {
         }
     }
 
-    /// Returns the nonce of the control that the vote is on.
-    pub const fn nonce(&self) -> u64 {
-        match self {
-            Self::DeploymentFreeze(vote) => vote.nonce,
-            Self::ProofSwitch(vote) => vote.nonce,
-        }
-    }
-
-    /// Returns the height from which the vote no longer counts.
-    pub const fn expires(&self) -> u32 {
-        match self {
-            Self::DeploymentFreeze(vote) => vote.expires,
-            Self::ProofSwitch(vote) => vote.expires,
-        }
-    }
-
     /// Returns the message as the one-line literal validators sign.
     pub fn literal(&self) -> String {
         match self {
@@ -658,28 +642,10 @@ mod tests {
         assert!(!signature.verify(&address, &other_vote.to_fields().unwrap()));
     }
 
-    /// Returns a signed `protocol_vote` built-in with `count` entries, and the body's signer key.
+    /// Returns a signed `protocol_vote` built-in that carries a proof switch vote with `count`
+    /// entries, and the body's signer key.
     fn vote_transaction(count: usize, rng: &mut TestRng) -> (Transaction<CurrentNetwork>, PrivateKey<CurrentNetwork>) {
-        let vote = vote_message(ProofSwitchVote::ACTION_DISABLE, 0, 10);
-        let fields = vote.to_fields::<CurrentNetwork>().unwrap();
-        let entries = (0..count)
-            .map(|_| {
-                let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
-                (Address::try_from(&key).unwrap(), key.sign(&fields, rng).unwrap())
-            })
-            .collect();
-        let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
-        let body = BuiltinBody::new(
-            Field::<CurrentNetwork>::from_u64(1).into(),
-            Field::<CurrentNetwork>::from_u64(2).into(),
-            10,
-            0,
-            [7; 32],
-            Address::try_from(&key).unwrap(),
-            BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(vote, entries).unwrap())),
-        )
-        .unwrap();
-        (Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, rng).unwrap()).unwrap(), key)
+        transaction_of(vote_message(ProofSwitchVote::ACTION_DISABLE, 0, 10), count, rng)
     }
 
     /// A `protocol_vote` transaction round-trips through bytes, bincode, JSON and its string form,
@@ -864,12 +830,13 @@ mod tests {
         FreezeVote { network_id: CurrentNetwork::ID, action, duration, nonce, expires }
     }
 
-    /// Returns a signed `protocol_vote` built-in that carries `vote` with `count` entries.
+    /// Returns a signed `protocol_vote` built-in that carries `vote` with `count` entries, and the
+    /// body's signer key.
     fn transaction_of(
         vote: impl Into<ProtocolVoteMessage>,
         count: usize,
         rng: &mut TestRng,
-    ) -> Transaction<CurrentNetwork> {
+    ) -> (Transaction<CurrentNetwork>, PrivateKey<CurrentNetwork>) {
         let vote = vote.into();
         let fields = vote.to_fields::<CurrentNetwork>().unwrap();
         let entries = (0..count)
@@ -889,7 +856,7 @@ mod tests {
             BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(vote, entries).unwrap())),
         )
         .unwrap();
-        Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, rng).unwrap()).unwrap()
+        (Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, rng).unwrap()).unwrap(), key)
     }
 
     /// The arguments of a vote with no entries are the network ID, the control key, the other members
@@ -958,8 +925,6 @@ mod tests {
         assert_eq!(switch_vote.control_key(), ProofSystem::Varuna.control_key());
         assert_eq!(freeze_vote.consensus_version(), DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION);
         assert_eq!(switch_vote.consensus_version(), PROOF_SWITCH_CONSENSUS_VERSION);
-        assert_eq!((freeze_vote.nonce(), freeze_vote.expires()), (3, 1_000));
-        assert_eq!((switch_vote.nonce(), switch_vote.expires()), (3, 1_000));
         assert_eq!(
             freeze_vote.literal(),
             "{ aleo_protocol_controls: true, network_id: 0u16, action: 1u8, duration: 28800u32, nonce: 3u64, expires: 1000u32 }"
@@ -1011,7 +976,7 @@ mod tests {
             |transaction: &Transaction<CurrentNetwork>| transaction.builtin().unwrap().body.action.compute_charge();
         let cases = [(0, 365, 2_361), (40, 6_805, 119_248), (MAX_PROTOCOL_VOTE_ENTRIES, 10_669, 197_549)];
         for (count, switch_size, base_fee) in cases {
-            let transaction = transaction_of(freeze, count, rng);
+            let (transaction, _) = transaction_of(freeze, count, rng);
             let bytes = transaction.to_bytes_le().unwrap();
             assert_eq!(Transaction::<CurrentNetwork>::from_bytes_le(&bytes).unwrap(), transaction);
             assert_eq!(
@@ -1031,7 +996,7 @@ mod tests {
             assert_eq!(vote.entries.len(), count);
 
             // A proof switch vote with as many entries is four bytes shorter, and has the same compute charge.
-            let other = transaction_of(switch, count, rng);
+            let (other, _) = transaction_of(switch, count, rng);
             assert_eq!(other.to_bytes_le().unwrap().len(), switch_size);
             assert_eq!(bytes.len(), switch_size + 4);
             assert_eq!(charge(&transaction), charge(&other));
@@ -1042,12 +1007,13 @@ mod tests {
     }
 
     /// A deployment freeze vote travels under control key `0` in bytes, and as its members, without
-    /// a `system`, in JSON. A vote with the members of both messages, or without a member, is refused.
+    /// a `system`, in JSON. A vote with the members of both messages, or without a member, is refused;
+    /// one with neither a `system` nor a `duration` is refused as an unknown vote.
     #[test]
     fn test_freeze_vote_encoding() {
         let rng = &mut TestRng::default();
         let freeze = freeze_message(ACTION_FREEZE, 28_800, 5, 10);
-        let transaction = transaction_of(freeze, 2, rng);
+        let (transaction, _) = transaction_of(freeze, 2, rng);
         let body = &transaction.builtin().unwrap().body;
 
         // The control key follows the body version, the network, the genesis hash, the tag and the
@@ -1078,7 +1044,9 @@ mod tests {
         for member in ["network_id", "action", "duration", "nonce", "expires"] {
             let mut missing = json.clone();
             missing["builtin"]["body"]["vote"].as_object_mut().unwrap().remove(member);
-            assert!(serde_json::from_value::<Transaction<CurrentNetwork>>(missing).is_err(), "{member}");
+            let error = serde_json::from_value::<Transaction<CurrentNetwork>>(missing).unwrap_err().to_string();
+            // A vote with neither a `system` nor a `duration` is the message of no control.
+            assert_eq!(error.contains("Unknown protocol vote"), member == "duration", "{member}: {error}");
         }
         let mut extra = json.clone();
         extra["builtin"]["body"]["vote"]["control"] = serde_json::json!(0);

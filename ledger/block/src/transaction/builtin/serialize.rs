@@ -85,9 +85,10 @@ impl<N: Network> BuiltinAction<N> {
         match function {
             "protocol_vote" => {
                 let mut vote: Value = take::<D, _>(fields, "vote")?;
-                // A proof switch vote names its system. A vote without that member is a deployment freeze vote.
-                let message = match vote.get("system").is_some() {
-                    true => {
+                // Each message has a member that the other lacks: a proof switch vote names its system,
+                // and a deployment freeze vote carries a duration.
+                let message = match (vote.get("system").is_some(), vote.get("duration").is_some()) {
+                    (true, _) => {
                         let system: String = take::<D, _>(&mut vote, "system")?;
                         ProtocolVoteMessage::ProofSwitch(ProofSwitchVote {
                             network_id: take::<D, _>(&mut vote, "network_id")?,
@@ -97,13 +98,14 @@ impl<N: Network> BuiltinAction<N> {
                             expires: take::<D, _>(&mut vote, "expires")?,
                         })
                     }
-                    false => ProtocolVoteMessage::DeploymentFreeze(FreezeVote {
+                    (false, true) => ProtocolVoteMessage::DeploymentFreeze(FreezeVote {
                         network_id: take::<D, _>(&mut vote, "network_id")?,
                         action: take::<D, _>(&mut vote, "action")?,
                         duration: take::<D, _>(&mut vote, "duration")?,
                         nonce: take::<D, _>(&mut vote, "nonce")?,
                         expires: take::<D, _>(&mut vote, "expires")?,
                     }),
+                    (false, false) => return Err(de::Error::custom("Unknown protocol vote")),
                 };
                 ensure_consumed::<D::Error>(&vote)?;
                 let signatures: Vec<Value> = take::<D, _>(fields, "signatures")?;

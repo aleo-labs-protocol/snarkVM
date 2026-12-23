@@ -206,11 +206,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         transaction: &Transaction<N>,
         consensus_version: ConsensusVersion,
     ) -> Result<()> {
-        let program_id = protocol_controls_program_id::<N>();
-        let executes_program = || transaction.transitions().any(|transition| transition.program_id() == &program_id);
         if consensus_version >= DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION {
+            let program_id = protocol_controls_program_id::<N>();
             ensure!(
-                !executes_program(),
+                transaction.transitions().all(|transition| transition.program_id() != &program_id),
                 "Transaction '{}' executes '{PROTOCOL_CONTROLS_PROGRAM_ID}', whose votes are 'protocol_vote' built-in transactions",
                 transaction.id()
             );
@@ -219,8 +218,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         if consensus_version >= DEPLOYMENT_FREEZE_CONSENSUS_VERSION {
             return Ok(());
         }
+        let program_id = protocol_controls_program_id::<N>();
         ensure!(
-            !executes_program(),
+            transaction.transitions().all(|transition| transition.program_id() != &program_id),
             "Transaction '{}' executes '{PROTOCOL_CONTROLS_PROGRAM_ID}' before it is active",
             transaction.id()
         );

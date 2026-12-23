@@ -170,7 +170,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         committee: &mut Option<Committee<N>>,
     ) -> Result<Option<Vec<FinalizeOperation<N>>>> {
         let height = state.block_height();
-        let Some((nonce, window)) = self.tally_protocol_vote(vote, height, state.block_round(), true, committee)?
+        let Some((window, next_nonce)) =
+            self.tally_protocol_vote(vote, height, state.block_round(), true, committee)?
         else {
             return Ok(None);
         };
@@ -179,7 +180,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let store = self.finalize_store();
         let program_id = protocol_controls_program_id::<N>();
         let key = control_key::<N>(vote.vote.control_key());
-        let next_nonce = nonce.checked_add(1).ok_or_else(|| anyhow!("Protocol vote nonce overflow"))?;
         Ok(Some(vec![
             store.update_key_value(
                 program_id,
@@ -191,8 +191,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         ]))
     }
 
-    /// Tallies a protocol vote for the block at `height`. Returns the nonce it passes on and the
-    /// window it writes, or `None` if the vote fails: its message fails the rules of its control
+    /// Tallies a protocol vote for the block at `height`. Returns the window and the nonce that it
+    /// writes, or `None` if the vote fails: its message fails the rules of its control
     /// (see `check_proof_switch_vote` and `check_freeze_vote`); the vote has no entries; an entry is
     /// listed twice, is not a committee member, or its signature does not verify; or the signers'
     /// stake is short of the quorum threshold. It writes nothing.
@@ -214,13 +214,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         round: u64,
         speculative: bool,
         committee: &mut Option<Committee<N>>,
-    ) -> Result<Option<(u64, FreezeWindow)>> {
+    ) -> Result<Option<(FreezeWindow, u64)>> {
         // Check the message against the nonce and the window of its control.
-        let outcome = match &vote.vote {
+        let writes = match &vote.vote {
             ProtocolVoteMessage::DeploymentFreeze(message) => self.check_freeze_vote(message, height, speculative)?,
             ProtocolVoteMessage::ProofSwitch(message) => self.check_proof_switch_vote(message, height, speculative)?,
         };
-        let Some(outcome) = outcome else {
+        let Some(writes) = writes else {
             return Ok(None);
         };
 
@@ -245,20 +245,21 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         if !cfg_iter!(vote.entries).all(|(address, signature)| signature.verify(address, &fields)) {
             return Ok(None);
         }
-        Ok(Some(outcome))
+        Ok(Some(writes))
     }
 
-    /// Checks the message of a proof switch vote for the block at `height`. Returns the nonce it is
-    /// on and the window it writes, or `None` if the message fails: it is for another network,
+    /// Checks the message of a proof switch vote for the block at `height`. Returns the window and
+    /// the nonce that it writes, or `None` if the message fails: it is for another network,
     /// carries a reserved action, has expired, is on a stale nonce, or does not change the state.
     ///
-    /// A disable is in force from the next block until an enable.
+    /// A disable is in force from the next block until an enable. A message that passes while the
+    /// stored nonce is `u64::MAX` is an error, not a failed vote.
     fn check_proof_switch_vote(
         &self,
         message: &ProofSwitchVote,
         height: u32,
         speculative: bool,
-    ) -> Result<Option<(u64, FreezeWindow)>> {
+    ) -> Result<Option<(FreezeWindow, u64)>> {
         if message.validate().is_err() || message.network_id != N::ID || height >= message.expires {
             return Ok(None);
         }
@@ -275,22 +276,23 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             true => FreezeWindow { start: height.saturating_add(1), end: u32::MAX },
             false => FreezeWindow { start: 0, end: 0 },
         };
-        Ok(Some((nonce, window)))
+        let next_nonce = nonce.checked_add(1).ok_or_else(|| anyhow!("Protocol vote nonce overflow"))?;
+        Ok(Some((window, next_nonce)))
     }
 
-    /// Checks the message of a deployment freeze vote for the block at `height`. Returns the nonce it
-    /// is on and the window it writes, or `None` if the message fails `apply_freeze_vote`, which
+    /// Checks the message of a deployment freeze vote for the block at `height`. Returns the window
+    /// and the nonce that it writes, or `None` if the message fails `apply_freeze_vote`, which
     /// holds the rules of the finalize scope of `aleo_protocol_controls.aleo/submit_votes`.
     fn check_freeze_vote(
         &self,
         message: &FreezeVote,
         height: u32,
         speculative: bool,
-    ) -> Result<Option<(u64, FreezeWindow)>> {
+    ) -> Result<Option<(FreezeWindow, u64)>> {
         let key = DEPLOYMENT_FREEZE_KEY;
         let nonce = self.protocol_control_nonce(key, speculative)?;
         let window = self.protocol_control_window(key, speculative)?;
-        Ok(apply_freeze_vote::<N>(message, height, nonce, window).map(|(window, _)| (nonce, window)))
+        Ok(apply_freeze_vote::<N>(message, height, nonce, window))
     }
 
     /// Returns `aleo_protocol_controls.aleo/nonce[key]`, or zero if it is absent. The value is read

@@ -318,12 +318,6 @@ pub fn apply_freeze_vote<N: Network>(
     Some((window, next_nonce))
 }
 
-/// Returns `true` if a `protocol_vote` built-in transaction may carry the deployment freeze vote in
-/// the block at the given height.
-pub fn is_deployment_freeze_vote_builtin<N: Network>(block_height: u32) -> bool {
-    N::CONSENSUS_VERSION(block_height).is_ok_and(|version| version >= DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION)
-}
-
 /// Returns `true` if `block_height` is the first height of [`DEPLOYMENT_FREEZE_CONSENSUS_VERSION`],
 /// where the VM initializes the freeze program's mappings.
 pub fn is_deployment_freeze_activation_height<N: Network>(block_height: u32) -> bool {
