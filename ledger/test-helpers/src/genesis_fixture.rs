@@ -46,7 +46,8 @@ pub fn load_or_build_genesis_fixture(
 #[inline]
 fn is_signed_beacon((private_key, block): &GenesisFixture) -> bool {
     let authority = block.authority();
-    authority.is_beacon() && Address::try_from(private_key).is_ok_and(|address| address == authority.to_address())
+    authority.is_beacon()
+        && Address::try_from(private_key).is_ok_and(|address| authority.to_address() == address.into())
 }
 
 #[cfg(test)]
