@@ -695,7 +695,7 @@ fn test_proofless_execution_bond_validator_within_committee_size() {
     let bond = |withdrawal, amount| CreditsCall::BondValidator { withdrawal, amount, commission: 0 };
 
     // The genesis validators fund new validators in turn. Each new validator has a withdrawal address.
-    let num_new_validators = max_committee_size + 1 - entries(&env, "committee").len();
+    let num_new_validators = max_committee_size + 2 - entries(&env, "committee").len();
     let validators: Vec<_> = (0..num_new_validators).map(|_| (account(rng), account(rng).1)).collect();
     let transfers: Vec<_> = validators
         .iter()
@@ -708,8 +708,8 @@ fn test_proofless_execution_bond_validator_within_committee_size() {
     let block = env.add_block(&transfers, rng);
     assert!(transfers.iter().all(|transfer| outcome(&block, transfer) == "accepted"));
 
-    // All but two of the new validators bond. The committee is then one member short of the maximum size.
-    let bonds: Vec<_> = validators[2..]
+    // All but three of the new validators bond. The committee is then one member short of the maximum size.
+    let bonds: Vec<_> = validators[3..]
         .iter()
         .map(|((key, _), withdrawal)| proofless_execution(&env, key, &bond(*withdrawal, MIN_VALIDATOR_STAKE), 0, rng))
         .collect();
@@ -717,14 +717,25 @@ fn test_proofless_execution_bond_validator_within_committee_size() {
     assert!(bonds.iter().all(|transaction| outcome(&block, transaction) == "accepted"));
     assert_eq!(entries(&env, "committee").len(), max_committee_size - 1);
 
-    // A new validator fills the committee.
+    // Two new validators bond in one block. The first one fills the committee. The second one is rejected with
+    // its fee charged, because the committee that it is compared with holds the first one.
     let ((member_key, member), member_withdrawal) = &validators[0];
-    accept(&env, member_key, &bond(*member_withdrawal, MIN_VALIDATOR_STAKE), 7, rng);
+    let ((late_key, late), late_withdrawal) = &validators[1];
+    let member_bond = proofless_execution(&env, member_key, &bond(*member_withdrawal, MIN_VALIDATOR_STAKE), 0, rng);
+    let late_bond = proofless_execution(&env, late_key, &bond(*late_withdrawal, MIN_VALIDATOR_STAKE), 0, rng);
+    let late_balance = balance(&env, *late);
+    let block = env.add_block(&[member_bond.clone(), late_bond.clone()], rng);
+    assert_eq!(outcome(&block, &member_bond), "accepted");
+    assert_eq!(outcome(&block, &late_bond), "rejected");
     let committee = entries(&env, "committee");
     assert_eq!(committee.len(), max_committee_size);
+    assert!(entry(&env, "committee", *member).is_some());
+    assert_eq!(entry(&env, "committee", *late), None);
+    assert_eq!(entry(&env, "bonded", *late), None);
+    assert_eq!(balance(&env, *late), late_balance - total_fee(&late_bond));
 
-    // Another new validator is rejected with its fee charged, and the committee is unchanged.
-    let ((outsider_key, outsider), outsider_withdrawal) = &validators[1];
+    // In a later block, another new validator is rejected with its fee charged, and the committee is unchanged.
+    let ((outsider_key, outsider), outsider_withdrawal) = &validators[2];
     reject(&env, outsider_key, &bond(*outsider_withdrawal, MIN_VALIDATOR_STAKE), rng);
     assert_eq!(entries(&env, "committee"), committee);
     assert_eq!(entry(&env, "committee", *outsider), None);
