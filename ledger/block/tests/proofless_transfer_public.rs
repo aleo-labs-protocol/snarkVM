@@ -24,6 +24,7 @@ use snarkvm_console::{
 };
 use snarkvm_ledger_block::{
     ConfirmedTransaction,
+    IntentHeader,
     ProoflessBody,
     ProoflessCall,
     ProoflessExecution,
@@ -93,7 +94,7 @@ fn vector_body() -> Result<(ProoflessBody<CurrentNetwork>, PrivateKey<CurrentNet
     let recipient =
         Address::try_from(PrivateKey::<CurrentNetwork>::try_from(CurrentField::from_u64(RECIPIENT_KEY_SEED))?)?;
     let inputs = vec![Literal::Address(recipient), Literal::U64(U64::new(AMOUNT))];
-    let body = ProoflessBody {
+    let header = IntentHeader {
         network: CurrentNetwork::ID,
         genesis: CurrentField::from_u64(1).into(),
         state_root: CurrentField::from_u64(2).into(),
@@ -102,8 +103,8 @@ fn vector_body() -> Result<(ProoflessBody<CurrentNetwork>, PrivateKey<CurrentNet
         priority_fee: 7,
         salt: std::array::from_fn(|index| u8::try_from(index).expect("Salt has 32 bytes")),
         signer: Address::try_from(&key)?,
-        call: call("credits.aleo", 0, "transfer_public", inputs),
     };
+    let body = ProoflessBody { header, call: call("credits.aleo", 0, "transfer_public", inputs) };
     Ok((body, key))
 }
 
@@ -124,7 +125,7 @@ fn sign_unchecked(
 ) -> Result<Vec<u8>> {
     let unsigned = body.to_bytes_le()?;
     let signature = Signature::sign_proofless(key, domain, &unsigned, &mut TestRng::from_seed(SIGNATURE_RNG_SEED))?;
-    Ok([&unsigned[..], &[0], &body.signer.to_bytes_le()?, &signature.to_bytes_le()?].concat())
+    Ok([&unsigned[..], &[0], &body.header.signer.to_bytes_le()?, &signature.to_bytes_le()?].concat())
 }
 
 /// Returns the bytes of a transaction for the proof-less execution `signed`, whose body bytes are `unsigned`.
@@ -139,7 +140,7 @@ fn frame(unsigned: &[u8], signed: &[u8]) -> Result<Vec<u8>> {
 #[test]
 fn vector_transfer_public() -> Result<()> {
     let (body, key) = vector_body()?;
-    let signer = body.signer;
+    let signer = body.header.signer;
     let recipient =
         Address::try_from(PrivateKey::<CurrentNetwork>::try_from(CurrentField::from_u64(RECIPIENT_KEY_SEED))?)?;
     let signer_bytes = signer.to_bytes_le()?;
@@ -165,7 +166,7 @@ fn vector_transfer_public() -> Result<()> {
         &recipient.to_bytes_le()?,
         &[0, 12, 0],
         &AMOUNT.to_le_bytes(),
-        &body.salt,
+        &body.header.salt,
         &state_root,
         &420u32.to_le_bytes(),
         &BASE_FEE.to_le_bytes(),
@@ -178,7 +179,7 @@ fn vector_transfer_public() -> Result<()> {
     assert_eq!(&unsigned[OFFSET_FUNCTION - 34..OFFSET_INPUT_COUNT - 34], &[&[15][..], b"transfer_public"].concat());
     assert_eq!(unsigned[OFFSET_INPUT_COUNT - 34], 2);
     assert_eq!(&unsigned[OFFSET_INPUTS - 34..OFFSET_INPUTS - 31], &[0, 0, 0]);
-    assert_eq!(&unsigned[OFFSET_SALT - 34..OFFSET_SALT - 2], &body.salt);
+    assert_eq!(&unsigned[OFFSET_SALT - 34..OFFSET_SALT - 2], &body.header.salt);
     // The signed message: the domain field of a proof-less execution, the byte length of the body, and the body
     // bits packed 252 to a field.
     let domain_field = CurrentField::from_str(PROOFLESS_EXECUTION_DOMAIN_FIELD)?;
@@ -213,12 +214,12 @@ fn vector_transfer_public() -> Result<()> {
         "edition": 0,
         "function": "transfer_public",
         "inputs": inputs,
-        "genesis": body.genesis.to_string(),
-        "state_root": body.state_root.to_string(),
-        "expires_at": body.expires_at,
-        "base_fee_microcredits": body.base_fee,
-        "priority_fee_microcredits": body.priority_fee,
-        "salt_hex": hex(&body.salt),
+        "genesis": body.header.genesis.to_string(),
+        "state_root": body.header.state_root.to_string(),
+        "expires_at": body.header.expires_at,
+        "base_fee_microcredits": body.header.base_fee,
+        "priority_fee_microcredits": body.header.priority_fee,
+        "salt_hex": hex(&body.header.salt),
         "unsigned_body_hex": hex(&unsigned),
         "signing_message": message.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "signature_hex": hex(&signature_bytes),
@@ -267,12 +268,12 @@ fn vector_transfer_public() -> Result<()> {
                 "function": "transfer_public",
                 "inputs": inputs,
                 "network": CurrentNetwork::ID,
-                "genesis": body.genesis,
-                "state_root": body.state_root,
+                "genesis": body.header.genesis,
+                "state_root": body.header.state_root,
                 "expires_at": 420,
                 "base_fee": BASE_FEE,
                 "priority_fee": 7,
-                "salt": body.salt,
+                "salt": body.header.salt,
                 "signer": signer,
             },
             "authorization": authorization,
@@ -324,9 +325,9 @@ fn byte_signatures_are_not_authorizations() -> Result<()> {
     let unsigned = body.to_bytes_le()?;
     for message in [[b"aleo/proofless/v1".as_slice(), &unsigned].concat(), unsigned.clone()] {
         let signature = key.sign_bytes(&message, &mut TestRng::from_seed(SIGNATURE_RNG_SEED))?;
-        let signed = [&unsigned[..], &[0], &body.signer.to_bytes_le()?, &signature.to_bytes_le()?].concat();
+        let signed = [&unsigned[..], &[0], &body.header.signer.to_bytes_le()?, &signature.to_bytes_le()?].concat();
         let error = ProoflessExecution::<CurrentNetwork>::from_bytes_le(&signed).unwrap_err();
-        assert!(error.to_string().contains("Invalid legacy proof-less execution signature"), "{error}");
+        assert!(error.to_string().contains("Invalid legacy proof-less transaction signature"), "{error}");
     }
     // The signature of `sign_legacy` is an authorization.
     sign(body, &key, SIGNATURE_RNG_SEED)?.verify()
@@ -339,7 +340,7 @@ fn builtin_domain_signatures_are_not_authorizations() -> Result<()> {
     let (body, key) = vector_body()?;
     let signed = sign_unchecked(&body, &key, ProoflessDomain::Builtin)?;
     let error = ProoflessExecution::<CurrentNetwork>::from_bytes_le(&signed).unwrap_err();
-    assert!(error.to_string().contains("Invalid legacy proof-less execution signature"), "{error}");
+    assert!(error.to_string().contains("Invalid legacy proof-less transaction signature"), "{error}");
     assert!(CurrentTransaction::from_bytes_le(&frame(&body.to_bytes_le()?, &signed)?).is_err());
     // The same key and body under the domain of a proof-less execution give an authorization.
     let signed = sign_unchecked(&body, &key, ProoflessDomain::Execution)?;
@@ -352,7 +353,7 @@ fn builtin_domain_signatures_are_not_authorizations() -> Result<()> {
 #[test]
 fn calls_outside_the_allowed_set_have_an_encoding() -> Result<()> {
     let (vector, key) = vector_body()?;
-    let (recipient, amount) = (Literal::Address(vector.signer), Literal::U64(U64::new(1)));
+    let (recipient, amount) = (Literal::Address(vector.header.signer), Literal::U64(U64::new(1)));
     for (program, edition, function) in [
         // Another function of `credits.aleo`, another program, and a program with a longer name.
         ("credits.aleo", 0, "transfer_public_as_signer"),
@@ -367,7 +368,7 @@ fn calls_outside_the_allowed_set_have_an_encoding() -> Result<()> {
         let body = ProoflessBody { call, ..vector.clone() };
 
         // The stateless checks refuse the call, and so does a signer. No minimum base fee is defined for it.
-        body.validate_header()?;
+        body.header.validate()?;
         assert!(body.validate().unwrap_err().to_string().contains("may not call"));
         assert!(body.minimum_base_fee().unwrap_err().to_string().contains("may not call"));
         assert!(sign(body.clone(), &key, SIGNATURE_RNG_SEED).unwrap_err().to_string().contains("may not call"));
@@ -404,7 +405,7 @@ fn calls_outside_the_allowed_set_have_an_encoding() -> Result<()> {
 #[test]
 fn wrong_inputs_have_an_encoding() -> Result<()> {
     let (vector, key) = vector_body()?;
-    let (recipient, amount) = (Literal::Address(vector.signer), Literal::U64(U64::new(1)));
+    let (recipient, amount) = (Literal::Address(vector.header.signer), Literal::U64(U64::new(1)));
     let struct_input = Plaintext::<CurrentNetwork>::from_str("{ amount: 1u64 }")?;
     let array_input = Plaintext::<CurrentNetwork>::from_str("[1u64, 2u64]")?;
     for inputs in [
@@ -617,7 +618,7 @@ fn bad_intents_are_rejected() -> Result<()> {
     assert!(ProoflessExecution::sign_legacy(body.clone(), &other_key, &mut rng).is_err());
     // A mutated body fails verification and the transaction constructor.
     let mut tampered = sign(body.clone(), &key, SIGNATURE_RNG_SEED)?;
-    tampered.body.priority_fee += 1;
+    tampered.body.header.priority_fee += 1;
     assert!(tampered.verify().is_err());
     assert!(tampered.verify_authorization().is_err());
     assert!(CurrentTransaction::from_proofless_execution(tampered).is_err());
@@ -627,20 +628,20 @@ fn bad_intents_are_rejected() -> Result<()> {
     assert!(CurrentTransaction::from_proofless_execution(tampered).is_err());
     // The network, the expiry and the fee are checked before signing.
     let mut wrong_network = body.clone();
-    wrong_network.network = CurrentNetwork::ID + 1;
+    wrong_network.header.network = CurrentNetwork::ID + 1;
     assert!(ProoflessExecution::sign_legacy(wrong_network, &key, &mut rng).is_err());
     let mut zero_expiry = body.clone();
-    zero_expiry.expires_at = 0;
+    zero_expiry.header.expires_at = 0;
     assert!(ProoflessExecution::sign_legacy(zero_expiry, &key, &mut rng).is_err());
     let mut fee_overflow = body.clone();
-    fee_overflow.priority_fee = u64::MAX;
+    fee_overflow.header.priority_fee = u64::MAX;
     assert!(ProoflessExecution::sign_legacy(fee_overflow, &key, &mut rng).is_err());
     let mut fee_too_large = body.clone();
-    fee_too_large.base_fee = CurrentNetwork::MAX_FEE;
+    fee_too_large.header.base_fee = CurrentNetwork::MAX_FEE;
     assert!(ProoflessExecution::sign_legacy(fee_too_large, &key, &mut rng).is_err());
     // A body below the minimum base fee signs: the minimum is a ledger rule, checked at inclusion.
     let mut low_fee = body.clone();
-    low_fee.base_fee = 1;
+    low_fee.header.base_fee = 1;
     assert!(ProoflessExecution::sign_legacy(low_fee, &key, &mut rng).is_ok());
 
     // The JSON reader refuses unknown and changed fields.
@@ -681,6 +682,6 @@ fn bad_intents_are_rejected() -> Result<()> {
     let mut separators = json;
     separators["proofless_execution"]["body"]["inputs"] = json!([inputs[0], "100_000_000u64"]);
     let error = serde_json::from_value::<CurrentTransaction>(separators).unwrap_err().to_string();
-    assert!(error.contains("Noncanonical proof-less execution value in 'inputs'"), "{error}");
+    assert!(error.contains("Noncanonical proof-less transaction value in 'inputs'"), "{error}");
     Ok(())
 }

@@ -43,39 +43,15 @@ impl<N: Network> FromBytes for ProoflessCall<N> {
 }
 
 impl<N: Network> ToBytes for ProoflessBody<N> {
-    fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
-        BODY_VERSION.write_le(&mut writer)?;
-        self.network.write_le(&mut writer)?;
-        self.genesis.write_le(&mut writer)?;
-        self.call.write_le(&mut writer)?;
-        self.salt.write_le(&mut writer)?;
-        self.state_root.write_le(&mut writer)?;
-        self.expires_at.write_le(&mut writer)?;
-        self.base_fee.write_le(&mut writer)?;
-        self.priority_fee.write_le(&mut writer)?;
-        LEGACY_SIGNER_KIND.write_le(&mut writer)?;
-        self.signer.write_le(writer)
+    fn write_le<W: Write>(&self, writer: W) -> IoResult<()> {
+        self.header.write_body(&self.call, writer)
     }
 }
 
 impl<N: Network> FromBytes for ProoflessBody<N> {
-    fn read_le<R: Read>(mut reader: R) -> IoResult<Self> {
-        if u8::read_le(&mut reader)? != BODY_VERSION {
-            return Err(error("Invalid proof-less execution version"));
-        }
-        let network = u16::read_le(&mut reader)?;
-        let genesis = N::BlockHash::read_le(&mut reader)?;
-        let call = ProoflessCall::read_le(&mut reader)?;
-        let salt = <[u8; 32]>::read_le(&mut reader)?;
-        let state_root = N::StateRoot::read_le(&mut reader)?;
-        let expires_at = u32::read_le(&mut reader)?;
-        let base_fee = u64::read_le(&mut reader)?;
-        let priority_fee = u64::read_le(&mut reader)?;
-        if u8::read_le(&mut reader)? != LEGACY_SIGNER_KIND {
-            return Err(error("Invalid proof-less execution signer kind"));
-        }
-        let signer = Address::read_le(reader)?;
-        Ok(Self { network, genesis, state_root, expires_at, base_fee, priority_fee, salt, signer, call })
+    fn read_le<R: Read>(reader: R) -> IoResult<Self> {
+        let (header, call) = IntentHeader::read_body(reader)?;
+        Ok(Self { header, call })
     }
 
     fn from_bytes_le(mut bytes: &[u8]) -> Result<Self> {
@@ -89,33 +65,11 @@ impl<N: Network> FromBytes for ProoflessBody<N> {
     }
 }
 
-impl<N: Network> IntentAuthorization<N> {
-    pub(super) fn read_le<R: Read>(signer: &Address<N>, mut reader: R) -> IoResult<Self> {
-        if u8::read_le(&mut reader)? != LEGACY_SIGNER_KIND {
-            return Err(error("Invalid proof-less execution authorization tag"));
-        }
-        if Address::read_le(&mut reader)? != *signer {
-            return Err(error("Legacy authorization address does not match the signer"));
-        }
-        Ok(Self::Legacy(Signature::read_le(reader)?))
-    }
-
-    pub(super) fn write_le<W: Write>(&self, signer: &Address<N>, mut writer: W) -> IoResult<()> {
-        match self {
-            Self::Legacy(signature) => {
-                LEGACY_SIGNER_KIND.write_le(&mut writer)?;
-                signer.write_le(&mut writer)?;
-                signature.write_le(writer)
-            }
-        }
-    }
-}
-
 impl<N: Network> ProoflessExecution<N> {
     /// Reads the body and authorization without checking the signature.
     pub(in crate::transaction) fn read_unverified<R: Read>(mut reader: R) -> IoResult<Self> {
         let body = ProoflessBody::read_le(&mut reader)?;
-        let authorization = IntentAuthorization::read_le(&body.signer, reader)?;
+        let authorization = IntentAuthorization::read_le(&body.header.signer, reader)?;
         Ok(Self { body, authorization })
     }
 }
@@ -143,6 +97,6 @@ impl<N: Network> FromBytes for ProoflessExecution<N> {
 impl<N: Network> ToBytes for ProoflessExecution<N> {
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         self.body.write_le(&mut writer)?;
-        self.authorization.write_le(&self.body.signer, writer)
+        self.authorization.write_le(&self.body.header.signer, writer)
     }
 }

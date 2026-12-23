@@ -55,8 +55,9 @@ struct CandidateTransactionDetails<N: Network> {
     /// The combined density (variables and constraints) of the deployments in this block, excluding
     /// frozen deployments.
     block_combined_density: u64,
-    /// The IDs of the proof-less executions in this block. A proof-less execution keeps its ID when it is confirmed.
-    proofless_execution_ids: IndexSet<N::TransactionID>,
+    /// The IDs of the proof-less transactions in this block. A proof-less transaction keeps its ID when it is
+    /// confirmed.
+    intent_ids: IndexSet<N::TransactionID>,
 }
 
 impl<N: Network> Default for CandidateTransactionDetails<N> {
@@ -74,7 +75,7 @@ impl<N: Network> Default for CandidateTransactionDetails<N> {
             deployment_payers: IndexSet::new(),
             deployments: IndexSet::new(),
             block_combined_density: 0,
-            proofless_execution_ids: IndexSet::new(),
+            intent_ids: IndexSet::new(),
         }
     }
 }
@@ -114,8 +115,8 @@ impl<N: Network> CandidateTransactionDetails<N> {
         self.nonces.extend(transaction.nonces().copied());
         self.tpks.extend(transaction.transition_public_keys());
         self.tcms.extend(transaction.transition_commitments().copied());
-        if let Transaction::ProoflessExecution(id, _) = transaction {
-            self.proofless_execution_ids.insert(*id);
+        if transaction.intent_header().is_some() {
+            self.intent_ids.insert(transaction.id());
         }
     }
 }
@@ -197,26 +198,26 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let speculation_aborted_transaction_ids = speculation_aborted_transactions.iter().map(|(tx, e)| (tx.id(), e));
         let unordered_aborted_transaction_ids: IndexMap<N::TransactionID, &String> =
             verification_aborted_transaction_ids.chain(speculation_aborted_transaction_ids).collect();
-        let aborted_proofless_execution_ids: HashSet<_> = verification_aborted_transactions
+        let aborted_intent_ids: HashSet<_> = verification_aborted_transactions
             .iter()
             .map(|(tx, _)| *tx)
             .chain(speculation_aborted_transactions.iter().map(|(tx, _)| tx))
-            .filter(|tx| tx.is_proofless_execution())
+            .filter(|tx| tx.intent_header().is_some())
             .map(Transaction::id)
             .collect();
 
-        // A proof-less execution keeps its ID when it is confirmed, so a duplicate candidate of a
-        // confirmed proof-less execution is dropped rather than listed as aborted: a block may not list an ID twice.
-        let mut listed_proofless_execution_ids: HashSet<_> = confirmed_transactions
+        // A proof-less transaction keeps its ID when it is confirmed, so a duplicate candidate of a
+        // confirmed proof-less transaction is dropped rather than listed as aborted: a block may not list an ID twice.
+        let mut listed_intent_ids: HashSet<_> = confirmed_transactions
             .iter()
-            .filter(|tx| tx.transaction().is_proofless_execution())
+            .filter(|tx| tx.transaction().intent_header().is_some())
             .map(|tx| tx.id())
             .collect();
         // Filter and order the aborted transaction ids according to candidate_transactions
         let aborted_transaction_ids: Vec<_> = candidate_transaction_ids
             .into_iter()
             .filter_map(|tx_id| {
-                if aborted_proofless_execution_ids.contains(&tx_id) && !listed_proofless_execution_ids.insert(tx_id) {
+                if aborted_intent_ids.contains(&tx_id) && !listed_intent_ids.insert(tx_id) {
                     return None;
                 }
                 unordered_aborted_transaction_ids.get(&tx_id).map(|error| {
@@ -1332,7 +1333,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             // Abort a proof-less execution whose ID is already in this block or in the ledger. It adds no compute
             // spend. The ID of a proof-less execution does not cover its signature, so one body may have many signed
             // variants.
-            if candidate_transaction_details.proofless_execution_ids.contains(id)
+            if candidate_transaction_details.intent_ids.contains(id)
                 || self.block_store().contains_transaction_id(id).unwrap_or(true)
             {
                 return ShouldAbortResult::Abort("Duplicate proof-less execution ID".to_string());

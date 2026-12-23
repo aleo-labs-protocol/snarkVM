@@ -178,7 +178,7 @@ fn sign_unchecked(body: &CurrentBody) -> Result<Vec<u8>> {
     let unsigned = body.to_bytes_le()?;
     let (key, domain) = (key(SIGNER_KEY_SEED), ProoflessDomain::Execution);
     let signature = Signature::sign_proofless(&key, domain, &unsigned, &mut TestRng::from_seed(1))?;
-    Ok([&unsigned[..], &[0], &body.signer.to_bytes_le()?, &signature.to_bytes_le()?].concat())
+    Ok([&unsigned[..], &[0], &body.header.signer.to_bytes_le()?, &signature.to_bytes_le()?].concat())
 }
 
 /// Returns the bytes of a transaction for the proof-less execution `signed`, whose body bytes are `unsigned`.
@@ -207,7 +207,7 @@ fn calls_round_trip() -> Result<()> {
         let unsigned = [
             &[1][..],
             &CurrentNetwork::ID.to_le_bytes(),
-            &body.genesis.to_bytes_le()?,
+            &body.header.genesis.to_bytes_le()?,
             &[7],
             b"credits",
             &[4],
@@ -217,13 +217,13 @@ fn calls_round_trip() -> Result<()> {
             case.name.as_bytes(),
             &[num_inputs],
             &case.input_bytes,
-            &body.salt,
-            &body.state_root.to_bytes_le()?,
+            &body.header.salt,
+            &body.header.state_root.to_bytes_le()?,
             &420u32.to_le_bytes(),
-            &body.base_fee.to_le_bytes(),
+            &body.header.base_fee.to_le_bytes(),
             &7u64.to_le_bytes(),
             &[0],
-            &body.signer.to_bytes_le()?,
+            &body.header.signer.to_bytes_le()?,
         ]
         .concat();
         let call_size = PROGRAM_AND_EDITION_SIZE + 1 + case.name.len() + 1 + case.input_bytes.len();
@@ -237,7 +237,7 @@ fn calls_round_trip() -> Result<()> {
         // The size and the minimum base fee: the operation cost, the storage charge and the compute charge.
         assert_eq!(ENVELOPE_SIZE + unsigned.len(), case.size, "{}", case.name);
         assert_eq!(body.minimum_base_fee()?, 1_000 + case.size as u64 + case.compute, "{}", case.name);
-        assert_eq!(body.base_fee, 1_000 + case.size as u64 + case.compute);
+        assert_eq!(body.header.base_fee, 1_000 + case.size as u64 + case.compute);
 
         // The proof-less execution and the transaction.
         let signed = ProoflessExecution::sign_legacy(body.clone(), &key(SIGNER_KEY_SEED), &mut TestRng::from_seed(1))?;
@@ -252,7 +252,7 @@ fn calls_round_trip() -> Result<()> {
         assert_eq!(CurrentTransaction::from_bytes_le_unchecked(&wire)?, transaction);
         assert_eq!(bincode::deserialize::<CurrentTransaction>(&bincode::serialize(&transaction)?)?, transaction);
         assert_eq!(transaction.proofless_execution().map(|signed| &signed.body), Some(&body));
-        assert_eq!(*transaction.fee_amount()?, body.base_fee + 7);
+        assert_eq!(*transaction.fee_amount()?, body.header.base_fee + 7);
 
         // The JSON body: the call, with each input as the string of its plaintext, then the other fields.
         let expected = json!({
@@ -261,13 +261,13 @@ fn calls_round_trip() -> Result<()> {
             "function": case.name,
             "inputs": case.inputs.iter().map(ToString::to_string).collect::<Vec<_>>(),
             "network": CurrentNetwork::ID,
-            "genesis": body.genesis,
-            "state_root": body.state_root,
+            "genesis": body.header.genesis,
+            "state_root": body.header.state_root,
             "expires_at": 420,
-            "base_fee": body.base_fee,
+            "base_fee": body.header.base_fee,
             "priority_fee": 7,
-            "salt": body.salt,
-            "signer": body.signer,
+            "salt": body.header.salt,
+            "signer": body.header.signer,
         });
         let json = serde_json::to_value(&transaction)?;
         assert_eq!(json["type"], "proofless_execution");
@@ -303,7 +303,11 @@ fn unknown_signer_kinds_are_refused() -> Result<()> {
             let mut bad = unsigned.clone();
             bad[offset] = kind;
             let error = ProoflessBody::<CurrentNetwork>::from_bytes_le(&bad).unwrap_err().to_string();
-            assert!(error.contains("Invalid proof-less execution signer kind"), "{}: kind {kind}: {error}", case.name);
+            assert!(
+                error.contains("Invalid proof-less transaction signer kind"),
+                "{}: kind {kind}: {error}",
+                case.name
+            );
         }
     }
     Ok(())

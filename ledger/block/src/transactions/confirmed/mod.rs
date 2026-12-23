@@ -47,7 +47,7 @@ pub enum ConfirmedTransaction<N: Network> {
 }
 
 impl<N: Network> ConfirmedTransaction<N> {
-    /// The least number of finalize operations of an accepted proof-less execution: the fee debit and one write.
+    /// The least number of finalize operations of an accepted proof-less transaction: the fee debit and one write.
     const MIN_ACCEPTED_INTENT_OPERATIONS: usize = 2;
 
     /// Returns a new instance of an accepted deploy transaction.
@@ -147,26 +147,52 @@ impl<N: Network> ConfirmedTransaction<N> {
             "Transaction '{}' is not a proof-less execution",
             transaction.id()
         );
-        // Ensure the number of finalize operations is within bounds: the fee debit, then at least one write of
-        // the call. A rejected proof-less execution holds the fee debit alone and keeps the ID of the transaction,
-        // so the number of operations tells the two apart.
-        //
-        // Hazard: every read of a confirmed transaction checks these bounds, including reads of stored
-        // blocks. They may be loosened, but tighter bounds would stop stored blocks from decoding.
+        Self::ensure_accepted_intent_operations(&transaction, "proof-less execution", &finalize_operations)?;
+        Ok(Self::AcceptedProoflessExecution(index, transaction, finalize_operations))
+    }
+
+    /// Ensures that `finalize_operations` are those of an accepted proof-less transaction: the fee debit,
+    /// then at least one write of its payload. `kind` names the transaction variant in an error.
+    ///
+    /// A rejected proof-less transaction holds the fee debit alone and keeps the ID of the transaction,
+    /// so the number of operations tells the two apart.
+    ///
+    /// Hazard: every read of a confirmed transaction checks these bounds, including reads of stored
+    /// blocks. They may be loosened, but tighter bounds would stop stored blocks from decoding.
+    fn ensure_accepted_intent_operations(
+        transaction: &Transaction<N>,
+        kind: &str,
+        finalize_operations: &[FinalizeOperation<N>],
+    ) -> Result<()> {
         let count = Self::MIN_ACCEPTED_INTENT_OPERATIONS..=N::MAX_COMMANDS;
         ensure!(
             count.contains(&finalize_operations.len()),
-            "Transaction '{}' (proof-less execution) must contain {count:?} finalize operations (found '{}')",
+            "Transaction '{}' ({kind}) must contain {count:?} finalize operations (found '{}')",
             transaction.id(),
             finalize_operations.len()
         );
         // Ensure the finalize operations are key-value writes.
         ensure!(
             finalize_operations.iter().all(Self::is_key_value_operation),
-            "Transaction '{}' (proof-less execution) contains an invalid finalize operation type",
+            "Transaction '{}' ({kind}) contains an invalid finalize operation type",
             transaction.id()
         );
-        Ok(Self::AcceptedProoflessExecution(index, transaction, finalize_operations))
+        Ok(())
+    }
+
+    /// Ensures that `finalize_operations` are those of a rejected proof-less transaction: the fee debit
+    /// alone. `kind` names the transaction variant in an error.
+    fn ensure_rejected_intent_operations(
+        transaction: &Transaction<N>,
+        kind: &str,
+        finalize_operations: &[FinalizeOperation<N>],
+    ) -> Result<()> {
+        ensure!(
+            finalize_operations.len() == 1 && Self::is_key_value_operation(&finalize_operations[0]),
+            "Transaction '{}' (rejected {kind}) must contain one fee debit",
+            transaction.id()
+        );
+        Ok(())
     }
 
     /// Returns a new instance of a rejected proof-less execution.
@@ -180,11 +206,7 @@ impl<N: Network> ConfirmedTransaction<N> {
             "Transaction '{}' is not a proof-less execution",
             transaction.id()
         );
-        ensure!(
-            finalize_operations.len() == 1 && Self::is_key_value_operation(&finalize_operations[0]),
-            "Transaction '{}' (rejected proof-less execution) must contain one fee debit",
-            transaction.id()
-        );
+        Self::ensure_rejected_intent_operations(&transaction, "proof-less execution", &finalize_operations)?;
         Ok(Self::RejectedProoflessExecution(index, transaction, finalize_operations))
     }
 

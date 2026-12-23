@@ -22,6 +22,9 @@ pub use execution::*;
 mod fee;
 pub use fee::*;
 
+mod intent;
+pub use intent::IntentHeader;
+
 mod proofless_execution;
 pub use proofless_execution::*;
 
@@ -221,9 +224,18 @@ impl<N: Network> Transaction<N> {
             Self::Execute(_, _, execution, fee) => {
                 [Some(execution.global_state_root()), fee.as_ref().map(Fee::global_state_root)]
             }
-            Self::ProoflessExecution(_, signed) => [Some(signed.body.state_root), None],
+            Self::ProoflessExecution(_, signed) => [Some(signed.body.header.state_root), None],
         };
         roots.into_iter().flatten()
+    }
+
+    /// Returns the header of the body, if the transaction is a proof-less transaction: one that an account
+    /// signature authorizes in place of a proof.
+    pub fn intent_header(&self) -> Option<&IntentHeader<N>> {
+        match self {
+            Self::Deploy(..) | Self::Execute(..) | Self::Fee(..) => None,
+            Self::ProoflessExecution(_, signed) => Some(&signed.body.header),
+        }
     }
 }
 
@@ -275,7 +287,7 @@ impl<N: Network> Transaction<N> {
             Self::Execute(_, _, _, Some(fee)) => fee.amount(),
             Self::Execute(_, _, _, None) => Ok(U64::zero()),
             Self::Fee(_, fee) => fee.amount(),
-            Self::ProoflessExecution(_, signed) => Ok(U64::new(signed.body.total_fee()?)),
+            Self::ProoflessExecution(_, signed) => Ok(U64::new(signed.body.header.total_fee()?)),
         }
     }
 
@@ -286,7 +298,7 @@ impl<N: Network> Transaction<N> {
             Self::Execute(_, _, _, Some(fee)) => fee.base_amount(),
             Self::Execute(_, _, _, None) => Ok(U64::zero()),
             Self::Fee(_, fee) => fee.base_amount(),
-            Self::ProoflessExecution(_, signed) => Ok(U64::new(signed.body.base_fee)),
+            Self::ProoflessExecution(_, signed) => Ok(U64::new(signed.body.header.base_fee)),
         }
     }
 
@@ -297,7 +309,7 @@ impl<N: Network> Transaction<N> {
             Self::Execute(_, _, _, Some(fee)) => fee.priority_amount(),
             Self::Execute(_, _, _, None) => Ok(U64::zero()),
             Self::Fee(_, fee) => fee.priority_amount(),
-            Self::ProoflessExecution(_, signed) => Ok(U64::new(signed.body.priority_fee)),
+            Self::ProoflessExecution(_, signed) => Ok(U64::new(signed.body.header.priority_fee)),
         }
     }
 
@@ -760,7 +772,7 @@ mod tests {
 
         let proofless = test_helpers::sample_proofless_execution_transaction(rng);
         let roots: Vec<_> = proofless.global_state_roots().collect();
-        assert_eq!(roots, [proofless.proofless_execution().unwrap().body.state_root]);
+        assert_eq!(roots, [proofless.proofless_execution().unwrap().body.header.state_root]);
 
         for transaction in [
             test_helpers::sample_deployment_transaction(1, 0, false, false, rng),

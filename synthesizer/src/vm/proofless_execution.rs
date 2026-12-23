@@ -17,18 +17,23 @@
 //! block, and its finalization. The VM evaluates the body of the program function that a proof-less
 //! execution calls, as the program defines it, and then runs the finalize scope of the function on the
 //! arguments that the body passes to it.
+//!
+//! A proof-less execution is a proof-less transaction: an account signature authorizes it in place of a
+//! proof. The checks of the header of its body, its fee and the frame of its finalization are the same
+//! for every proof-less transaction. They are in the methods named for the intent, which take the header
+//! and the minimum base fee, and not the payload.
 
 use super::*;
 
 use console::program::Future;
-use snarkvm_ledger_block::{ProoflessBody, ProoflessExecution, ProoflessFunction};
+use snarkvm_ledger_block::{IntentHeader, ProoflessBody, ProoflessExecution, ProoflessFunction};
 use snarkvm_synthesizer_process::ProcessExclusiveGuard;
 
-/// The outcome of finalizing a proof-less execution in the block's speculative state.
+/// The outcome of finalizing a proof-less transaction in the block's speculative state.
 pub(super) enum IntentOutcome<N: Network> {
-    /// The fee is debited and the call is applied. The operations start with the fee debit.
+    /// The fee is debited and the payload is applied. The operations start with the fee debit.
     Accepted(Vec<FinalizeOperation<N>>),
-    /// The fee is debited and the call is refused. The operation is the fee debit.
+    /// The fee is debited and the payload is refused. The operation is the fee debit.
     Rejected(FinalizeOperation<N>),
 }
 
@@ -106,19 +111,39 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         );
         // The body of the function accepts the call. No proof shows it, so the VM evaluates the body.
         self.evaluate_proofless_call(body)?;
+        let compute_spend = proofless_execution_compute_spend_in_microcredits(function);
+        self.check_intent_at(transaction, &body.header, body.minimum_base_fee()?, compute_spend, height)?;
+        // `ProoflessExecution::verify` checks the network, the nonzero expiry height, the fee sum and the signature.
+        signed.verify()
+    }
+
+    /// Checks what every proof-less transaction must pass to be included in the block at `height`, beside
+    /// the rules of its payload and its signature: the chain, the expiry height, the state root, the ID,
+    /// the fee, and that the signer can pay the fee from the confirmed state.
+    ///
+    /// `header` is the header of the body of `transaction`. `minimum_base_fee` and `compute_spend` are
+    /// those of its payload.
+    pub(super) fn check_intent_at(
+        &self,
+        transaction: &Transaction<N>,
+        header: &IntentHeader<N>,
+        minimum_base_fee: u64,
+        compute_spend: u64,
+        height: u32,
+    ) -> Result<()> {
         ensure!(
-            self.block_store().get_block_hash(0)? == Some(body.genesis),
-            "Proof-less execution is for genesis block '{}'",
-            body.genesis
+            self.block_store().get_block_hash(0)? == Some(header.genesis),
+            "Proof-less transaction is for genesis block '{}'",
+            header.genesis
         );
-        ensure!(height < body.expires_at, "Proof-less execution expired at height {}", body.expires_at);
+        ensure!(height < header.expires_at, "Proof-less transaction expired at height {}", header.expires_at);
         ensure!(
-            self.block_store().find_block_height_from_state_root(body.state_root)?.is_some_and(|h| h < height),
-            "Proof-less execution references the unknown state root '{}'",
-            body.state_root
+            self.block_store().find_block_height_from_state_root(header.state_root)?.is_some_and(|h| h < height),
+            "Proof-less transaction references the unknown state root '{}'",
+            header.state_root
         );
-        ensure!(*transaction.id() == transaction.to_root()?, "Incorrect proof-less execution ID");
-        let total_fee = Self::proofless_execution_fee(signed)?;
+        ensure!(*transaction.id() == transaction.to_root()?, "Incorrect proof-less transaction ID");
+        let total_fee = Self::intent_fee(header, minimum_base_fee)?;
         // The confirmed public balance of the signer covers the fee, as `check_fee` requires of the payer of a
         // public fee. Speculation aborts the transaction if the speculative balance falls short of the fee, and
         // otherwise finalize debits the fee from it.
@@ -126,10 +151,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             self.finalize_store().get_value_confirmed(
                 ProgramID::credits(),
                 Identifier::from_str("account")?,
-                &Plaintext::from(Literal::Address(body.signer)),
+                &Plaintext::from(Literal::Address(header.signer)),
             )?
         else {
-            bail!("Proof-less execution signer '{}' has no public balance", body.signer)
+            bail!("Proof-less transaction signer '{}' has no public balance", header.signer)
         };
         ensure!(
             *balance >= total_fee,
@@ -138,15 +163,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         );
         // The compute spend is within the transaction spend limit, as `check_fee` checks for an execution.
         let consensus_version = N::CONSENSUS_VERSION(height)?;
-        let compute_spend = proofless_execution_compute_spend_in_microcredits(function);
-        Self::ensure_within_transaction_spend_limit(
-            "Transaction",
-            &transaction.id(),
-            compute_spend,
-            consensus_version,
-        )?;
-        // `ProoflessExecution::verify` checks the network, the nonzero expiry height, the fee sum and the signature.
-        signed.verify()
+        Self::ensure_within_transaction_spend_limit("Transaction", &transaction.id(), compute_spend, consensus_version)
     }
 
     /// Evaluates the body of the function that the body calls, for a call by the signer of the body, and
@@ -167,7 +184,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             ($process:expr, $network:path, $aleo:path) => {{
                 let program_id = cast_ref!((call.program_id) as ProgramID<$network>);
                 let function_name = cast_ref!((call.function_name) as Identifier<$network>);
-                let signer = cast_ref!((body.signer) as Address<$network>);
+                let signer = cast_ref!((body.header.signer) as Address<$network>);
                 let inputs = cast_ref!((call.inputs) as Vec<Plaintext<$network>>);
 
                 let stack = $process.get_stack(program_id)?;
@@ -187,17 +204,15 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         process!(self, logic)
     }
 
-    /// Returns the total fee of the signed proof-less execution, after checking its base fee
-    /// covers the minimum.
-    pub(super) fn proofless_execution_fee(signed: &ProoflessExecution<N>) -> Result<u64> {
-        let body = &signed.body;
-        let minimum = body.minimum_base_fee()?;
+    /// Returns the total fee of a proof-less transaction with the given header, after checking its base
+    /// fee covers `minimum_base_fee`, the minimum for its payload.
+    pub(super) fn intent_fee(header: &IntentHeader<N>, minimum_base_fee: u64) -> Result<u64> {
         ensure!(
-            body.base_fee >= minimum,
-            "Proof-less execution has an insufficient base fee - has {}, requires {minimum} microcredits",
-            body.base_fee
+            header.base_fee >= minimum_base_fee,
+            "Proof-less transaction has an insufficient base fee - has {}, requires {minimum_base_fee} microcredits",
+            header.base_fee
         );
-        body.total_fee()
+        header.total_fee()
     }
 
     /// Returns the rejected reason stored for a rejected proof-less execution: the program of the call,
@@ -209,7 +224,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     }
 
     /// Returns the speculative `credits.aleo/account` balance of the address, or zero if it has none.
-    fn proofless_execution_balance(&self, key: &Plaintext<N>) -> Result<u64> {
+    fn intent_balance(&self, key: &Plaintext<N>) -> Result<u64> {
         let account = Identifier::from_str("account")?;
         match self.finalize_store().get_value_speculative(ProgramID::credits(), account, key)? {
             None => Ok(0),
@@ -221,18 +236,25 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// Returns the speculative public balance of the signer after the fee of the signed proof-less
     /// execution, or `None` if the balance cannot pay the fee.
     pub(super) fn proofless_execution_balance_after_fee(&self, signed: &ProoflessExecution<N>) -> Result<Option<u64>> {
-        let signer_key = Plaintext::from(Literal::Address(signed.body.signer));
-        let signer_balance = self.proofless_execution_balance(&signer_key)?;
-        Ok(signer_balance.checked_sub(Self::proofless_execution_fee(signed)?))
+        self.intent_balance_after_fee(&signed.body.header, signed.body.minimum_base_fee()?)
     }
 
-    /// Debits the fee from the signer, then applies the call in a nested checkpoint of the block's
-    /// atomic scope. A refused call rewinds to the fee debit. A call that is accepted without a
-    /// write is an error, and so is a signer that cannot pay the fee: `atomic_speculate_inner` aborts
-    /// such a transaction before it counts its compute spend, and does not call this for it.
-    ///
-    /// The fee debit is in the store before the call runs. The finalize scope of the call reads the
-    /// signer's balance from the store, so it sees the balance after the fee.
+    /// Returns the speculative public balance of the signer of `header` after the fee of its proof-less
+    /// transaction, or `None` if the balance cannot pay the fee. `minimum_base_fee` is the minimum for
+    /// the payload.
+    pub(super) fn intent_balance_after_fee(
+        &self,
+        header: &IntentHeader<N>,
+        minimum_base_fee: u64,
+    ) -> Result<Option<u64>> {
+        let signer_key = Plaintext::from(Literal::Address(header.signer));
+        let signer_balance = self.intent_balance(&signer_key)?;
+        Ok(signer_balance.checked_sub(Self::intent_fee(header, minimum_base_fee)?))
+    }
+
+    /// Evaluates the body of the function that the proof-less execution calls, then debits the fee from
+    /// the signer and runs the finalize scope of the function, as `finalize_intent` describes. A call that
+    /// its body refuses is an error, and pays no fee.
     pub(super) fn finalize_proofless_execution(
         &self,
         process: &ProcessExclusiveGuard<'_, N>,
@@ -250,30 +272,55 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // Evaluate the body of the function before the fee debit: a call that its body refuses pays no fee.
         let arguments = self.evaluate_proofless_call(body)?;
 
-        let Some(balance_after_fee) = self.proofless_execution_balance_after_fee(signed)? else {
-            bail!("The signer of the proof-less execution of '{program_id}/{function_name}' cannot pay the fee")
+        let description = format!("proof-less execution of '{program_id}/{function_name}'");
+        self.finalize_intent(&body.header, body.minimum_base_fee()?, &description, || {
+            self.finalize_proofless_call(process, state, body, function, arguments)
+        })
+    }
+
+    /// Debits the fee of a proof-less transaction from the signer of `header`, then applies its payload
+    /// with `apply`, in a nested checkpoint of the block's atomic scope. `apply` returns the operations of
+    /// the payload, or `None` if it refuses the payload; it then leaves no write. A refused payload
+    /// rewinds to the fee debit. A payload that is accepted without a write is an error, and so is a
+    /// signer that cannot pay the fee: `atomic_speculate_inner` aborts such a transaction before it
+    /// counts its compute spend, and does not finalize it.
+    ///
+    /// The fee debit is in the store before `apply` runs. A finalize scope that `apply` runs reads the
+    /// signer's balance from the store, so it sees the balance after the fee.
+    ///
+    /// `minimum_base_fee` is the minimum for the payload. `description` names the transaction in an
+    /// error.
+    pub(super) fn finalize_intent(
+        &self,
+        header: &IntentHeader<N>,
+        minimum_base_fee: u64,
+        description: &str,
+        apply: impl FnOnce() -> Result<Option<Vec<FinalizeOperation<N>>>>,
+    ) -> Result<IntentOutcome<N>> {
+        let Some(balance_after_fee) = self.intent_balance_after_fee(header, minimum_base_fee)? else {
+            bail!("The signer of the {description} cannot pay the fee")
         };
         let account = Identifier::from_str("account")?;
-        let signer_key = Plaintext::from(Literal::Address(body.signer));
+        let signer_key = Plaintext::from(Literal::Address(header.signer));
 
         let store = self.finalize_store();
-        ensure!(store.is_atomic_in_progress(), "Proof-less execution finalization requires an atomic block scope");
+        ensure!(store.is_atomic_in_progress(), "The finalization of the {description} requires an atomic block scope");
         let fee_operation =
             store.update_key_value(ProgramID::credits(), account, signer_key, amount_value(balance_after_fee))?;
 
         store.atomic_checkpoint();
-        match self.finalize_proofless_call(process, state, body, function, arguments) {
-            // An accepted call must write. An accepted and a rejected proof-less execution keep the same ID, so
-            // only their finalize operations tell them apart.
-            Ok(Some(call_operations)) if call_operations.is_empty() => {
+        match apply() {
+            // An accepted payload must write. An accepted and a rejected proof-less transaction keep the same
+            // ID, so only their finalize operations tell them apart.
+            Ok(Some(payload_operations)) if payload_operations.is_empty() => {
                 store.atomic_rewind();
-                bail!("The proof-less execution of '{program_id}/{function_name}' was accepted without a write")
+                bail!("The {description} was accepted without a write")
             }
-            Ok(Some(call_operations)) => {
+            Ok(Some(payload_operations)) => {
                 store.clear_latest_checkpoint();
-                let mut operations = Vec::with_capacity(1 + call_operations.len());
+                let mut operations = Vec::with_capacity(1 + payload_operations.len());
                 operations.push(fee_operation);
-                operations.extend(call_operations);
+                operations.extend(payload_operations);
                 Ok(IntentOutcome::Accepted(operations))
             }
             Ok(None) => {
@@ -303,8 +350,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     ) -> Result<Option<Vec<FinalizeOperation<N>>>> {
         let (program_id, function_name) = (&body.call.program_id, &body.call.function_name);
         if function == ProoflessFunction::BondValidator
-            && let Err(error) =
-                self.ensure_committee_size_after_bonds(state, self.finalize_store(), HashSet::from([body.signer]))
+            && let Err(error) = self.ensure_committee_size_after_bonds(
+                state,
+                self.finalize_store(),
+                HashSet::from([body.header.signer]),
+            )
         {
             trace!("Failed to finalize the proof-less execution of '{program_id}/{function_name}' - {error}");
             return Ok(None);

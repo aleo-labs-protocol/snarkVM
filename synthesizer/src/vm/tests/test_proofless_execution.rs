@@ -24,7 +24,7 @@ use super::{
 use crate::vm::PROOFLESS_EXECUTION_CONSENSUS_VERSION;
 
 use console::account::{ProoflessDomain, Signature};
-use snarkvm_ledger_block::{ProoflessBody, ProoflessCall, ProoflessExecution, Transactions};
+use snarkvm_ledger_block::{IntentHeader, ProoflessBody, ProoflessCall, ProoflessExecution, Transactions};
 use snarkvm_ledger_test_helpers::sample_credits_call;
 
 /// The priority fee of every proof-less execution in these tests.
@@ -152,7 +152,8 @@ pub(super) fn sign_unchecked(
 ) -> Transaction<CurrentNetwork> {
     let unsigned = body.to_bytes_le().unwrap();
     let signature = Signature::sign_proofless(key, ProoflessDomain::Execution, &unsigned, rng).unwrap();
-    let signed = [&unsigned[..], &[0], &body.signer.to_bytes_le().unwrap(), &signature.to_bytes_le().unwrap()].concat();
+    let signed =
+        [&unsigned[..], &[0], &body.header.signer.to_bytes_le().unwrap(), &signature.to_bytes_le().unwrap()].concat();
     Transaction::from_proofless_execution(ProoflessExecution::from_bytes_le(&signed).unwrap()).unwrap()
 }
 
@@ -602,32 +603,32 @@ fn test_proofless_execution_expiry_and_state_root() {
 
     // A proof-less execution expires at `expires_at`: the block at that height refuses it.
     let expired = sign(body(&env, signer, recipient, 1, 0, 1), &env.keys[3], rng);
-    assert_eq!(expired.proofless_execution().unwrap().body.expires_at, env.height() + 1);
+    assert_eq!(expired.proofless_execution().unwrap().body.header.expires_at, env.height() + 1);
     assert!(check(&expired, rng).unwrap_err().contains("expired"));
     let block = env.add_block(std::slice::from_ref(&expired), rng);
     assert_eq!(outcome(&block, &expired), "aborted");
 
     // An unknown state root is refused; the root of an earlier block is accepted.
     let mut unknown_root = body(&env, signer, recipient, 1, 10, 2);
-    unknown_root.state_root = Field::<CurrentNetwork>::rand(rng).into();
+    unknown_root.header.state_root = Field::<CurrentNetwork>::rand(rng).into();
     let unknown_root = sign(unknown_root, &env.keys[3], rng);
     assert!(check(&unknown_root, rng).unwrap_err().contains("state root"));
     let block = env.add_block(std::slice::from_ref(&unknown_root), rng);
     assert_eq!(outcome(&block, &unknown_root), "aborted");
     let mut old_root = body(&env, signer, recipient, 1, 10, 3);
-    old_root.state_root = env.vm.block_store().get_state_root(0).unwrap().unwrap();
+    old_root.header.state_root = env.vm.block_store().get_state_root(0).unwrap().unwrap();
     let old_root = sign(old_root, &env.keys[3], rng);
     check(&old_root, rng).unwrap();
 
     // Another genesis is refused.
     let mut other_genesis = body(&env, signer, recipient, 1, 10, 4);
-    other_genesis.genesis = Field::<CurrentNetwork>::rand(rng).into();
+    other_genesis.header.genesis = Field::<CurrentNetwork>::rand(rng).into();
     let other_genesis = sign(other_genesis, &env.keys[3], rng);
     assert!(check(&other_genesis, rng).unwrap_err().contains("genesis"));
 
     // A base fee below the minimum is refused.
     let mut low_fee = body(&env, signer, recipient, 1, 10, 5);
-    low_fee.base_fee -= 1;
+    low_fee.header.base_fee -= 1;
     let low_fee = sign(low_fee, &env.keys[3], rng);
     assert!(check(&low_fee, rng).unwrap_err().contains("insufficient base fee"));
     let block = env.add_block(&[low_fee.clone(), old_root.clone()], rng);
@@ -656,8 +657,8 @@ fn test_proofless_execution_with_a_wrong_id_or_signature_refused() {
 
     // Each case has a valid twin with the same body, and so with the same finalize operations.
     for (forged, twin, expected_error) in [
-        (&wrong_id, &valid, "Incorrect proof-less execution ID"),
-        (&wrong_signature, &larger, "Invalid legacy proof-less execution signature"),
+        (&wrong_id, &valid, "Incorrect proof-less transaction ID"),
+        (&wrong_signature, &larger, "Invalid legacy proof-less transaction signature"),
     ] {
         // The checks at inclusion refuse it.
         let error = env.vm.check_transaction(forged, None, rng).unwrap_err().to_string();
@@ -840,7 +841,8 @@ fn test_proofless_execution_outside_the_allowed_set_refused() {
         )
         .unwrap();
         // The body pays more than the minimum base fee of any allowed call. A call outside the set has none.
-        let body = ProoflessBody { call, salt: [salt; 32], base_fee: 100_000, ..template.clone() };
+        let header = IntentHeader { salt: [salt; 32], base_fee: 100_000, ..template.header };
+        let body = ProoflessBody { call, header };
         assert!(body.minimum_base_fee().is_err());
         let transaction = sign_unchecked(&body, &env.keys[1], rng);
         assert!(
@@ -873,7 +875,7 @@ fn test_proofless_execution_of_another_edition_refused() {
         assert_eq!(body.call.edition, edition);
         body.call.edition = wrong_edition;
         // The edition has a fixed size in the encoding, so the minimum base fee does not depend on it.
-        assert_eq!(body.base_fee, body.minimum_base_fee().unwrap());
+        assert_eq!(body.header.base_fee, body.minimum_base_fee().unwrap());
         let transaction = sign_unchecked(&body, &env.keys[1], rng);
 
         let twin = transfer(&env, 1, recipient, 1, salt, rng);
@@ -915,12 +917,12 @@ fn test_proofless_execution_with_wrong_inputs_refused() {
         let template = body(&env, env.address(1), recipient, 1, 10, salt);
         let call = ProoflessCall { inputs, ..template.call.clone() };
         let body = ProoflessBody::new(
-            template.genesis,
-            template.state_root,
-            template.expires_at,
+            template.header.genesis,
+            template.header.state_root,
+            template.header.expires_at,
             PRIORITY_FEE,
-            template.salt,
-            template.signer,
+            template.header.salt,
+            template.header.signer,
             call,
         )
         .unwrap();
@@ -1029,14 +1031,14 @@ fn test_proofless_execution_base_fee_without_the_compute_charge_refused() {
     // A base fee of the operation cost and the storage charge alone is refused at inclusion, and the block aborts it.
     let mut storage_only = body(&env, signer, recipient, 1, 10, 1);
     let size = u64::try_from(sign(storage_only.clone(), &env.keys[3], rng).to_bytes_le().unwrap().len()).unwrap();
-    storage_only.base_fee = 1_000 + size;
+    storage_only.header.base_fee = 1_000 + size;
     let storage_only = sign(storage_only, &env.keys[3], rng);
     let error = env.vm.check_transaction(&storage_only, None, rng).unwrap_err().to_string();
     assert!(error.contains("insufficient base fee"), "{error}");
 
     // The minimum base fee adds the compute spend, and a proof-less execution that pays it is accepted.
     let full = sign(body(&env, signer, recipient, 1, 10, 2), &env.keys[3], rng);
-    assert_eq!(full.proofless_execution().unwrap().body.base_fee, 1_000 + size + spend);
+    assert_eq!(full.proofless_execution().unwrap().body.header.base_fee, 1_000 + size + spend);
     env.vm.check_transaction(&full, None, rng).unwrap();
     let block = env.add_block(&[storage_only.clone(), full.clone()], rng);
     assert_eq!(outcome(&block, &storage_only), "aborted");

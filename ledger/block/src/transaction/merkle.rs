@@ -203,10 +203,13 @@ impl<N: Network> Transaction<N> {
 
     /// Returns the Merkle tree for the given proof-less execution body: one leaf holding its intent field.
     pub fn proofless_execution_tree(body: &ProoflessBody<N>) -> Result<TransactionTree<N>> {
-        // Construct the transaction leaf.
-        let leaf = TransactionLeaf::new_proofless_execution(body.intent_field()?).to_bits_le();
-        // Compute the proof-less execution tree.
-        N::merkle_tree_bhp::<TRANSACTION_DEPTH>(&[leaf])
+        Self::intent_tree(&TransactionLeaf::new_proofless_execution(body.intent_field()?))
+    }
+
+    /// Returns the Merkle tree of a proof-less transaction: `leaf`, which holds the intent field of the
+    /// body under the variant of the transaction, is its only leaf.
+    fn intent_tree(leaf: &TransactionLeaf<N>) -> Result<TransactionTree<N>> {
+        N::merkle_tree_bhp::<TRANSACTION_DEPTH>(&[leaf.to_bits_le()])
     }
 
     /// Returns `true` if the deployment is within the size bounds.
