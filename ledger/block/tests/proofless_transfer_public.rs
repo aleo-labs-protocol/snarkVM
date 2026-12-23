@@ -514,15 +514,44 @@ fn confirmed_proofless_execution_round_trips() -> Result<()> {
     assert_eq!(rejected.to_rejected_id()?, None);
     assert!(ConfirmedTransaction::rejected_proofless_execution(2, transaction, vec![write; 2]).is_err());
 
-    // A rejected proof-less execution with two operations is refused on the wire as well.
+    // A read refuses `bad` with an error that holds `text`, checked or not.
+    let refuse = |bad: &[u8], text: &str| {
+        for unchecked in [false, true] {
+            let error = ConfirmedTransaction::<CurrentNetwork>::read_le_with_unchecked(bad, unchecked).unwrap_err();
+            assert!(error.to_string().contains(text), "Expected '{text}' (unchecked: {unchecked}), found '{error}'");
+        }
+    };
+    // The layout of a confirmed proof-less execution: the tag, the index, the transaction, the count of
+    // operations as two bytes, then the operations.
+    const OFFSET_OPERATION_COUNT: usize = 1 + 4 + WIRE_SIZE;
+    let operation = write.to_bytes_le()?;
+    assert_eq!(bytes.len(), OFFSET_OPERATION_COUNT + 2 + operation.len());
+    assert_eq!(bytes[OFFSET_OPERATION_COUNT..OFFSET_OPERATION_COUNT + 2], [1, 0]);
+    assert_eq!(bytes[OFFSET_OPERATION_COUNT + 2..], operation);
+
+    // A rejected proof-less execution with two operations is refused on the wire as well, by the bound on the
+    // count. The frame holds both operations, so it is whole.
     let mut two_operations = bytes.clone();
-    two_operations[WIRE_SIZE + 5] = 2;
-    assert!(ConfirmedTransaction::<CurrentNetwork>::read_le(&two_operations[..]).is_err());
+    two_operations[OFFSET_OPERATION_COUNT] = 2;
+    two_operations.extend_from_slice(&operation);
+    refuse(&two_operations, "has too many finalize operations (2 > 1)");
+    // So is a rejected frame that holds the three operations of an accepted one.
+    let mut rejected_with_three = accepted.to_bytes_le()?;
+    rejected_with_three[0] = 7;
+    refuse(&rejected_with_three, "has too many finalize operations (3 > 1)");
+    // So is one with no operation: the frame ends after the count.
+    let mut no_operation = bytes[..OFFSET_OPERATION_COUNT + 2].to_vec();
+    no_operation[OFFSET_OPERATION_COUNT] = 0;
+    refuse(&no_operation, "must contain one fee debit");
+    // An accepted frame that holds the one operation of a rejected one is refused.
+    let mut accepted_with_one = bytes.clone();
+    accepted_with_one[0] = 6;
+    refuse(&accepted_with_one, "finalize operations (found '1')");
     // The confirmed tags of a built-in, `4` and `5`, and the tags after `7` have no encoding.
     for tag in [4, 5, 8, 255] {
         let mut bad = bytes.clone();
         bad[0] = tag;
-        assert!(ConfirmedTransaction::<CurrentNetwork>::read_le(&bad[..]).is_err(), "Accepted the confirmed tag {tag}");
+        refuse(&bad, &format!("Failed to decode confirmed transaction variant {tag}"));
     }
     Ok(())
 }
