@@ -627,12 +627,20 @@ fn bad_frames_are_rejected() -> Result<()> {
     other_address[OFFSET_AUTHORIZATION_ADDRESS..OFFSET_SIGNATURE]
         .copy_from_slice(&Address::try_from(&other_key)?.to_bytes_le()?);
     reject(&other_address, "another claimed address");
-    // Trailing bytes stay in the stream, and the proof-less execution refuses them.
+    // A read from a stream leaves trailing bytes in the stream. A decode of a whole proof-less execution
+    // refuses them, as a transaction or alone.
     let mut extra_byte = wire.clone();
     extra_byte.push(0);
-    let mut stream = extra_byte.as_slice();
-    assert_eq!(CurrentTransaction::read_le(&mut stream)?, transaction);
-    assert_eq!(stream, &[0]);
+    for unchecked in [false, true] {
+        let mut stream = extra_byte.as_slice();
+        assert_eq!(CurrentTransaction::read_le_with_unchecked(&mut stream, unchecked)?, transaction);
+        assert_eq!(stream, &[0]);
+    }
+    assert_eq!(CurrentTransaction::from_bytes_le(&wire)?, transaction);
+    assert_eq!(CurrentTransaction::from_bytes_le_unchecked(&wire)?, transaction);
+    let trailing = "Trailing bytes in proof-less execution transaction";
+    assert!(CurrentTransaction::from_bytes_le(&extra_byte).unwrap_err().to_string().contains(trailing));
+    assert!(CurrentTransaction::from_bytes_le_unchecked(&extra_byte).unwrap_err().to_string().contains(trailing));
     assert!(ProoflessExecution::<CurrentNetwork>::from_bytes_le(&extra_byte[OFFSET_BODY_VERSION..]).is_err());
     Ok(())
 }
