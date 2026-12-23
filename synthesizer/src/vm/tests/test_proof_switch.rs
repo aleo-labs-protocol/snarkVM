@@ -31,7 +31,7 @@ use super::{
 };
 use crate::vm::PROOFLESS_EXECUTION_CONSENSUS_VERSION;
 
-use console::account::Signature;
+use console::account::{ProoflessDomain, Signature};
 use itertools::Itertools;
 use snarkvm_ledger_block::{
     BuiltinAction,
@@ -1775,4 +1775,138 @@ fn test_proof_switch_proofless_staking_while_disabled() {
     assert_eq!(entry(&env, "unbonding", delegator), None);
     assert_eq!(switch_nonce(&env), 2);
     assert!(!env.vm.are_proofs_disabled_at(env.height() + 1).unwrap());
+}
+
+/// A block with a vote and a proof-less execution confirms each under its own variant: a vote that passes and a
+/// vote that fails as an accepted and a rejected built-in transaction, and the transfer as an accepted proof-less
+/// execution. Block storage returns each transaction as it was confirmed.
+#[test]
+#[ignore = "slow"]
+fn test_vote_and_proofless_execution_confirm_under_their_own_variants() {
+    let rng = &mut TestRng::default();
+    let env = env_at_activation(rng);
+
+    let passing = submit(&env, &QUORUM, disable(&env), 1, rng);
+    let failing = submit(&env, &SHORT, disable(&env), 2, rng);
+    let transfer = proofless_transfer(&env, 2, 1, rng);
+    // The transaction variant follows the version byte.
+    assert_eq!(passing.to_bytes_le().unwrap()[..2], [1, 3]);
+    assert_eq!(failing.to_bytes_le().unwrap()[..2], [1, 3]);
+    assert_eq!(transfer.to_bytes_le().unwrap()[..2], [1, 4]);
+
+    let block = env.add_block(&[transfer.clone(), failing.clone(), passing.clone()], rng);
+    assert_eq!(block.height(), first_signed_fee_height());
+    assert!(matches!(confirmed_of(&block, &passing), ConfirmedTransaction::AcceptedBuiltin(..)));
+    assert!(matches!(confirmed_of(&block, &failing), ConfirmedTransaction::RejectedBuiltin(..)));
+    assert!(matches!(confirmed_of(&block, &transfer), ConfirmedTransaction::AcceptedProoflessExecution(..)));
+    for (transaction, tag, num_finalize) in [(&passing, 4, 3), (&failing, 5, 1), (&transfer, 6, 3)] {
+        let confirmed = confirmed_of(&block, transaction);
+        assert_eq!(confirmed.to_bytes_le().unwrap()[0], tag);
+        assert_eq!(confirmed.num_finalize(), num_finalize);
+        assert_eq!(confirmed.transaction(), transaction);
+    }
+    assert_eq!(switch_value(&env), Some(FreezeWindow { start: block.height() + 1, end: u32::MAX }));
+
+    // The stored block and its transactions read back as they were confirmed.
+    let block_store = env.vm.block_store();
+    assert_eq!(block_at(&env, block.height()), block);
+    for transaction in [&passing, &failing, &transfer] {
+        assert_eq!(block_store.get_transaction(&transaction.id()).unwrap().as_ref(), Some(transaction));
+        let confirmed = block_store.get_confirmed_transaction(&transaction.id()).unwrap().unwrap();
+        assert_eq!(&confirmed, confirmed_of(&block, transaction));
+    }
+}
+
+/// The VM refuses a built-in transaction under another ID, one with the signature of another body, and one with
+/// a signature of its body under the domain of a proof-less execution. A read that trusts the ID and the signature
+/// returns each of them.
+#[test]
+#[ignore = "slow"]
+fn test_protocol_vote_with_a_wrong_id_signature_or_domain_refused() {
+    let rng = &mut TestRng::default();
+    let env = env_at_activation(rng);
+    let valid = submit(&env, &QUORUM, disable(&env), 1, rng);
+    let second = submit(&env, &QUORUM, disable(&env), 2, rng);
+    let third = submit(&env, &QUORUM, disable(&env), 3, rng);
+
+    // A valid body and its signature under another ID.
+    let other_id = Field::<CurrentNetwork>::rand(rng).into();
+    let wrong_id = Transaction::Builtin(other_id, Box::new(valid.builtin().unwrap().clone()));
+    // A body under its own ID, with the signature of another body.
+    let mut signed = valid.builtin().unwrap().clone();
+    signed.body = second.builtin().unwrap().body.clone();
+    let wrong_signature = Transaction::Builtin(second.id(), Box::new(signed));
+    assert_eq!(*wrong_signature.id(), wrong_signature.to_root().unwrap());
+    // A body under its own ID, with a signature of the submitter over it under the domain of a proof-less
+    // execution.
+    let body = &third.builtin().unwrap().body;
+    let unsigned = body.to_bytes_le().unwrap();
+    let signature = Signature::sign_proofless(&env.keys[0], ProoflessDomain::Execution, &unsigned, rng).unwrap();
+    let wire = [
+        &[1, 3][..],
+        &third.id().to_bytes_le().unwrap(),
+        &unsigned,
+        &[0],
+        &body.header.signer.to_bytes_le().unwrap(),
+        &signature.to_bytes_le().unwrap(),
+    ]
+    .concat();
+    assert!(Transaction::<CurrentNetwork>::from_bytes_le(&wire).is_err());
+    let wrong_domain = Transaction::<CurrentNetwork>::from_bytes_le_unchecked(&wire).unwrap();
+    assert!(wrong_domain.is_builtin());
+    assert_eq!(wrong_domain.id(), third.id());
+
+    // Each case has a valid twin with the same body, and so with the same finalize operations.
+    for (forged, twin, expected_error) in [
+        (&wrong_id, &valid, "Incorrect proof-less transaction ID"),
+        (&wrong_signature, &second, "Invalid legacy proof-less transaction signature"),
+        (&wrong_domain, &third, "Invalid legacy proof-less transaction signature"),
+    ] {
+        // The checks at inclusion refuse it.
+        let error = env.vm.check_transaction(forged, None, rng).unwrap_err().to_string();
+        assert!(error.contains(expected_error), "{error}");
+        // A block that lists it as accepted is refused, by `check_speculate` and by `add_next_block` alone.
+        let (block, _) = env.next_block(std::slice::from_ref(twin), rng);
+        assert_eq!(outcome(&block, twin), "accepted");
+        let operations = confirmed_of(&block, twin).finalize_operations().clone();
+        let confirmed = ConfirmedTransaction::accepted_builtin(0, forged.clone(), operations).unwrap();
+        let (check_error, add_error) = block_errors(&env, vec![confirmed], rng);
+        assert!(check_error.contains(expected_error), "{check_error}");
+        assert!(add_error.contains(expected_error), "{add_error}");
+    }
+
+    // Speculation aborts each of them, and the valid vote still passes.
+    let block = env.add_block(&[wrong_id.clone(), wrong_signature.clone(), wrong_domain.clone(), valid.clone()], rng);
+    for forged in [&wrong_id, &wrong_signature, &wrong_domain] {
+        assert_eq!(outcome(&block, forged), "aborted");
+    }
+    assert_eq!(outcome(&block, &valid), "accepted");
+    assert!(env.vm.are_proofs_disabled_at(env.height() + 1).unwrap());
+}
+
+/// Two signed variants of one vote body have one ID. A block confirms the vote once, and lists the other
+/// candidates neither as confirmed nor as aborted: a block lists an ID once.
+#[test]
+#[ignore = "slow"]
+fn test_protocol_vote_duplicate_candidates_confirm_once() {
+    let rng = &mut TestRng::default();
+    let env = env_at_activation(rng);
+    let vote = disable(&env);
+    let entries = entries(&env, &QUORUM, &vote, rng);
+    let body = vote_body(&env, 0, ProtocolVote::new(vote, entries).unwrap(), 1);
+    let sign = |rng: &mut TestRng| {
+        Transaction::from_builtin(SignedBuiltin::sign_legacy(body.clone(), &env.keys[0], rng).unwrap()).unwrap()
+    };
+    let (first, second) = (sign(rng), sign(rng));
+    assert_eq!(first.id(), second.id());
+    assert_ne!(first, second);
+
+    let balance_before = env.public_balance(env.address(0));
+    let block = env.add_block(&[first.clone(), second.clone(), first.clone()], rng);
+    assert_eq!(outcome(&block, &first), "accepted");
+    assert_eq!(block.transactions().len(), 1);
+    assert!(block.aborted_transaction_ids().is_empty());
+    assert_eq!(confirmed_of(&block, &first).transaction(), &first);
+    assert_eq!(switch_nonce(&env), 1);
+    assert_eq!(env.public_balance(env.address(0)), balance_before - *first.fee_amount().unwrap());
 }
