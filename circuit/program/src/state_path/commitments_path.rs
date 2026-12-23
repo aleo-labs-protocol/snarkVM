@@ -326,6 +326,77 @@ mod tests {
         Ok(())
     }
 
+    /// Returns a path at `leaf_index` with random siblings, and the nodes of its walk from `commitment`.
+    fn sample_walk(
+        commitment: console::Field<CurrentNetwork>,
+        leaf_index: u32,
+        rng: &mut TestRng,
+    ) -> Result<(ConsoleCommitmentsPath<CurrentNetwork>, Vec<console::Field<CurrentNetwork>>)> {
+        let siblings = (0..COMMITMENTS_DEPTH).map(|_| console::Field::rand(rng)).collect::<Vec<_>>();
+        let mut nodes = vec![CurrentNetwork::hash_bhp1024(&[&[false], &commitment.to_bits_le()[..]].concat())?];
+        for (level, sibling) in siblings.iter().enumerate() {
+            let node = nodes[level];
+            let (left, right) = if (leaf_index >> level) & 1 == 0 { (node, *sibling) } else { (*sibling, node) };
+            nodes.push(CurrentNetwork::hash_bhp512(&[vec![true], left.to_bits_le(), right.to_bits_le()].concat())?);
+        }
+        Ok((ConsoleCommitmentsPath::try_from((console::U64::new(leaf_index.into()), siblings))?, nodes))
+    }
+
+    /// Returns `verify_commitments_path` of the private `path`, `commitment` and roots.
+    fn verify(
+        path: &ConsoleCommitmentsPath<CurrentNetwork>,
+        commitment: console::Field<CurrentNetwork>,
+        (commitments_root, local_commitments_root): (console::Field<CurrentNetwork>, console::Field<CurrentNetwork>),
+        is_global: bool,
+    ) -> bool {
+        let path = CommitmentsPath::<Circuit>::new(Mode::Private, path.clone());
+        let commitments_root = Field::new(Mode::Private, commitments_root);
+        let local_commitments_root = Field::new(Mode::Private, local_commitments_root);
+        let commitment = Field::new(Mode::Private, commitment);
+        let is_global = Boolean::new(Mode::Private, is_global);
+        let is_valid =
+            verify_commitments_path(&path, &commitments_root, &local_commitments_root, &commitment, &is_global)
+                .eject_value();
+        assert!(Circuit::is_satisfied());
+        Circuit::reset();
+        is_valid
+    }
+
+    /// A path with one sibling or one leaf index bit changed does not reach the root. A local spend reads only the
+    /// first `LOCAL_COMMITMENTS_DEPTH` levels, so its siblings and bits above them are free.
+    #[test]
+    fn test_crafted_paths() -> Result<()> {
+        let rng = &mut TestRng::default();
+        // Leaf indexes with bits 0, 9 and 31 set, and with them unset.
+        for leaf_index in [0x8000_0201u32, 0x7fff_fdfe] {
+            let commitment = console::Field::rand(rng);
+            let (path, nodes) = sample_walk(commitment, leaf_index, rng)?;
+            let roots = (nodes[COMMITMENTS_DEPTH as usize], nodes[LOCAL_COMMITMENTS_DEPTH as usize]);
+            assert!(verify(&path, commitment, roots, true));
+            assert!(verify(&path, commitment, roots, false));
+
+            // A wrong sibling.
+            for level in [0, 9, 10, 31] {
+                let mut siblings = path.siblings().to_vec();
+                siblings[level] = console::Field::rand(rng);
+                let crafted = ConsoleCommitmentsPath::try_from((path.leaf_index(), siblings))?;
+                assert!(!verify(&crafted, commitment, roots, true), "level {level}");
+                let is_local_level = level < LOCAL_COMMITMENTS_DEPTH as usize;
+                assert_eq!(verify(&crafted, commitment, roots, false), !is_local_level, "level {level}");
+            }
+            // A flipped bit, which swaps the node and the sibling at its level.
+            for bit in [0, 9, 10, 20, 31] {
+                let crafted = ConsoleCommitmentsPath::try_from((
+                    console::U64::new(*path.leaf_index() ^ (1 << bit)),
+                    path.siblings().to_vec(),
+                ))?;
+                assert!(!verify(&crafted, commitment, roots, true), "bit {bit}");
+                assert_eq!(verify(&crafted, commitment, roots, false), bit >= LOCAL_COMMITMENTS_DEPTH, "bit {bit}");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_commitments_leaf_index() -> Result<()> {
         let rng = &mut TestRng::default();
