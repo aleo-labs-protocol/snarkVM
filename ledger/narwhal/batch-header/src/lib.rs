@@ -25,7 +25,7 @@ mod string;
 mod to_id;
 
 #[doc(hidden)]
-pub use bytes::BatchFrame;
+pub use bytes::{BatchFrame, SubdagKeys};
 
 use console::{
     account::{
