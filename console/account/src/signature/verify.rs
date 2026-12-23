@@ -85,7 +85,22 @@ impl<N: Network> Signature<N> {
             return false;
         }
 
-        // Retrieve pk_sig.
+        self.verify_bounded_challenge(address, message, g_r)
+    }
+
+    /// Verifies only a canonical domain-separated built-in message, bounded by its wire format.
+    pub fn verify_builtin(&self, address: &Address<N>, body: &[u8]) -> Result<bool> {
+        let message = Self::proofless_message(ProoflessDomain::Builtin, body)?;
+        let g_r = || N::g_scalar_multiply(&self.response) + (self.compute_key.pk_sig() * self.challenge);
+        Ok(self.verify_bounded_challenge(address, &message, g_r) && *address == self.to_address())
+    }
+
+    fn verify_bounded_challenge(
+        &self,
+        address: &Address<N>,
+        message: &[Field<N>],
+        g_r: impl FnOnce() -> Group<N>,
+    ) -> bool {
         let pk_sig = self.compute_key.pk_sig();
         // Retrieve pr_sig.
         let pr_sig = self.compute_key.pr_sig();

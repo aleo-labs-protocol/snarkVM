@@ -20,8 +20,38 @@ workspace = true
 workspace = true
 features = [ "address", "boolean", "field", "group", "scalar" ]
 
+[dependencies.blake2]
+workspace = true
+
+# Consensus verification dependencies resolve identically in downstream workspaces.
+[dependencies.ecdsa]
+workspace = true
+
+[dependencies.elliptic-curve]
+workspace = true
+
+[dependencies.module-lattice]
+workspace = true
+
+[dependencies.primefield]
+workspace = true
+
+[dependencies.primeorder]
+workspace = true
+
 [dependencies.bs58]
 version = "0.5"
+
+[dependencies.ml-dsa]
+workspace = true
+features = [ "alloc", "rand_core", "zeroize" ]
+
+[dependencies.ml-kem]
+workspace = true
+features = [ "alloc", "zeroize" ]
+
+[dependencies.p521]
+workspace = true
 
 [dependencies.tracing]
 workspace = true
@@ -33,7 +63,13 @@ features = [ "derive" ]
 [dev-dependencies.bincode]
 workspace = true
 
+[dev-dependencies.hex]
+workspace = true
+
 [dev-dependencies.criterion]
+workspace = true
+
+[dev-dependencies.sha2]
 workspace = true
 
 [dev-dependencies.serde_json]

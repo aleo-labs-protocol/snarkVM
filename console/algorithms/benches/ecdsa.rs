@@ -135,7 +135,7 @@ fn signature_verify(c: &mut Criterion) {
         b.iter(|| assert!(ECDSAP521Sha512::verify(&signature, &key, &message)))
     });
 
-    // ML-DSA-65 is also measured on a 3310-byte message.
+    // ML-DSA-65 is also measured on a 3310-byte message, whose per-byte cost (99,300) is close to its base cost.
     let signing_key = ExpandedSigningKey::<MlDsa65>::from_seed(&Seed::from([7u8; 32]));
     let key = signing_key.verifying_key().encode();
     for message_size in [32, 3310] {
