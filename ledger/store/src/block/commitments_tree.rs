@@ -64,6 +64,11 @@
 //! instance writes nothing, and its steps fail: it is *ready* only if it opens over checked maps that
 //! reach the latest block.
 //!
+//! A stored watermark that does not parse, of another length or with a mark that is neither 0 nor 1,
+//! says nothing about the maps. It is no error of the open: the open removes it as a watermark that
+//! does not match, and enters *behind*. On a secondary instance it stays, and every read of the stored
+//! watermark takes it for none.
+//!
 //! A secondary instance that is *ready* keeps the tree of its open. After `catch_up_with_primary`,
 //! `current_commitments_root` still returns the root from the open, while the reads of the maps return
 //! the primary's newer entries. The block tree has the same limit.
@@ -95,8 +100,8 @@
 //!   watermark;
 //! - the open of a store that can write removes the mark of a checked watermark below the latest block:
 //!   the blocks above it were stored without their entries;
-//! - a failed size check, a watermark that does not match, and a tree that fails to rebuild remove the
-//!   watermark, and a clear writes none.
+//! - a failed size check, a watermark that does not match or does not parse, and a tree that fails to
+//!   rebuild remove the watermark, and a clear writes none.
 //!
 //! So, in a store that can write, the watermark of a *ready* tree is checked, and the watermark of a
 //! tree that is *behind* is not: a removal leaves a checked watermark only on a *ready* tree. A store
@@ -216,7 +221,8 @@ impl<N: Network> Default for CommitmentsMapsWrite<N> {
 /// How far the maps reach: they hold every block up to `height`, whose hash is `block_hash`, and
 /// `leaves` leaves. Stored under [`BlockMetadataKey::CommitmentsTree`] as the little-endian `height`, the
 /// byte form of `block_hash`, the little-endian `leaves`, and one byte, 1 if `size_checked` and 0 if
-/// not. A stored watermark that ends after `leaves` is not checked.
+/// not. A stored watermark that ends after `leaves` is not checked. Any other stored value does not
+/// parse, and is no watermark: see [`get_commitments_watermark`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CommitmentsWatermark<N: Network> {
     pub(super) height: u32,
@@ -238,23 +244,39 @@ impl<N: Network> CommitmentsWatermark<N> {
 }
 
 /// Returns the committed watermark, or `None` if the maps hold no block.
+///
+/// A stored value that does not parse is no watermark either, as it says nothing about the maps. The
+/// open of a store that can write removes such a value, see [`open_commitments_tree`]. On a secondary
+/// instance it stays.
 pub(super) fn get_commitments_watermark<N: Network, B: BlockStorage<N>>(
     storage: &B,
 ) -> Result<Option<CommitmentsWatermark<N>>> {
+    Ok(read_stored_watermark(storage)?.and_then(Result::ok))
+}
+
+/// Returns the stored watermark, or `None` if none is stored. The watermark is an error if the stored
+/// value does not parse: the error gives the length of the value and what failed, and not its bytes.
+fn read_stored_watermark<N: Network, B: BlockStorage<N>>(
+    storage: &B,
+) -> Result<Option<Result<CommitmentsWatermark<N>>>> {
     let Some(bytes) = storage.block_metadata_map().get_confirmed(&BlockMetadataKey::CommitmentsTree)? else {
         return Ok(None);
     };
-    let malformed = |error: std::io::Error| anyhow!("Malformed record commitments tree watermark: {error}");
-    let mut reader = &bytes[..];
-    let height = u32::read_le(&mut reader).map_err(malformed)?;
-    let block_hash = N::BlockHash::read_le(&mut reader).map_err(malformed)?;
-    let leaves = u64::read_le(&mut reader).map_err(malformed)?;
+    Ok(Some(parse_commitments_watermark(&bytes).map_err(|error| anyhow!("{} bytes: {error}", bytes.len()))))
+}
+
+/// Returns the watermark that `bytes`, a stored value, holds.
+fn parse_commitments_watermark<N: Network>(bytes: &[u8]) -> Result<CommitmentsWatermark<N>> {
+    let mut reader = bytes;
+    let height = u32::read_le(&mut reader)?;
+    let block_hash = N::BlockHash::read_le(&mut reader)?;
+    let leaves = u64::read_le(&mut reader)?;
     let size_checked = match reader.is_empty() {
         true => false,
-        false => bool::read_le(&mut reader).map_err(malformed)?,
+        false => bool::read_le(&mut reader)?,
     };
-    ensure!(reader.is_empty(), "Malformed record commitments tree watermark: {} trailing bytes", reader.len());
-    Ok(Some(CommitmentsWatermark { height, block_hash, leaves, size_checked }))
+    ensure!(reader.is_empty(), "{} trailing bytes", reader.len());
+    Ok(CommitmentsWatermark { height, block_hash, leaves, size_checked })
 }
 
 /// Sets the watermark, or removes it with `None`. Call it in the batch that writes the maps.
@@ -448,13 +470,28 @@ pub(super) fn find_commitment_leaf_index<N: Network, B: BlockStorage<N>>(
 ///
 /// `latest_height` is the tip of the block tree. If the watermark is above it, and storage holds the
 /// watermark's block, the block tree is not the tree of the stored blocks, and the open writes nothing.
+///
+/// A stored watermark that does not parse is no error: a `writable` store removes it, and the tree is
+/// behind.
 pub(super) fn open_commitments_tree<N: Network, B: BlockStorage<N>>(
     storage: &B,
     latest_height: Option<u32>,
     anchor_height: Option<u32>,
     writable: bool,
 ) -> Result<Option<CommitmentsTree<N>>> {
-    let Some(watermark) = get_commitments_watermark(storage)? else {
+    let watermark = match read_stored_watermark(storage)? {
+        Some(Ok(watermark)) => Some(watermark),
+        // A stored value that does not parse says nothing about the maps, so they cannot be trusted.
+        Some(Err(found)) => {
+            if writable {
+                warn!("The record commitments tree's watermark does not parse ({found}); rebuilding its maps");
+                remove_commitments_watermark(storage)?;
+            }
+            return Ok(None);
+        }
+        None => None,
+    };
+    let Some(watermark) = watermark else {
         // Without a watermark, the maps are empty or hold the leftovers of a clear.
         if commitments_maps_hold_entries(storage) {
             warn!("The record commitments tree's maps hold entries without a watermark; the steps finish their clear");
@@ -1521,9 +1558,13 @@ mod tests {
                 [&bytes[..], &[0]].concat(),
                 [&bytes[..], &[1]].concat(),
             ];
+            // A value that does not parse is no watermark, and its error gives its length.
             for malformed in malformed {
+                let length = malformed.len();
                 metadata.insert(BlockMetadataKey::CommitmentsTree, malformed).unwrap();
-                assert!(get_commitments_watermark(&storage).is_err());
+                assert_eq!(get_commitments_watermark(&storage).unwrap(), None);
+                let error = read_stored_watermark(&storage).unwrap().unwrap().unwrap_err().to_string();
+                assert!(error.starts_with(&format!("{length} bytes: ")), "{error}");
             }
         }
         set_commitments_watermark(&storage, None).unwrap();
@@ -2152,6 +2193,10 @@ mod tests {
                         let watermark = maps(storage).watermark.unwrap();
                         set_watermark(storage, Some(CommitmentsWatermark { size_checked: false, ..watermark }));
                     }
+                    "under a watermark that does not parse" => {
+                        let write = CommitmentsMapsWrite { watermark: Some(Some(vec![7; 10])), ..Default::default() };
+                        storage.write_commitments_outside_batch(write).unwrap();
+                    }
                     _ => interrupt_clear(storage, 1),
                 }
                 return;
@@ -2184,10 +2229,26 @@ mod tests {
             assert!(store.remove_last_n(1).is_err());
             assert_eq!(store.current_block_height(), tip);
             assert!(!is_ready(&store));
+            // The progress is readable. A watermark that does not parse counts as none, and stays.
+            let state = env::var(STATE).unwrap();
+            let watermark_height = match state.as_str() {
+                "built partway" => Some(tip - 4),
+                "not checked" => Some(tip),
+                _ => None,
+            };
+            let progress = CommitmentsTreeProgress { ready: false, watermark_height, tip_height: Some(tip) };
+            assert_eq!(store.commitments_progress().unwrap(), progress);
+            if state == "under a watermark that does not parse" {
+                let metadata = store.storage.block_metadata_map();
+                let stored = metadata.get_confirmed(&BlockMetadataKey::CommitmentsTree).unwrap();
+                assert_eq!(stored.map(|bytes| bytes.into_owned()), Some(vec![7; 10]));
+            }
             return;
         }
 
-        for state in ["cleared", "built partway", "not checked", "cleared partway"] {
+        let states =
+            ["cleared", "built partway", "not checked", "cleared partway", "under a watermark that does not parse"];
+        for state in states {
             let (primary, secondary) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
             for role in ["primary", "secondary"] {
                 let output = Command::new(env::current_exe().unwrap())
@@ -3641,6 +3702,98 @@ mod tests {
     #[test]
     fn test_checked_watermark_below_the_latest_block_rocksdb() {
         check_checked_watermark_below_the_latest_block(open_fresh_rocks, reopen_rocks);
+    }
+
+    /// Returns stored values that do not parse as a watermark, each with what is wrong with it. `marked` is
+    /// the stored form of a watermark.
+    fn unparsable_watermarks(marked: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+        let unmarked = marked.len() - 1;
+        let mut other_block_hash = marked.to_vec();
+        other_block_hash[4..unmarked - 8].fill(u8::MAX);
+        vec![
+            ("no bytes", Vec::new()),
+            ("cut short in the height", marked[..3].to_vec()),
+            ("cut short in the leaves", marked[..unmarked - 1].to_vec()),
+            ("a mark that is neither 0 nor 1", [&marked[..unmarked], &[2]].concat()),
+            ("one byte too long", [marked, &[0]].concat()),
+            ("a block hash that is no field element", other_block_hash),
+        ]
+    }
+
+    /// Checks that a stored watermark that does not parse does not fail the open of a store that can write.
+    /// The open removes the watermark, leaves the entries of the maps, and enters behind. The steps then
+    /// clear the maps and build them again, to the maps that inserts write.
+    fn check_unparsable_watermark<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let tip = u32::try_from(blocks.len() - 1).unwrap();
+        let expected = inserted_snapshot(&blocks, Some(ANCHOR_HEIGHT));
+        let stored = |store: &BlockStore<CurrentNetwork, B>| {
+            let metadata = store.storage.block_metadata_map();
+            metadata.get_confirmed(&BlockMetadataKey::CommitmentsTree).unwrap().map(|bytes| bytes.into_owned())
+        };
+        let mut store = open();
+        for block in &blocks {
+            store.insert(block).unwrap();
+        }
+        let marked = stored(&store).unwrap();
+        for (name, bytes) in unparsable_watermarks(&marked) {
+            assert_eq!(snapshot(&store), expected, "{name}");
+            let write = CommitmentsMapsWrite { watermark: Some(Some(bytes.clone())), ..Default::default() };
+            store.storage.write_commitments_outside_batch(write).unwrap();
+            assert_eq!(stored(&store), Some(bytes), "{name}");
+            assert!(read_stored_watermark(&store.storage).unwrap().is_some_and(|watermark| watermark.is_err()));
+
+            // The open removes the watermark and nothing else.
+            store = reopen(store).unwrap();
+            assert!(!is_ready(&store), "{name}");
+            assert_eq!(stored(&store), None, "{name}");
+            let opened = maps(&store.storage);
+            assert_eq!(opened.watermark, None, "{name}");
+            assert_eq!(
+                (
+                    &opened.leaf_map,
+                    &opened.reverse_leaf_map,
+                    &opened.count_map,
+                    &opened.root_map,
+                    &opened.reverse_root_map
+                ),
+                (
+                    &expected.maps.leaf_map,
+                    &expected.maps.reverse_leaf_map,
+                    &expected.maps.count_map,
+                    &expected.maps.root_map,
+                    &expected.maps.reverse_root_map
+                ),
+                "{name}"
+            );
+            let progress = CommitmentsTreeProgress { ready: false, watermark_height: None, tip_height: Some(tip) };
+            assert_eq!(store.commitments_progress().unwrap(), progress, "{name}");
+
+            // The first step begins the clear, and the steps build the maps again.
+            assert_eq!(store.advance_commitments_tree(STEP_HEIGHTS).unwrap(), progress, "{name}");
+            assert!(maps(&store.storage).reverse_root_map.len() < expected.maps.reverse_root_map.len(), "{name}");
+            catch_up(&store, STEP_HEIGHTS).unwrap();
+            assert_eq!(snapshot(&store), expected, "{name}");
+        }
+    }
+
+    /// Ensures a stored watermark that does not parse makes the open remove it and the steps rebuild the
+    /// maps, with in-memory storage.
+    #[test]
+    fn test_unparsable_watermark() {
+        check_unparsable_watermark(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
+    }
+
+    /// Ensures a stored watermark that does not parse makes the open remove it and the steps rebuild the
+    /// maps, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_unparsable_watermark_rocksdb() {
+        check_unparsable_watermark(open_fresh_rocks, reopen_rocks);
     }
 
     /// Checks that a step whose size check passed neither marks the watermark checked nor installs its tree
