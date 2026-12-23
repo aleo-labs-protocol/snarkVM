@@ -116,7 +116,7 @@ impl<N: Network> FromBytes for ConfirmedTransaction<N> {
                 // Read the number of finalize operations.
                 let num_finalize = NumFinalizeSize::read_le(&mut reader)?;
                 // Ensure the number of finalize operations is within bounds. A rejected built-in transaction and a
-                // rejected proof-less execution have one.
+                // rejected signed execution have one.
                 let limit = match variant {
                     4 | 6 => N::MAX_COMMANDS,
                     _ => 1,
@@ -133,8 +133,8 @@ impl<N: Network> FromBytes for ConfirmedTransaction<N> {
                 match variant {
                     4 => Self::accepted_builtin(index, transaction, finalize).map_err(error),
                     5 => Self::rejected_builtin(index, transaction, finalize).map_err(error),
-                    6 => Self::accepted_proofless_execution(index, transaction, finalize).map_err(error),
-                    _ => Self::rejected_proofless_execution(index, transaction, finalize).map_err(error),
+                    6 => Self::accepted_signed_execution(index, transaction, finalize).map_err(error),
+                    _ => Self::rejected_signed_execution(index, transaction, finalize).map_err(error),
                 }
             }
             8.. => Err(error(format!("Failed to decode confirmed transaction variant {variant}"))),
@@ -210,13 +210,13 @@ impl<N: Network> ToBytes for ConfirmedTransaction<N> {
             }
             Self::AcceptedBuiltin(index, transaction, finalize)
             | Self::RejectedBuiltin(index, transaction, finalize)
-            | Self::AcceptedProoflessExecution(index, transaction, finalize)
-            | Self::RejectedProoflessExecution(index, transaction, finalize) => {
+            | Self::AcceptedSignedExecution(index, transaction, finalize)
+            | Self::RejectedSignedExecution(index, transaction, finalize) => {
                 // Write the variant.
                 match self {
                     Self::AcceptedBuiltin(..) => 4u8.write_le(&mut writer)?,
                     Self::RejectedBuiltin(..) => 5u8.write_le(&mut writer)?,
-                    Self::AcceptedProoflessExecution(..) => 6u8.write_le(&mut writer)?,
+                    Self::AcceptedSignedExecution(..) => 6u8.write_le(&mut writer)?,
                     _ => 7u8.write_le(&mut writer)?,
                 }
                 // Write the index.
