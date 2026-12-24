@@ -1210,7 +1210,11 @@ mod tests {
             let evaluated = process
                 .get_stack(credits)
                 .unwrap()
-                .evaluate_function_without_request::<CurrentAleo>(&function_name, addresses[signer], &plaintexts)
+                .evaluate_function_without_request::<CurrentAleo>(
+                    &function_name,
+                    Plaintext::from(Literal::Address(console::account::Identity::Old(addresses[signer]))),
+                    &plaintexts,
+                )
                 .unwrap();
             assert_eq!(&evaluated, future, "The future of '{function}'");
             let evaluated_arguments = evaluated.arguments().iter().map(Value::from).collect();

@@ -1445,7 +1445,7 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
             return match self.get_block_transactions(&block_hash)? {
                 Some(transactions) => transactions.find_unconfirmed_transaction_for_transition_id(fee.id()),
                 None => bail!(
-                    "Transaction {transaction_id} is associated with block '{block_hash}' but no transacitons entry exists for it"
+                    "Transaction {transaction_id} is associated with block '{block_hash}' but no transactions entry exists for it"
                 ),
             };
         }
@@ -2149,6 +2149,20 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 
     /// Returns the batch certificate for the given `certificate ID`.
     pub fn get_batch_certificate(&self, certificate_id: &Field<N>) -> Result<Option<BatchCertificate<N>>> {
+        // The confirmed index excludes pruned authorities, even if the block is still cached.
+        let Some((height, round)) = self.storage.get_certificate_index(certificate_id)? else {
+            return Ok(None);
+        };
+        let hash = self.storage.get_block_hash(height)?;
+        if let Some(cache) = self.get_block_cache()
+            && let Some(block) = cache.get_block(height)
+            && Some(block.hash()) == hash
+            && let Authority::Quorum(subdag) = block.authority()
+            && let Some(certificate) =
+                subdag.get(&round).and_then(|certs| certs.iter().find(|c| &c.id() == certificate_id))
+        {
+            return Ok(Some(certificate.clone()));
+        }
         self.storage.get_batch_certificate(certificate_id)
     }
 }

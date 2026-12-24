@@ -31,7 +31,7 @@ use snarkvm_ledger_test_helpers::sample_credits_call;
 pub(super) const PRIORITY_FEE: u64 = 5;
 
 /// The compute spend of a `transfer_public` signed execution at the signed execution version.
-pub(super) const TRANSFER_PUBLIC_SPEND: u64 = 1_305;
+pub(super) const TRANSFER_PUBLIC_SPEND: u64 = 1_596;
 
 /// Returns the first block height of the signed execution version.
 pub(super) fn activation_height() -> u32 {
@@ -152,8 +152,13 @@ pub(super) fn sign_unchecked(
 ) -> Transaction<CurrentNetwork> {
     let unsigned = body.to_bytes_le().unwrap();
     let signature = Signature::sign_intent(key, IntentDomain::Execution, &unsigned, rng).unwrap();
-    let signed =
-        [&unsigned[..], &[0], &body.header.signer.to_bytes_le().unwrap(), &signature.to_bytes_le().unwrap()].concat();
+    let signed = [
+        &unsigned[..],
+        &[0],
+        &body.header.signer.legacy().unwrap().to_bytes_le().unwrap(),
+        &signature.to_bytes_le().unwrap(),
+    ]
+    .concat();
     Transaction::from_signed_execution(SignedExecution::from_bytes_le(&signed).unwrap()).unwrap()
 }
 

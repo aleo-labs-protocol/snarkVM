@@ -23,7 +23,6 @@ use super::{
 use console::{
     account::{IntentDomain, PrivateKey},
     program::{Identifier, Plaintext, ProgramID},
-    types::Address,
 };
 
 /// The consensus version from which a block may contain signed executions.
@@ -32,17 +31,17 @@ pub const SIGNED_EXECUTION_CONSENSUS_VERSION: ConsensusVersion = ConsensusVersio
 /// The domain that prefixes the body bytes in the transaction leaf.
 const INTENT_DOMAIN: &[u8] = b"aleo/signed_execution/intent/v1";
 /// The compute charge of `bond_validator`, in microcredits. See `SignedFunction::compute_charge`.
-const BOND_VALIDATOR_COMPUTE_CHARGE: u64 = 4_702;
+const BOND_VALIDATOR_COMPUTE_CHARGE: u64 = 5_943;
 /// The compute charge of `bond_public`, in microcredits.
-const BOND_PUBLIC_COMPUTE_CHARGE: u64 = 4_102;
+const BOND_PUBLIC_COMPUTE_CHARGE: u64 = 5_211;
 /// The compute charge of `unbond_public`, in microcredits.
-const UNBOND_PUBLIC_COMPUTE_CHARGE: u64 = 9_397;
+const UNBOND_PUBLIC_COMPUTE_CHARGE: u64 = 11_245;
 /// The compute charge of `claim_unbond_public`, in microcredits.
-const CLAIM_UNBOND_PUBLIC_COMPUTE_CHARGE: u64 = 1_735;
+const CLAIM_UNBOND_PUBLIC_COMPUTE_CHARGE: u64 = 1_920;
 /// The compute charge of `set_validator_state`, in microcredits.
-const SET_VALIDATOR_STATE_COMPUTE_CHARGE: u64 = 714;
+const SET_VALIDATOR_STATE_COMPUTE_CHARGE: u64 = 859;
 /// The compute charge of `transfer_public`, in microcredits.
-const TRANSFER_PUBLIC_COMPUTE_CHARGE: u64 = 1_305;
+const TRANSFER_PUBLIC_COMPUTE_CHARGE: u64 = 1_596;
 /// A program function that a signed execution may call. Each is a function of `credits.aleo`.
 ///
 /// The encoding of a signed execution names any program function. This is the set that a block
@@ -176,7 +175,7 @@ impl<N: Network> SignedExecutionBody<N> {
         expires_at: u32,
         priority_fee: u64,
         salt: [u8; 32],
-        signer: Address<N>,
+        signer: impl Into<Identity<N>>,
         call: SignedCall<N>,
     ) -> Result<Self> {
         let header = IntentHeader::new(genesis, state_root, expires_at, priority_fee, salt, signer);
@@ -189,8 +188,19 @@ impl<N: Network> SignedExecutionBody<N> {
     /// the compute charge of the function (see [`SignedFunction::compute_charge`]). A call that a
     /// signed execution may not make has no minimum base fee.
     pub fn minimum_base_fee(&self) -> Result<u64> {
-        let compute_charge = self.call.function()?.compute_charge();
-        intent_minimum_base_fee::<N>(self.to_bytes_le()?.len(), compute_charge)
+        let scheme = match self.header.signer {
+            Identity::Old(_) => BuiltinScheme::Legacy,
+            Identity::New(_) => BuiltinScheme::MlDsa65,
+        };
+        self.minimum_base_fee_for(scheme)
+    }
+
+    pub fn minimum_base_fee_for(&self, scheme: BuiltinScheme) -> Result<u64> {
+        ensure!(
+            matches!(self.header.signer, Identity::Old(_)) == (scheme == BuiltinScheme::Legacy),
+            "Signer and signature scheme disagree"
+        );
+        intent_minimum_base_fee::<N>(self.to_bytes_le()?.len(), self.call.function()?.compute_charge(), scheme)
     }
 
     /// Returns the checked sum of the base and priority fees in microcredits.
@@ -221,10 +231,14 @@ impl<N: Network> SignedExecutionBody<N> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedExecution<N: Network> {
     pub body: SignedExecutionBody<N>,
-    authorization: IntentAuthorization<N>,
+    pub(super) authorization: IntentAuthorization<N>,
 }
 
 impl<N: Network> SignedExecution<N> {
+    pub fn minimum_base_fee(&self) -> Result<u64> {
+        self.body.minimum_base_fee_for(self.authorization.scheme())
+    }
+
     /// Signs a signed execution with the Aleo account key of the body's signer, under
     /// `IntentDomain::Execution` (see `IntentAuthorization::sign_legacy`).
     pub fn sign_legacy<R: Rng + CryptoRng>(
