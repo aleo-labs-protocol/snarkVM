@@ -511,9 +511,9 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
     type CommitmentCountMap: for<'a> Map<'a, u32, u64>;
     /// The mapping of `block height` to the record commitments root after that block, for the heights whose
     /// roots are anchors.
-    type CommitmentsRootMap: for<'a> Map<'a, u32, Field<N>>;
+    type CommitmentsRootMap: for<'a> Map<'a, u32, CommitmentsRoot<N>>;
     /// The mapping of an anchor `record commitments root` to the first block height after which it is the root.
-    type ReverseCommitmentsRootMap: for<'a> Map<'a, Field<N>, u32>;
+    type ReverseCommitmentsRootMap: for<'a> Map<'a, CommitmentsRoot<N>, u32>;
     /// The mapping of `record commitment` to its `leaf index` in the record commitments tree.
     type ReverseCommitmentLeafMap: for<'a> Map<'a, Field<N>, u32>;
     /// The transaction storage.
@@ -1990,7 +1990,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         let first_height_of_anchor = is_anchor && (num_leaves > 0 || Some(height) == self.commitments_anchor_height);
         Ok(CommitmentsTreeUpdate {
             leaves_before: u64::try_from(leaves_before)?,
-            anchor: is_anchor.then_some(root),
+            anchor: is_anchor.then_some(CommitmentsRoot::from(root)),
             first_height_of_anchor,
         })
     }
@@ -2240,9 +2240,9 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     }
 
     /// Returns the current root of the record commitments tree, which may not be an anchor yet.
-    pub fn current_commitments_root(&self) -> Result<Field<N>> {
+    pub fn current_commitments_root(&self) -> Result<CommitmentsRoot<N>> {
         match &self.trees.read().commitments {
-            Some(tree) => Ok(*tree.root()),
+            Some(tree) => Ok(CommitmentsRoot::from(*tree.root())),
             None => bail!("{COMMITMENTS_TREE_BEHIND}"),
         }
     }
@@ -2256,19 +2256,19 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 
     /// Returns `true` if `root` is an anchor: the record commitments root after a block at or above the
     /// anchor height.
-    pub fn contains_commitments_root(&self, root: &Field<N>) -> Result<bool> {
+    pub fn contains_commitments_root(&self, root: &CommitmentsRoot<N>) -> Result<bool> {
         self.ensure_commitments_ready()?;
         self.storage.reverse_commitments_root_map().contains_key_confirmed(root)
     }
 
     /// Returns the record commitments root after the block at `height`, if that root is an anchor.
-    pub fn get_commitments_root(&self, height: u32) -> Result<Option<Field<N>>> {
+    pub fn get_commitments_root(&self, height: u32) -> Result<Option<CommitmentsRoot<N>>> {
         self.ensure_commitments_ready()?;
         Ok(self.storage.commitments_root_map().get_confirmed(&height)?.map(|root| *root))
     }
 
     /// Returns the first block height after which the anchor `root` is the record commitments root.
-    pub fn find_block_height_from_commitments_root(&self, root: &Field<N>) -> Result<Option<u32>> {
+    pub fn find_block_height_from_commitments_root(&self, root: &CommitmentsRoot<N>) -> Result<Option<u32>> {
         self.ensure_commitments_ready()?;
         Ok(self.storage.reverse_commitments_root_map().get_confirmed(root)?.map(|height| *height))
     }
@@ -2293,7 +2293,10 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     /// commitment. Fails if the root is not an anchor, or if a commitment is in no block.
     ///
     /// Accepts at most [`Self::MAX_COMMITMENT_PATHS`] commitments.
-    pub fn get_commitment_paths(&self, commitments: &[Field<N>]) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
+    pub fn get_commitment_paths(
+        &self,
+        commitments: &[Field<N>],
+    ) -> Result<(CommitmentsRoot<N>, Vec<CommitmentsPath<N>>)> {
         if commitments.len() > Self::MAX_COMMITMENT_PATHS {
             bail!(
                 "Too many commitments provided: expected at most {}, got {}",
@@ -2303,7 +2306,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         }
         let trees = self.trees.read();
         let Some(tree) = &trees.commitments else { bail!("{COMMITMENTS_TREE_BEHIND}") };
-        let root = *tree.root();
+        let root = CommitmentsRoot::from(*tree.root());
         // Not `contains_commitments_root`: it takes the read lock again, which can deadlock behind a writer.
         if !self.storage.reverse_commitments_root_map().contains_key_confirmed(&root)? {
             match self.commitments_anchor_height {
@@ -2327,14 +2330,14 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 
     /// Returns the record commitments root after a block at `height` with `transactions`, without
     /// changing the tree. Fails unless `height` is the next height.
-    pub fn commitments_root_after(&self, height: u32, transactions: &Transactions<N>) -> Result<Field<N>> {
+    pub fn commitments_root_after(&self, height: u32, transactions: &Transactions<N>) -> Result<CommitmentsRoot<N>> {
         let trees = self.trees.read();
         ensure!(
             u64::from(height) == u64::try_from(trees.block.number_of_leaves())?,
             "Cannot compute the record commitments root of block {height}: it is not the next block"
         );
         let Some(tree) = &trees.commitments else { bail!("{COMMITMENTS_TREE_BEHIND}") };
-        tree.append_root(&commitment_leaves(transactions))
+        tree.append_root(&commitment_leaves(transactions)).map(CommitmentsRoot::from)
     }
 }
 

@@ -40,7 +40,7 @@ impl<N: Network> Block<N> {
         &self,
         previous_block: &Block<N>,
         current_state_root: N::StateRoot,
-        expected_commitments_root: Option<Field<N>>,
+        expected_commitments_root: Option<CommitmentsRoot<N>>,
         previous_committee_lookback: &Committee<N>,
         current_committee_lookback: &Committee<N>,
         current_puzzle: &Puzzle<N>,

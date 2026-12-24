@@ -36,7 +36,7 @@ impl<N: Network> FromBytes for Header<N> {
         let metadata = Metadata::read_le(&mut reader)?;
         // A version 2 header ends with the commitments root.
         let commitments_root = match version {
-            2 => Some(Field::<N>::read_le(&mut reader)?),
+            2 => Some(CommitmentsRoot::<N>::read_le(&mut reader)?),
             _ => None,
         };
 

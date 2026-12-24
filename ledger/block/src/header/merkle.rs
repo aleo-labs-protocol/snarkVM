@@ -30,7 +30,7 @@ impl<N: Network> Header<N> {
     /// Returns the Merkle leaf of the commitments root, the 6th leaf, or `None` if the header has no
     /// commitments root.
     pub fn to_commitments_leaf(&self) -> Option<HeaderLeaf<N>> {
-        self.commitments_root.map(|commitments_root| HeaderLeaf::<N>::new(6, commitments_root))
+        self.commitments_root.map(|commitments_root| HeaderLeaf::<N>::new(6, *commitments_root))
     }
 
     /// Returns the Merkle leaf for the given ID in the header. If several leaves hold the ID, it returns the
@@ -61,7 +61,7 @@ impl<N: Network> Header<N> {
             Ok(HeaderLeaf::<N>::new(5, self.subdag_root))
         }
         // If the ID is the commitments root, return the 6th leaf.
-        else if Some(*id) == self.commitments_root {
+        else if self.commitments_root.is_some_and(|commitments_root| *commitments_root == *id) {
             Ok(HeaderLeaf::<N>::new(6, *id))
         }
         // If the ID is the metadata hash, then return the 7th leaf.
@@ -88,7 +88,7 @@ impl<N: Network> Header<N> {
         leaves.push(HeaderLeaf::<N>::new(4, self.solutions_root).to_bits_le());
         leaves.push(HeaderLeaf::<N>::new(5, self.subdag_root).to_bits_le());
         // A header without a commitments root has a zero 6th leaf.
-        leaves.push(HeaderLeaf::<N>::new(6, self.commitments_root.unwrap_or(Field::zero())).to_bits_le());
+        leaves.push(HeaderLeaf::<N>::new(6, self.commitments_root.map_or(Field::zero(), |root| *root)).to_bits_le());
         leaves.push(HeaderLeaf::<N>::new(7, self.metadata.to_hash()?).to_bits_le());
 
         // Ensure the correct number of leaves are allocated.
@@ -157,7 +157,7 @@ mod tests {
 
         // The 6th leaf is zero without a commitments root, and the commitments root otherwise.
         assert_eq!(header_v1.to_root()?, root_with_leaf_6(&header_v1, Field::zero())?);
-        assert_eq!(header_v2.to_root()?, root_with_leaf_6(&header_v2, commitments_root)?);
+        assert_eq!(header_v2.to_root()?, root_with_leaf_6(&header_v2, *commitments_root)?);
         Ok(())
     }
 
@@ -192,7 +192,8 @@ mod tests {
                 .with_context(|| "Failed to generate block metadata")?,
             )
             .with_context(|| "Failed to create block header")?;
-            let header_v2 = crate::header::test_helpers::with_commitments_root(&header, Some(Field::rand(rng)))?;
+            let header_v2 =
+                crate::header::test_helpers::with_commitments_root(&header, Some(CommitmentsRoot::rand(rng)))?;
 
             // A commitments root changes the header root.
             assert_ne!(header.to_root()?, header_v2.to_root()?);
@@ -260,7 +261,8 @@ mod tests {
     #[test]
     fn test_commitments_leaf_of_a_repeated_root() -> Result<()> {
         let header = crate::header::test_helpers::pinned_v1_header();
-        let header = crate::header::test_helpers::with_commitments_root(&header, Some(header.transactions_root()))?;
+        let header =
+            crate::header::test_helpers::with_commitments_root(&header, Some(header.transactions_root().into()))?;
         let root = header.to_root()?;
 
         let transactions_leaf = header.to_leaf(&header.transactions_root())?;
