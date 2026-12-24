@@ -90,6 +90,11 @@ impl<N: Network, A: circuit::Aleo<Network = N>> RegistersTrait<N> for Registers<
     /// In the case of register accesses, this method will halt if the access is not found.
     fn load(&self, stack: &impl StackTrait<N>, operand: &Operand<N>) -> Result<Value<N>> {
         // Retrieve the register.
+        if matches!(operand, Operand::Signer | Operand::Caller)
+            && let Some(signer) = &self.public_signer
+        {
+            return Ok(Value::Plaintext(signer.clone()));
+        }
         let register = match operand {
             // If the operand is a literal, return the literal.
             Operand::Literal(literal) => return Ok(Value::Plaintext(Plaintext::from(literal))),

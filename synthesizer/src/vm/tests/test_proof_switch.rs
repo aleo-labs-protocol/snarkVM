@@ -366,6 +366,10 @@ fn test_proof_switch_vote_threshold_and_failures() {
         assert_eq!(outcome(&block, transaction), "rejected", "vote {index}");
         let confirmed = confirmed_of(&block, transaction);
         assert!(matches!(confirmed, ConfirmedTransaction::RejectedBuiltin(..)));
+        let store = env.vm.block_store();
+        assert!(store.contains_rejected_or_aborted_transaction_id(&transaction.id()).unwrap());
+        assert_eq!(store.get_transaction(&transaction.id()).unwrap().as_ref(), Some(transaction));
+        assert_eq!(store.get_unconfirmed_transaction(&transaction.id()).unwrap().as_ref(), Some(transaction));
         assert_eq!(confirmed.num_finalize(), 1);
         assert_eq!(
             env.vm.finalize_store().get_rejected_reason(&transaction.id()).unwrap(),
@@ -387,8 +391,11 @@ fn test_proof_switch_vote_threshold_and_failures() {
         let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
         too_many.push((Address::try_from(&key).unwrap(), sign_literal(&key, &good.literal(), rng)));
     }
-    assert!(ProtocolVote::new(good, too_many.clone()).is_err());
-    let body = vote_body(&env, 0, ProtocolVote { vote: good.into(), entries: too_many }, 12);
+    assert!(ProtocolVote::new_legacy(good, too_many.clone()).is_err());
+    let (id, signature) = too_many.pop().expect("The vote has one extra entry");
+    let mut body = vote_body(&env, 0, ProtocolVote::new_legacy(good, too_many).unwrap(), 12);
+    let BuiltinAction::ProtocolVote(vote) = &mut body.action;
+    vote.entries.push((id.into(), console::account::AccountSignature::Old(signature)));
     assert!(SignedBuiltin::sign_legacy(body, &env.keys[0], rng).is_err());
 
     // The quorum passes, submitted by a validator who did not sign. The vote is in its last valid
@@ -1036,7 +1043,7 @@ fn test_protocol_vote_compute_spend() {
     let entry = (Address::try_from(&key).unwrap(), sign_literal(&key, &message.literal(), rng));
     // The compute charge in the minimum base fee is the spend.
     let spend = |entries: usize| {
-        let vote = ProtocolVote::new(message, vec![entry; entries]).unwrap();
+        let vote = ProtocolVote::new_legacy(message, vec![entry; entries]).unwrap();
         let action = BuiltinAction::ProtocolVote(Box::new(vote));
         let spend = builtin_compute_spend_in_microcredits(&action);
         assert_eq!(action.compute_charge(), spend);
@@ -1049,7 +1056,7 @@ fn test_protocol_vote_compute_spend() {
     assert!(spend(MAX_PROTOCOL_VOTE_ENTRIES) <= limit);
 
     // The spend of the transaction is the spend of its action.
-    let vote = ProtocolVote::new(message, vec![entry; 40]).unwrap();
+    let vote = ProtocolVote::new_legacy(message, vec![entry; 40]).unwrap();
     let body = BuiltinBody::new(
         Field::<CurrentNetwork>::rand(rng).into(),
         Field::<CurrentNetwork>::rand(rng).into(),
@@ -1806,7 +1813,7 @@ fn test_protocol_vote_with_a_wrong_id_signature_or_domain_refused() {
         &third.id().to_bytes_le().unwrap(),
         &unsigned,
         &[0],
-        &body.header.signer.to_bytes_le().unwrap(),
+        &body.header.signer.legacy().unwrap().to_bytes_le().unwrap(),
         &signature.to_bytes_le().unwrap(),
     ]
     .concat();
@@ -1852,7 +1859,7 @@ fn test_protocol_vote_duplicate_candidates_confirm_once() {
     let env = env_at_activation(rng);
     let vote = disable(&env);
     let entries = entries(&env, &QUORUM, &vote, rng);
-    let body = vote_body(&env, 0, ProtocolVote::new(vote, entries).unwrap(), 1);
+    let body = vote_body(&env, 0, ProtocolVote::new_legacy(vote, entries).unwrap(), 1);
     let sign = |rng: &mut TestRng| {
         Transaction::from_builtin(SignedBuiltin::sign_legacy(body.clone(), &env.keys[0], rng).unwrap()).unwrap()
     };

@@ -152,8 +152,13 @@ pub(super) fn sign_unchecked(
 ) -> Transaction<CurrentNetwork> {
     let unsigned = body.to_bytes_le().unwrap();
     let signature = Signature::sign_intent(key, IntentDomain::Execution, &unsigned, rng).unwrap();
-    let signed =
-        [&unsigned[..], &[0], &body.header.signer.to_bytes_le().unwrap(), &signature.to_bytes_le().unwrap()].concat();
+    let signed = [
+        &unsigned[..],
+        &[0],
+        &body.header.signer.legacy().unwrap().to_bytes_le().unwrap(),
+        &signature.to_bytes_le().unwrap(),
+    ]
+    .concat();
     Transaction::from_signed_execution(SignedExecution::from_bytes_le(&signed).unwrap()).unwrap()
 }
 

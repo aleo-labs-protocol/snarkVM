@@ -37,6 +37,9 @@ impl<N: Network> SignedExecution<N> {
         let edition = take::<D, _>(&mut fields, "edition")?;
         let function_name = canonical::<D, Identifier<N>>(&mut fields, "function")?;
         let inputs: Vec<String> = take::<D, _>(&mut fields, "inputs")?;
+        if inputs.len() > N::MAX_INPUTS {
+            return Err(de::Error::custom(format!("A signed call holds at most {} inputs", N::MAX_INPUTS)));
+        }
         let inputs = inputs
             .iter()
             .map(|input| canonical_str::<D::Error, Plaintext<N>>(input, "inputs"))

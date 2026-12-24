@@ -17,7 +17,7 @@
 //! that keep it apart from a signed execution, and the frames that a reader must refuse.
 
 use snarkvm_console::{
-    account::{IntentDomain, PrivateKey, Signature},
+    account::{AccountSignature, IntentDomain, PrivateKey, Signature},
     network::{MainnetV0, prelude::*},
     program::{TRANSACTION_DEPTH, TransactionLeaf},
     types::{Address, Field},
@@ -86,7 +86,7 @@ fn vector_body() -> Result<(BuiltinBody<CurrentNetwork>, PrivateKey<CurrentNetwo
         7,
         std::array::from_fn(|index| u8::try_from(index).expect("Salt has 32 bytes")),
         Address::try_from(&key)?,
-        BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(vote, entries)?)),
+        BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new_legacy(vote, entries)?)),
     )?;
     Ok((body, key))
 }
@@ -121,7 +121,7 @@ fn write(value: u64) -> FinalizeOperation<CurrentNetwork> {
 #[test]
 fn vector_protocol_vote() -> Result<()> {
     let (body, key) = vector_body()?;
-    let signer = body.header.signer;
+    let signer = body.header.signer.legacy()?;
     let BuiltinAction::ProtocolVote(vote) = &body.action;
     let unsigned = body.to_bytes_le()?;
 
@@ -210,7 +210,7 @@ fn vector_protocol_vote() -> Result<()> {
         "vote": vote.vote.literal(),
         "vote_signatures": vote.entries.iter().map(|(address, signature)| json!({
             "address": address.to_string(),
-            "signature": signature.to_string(),
+            "signature": match signature { AccountSignature::Old(s) => s.to_string(), _ => unreachable!() },
         })).collect::<Vec<_>>(),
         "genesis": body.header.genesis.to_string(),
         "state_root": body.header.state_root.to_string(),
@@ -254,7 +254,7 @@ fn other_tags_have_no_encoding() -> Result<()> {
         // A signature of the signer over the changed body does not give it an encoding.
         let signature =
             Signature::sign_intent(&key, IntentDomain::Builtin, &changed, &mut TestRng::from_seed(SIGNATURE_RNG_SEED))?;
-        let wire = frame(3, b"aleo/builtin/intent/v1", &changed, &body.header.signer, &signature)?;
+        let wire = frame(3, b"aleo/builtin/intent/v1", &changed, &body.header.signer.legacy()?, &signature)?;
         assert!(CurrentTransaction::from_bytes_le(&wire).is_err(), "tag {tag}");
         assert!(CurrentTransaction::from_bytes_le_unchecked(&wire).is_err(), "tag {tag}");
     }
@@ -281,7 +281,7 @@ fn other_tags_have_no_encoding() -> Result<()> {
 #[test]
 fn other_domain_signatures_are_not_authorizations() -> Result<()> {
     let (body, key) = vector_body()?;
-    let signer = body.header.signer;
+    let signer = body.header.signer.legacy()?;
     let unsigned = body.to_bytes_le()?;
     let rng = &mut TestRng::from_seed(SIGNATURE_RNG_SEED);
     let signatures = [
@@ -309,7 +309,7 @@ fn other_domain_signatures_are_not_authorizations() -> Result<()> {
 #[test]
 fn a_vote_is_not_a_signed_execution() -> Result<()> {
     let (body, key) = vector_body()?;
-    let signer = body.header.signer;
+    let signer = body.header.signer.legacy()?;
     let unsigned = body.to_bytes_le()?;
     let rng = &mut TestRng::from_seed(SIGNATURE_RNG_SEED);
 

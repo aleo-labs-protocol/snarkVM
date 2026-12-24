@@ -19,7 +19,7 @@ mod vote;
 pub use vote::*;
 
 use super::{
-    intent::{IntentAuthorization, LEGACY_SIGNER_KIND, intent_field, intent_minimum_base_fee},
+    intent::{IntentAuthorization, intent_field, intent_minimum_base_fee},
     *,
 };
 use console::{
@@ -78,10 +78,7 @@ impl<N: Network> BuiltinAction<N> {
     /// charge depend on the consensus version, or the charge will differ from the compute spend.
     pub fn compute_charge(&self) -> u64 {
         match self {
-            Self::ProtocolVote(vote) => {
-                let entries = PROTOCOL_VOTE_ENTRY_COST.saturating_mul(vote.entries.len() as u64);
-                PROTOCOL_VOTE_FIXED_COST.saturating_add(entries) / N::ARC_0005_COMPUTE_DISCOUNT
-            }
+            Self::ProtocolVote(vote) => vote.compute_charge(),
         }
     }
 
@@ -110,7 +107,7 @@ impl<N: Network> BuiltinBody<N> {
         expires_at: u32,
         priority_fee: u64,
         salt: [u8; 32],
-        signer: Address<N>,
+        signer: impl Into<Identity<N>>,
         action: BuiltinAction<N>,
     ) -> Result<Self> {
         let header = IntentHeader::new(genesis, state_root, expires_at, priority_fee, salt, signer);
@@ -122,7 +119,19 @@ impl<N: Network> BuiltinBody<N> {
     /// Returns the minimum base fee for the complete transaction (see `intent_minimum_base_fee`), with
     /// the compute charge of the action (see [`BuiltinAction::compute_charge`]).
     pub fn minimum_base_fee(&self) -> Result<u64> {
-        intent_minimum_base_fee::<N>(self.to_bytes_le()?.len(), self.action.compute_charge())
+        let scheme = match self.header.signer {
+            Identity::Old(_) => BuiltinScheme::Legacy,
+            Identity::New(_) => BuiltinScheme::MlDsa65,
+        };
+        self.minimum_base_fee_for(scheme)
+    }
+
+    pub fn minimum_base_fee_for(&self, scheme: BuiltinScheme) -> Result<u64> {
+        ensure!(
+            matches!(self.header.signer, Identity::Old(_)) == (scheme == BuiltinScheme::Legacy),
+            "Signer and signature scheme disagree"
+        );
+        intent_minimum_base_fee::<N>(self.to_bytes_le()?.len(), self.action.compute_charge(), scheme)
     }
 
     /// Returns the commitment to the unsigned intent stored in the transaction leaf.
@@ -147,10 +156,14 @@ impl<N: Network> BuiltinBody<N> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedBuiltin<N: Network> {
     pub body: BuiltinBody<N>,
-    authorization: IntentAuthorization<N>,
+    pub(super) authorization: IntentAuthorization<N>,
 }
 
 impl<N: Network> SignedBuiltin<N> {
+    pub fn minimum_base_fee(&self) -> Result<u64> {
+        self.body.minimum_base_fee_for(self.authorization.scheme())
+    }
+
     /// Signs a built-in transaction with the Aleo account key of the body's signer, under
     /// `IntentDomain::Builtin` (see `IntentAuthorization::sign_legacy`).
     pub fn sign_legacy<R: Rng + CryptoRng>(body: BuiltinBody<N>, key: &PrivateKey<N>, rng: &mut R) -> Result<Self> {
@@ -170,5 +183,19 @@ impl<N: Network> SignedBuiltin<N> {
         let body = &self.body;
         body.validate()?;
         self.authorization.verify(IntentDomain::Builtin, &body.header.signer, &body.to_bytes_le()?)
+    }
+}
+
+impl<N: Network> ProtocolVote<N> {
+    pub(super) fn compute_charge(&self) -> u64 {
+        use console::account::AccountSignature;
+        let total = self.entries.iter().fold(PROTOCOL_VOTE_FIXED_COST, |total, (_, signature)| {
+            total.saturating_add(match signature {
+                AccountSignature::Old(_) => PROTOCOL_VOTE_ENTRY_COST,
+                AccountSignature::New(s) if s.is_ml_dsa_65() => 115_000,
+                AccountSignature::New(_) => 540_000,
+            })
+        });
+        total / N::ARC_0005_COMPUTE_DISCOUNT
     }
 }
