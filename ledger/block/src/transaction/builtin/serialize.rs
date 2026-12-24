@@ -26,14 +26,36 @@ impl<N: Network> SignedBuiltin<N> {
         let mut fields = body.header.body_to_json(json!({ "function": body.function_name() }))?;
         match &body.action {
             BuiltinAction::ProtocolVote(vote) => {
-                let ProofSwitchVote { network_id, system, action, nonce, expires } = vote.vote;
-                fields["vote"] = json!({
-                    "network_id": network_id,
-                    "system": system.name(),
-                    "action": action,
-                    "nonce": nonce,
-                    "expires": expires,
-                });
+                fields["vote"] = match vote.vote {
+                    ProtocolVoteMessage::DeploymentFreeze(FreezeVote {
+                        network_id,
+                        action,
+                        duration,
+                        nonce,
+                        expires,
+                    }) => json!({
+                        "network_id": network_id,
+                        "action": action,
+                        "duration": duration,
+                        "nonce": nonce,
+                        "expires": expires,
+                    }),
+                    ProtocolVoteMessage::ProofSwitch(ProofSwitchVote {
+                        network_id,
+                        system,
+                        action,
+                        nonce,
+                        expires,
+                    }) => {
+                        json!({
+                            "network_id": network_id,
+                            "system": system.name(),
+                            "action": action,
+                            "nonce": nonce,
+                            "expires": expires,
+                        })
+                    }
+                };
                 fields["signatures"] = vote
                     .entries
                     .iter()
@@ -63,13 +85,27 @@ impl<N: Network> BuiltinAction<N> {
         match function {
             "protocol_vote" => {
                 let mut vote: Value = take::<D, _>(fields, "vote")?;
-                let system: String = take::<D, _>(&mut vote, "system")?;
-                let message = ProofSwitchVote {
-                    network_id: take::<D, _>(&mut vote, "network_id")?,
-                    system: ProofSystem::from_name(&system).map_err(de::Error::custom)?,
-                    action: take::<D, _>(&mut vote, "action")?,
-                    nonce: take::<D, _>(&mut vote, "nonce")?,
-                    expires: take::<D, _>(&mut vote, "expires")?,
+                // Each message has a member that the other lacks: a proof switch vote names its system,
+                // and a deployment freeze vote carries a duration.
+                let message = match (vote.get("system").is_some(), vote.get("duration").is_some()) {
+                    (true, _) => {
+                        let system: String = take::<D, _>(&mut vote, "system")?;
+                        ProtocolVoteMessage::ProofSwitch(ProofSwitchVote {
+                            network_id: take::<D, _>(&mut vote, "network_id")?,
+                            system: ProofSystem::from_name(&system).map_err(de::Error::custom)?,
+                            action: take::<D, _>(&mut vote, "action")?,
+                            nonce: take::<D, _>(&mut vote, "nonce")?,
+                            expires: take::<D, _>(&mut vote, "expires")?,
+                        })
+                    }
+                    (false, true) => ProtocolVoteMessage::DeploymentFreeze(FreezeVote {
+                        network_id: take::<D, _>(&mut vote, "network_id")?,
+                        action: take::<D, _>(&mut vote, "action")?,
+                        duration: take::<D, _>(&mut vote, "duration")?,
+                        nonce: take::<D, _>(&mut vote, "nonce")?,
+                        expires: take::<D, _>(&mut vote, "expires")?,
+                    }),
+                    (false, false) => return Err(de::Error::custom("Unknown protocol vote")),
                 };
                 ensure_consumed::<D::Error>(&vote)?;
                 let signatures: Vec<Value> = take::<D, _>(fields, "signatures")?;

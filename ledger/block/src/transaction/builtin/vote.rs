@@ -13,8 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The proof switch vote: the message a validator signs off chain, and the built-in action that
-//! carries a set of those signatures on chain.
+//! The votes on the protocol controls: the message a validator signs off chain for each control,
+//! and the built-in action that carries a set of those signatures on chain. The controls are the
+//! deployment freeze and the switch of each proof system.
 
 use super::*;
 use console::program::{Identifier, Literal, Plaintext, Value};
@@ -23,9 +24,139 @@ use console::program::{Identifier, Literal, Plaintext, Value};
 /// transactions are accepted.
 pub const PROOF_SWITCH_CONSENSUS_VERSION: ConsensusVersion = ConsensusVersion::V25;
 
+/// The consensus version from which a `protocol_vote` built-in transaction carries the deployment
+/// freeze vote. Once the tip is at this version, the VM refuses an execution of
+/// `aleo_protocol_controls.aleo`, whose `submit_votes` carries the vote until then.
+pub const DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION: ConsensusVersion = ConsensusVersion::V25;
+
 /// The most `(address, signature)` entries a protocol vote carries. This is the length of the
 /// committee list that `aleo_protocol_controls.aleo/submit_votes` takes.
 pub const MAX_PROTOCOL_VOTE_ENTRIES: usize = 64;
+
+/// The key of the deployment freeze in `aleo_protocol_controls.aleo/freeze` and `nonce`. The switch
+/// of a proof system is under [`ProofSystem::control_key`].
+pub const DEPLOYMENT_FREEZE_KEY: u8 = 0;
+
+/// The number of blocks between a freeze passing and it taking effect.
+///
+/// It must exceed the BFT garbage-collection window (`MAX_GC_ROUNDS` = 100 rounds, which is 50
+/// blocks, because leaders are on even rounds), so that a deployment certified before the freeze
+/// passed is committed or dropped before the freeze starts. The 10 blocks above 50 are margin.
+pub const FREEZE_DELAY: u32 = 60;
+/// The maximum length of a freeze, in blocks (about 7 days).
+pub const MAX_FREEZE_BLOCKS: u32 = 201_600;
+
+/// The `action` of a freeze vote.
+pub const ACTION_FREEZE: u8 = 1;
+/// The `action` of a thaw vote. A thaw has duration `0`.
+pub const ACTION_THAW: u8 = 2;
+
+/// The `freeze_vote` payload a validator signs: a vote for one action on the current nonce, valid
+/// in blocks with `height < expires`.
+///
+/// Validators sign [`FreezeVote::literal`] with `snarkos account sign --message '<literal>'`, which
+/// signs the literal's fields. Those fields include the member names and their order, so a payload
+/// counts only in exactly the program's form, which [`FreezeVote::parse`] enforces.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FreezeVote {
+    /// The network ID.
+    pub network_id: u16,
+    /// [`ACTION_FREEZE`] or [`ACTION_THAW`].
+    pub action: u8,
+    /// The length of the freeze, in blocks. Zero for a thaw.
+    pub duration: u32,
+    /// The current `nonce[0u8]`.
+    pub nonce: u64,
+    /// The vote counts in blocks with `height < expires`.
+    pub expires: u32,
+}
+
+impl FreezeVote {
+    /// The members of the program's `freeze_vote` struct, in order. The first is a tag that is always
+    /// `true`; it ties a signature to this payload.
+    pub const MEMBERS: [&'static str; 6] =
+        ["aleo_protocol_controls", "network_id", "action", "duration", "nonce", "expires"];
+
+    /// Returns the payload as the one-line literal validators sign, with the members in the program's order.
+    pub fn literal(&self) -> String {
+        let Self { network_id, action, duration, nonce, expires } = self;
+        format!(
+            "{{ aleo_protocol_controls: true, network_id: {network_id}u16, action: {action}u8, duration: {duration}u32, nonce: {nonce}u64, expires: {expires}u32 }}"
+        )
+    }
+
+    /// Parses a payload literal. See [`FreezeVote::from_value`].
+    pub fn parse<N: Network>(literal: &str) -> Result<Self> {
+        let value = Value::<N>::from_str(literal.trim())
+            .map_err(|error| anyhow!("The payload is not an Aleo value: {error}"))?;
+        Self::from_value(&value)
+    }
+
+    /// Parses a payload value. It must be a struct with exactly the program's members, in order,
+    /// with the tag set to `true`.
+    pub fn from_value<N: Network>(value: &Value<N>) -> Result<Self> {
+        let Value::Plaintext(Plaintext::Struct(members, _)) = value else {
+            bail!("The payload is not a struct: {value}");
+        };
+        ensure!(
+            members.keys().map(ToString::to_string).eq(Self::MEMBERS),
+            "The payload members must be exactly {}, in that order",
+            Self::MEMBERS.join(", ")
+        );
+        let get = |name: &str| -> Result<&Literal<N>> {
+            match members.get(&Identifier::from_str(name)?) {
+                Some(Plaintext::Literal(literal, _)) => Ok(literal),
+                _ => bail!("The payload member '{name}' is not a literal"),
+            }
+        };
+        ensure!(
+            matches!(get("aleo_protocol_controls")?, Literal::Boolean(tag) if **tag),
+            "The payload member 'aleo_protocol_controls' must be true"
+        );
+        match (get("network_id")?, get("action")?, get("duration")?, get("nonce")?, get("expires")?) {
+            (
+                Literal::U16(network_id),
+                Literal::U8(action),
+                Literal::U32(duration),
+                Literal::U64(nonce),
+                Literal::U32(expires),
+            ) => Ok(Self {
+                network_id: **network_id,
+                action: **action,
+                duration: **duration,
+                nonce: **nonce,
+                expires: **expires,
+            }),
+            _ => bail!("The payload members have the wrong types"),
+        }
+    }
+
+    /// Returns the fields a validator signs: the fields of the literal parsed as a value.
+    pub fn to_fields<N: Network>(&self) -> Result<Vec<Field<N>>> {
+        // The literal is built from typed members, so it parses.
+        Value::<N>::from_str(&self.literal())?.to_fields()
+    }
+
+    /// Checks the action and duration as the program does: a freeze lasts more than `FREEZE_DELAY`
+    /// and at most `MAX_FREEZE_BLOCKS` blocks, and a thaw has duration `0`.
+    pub fn validate(&self) -> Result<()> {
+        match self.action {
+            ACTION_FREEZE => {
+                ensure!(
+                    self.duration > FREEZE_DELAY,
+                    "The duration must be greater than FREEZE_DELAY ({FREEZE_DELAY} blocks)"
+                );
+                ensure!(
+                    self.duration <= MAX_FREEZE_BLOCKS,
+                    "The duration must be at most MAX_FREEZE_BLOCKS ({MAX_FREEZE_BLOCKS} blocks)"
+                );
+            }
+            ACTION_THAW => ensure!(self.duration == 0, "A thaw has duration 0"),
+            action => bail!("Unknown action {action}"),
+        }
+        Ok(())
+    }
+}
 
 /// A proof system that the software supports. Validators disable and enable each system by name
 /// with a [`ProofSwitchVote`].
@@ -190,21 +321,76 @@ impl ProofSwitchVote {
     }
 }
 
+/// The vote message of a protocol vote: a vote on one protocol control.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ProtocolVoteMessage {
+    /// A vote on the deployment freeze, the control under [`DEPLOYMENT_FREEZE_KEY`].
+    DeploymentFreeze(FreezeVote),
+    /// A vote on the switch of a proof system, the control under [`ProofSystem::control_key`].
+    ProofSwitch(ProofSwitchVote),
+}
+
+impl ProtocolVoteMessage {
+    /// Returns the key of the control in `aleo_protocol_controls.aleo/freeze` and `nonce`.
+    pub const fn control_key(&self) -> u8 {
+        match self {
+            Self::DeploymentFreeze(..) => DEPLOYMENT_FREEZE_KEY,
+            Self::ProofSwitch(vote) => vote.system.control_key(),
+        }
+    }
+
+    /// Returns the consensus version from which a `protocol_vote` built-in transaction carries this message.
+    pub const fn consensus_version(&self) -> ConsensusVersion {
+        match self {
+            Self::DeploymentFreeze(..) => DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION,
+            Self::ProofSwitch(..) => PROOF_SWITCH_CONSENSUS_VERSION,
+        }
+    }
+
+    /// Returns the message as the one-line literal validators sign.
+    pub fn literal(&self) -> String {
+        match self {
+            Self::DeploymentFreeze(vote) => vote.literal(),
+            Self::ProofSwitch(vote) => vote.literal(),
+        }
+    }
+
+    /// Returns the fields a validator signs: the fields of the literal parsed as a value.
+    pub fn to_fields<N: Network>(&self) -> Result<Vec<Field<N>>> {
+        match self {
+            Self::DeploymentFreeze(vote) => vote.to_fields(),
+            Self::ProofSwitch(vote) => vote.to_fields(),
+        }
+    }
+}
+
+impl From<FreezeVote> for ProtocolVoteMessage {
+    fn from(vote: FreezeVote) -> Self {
+        Self::DeploymentFreeze(vote)
+    }
+}
+
+impl From<ProofSwitchVote> for ProtocolVoteMessage {
+    fn from(vote: ProofSwitchVote) -> Self {
+        Self::ProofSwitch(vote)
+    }
+}
+
 /// The arguments of the `protocol_vote` built-in action: a vote message and the validators'
 /// signatures over it. Only account signatures exist today; every entry is written with the
 /// account signer kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProtocolVote<N: Network> {
     /// The vote message the entries sign.
-    pub vote: ProofSwitchVote,
+    pub vote: ProtocolVoteMessage,
     /// The validators' addresses and their signatures over the vote message.
     pub entries: Vec<(Address<N>, Signature<N>)>,
 }
 
 impl<N: Network> ProtocolVote<N> {
     /// Returns a protocol vote with at most [`MAX_PROTOCOL_VOTE_ENTRIES`] entries.
-    pub fn new(vote: ProofSwitchVote, entries: Vec<(Address<N>, Signature<N>)>) -> Result<Self> {
-        let vote = Self { vote, entries };
+    pub fn new(vote: impl Into<ProtocolVoteMessage>, entries: Vec<(Address<N>, Signature<N>)>) -> Result<Self> {
+        let vote = Self { vote: vote.into(), entries };
         vote.check_entries()?;
         Ok(vote)
     }
@@ -220,14 +406,26 @@ impl<N: Network> ProtocolVote<N> {
         Ok(())
     }
 
-    /// Writes the vote message and the entries. The system is written as its control key.
+    /// Writes the vote message and the entries. The message is the network ID, the control key,
+    /// and the other members of the message of that control, in the order of the message.
     pub(super) fn write_arguments<W: Write>(&self, mut writer: W) -> IoResult<()> {
-        let ProofSwitchVote { network_id, system, action, nonce, expires } = self.vote;
-        network_id.write_le(&mut writer)?;
-        system.control_key().write_le(&mut writer)?;
-        action.write_le(&mut writer)?;
-        nonce.write_le(&mut writer)?;
-        expires.write_le(&mut writer)?;
+        match self.vote {
+            ProtocolVoteMessage::DeploymentFreeze(FreezeVote { network_id, action, duration, nonce, expires }) => {
+                network_id.write_le(&mut writer)?;
+                DEPLOYMENT_FREEZE_KEY.write_le(&mut writer)?;
+                action.write_le(&mut writer)?;
+                duration.write_le(&mut writer)?;
+                nonce.write_le(&mut writer)?;
+                expires.write_le(&mut writer)?;
+            }
+            ProtocolVoteMessage::ProofSwitch(ProofSwitchVote { network_id, system, action, nonce, expires }) => {
+                network_id.write_le(&mut writer)?;
+                system.control_key().write_le(&mut writer)?;
+                action.write_le(&mut writer)?;
+                nonce.write_le(&mut writer)?;
+                expires.write_le(&mut writer)?;
+            }
+        }
         // The count fits a byte: `new` and `read_arguments` cap it at `MAX_PROTOCOL_VOTE_ENTRIES`.
         u8::try_from(self.entries.len()).map_err(error)?.write_le(&mut writer)?;
         for (address, signature) in &self.entries {
@@ -238,16 +436,28 @@ impl<N: Network> ProtocolVote<N> {
         Ok(())
     }
 
-    /// Reads the vote message and the entries. A control key of no proof system is an error.
+    /// Reads the vote message and the entries. The control key selects the members that follow it.
+    /// A control key of no control is an error.
     pub(super) fn read_arguments<R: Read>(mut reader: R) -> IoResult<Self> {
         let network_id = u16::read_le(&mut reader)?;
-        let system = ProofSystem::from_control_key(u8::read_le(&mut reader)?).map_err(|e| error(e.to_string()))?;
-        let vote = ProofSwitchVote {
-            network_id,
-            system,
-            action: u8::read_le(&mut reader)?,
-            nonce: u64::read_le(&mut reader)?,
-            expires: u32::read_le(&mut reader)?,
+        let vote = match u8::read_le(&mut reader)? {
+            DEPLOYMENT_FREEZE_KEY => ProtocolVoteMessage::DeploymentFreeze(FreezeVote {
+                network_id,
+                action: u8::read_le(&mut reader)?,
+                duration: u32::read_le(&mut reader)?,
+                nonce: u64::read_le(&mut reader)?,
+                expires: u32::read_le(&mut reader)?,
+            }),
+            key => {
+                let system = ProofSystem::from_control_key(key).map_err(|e| error(e.to_string()))?;
+                ProtocolVoteMessage::ProofSwitch(ProofSwitchVote {
+                    network_id,
+                    system,
+                    action: u8::read_le(&mut reader)?,
+                    nonce: u64::read_le(&mut reader)?,
+                    expires: u32::read_le(&mut reader)?,
+                })
+            }
         };
         let count = usize::from(u8::read_le(&mut reader)?);
         if count > MAX_PROTOCOL_VOTE_ENTRIES {
@@ -428,28 +638,10 @@ mod tests {
         assert!(!signature.verify(&address, &other_vote.to_fields().unwrap()));
     }
 
-    /// Returns a signed `protocol_vote` built-in with `count` entries.
+    /// Returns a signed `protocol_vote` built-in that carries a proof switch vote with `count`
+    /// entries.
     fn vote_transaction(count: usize, rng: &mut TestRng) -> Transaction<CurrentNetwork> {
-        let vote = vote_message(ProofSwitchVote::ACTION_DISABLE, 0, 10);
-        let fields = vote.to_fields::<CurrentNetwork>().unwrap();
-        let entries = (0..count)
-            .map(|_| {
-                let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
-                (Address::try_from(&key).unwrap(), key.sign(&fields, rng).unwrap())
-            })
-            .collect();
-        let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
-        let body = BuiltinBody::new(
-            Field::<CurrentNetwork>::from_u64(1).into(),
-            Field::<CurrentNetwork>::from_u64(2).into(),
-            10,
-            0,
-            [7; 32],
-            Address::try_from(&key).unwrap(),
-            BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(vote, entries).unwrap())),
-        )
-        .unwrap();
-        Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, rng).unwrap()).unwrap()
+        transaction_of(vote_message(ProofSwitchVote::ACTION_DISABLE, 0, 10), count, rng)
     }
 
     /// A `protocol_vote` transaction round-trips through bytes, bincode, JSON and its string form,
@@ -552,12 +744,17 @@ mod tests {
         let bytes = body.to_bytes_le().unwrap();
         assert_eq!(bytes[system_offset], ProofSystem::Varuna.control_key());
         assert_eq!(BuiltinBody::<CurrentNetwork>::from_bytes_le(&bytes).unwrap(), *body);
-        for key in [0, 2, u8::MAX] {
+        for key in [2, u8::MAX] {
             let mut bytes = bytes.clone();
             bytes[system_offset] = key;
             let error = BuiltinBody::<CurrentNetwork>::from_bytes_le(&bytes).unwrap_err().to_string();
             assert!(error.contains("Unknown proof system control key"), "{error}");
         }
+        // Key 0 selects the members of a deployment freeze vote, which are four bytes longer, so
+        // the bytes of a proof switch vote do not parse under it.
+        let mut freeze_key = bytes.clone();
+        freeze_key[system_offset] = DEPLOYMENT_FREEZE_KEY;
+        assert!(BuiltinBody::<CurrentNetwork>::from_bytes_le(&freeze_key).is_err());
         // In the transaction, the body follows the header (34).
         let mut bytes = transaction.to_bytes_le().unwrap();
         assert_eq!(bytes[34 + system_offset], ProofSystem::Varuna.control_key());
@@ -592,5 +789,244 @@ mod tests {
         assert!(ProtocolVote::new(vote, entries[..MAX_PROTOCOL_VOTE_ENTRIES].to_vec()).is_ok());
         assert!(ProtocolVote::<CurrentNetwork>::new(vote, Vec::new()).is_ok());
         assert!(ProtocolVote::new(vote, entries).is_err());
+    }
+
+    /// A deployment freeze vote on `nonce` that expires at `expires`.
+    fn freeze_message(action: u8, duration: u32, nonce: u64, expires: u32) -> FreezeVote {
+        FreezeVote { network_id: CurrentNetwork::ID, action, duration, nonce, expires }
+    }
+
+    /// Returns a signed `protocol_vote` built-in that carries `vote` with `count` entries.
+    fn transaction_of(
+        vote: impl Into<ProtocolVoteMessage>,
+        count: usize,
+        rng: &mut TestRng,
+    ) -> Transaction<CurrentNetwork> {
+        let vote = vote.into();
+        let fields = vote.to_fields::<CurrentNetwork>().unwrap();
+        let entries = (0..count)
+            .map(|_| {
+                let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+                (Address::try_from(&key).unwrap(), key.sign(&fields, rng).unwrap())
+            })
+            .collect();
+        let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+        let body = BuiltinBody::new(
+            Field::<CurrentNetwork>::from_u64(1).into(),
+            Field::<CurrentNetwork>::from_u64(2).into(),
+            10,
+            0,
+            [7; 32],
+            Address::try_from(&key).unwrap(),
+            BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(vote, entries).unwrap())),
+        )
+        .unwrap();
+        Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, rng).unwrap()).unwrap()
+    }
+
+    /// The arguments of a vote with no entries are the network ID, the control key, the other members
+    /// of the message of that control, and a zero count. The members of a proof switch vote are the
+    /// action, the nonce and the expiry; those of a deployment freeze vote are the action, the
+    /// duration, the nonce and the expiry.
+    #[test]
+    fn test_protocol_vote_argument_bytes() {
+        let arguments = |vote: ProtocolVoteMessage| {
+            let mut bytes = Vec::new();
+            ProtocolVote::<CurrentNetwork>::new(vote, vec![]).unwrap().write_arguments(&mut bytes).unwrap();
+            bytes
+        };
+        let switch = ProofSwitchVote {
+            network_id: 0x0102,
+            system: ProofSystem::Varuna,
+            action: ProofSwitchVote::ACTION_ENABLE,
+            nonce: 0x0807_0605_0403_0201,
+            expires: 0x0d0c_0b0a,
+        };
+        #[rustfmt::skip]
+        let switch_bytes: [u8; 17] = [
+            0x02, 0x01, // The network ID.
+            0x01, // The control key of `varuna`.
+            0x02, // The action.
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, // The nonce.
+            0x0a, 0x0b, 0x0c, 0x0d, // The expiry.
+            0x00, // The number of entries.
+        ];
+        assert_eq!(arguments(switch.into()), switch_bytes);
+        let freeze = FreezeVote {
+            network_id: 0x0102,
+            action: ACTION_FREEZE,
+            duration: 0x1413_1211,
+            nonce: 0x0807_0605_0403_0201,
+            expires: 0x0d0c_0b0a,
+        };
+        #[rustfmt::skip]
+        let freeze_bytes: [u8; 21] = [
+            0x02, 0x01, // The network ID.
+            0x00, // The control key of the deployment freeze.
+            0x01, // The action.
+            0x11, 0x12, 0x13, 0x14, // The duration.
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, // The nonce.
+            0x0a, 0x0b, 0x0c, 0x0d, // The expiry.
+            0x00, // The number of entries.
+        ];
+        assert_eq!(arguments(freeze.into()), freeze_bytes);
+        for vote in [ProtocolVoteMessage::from(switch), ProtocolVoteMessage::from(freeze)] {
+            let read = ProtocolVote::<CurrentNetwork>::read_arguments(arguments(vote).as_slice()).unwrap();
+            assert_eq!(read.vote, vote);
+            assert!(read.entries.is_empty());
+        }
+    }
+
+    /// The message of each control: its control key, its version, its literal and its fields.
+    #[test]
+    fn test_protocol_vote_message_of_each_control() {
+        let freeze = freeze_message(ACTION_FREEZE, 28_800, 3, 1_000);
+        let switch = vote_message(ProofSwitchVote::ACTION_DISABLE, 3, 1_000);
+        let (freeze_vote, switch_vote) = (ProtocolVoteMessage::from(freeze), ProtocolVoteMessage::from(switch));
+        assert_eq!(freeze_vote, ProtocolVoteMessage::DeploymentFreeze(freeze));
+        assert_eq!(switch_vote, ProtocolVoteMessage::ProofSwitch(switch));
+        assert_eq!(freeze_vote.control_key(), DEPLOYMENT_FREEZE_KEY);
+        assert_eq!(freeze_vote.control_key(), 0);
+        assert_eq!(switch_vote.control_key(), ProofSystem::Varuna.control_key());
+        assert_eq!(freeze_vote.consensus_version(), DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION);
+        assert_eq!(switch_vote.consensus_version(), PROOF_SWITCH_CONSENSUS_VERSION);
+        assert_eq!(
+            freeze_vote.literal(),
+            "{ aleo_protocol_controls: true, network_id: 0u16, action: 1u8, duration: 28800u32, nonce: 3u64, expires: 1000u32 }"
+        );
+        assert_eq!(freeze_vote.literal(), freeze.literal());
+        assert_eq!(switch_vote.literal(), switch.literal());
+        // The fields signed are the fields of the literal as a value.
+        let fields = Value::<CurrentNetwork>::from_str(&freeze.literal()).unwrap().to_fields().unwrap();
+        assert_eq!(freeze.to_fields::<CurrentNetwork>().unwrap(), fields);
+        assert_eq!(freeze_vote.to_fields::<CurrentNetwork>().unwrap(), fields);
+        let switch_fields = switch.to_fields::<CurrentNetwork>().unwrap();
+        assert_eq!(switch_vote.to_fields::<CurrentNetwork>().unwrap(), switch_fields);
+        assert_ne!(fields, switch_fields);
+        // A deployment freeze vote has no more fields than a proof switch vote, whose number of
+        // fields prices the signature check of an entry.
+        for vote in [freeze, freeze_message(u8::MAX, u32::MAX, u64::MAX, u32::MAX), freeze_message(0, 0, 0, 0)] {
+            assert!(vote.to_fields::<CurrentNetwork>().unwrap().len() <= ProofSwitchVote::NUM_FIELDS);
+        }
+    }
+
+    /// A signature made the way `snarkos account sign --message '<literal>'` makes it over a
+    /// deployment freeze vote verifies over `to_fields`, and not over a proof switch vote.
+    #[test]
+    fn test_account_sign_freeze_literal_verifies_over_fields() {
+        let rng = &mut TestRng::default();
+        let vote = freeze_message(ACTION_THAW, 0, 0, 25_000_000);
+        let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+        let address = Address::try_from(&key).unwrap();
+        // Exactly what `snarkos account sign` does for a non-raw message.
+        let fields = Value::<CurrentNetwork>::from_str(&vote.literal()).unwrap().to_fields().unwrap();
+        let signature = key.sign(&fields, rng).unwrap();
+        assert!(signature.verify(&address, &vote.to_fields().unwrap()));
+        let other_vote = FreezeVote { nonce: 1, ..vote };
+        assert!(!signature.verify(&address, &other_vote.to_fields().unwrap()));
+        let switch = vote_message(ProofSwitchVote::ACTION_ENABLE, 0, 25_000_000);
+        assert!(!signature.verify(&address, &switch.to_fields().unwrap()));
+    }
+
+    /// A `protocol_vote` transaction that carries a deployment freeze vote round-trips through bytes,
+    /// bincode, JSON and its string form. It is four bytes longer than one that carries a proof
+    /// switch vote with the same number of entries, and its compute charge is the same. With 64
+    /// entries it is 10,673 bytes, and its minimum base fee is 197,549 microcredits.
+    #[test]
+    fn test_freeze_vote_transaction_round_trips() {
+        let rng = &mut TestRng::default();
+        let freeze = freeze_message(ACTION_FREEZE, 28_800, 0, 10);
+        let switch = vote_message(ProofSwitchVote::ACTION_DISABLE, 0, 10);
+        let charge =
+            |transaction: &Transaction<CurrentNetwork>| transaction.builtin().unwrap().body.action.compute_charge();
+        let cases = [(0, 365, 2_361), (40, 6_805, 119_248), (MAX_PROTOCOL_VOTE_ENTRIES, 10_669, 197_549)];
+        for (count, switch_size, base_fee) in cases {
+            let transaction = transaction_of(freeze, count, rng);
+            let bytes = transaction.to_bytes_le().unwrap();
+            assert_eq!(Transaction::<CurrentNetwork>::from_bytes_le(&bytes).unwrap(), transaction);
+            // A decode of the whole transaction refuses a trailing byte. A read from a stream leaves it there.
+            let extra_byte = [&bytes[..], &[0]].concat();
+            for result in [
+                Transaction::<CurrentNetwork>::from_bytes_le(&extra_byte),
+                Transaction::<CurrentNetwork>::from_bytes_le_unchecked(&extra_byte),
+            ] {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("Trailing bytes in built-in transaction"), "{error}");
+            }
+            let mut stream = extra_byte.as_slice();
+            assert_eq!(Transaction::<CurrentNetwork>::read_le(&mut stream).unwrap(), transaction);
+            assert_eq!(stream, &[0]);
+            assert_eq!(
+                bincode::deserialize::<Transaction<CurrentNetwork>>(&bincode::serialize(&transaction).unwrap())
+                    .unwrap(),
+                transaction
+            );
+            let json = serde_json::to_string(&transaction).unwrap();
+            assert_eq!(serde_json::from_str::<Transaction<CurrentNetwork>>(&json).unwrap(), transaction);
+            assert_eq!(Transaction::<CurrentNetwork>::from_str(&transaction.to_string()).unwrap(), transaction);
+            let signed = transaction.builtin().unwrap();
+            assert_eq!(signed.body.function_name(), "protocol_vote");
+            assert_eq!(signed.body.action.tag(), PROTOCOL_VOTE_TAG);
+            assert_eq!(signed.body.action.consensus_version(), DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION);
+            let Some(vote) = transaction.protocol_vote() else { panic!("not a protocol vote") };
+            assert_eq!(vote.vote, ProtocolVoteMessage::DeploymentFreeze(freeze));
+            assert_eq!(vote.entries.len(), count);
+
+            // A proof switch vote with as many entries is four bytes shorter, and has the same compute charge.
+            let other = transaction_of(switch, count, rng);
+            assert_eq!(other.to_bytes_le().unwrap().len(), switch_size);
+            assert_eq!(bytes.len(), switch_size + 4);
+            assert_eq!(charge(&transaction), charge(&other));
+            // The minimum base fee follows the size.
+            assert_eq!(signed.body.header.base_fee, base_fee);
+            assert_eq!(signed.body.minimum_base_fee().unwrap(), base_fee);
+        }
+    }
+
+    /// A deployment freeze vote travels under control key `0` in bytes, and as its members, without
+    /// a `system`, in JSON. A vote with the members of both messages, or without a member, is refused;
+    /// one with neither a `system` nor a `duration` is refused as an unknown vote.
+    #[test]
+    fn test_freeze_vote_encoding() {
+        let rng = &mut TestRng::default();
+        let freeze = freeze_message(ACTION_FREEZE, 28_800, 5, 10);
+        let transaction = transaction_of(freeze, 2, rng);
+        let body = &transaction.builtin().unwrap().body;
+
+        // The control key follows the body version, the network, the genesis hash, the tag and the
+        // network ID of the vote. The action and the duration follow it.
+        let key_offset = 1 + 2 + 32 + 1 + 2;
+        let bytes = body.to_bytes_le().unwrap();
+        assert_eq!(bytes[key_offset], DEPLOYMENT_FREEZE_KEY);
+        assert_eq!(bytes[key_offset + 1], ACTION_FREEZE);
+        assert_eq!(bytes[key_offset + 2..key_offset + 6], 28_800u32.to_le_bytes());
+        assert_eq!(BuiltinBody::<CurrentNetwork>::from_bytes_le(&bytes).unwrap(), *body);
+        // Under the control key of a proof system the members are four bytes shorter, so the bytes do not parse.
+        let mut switch_key = bytes.clone();
+        switch_key[key_offset] = ProofSystem::Varuna.control_key();
+        assert!(BuiltinBody::<CurrentNetwork>::from_bytes_le(&switch_key).is_err());
+
+        // JSON and the string form carry the members of the message.
+        let json = serde_json::to_value(&transaction).unwrap();
+        assert_eq!(
+            json["builtin"]["body"]["vote"],
+            serde_json::json!({ "network_id": 0, "action": 1, "duration": 28_800, "nonce": 5, "expires": 10 })
+        );
+        assert!(transaction.to_string().contains("\"duration\":28800"));
+        assert_eq!(serde_json::from_value::<Transaction<CurrentNetwork>>(json.clone()).unwrap(), transaction);
+        // A vote that also names a system is read as a proof switch vote, which has no duration.
+        let mut both = json.clone();
+        both["builtin"]["body"]["vote"]["system"] = serde_json::json!("varuna");
+        assert!(serde_json::from_value::<Transaction<CurrentNetwork>>(both).is_err());
+        for member in ["network_id", "action", "duration", "nonce", "expires"] {
+            let mut missing = json.clone();
+            missing["builtin"]["body"]["vote"].as_object_mut().unwrap().remove(member);
+            let error = serde_json::from_value::<Transaction<CurrentNetwork>>(missing).unwrap_err().to_string();
+            // A vote with neither a `system` nor a `duration` is the message of no control.
+            assert_eq!(error.contains("Unknown protocol vote"), member == "duration", "{member}: {error}");
+        }
+        let mut extra = json.clone();
+        extra["builtin"]["body"]["vote"]["control"] = serde_json::json!(0);
+        assert!(serde_json::from_value::<Transaction<CurrentNetwork>>(extra).is_err());
     }
 }

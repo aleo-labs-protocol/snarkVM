@@ -24,7 +24,7 @@
 //! cover block 28, the first of the version.
 
 use super::{
-    test_deployment_freeze::{Env, outcome, sign_literal, small_program},
+    test_deployment_freeze::{self, Env, QUORUM, SHORT, outcome, sign_literal, small_program},
     test_signed_execution::{
         CreditsCall,
         assert_block_read_from_storage,
@@ -65,11 +65,6 @@ use snarkvm_synthesizer_process::aleo_protocol_controls::{
 
 /// The compute spend of a protocol vote with 0, 1, 40 and 64 entries.
 const PROTOCOL_VOTE_SPEND: [u64; 4] = [992, 3_692, 108_976, 173_767];
-
-/// The validators that hold exactly the quorum threshold.
-const QUORUM: [usize; 3] = [0, 1, 2];
-/// The validators that hold one microcredit below the quorum threshold.
-const SHORT: [usize; 3] = [0, 1, 3];
 
 /// Returns the first block height of the proof switch version.
 fn activation_height() -> u32 {
@@ -126,19 +121,12 @@ fn write_window(env: &Env, key: u8, window: FreezeWindow) {
 
 /// Writes `freeze[key]` and `nonce[key]` directly into committed state, bypassing every vote.
 fn write_control(env: &Env, key: u8, window: FreezeWindow, nonce: u64) {
-    write_window(env, key, window);
-    let program_id = protocol_controls_program_id::<CurrentNetwork>();
-    let nonce = Value::from(Plaintext::from(Literal::U64(U64::new(nonce))));
-    env.vm
-        .finalize_store()
-        .update_key_value(program_id, Identifier::from_str(NONCE_MAPPING).unwrap(), control_key(key), nonce)
-        .unwrap();
+    env.write_control(key, window, nonce)
 }
 
 /// Reads the committed `freeze[key]` and `nonce[key]`.
 fn read_control(env: &Env, key: u8) -> (Option<Value<CurrentNetwork>>, Option<Value<CurrentNetwork>>) {
-    let read = |mapping: &str| env.mapping(PROTOCOL_CONTROLS_PROGRAM_ID, mapping, control_key(key));
-    (read(FREEZE_MAPPING), read(NONCE_MAPPING))
+    env.read_control(key)
 }
 
 /// Asserts that ARC-48's `freeze[0u8]` and `nonce[0u8]` hold the given values.
@@ -175,22 +163,12 @@ fn entries(
     vote: &ProofSwitchVote,
     rng: &mut TestRng,
 ) -> Vec<(Address<CurrentNetwork>, Signature<CurrentNetwork>)> {
-    signers.iter().map(|index| (env.address(*index), sign_literal(&env.keys[*index], &vote.literal(), rng))).collect()
+    env.vote_entries(signers, &vote.literal(), rng)
 }
 
 /// Returns an unsigned `protocol_vote` body from validator `submitter`, valid for ten blocks.
 fn vote_body(env: &Env, submitter: usize, vote: ProtocolVote<CurrentNetwork>, salt: u8) -> BuiltinBody<CurrentNetwork> {
-    let block_store = env.vm.block_store();
-    BuiltinBody::new(
-        block_store.get_block_hash(0).unwrap().unwrap(),
-        block_store.current_state_root(),
-        env.height() + 11,
-        0,
-        [salt; 32],
-        env.address(submitter),
-        BuiltinAction::ProtocolVote(Box::new(vote)),
-    )
-    .unwrap()
+    env.vote_body(env.address(submitter), vote, salt)
 }
 
 /// Returns a signed `protocol_vote` built-in from validator `submitter` carrying `entries` over `vote`.
@@ -202,8 +180,7 @@ fn submit_entries(
     salt: u8,
     rng: &mut TestRng,
 ) -> Transaction<CurrentNetwork> {
-    let body = vote_body(env, submitter, ProtocolVote::new(vote, entries).unwrap(), salt);
-    Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &env.keys[submitter], rng).unwrap()).unwrap()
+    env.builtin_vote_with(&env.keys[submitter], vote, entries, salt, rng)
 }
 
 /// Returns a signed `protocol_vote` built-in from validator 0 carrying the signatures of `signers` over `vote`.
@@ -214,13 +191,12 @@ fn submit(
     salt: u8,
     rng: &mut TestRng,
 ) -> Transaction<CurrentNetwork> {
-    let entries = entries(env, signers, &vote, rng);
-    submit_entries(env, 0, vote, entries, salt, rng)
+    env.builtin_vote(signers, vote, salt, rng)
 }
 
 /// Returns the answer of `check_protocol_vote` on the vote of `transaction` for the env's next block.
 fn would_pass(env: &Env, transaction: &Transaction<CurrentNetwork>) -> bool {
-    env.vm.check_protocol_vote(transaction.protocol_vote().unwrap(), env.height() + 1).unwrap()
+    env.would_pass(transaction)
 }
 
 /// Returns a `credits.aleo/transfer_public` of 1 microcredit from validator `index` to itself, with
@@ -276,11 +252,7 @@ fn confirmed_of<'a>(
     block: &'a Block<CurrentNetwork>,
     transaction: &Transaction<CurrentNetwork>,
 ) -> &'a ConfirmedTransaction<CurrentNetwork> {
-    block
-        .transactions()
-        .iter()
-        .find(|confirmed| confirmed.to_unconfirmed_transaction_id().unwrap() == transaction.id())
-        .unwrap_or_else(|| panic!("Transaction {} is not confirmed in block {}", transaction.id(), block.height()))
+    test_deployment_freeze::confirmed(block, transaction)
 }
 
 /// Asserts that every permutation of `transactions` gives each transaction the outcome `expected`
@@ -416,7 +388,7 @@ fn test_proof_switch_vote_threshold_and_failures() {
         too_many.push((Address::try_from(&key).unwrap(), sign_literal(&key, &good.literal(), rng)));
     }
     assert!(ProtocolVote::new(good, too_many.clone()).is_err());
-    let body = vote_body(&env, 0, ProtocolVote { vote: good, entries: too_many }, 12);
+    let body = vote_body(&env, 0, ProtocolVote { vote: good.into(), entries: too_many }, 12);
     assert!(SignedBuiltin::sign_legacy(body, &env.keys[0], rng).is_err());
 
     // The quorum passes, submitted by a validator who did not sign. The vote is in its last valid

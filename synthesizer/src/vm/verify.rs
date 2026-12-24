@@ -21,6 +21,7 @@ use snarkvm_algorithms::{crypto_hash::Sha256Writer, snark::varuna::VarunaVersion
 use snarkvm_ledger_block::{Input, Output, Transition};
 use snarkvm_synthesizer_process::aleo_protocol_controls::{
     DEPLOYMENT_FREEZE_CONSENSUS_VERSION,
+    DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION,
     PROTOCOL_CONTROLS_PROGRAM_ID,
     is_built_in_program,
     protocol_controls_program_id,
@@ -188,16 +189,32 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         Ok(())
     }
 
-    /// Returns an error if `transaction` uses the built-in freeze program before
-    /// [`DEPLOYMENT_FREEZE_CONSENSUS_VERSION`]: if it has a transition of the program, including a
-    /// nested or dynamic call, or deploys a program that imports it.
+    /// Returns an error if `transaction` uses the built-in freeze program at a version that does not
+    /// allow the use.
     ///
+    /// Before [`DEPLOYMENT_FREEZE_CONSENSUS_VERSION`], a transaction is refused if it has a transition
+    /// of the program, including a nested or dynamic call, or deploys a program that imports it.
     /// Every process loads the program, but before that version a node must behave as one without it.
+    ///
+    /// From [`DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION`], a transaction is refused if it has a
+    /// transition of the program, including a nested or dynamic call: the deployment freeze vote is
+    /// a `protocol_vote` built-in transaction. A program may still import the program, to read its
+    /// mappings.
+    ///
     /// `consensus_version` is the version at the current tip.
     pub(super) fn ensure_protocol_controls_program_is_active(
         transaction: &Transaction<N>,
         consensus_version: ConsensusVersion,
     ) -> Result<()> {
+        if consensus_version >= DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION {
+            let program_id = protocol_controls_program_id::<N>();
+            ensure!(
+                transaction.transitions().all(|transition| transition.program_id() != &program_id),
+                "Transaction '{}' executes '{PROTOCOL_CONTROLS_PROGRAM_ID}', whose votes are 'protocol_vote' built-in transactions",
+                transaction.id()
+            );
+            return Ok(());
+        }
         if consensus_version >= DEPLOYMENT_FREEZE_CONSENSUS_VERSION {
             return Ok(());
         }
@@ -370,7 +387,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // Before the deployment freeze version, refuse a transaction that uses the built-in freeze
         // program. Like the other version gates in this function, this uses the version at the current
         // tip, so the program is usable from the block after the activation block, by which time the VM
-        // has initialized its mappings.
+        // has initialized its mappings. From the version of the built-in deployment freeze vote, refuse
+        // a transaction that executes the program. The first block of that version extends a tip
+        // before it, so it is the last block that may hold such a transaction.
         Self::ensure_protocol_controls_program_is_active(transaction, consensus_version)?;
 
         // Fetch all required stacks for transition checks once, and reuse them for static import checks.
