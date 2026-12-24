@@ -13,6 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod commitments_path;
+pub use commitments_path::*;
+
 mod helpers;
 pub use helpers::*;
 

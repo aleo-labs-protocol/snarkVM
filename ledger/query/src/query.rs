@@ -17,7 +17,7 @@ use crate::QueryTrait;
 
 use snarkvm_console::{
     network::prelude::*,
-    program::{ProgramID, StatePath},
+    program::{CommitmentsPath, ProgramID, StatePath},
     types::Field,
 };
 use snarkvm_ledger_block::Transaction;
@@ -200,7 +200,70 @@ impl<N: Network, B: BlockStorage<N>> QueryTrait<N> for Query<N, B> {
             Self::STATIC(query) => query.current_block_height_async().await,
         }
     }
+
+    /// Returns the current record commitments root.
+    fn current_commitments_root(&self) -> Result<Field<N>> {
+        match self {
+            Self::VM(_) => bail!("{VM_NO_COMMITMENTS_TREE}"),
+            Self::REST(query) => query.current_commitments_root(),
+            Self::STATIC(query) => query.current_commitments_root(),
+        }
+    }
+
+    /// Returns the current record commitments root.
+    #[cfg(feature = "async")]
+    async fn current_commitments_root_async(&self) -> Result<Field<N>> {
+        match self {
+            Self::VM(_) => bail!("{VM_NO_COMMITMENTS_TREE}"),
+            Self::REST(query) => query.current_commitments_root_async().await,
+            Self::STATIC(query) => query.current_commitments_root_async().await,
+        }
+    }
+
+    /// Returns a record commitments root, and the path of each of the given `commitment`s against it.
+    fn get_commitment_paths(&self, commitments: &[Field<N>]) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
+        match self {
+            Self::VM(_) => bail!("{VM_NO_COMMITMENTS_TREE}"),
+            Self::REST(query) => query.get_commitment_paths(commitments),
+            Self::STATIC(query) => query.get_commitment_paths(commitments),
+        }
+    }
+
+    /// Returns a record commitments root, and the path of each of the given `commitment`s against it.
+    #[cfg(feature = "async")]
+    async fn get_commitment_paths_async(
+        &self,
+        commitments: &[Field<N>],
+    ) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
+        match self {
+            Self::VM(_) => bail!("{VM_NO_COMMITMENTS_TREE}"),
+            Self::REST(query) => query.get_commitment_paths_async(commitments).await,
+            Self::STATIC(query) => query.get_commitment_paths_async(commitments).await,
+        }
+    }
+
+    /// Returns the number of record commitments in blocks up to and including `N::INCLUSION_UPGRADE_HEIGHT()`.
+    fn upgrade_leaf_index(&self) -> Result<u32> {
+        match self {
+            Self::VM(_) => bail!("{VM_NO_COMMITMENTS_TREE}"),
+            Self::REST(query) => query.upgrade_leaf_index(),
+            Self::STATIC(query) => query.upgrade_leaf_index(),
+        }
+    }
+
+    /// Returns the number of record commitments in blocks up to and including `N::INCLUSION_UPGRADE_HEIGHT()`.
+    #[cfg(feature = "async")]
+    async fn upgrade_leaf_index_async(&self) -> Result<u32> {
+        match self {
+            Self::VM(_) => bail!("{VM_NO_COMMITMENTS_TREE}"),
+            Self::REST(query) => query.upgrade_leaf_index_async().await,
+            Self::STATIC(query) => query.upgrade_leaf_index_async().await,
+        }
+    }
 }
+
+/// The error for a record commitments tree query on a local block store.
+const VM_NO_COMMITMENTS_TREE: &str = "A local block store does not serve the record commitments tree";
 
 impl<N: Network, B: BlockStorage<N>> Query<N, B> {
     /// Returns the transaction for the given transaction ID.
