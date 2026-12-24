@@ -70,7 +70,7 @@ fn account(rng: &mut TestRng) -> (CurrentKey, CurrentAddress) {
 }
 
 /// Returns a signed execution of `call` from `key`, valid for ten blocks from the env's next block.
-fn signed_execution(
+pub(super) fn signed_execution(
     env: &Env,
     key: &CurrentKey,
     call: &CurrentCall,
@@ -107,12 +107,12 @@ fn entries(env: &Env, name: &str) -> Vec<(Plaintext<CurrentNetwork>, Value<Curre
 }
 
 /// Returns the committed value of `credits.aleo/{name}[{address}]`.
-fn entry(env: &Env, name: &str, address: CurrentAddress) -> Option<Value<CurrentNetwork>> {
+pub(super) fn entry(env: &Env, name: &str, address: CurrentAddress) -> Option<Value<CurrentNetwork>> {
     env.mapping("credits.aleo", name, Plaintext::from(Literal::Address(address)))
 }
 
 /// Returns the value that `literal` spells.
-fn value(literal: &str) -> Option<Value<CurrentNetwork>> {
+pub(super) fn value(literal: &str) -> Option<Value<CurrentNetwork>> {
     Some(Value::from_str(literal).unwrap())
 }
 

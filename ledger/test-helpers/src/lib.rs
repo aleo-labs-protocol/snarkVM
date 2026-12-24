@@ -35,12 +35,18 @@ use console::{
 use snarkvm_algorithms::snark::varuna::VarunaVersion;
 use snarkvm_ledger_block::{
     Block,
+    BuiltinAction,
+    BuiltinBody,
     Deployment,
     Execution,
     Fee,
     Input,
     Output,
+    ProofSwitchVote,
+    ProofSystem,
+    ProtocolVote,
     Rejected,
+    SignedBuiltin,
     SignedCall,
     SignedExecution,
     SignedExecutionBody,
@@ -856,6 +862,55 @@ pub fn sample_set_validator_state_call(is_open: bool) -> SignedCall<CurrentNetwo
 #[inline]
 pub fn sample_transfer_public_call(recipient: Address<CurrentNetwork>, amount: u64) -> SignedCall<CurrentNetwork> {
     crate::sample_credits_call("transfer_public", vec![Literal::Address(recipient), Literal::U64(U64::new(amount))])
+}
+
+/// Samples a built-in transaction of `protocol_vote` from a random signer, with two entries, for a random genesis
+/// hash and global state root.
+#[inline]
+pub fn sample_builtin_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
+    let vote = ProofSwitchVote {
+        network_id: CurrentNetwork::ID,
+        system: ProofSystem::Varuna,
+        action: ProofSwitchVote::ACTION_DISABLE,
+        nonce: rng.random(),
+        expires: rng.random(),
+    };
+    let fields = vote.to_fields::<CurrentNetwork>().unwrap();
+    let entries = (0..2)
+        .map(|_| {
+            let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+            (Address::try_from(&key).unwrap(), key.sign(&fields, rng).unwrap())
+        })
+        .collect();
+    let genesis = Field::<CurrentNetwork>::rand(rng).into();
+    let state_root = Field::<CurrentNetwork>::rand(rng).into();
+    let action = BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(vote, entries).unwrap()));
+    crate::sample_builtin_transaction_of(genesis, state_root, action, rng)
+}
+
+/// Samples a built-in transaction of `action` from a random signer, for the given genesis hash and global state
+/// root. It expires at a random height of at least 1,000, and it pays a random priority fee and the minimum base fee.
+#[inline]
+pub fn sample_builtin_transaction_of(
+    genesis: <CurrentNetwork as Network>::BlockHash,
+    state_root: <CurrentNetwork as Network>::StateRoot,
+    action: BuiltinAction<CurrentNetwork>,
+    rng: &mut TestRng,
+) -> Transaction<CurrentNetwork> {
+    let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+    let expires_at = rng.random_range(1_000..u32::MAX);
+    let priority_fee = rng.random_range(0..1_000_000);
+    let body = BuiltinBody::new(
+        genesis,
+        state_root,
+        expires_at,
+        priority_fee,
+        rng.random(),
+        Address::try_from(&key).unwrap(),
+        action,
+    )
+    .unwrap();
+    Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, rng).unwrap()).unwrap()
 }
 
 /// Samples a signed execution of `credits.aleo/transfer_public` from a random signer to a random recipient, for

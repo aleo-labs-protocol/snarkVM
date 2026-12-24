@@ -89,6 +89,12 @@ impl<N: Network> Transaction<N> {
                 // Error if the transition ID was not found.
                 bail!("Transition ID not found in fee transaction");
             }
+            Self::Builtin(_, signed) => {
+                // The only leaf of a built-in transaction holds its intent field.
+                let intent = signed.body.intent_field()?;
+                ensure!(*id == intent, "Built-in transaction has no transition; expected the intent field");
+                Ok(TransactionLeaf::new_builtin(intent))
+            }
             Self::SignedExecution(_, signed) => {
                 // The only leaf of a signed execution holds its intent field.
                 let intent = signed.body.intent_field()?;
@@ -117,6 +123,8 @@ impl<N: Network> Transaction<N> {
             }
             // Compute the fee tree.
             Transaction::Fee(_, fee) => Self::fee_tree(fee),
+            // Compute the built-in tree.
+            Transaction::Builtin(_, signed) => Self::builtin_tree(&signed.body),
             // Compute the signed execution tree.
             Transaction::SignedExecution(_, signed) => Self::signed_execution_tree(&signed.body),
         }
@@ -199,6 +207,11 @@ impl<N: Network> Transaction<N> {
         let leaf = TransactionLeaf::new_fee(0u16, **fee.transition_id()).to_bits_le();
         // Compute the execution tree.
         N::merkle_tree_bhp::<TRANSACTION_DEPTH>(&[leaf])
+    }
+
+    /// Returns the Merkle tree for the given built-in body: one leaf holding its intent field.
+    pub fn builtin_tree(body: &BuiltinBody<N>) -> Result<TransactionTree<N>> {
+        Self::intent_tree(&TransactionLeaf::new_builtin(body.intent_field()?))
     }
 
     /// Returns the Merkle tree for the given signed execution body: one leaf holding its intent field.

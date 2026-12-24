@@ -429,6 +429,8 @@ fn run_test(test: &ProgramTest, genesis: &OnceLock<Genesis>) -> serde_yaml::Mapp
                             }
                             ConfirmedTransaction::AcceptedDeploy(..)
                             | ConfirmedTransaction::RejectedDeploy(..)
+                            | ConfirmedTransaction::AcceptedBuiltin(..)
+                            | ConfirmedTransaction::RejectedBuiltin(..)
                             | ConfirmedTransaction::AcceptedSignedExecution(..)
                             | ConfirmedTransaction::RejectedSignedExecution(..) => {
                                 unreachable!("expected an execution outcome")
