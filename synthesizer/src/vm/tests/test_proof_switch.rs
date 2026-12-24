@@ -25,7 +25,13 @@
 
 use super::{
     test_deployment_freeze::{Env, outcome, sign_literal, small_program},
-    test_signed_execution::{CreditsCall, assert_block_read_from_storage, assert_stored, speculate_with_spend_limit},
+    test_signed_execution::{
+        CreditsCall,
+        assert_block_read_from_storage,
+        assert_block_refused,
+        assert_stored,
+        speculate_with_spend_limit,
+    },
     test_signed_staking::{entry, signed_execution, value},
     *,
 };
@@ -42,9 +48,6 @@ use snarkvm_ledger_block::{
     ProtocolVote,
     Rejected,
     SignedBuiltin,
-    SignedExecution,
-    SignedExecutionBody,
-    Transactions,
 };
 use snarkvm_ledger_committee::{MIN_DELEGATOR_STAKE, MIN_VALIDATOR_STAKE};
 use snarkvm_synthesizer_process::aleo_protocol_controls::{
@@ -266,18 +269,8 @@ fn proven_transfer(env: &Env, index: usize, rng: &mut TestRng) -> Transaction<Cu
 
 /// Returns a signed `transfer_public` of 1 microcredit from validator `index` to itself.
 fn signed_transfer(env: &Env, index: usize, salt: u8, rng: &mut TestRng) -> Transaction<CurrentNetwork> {
-    let block_store = env.vm.block_store();
-    let body = SignedExecutionBody::new(
-        block_store.get_block_hash(0).unwrap().unwrap(),
-        block_store.current_state_root(),
-        env.height() + 11,
-        0,
-        [salt; 32],
-        env.address(index),
-        CreditsCall::TransferPublic { recipient: env.address(index), amount: 1 }.to_call(),
-    )
-    .unwrap();
-    Transaction::from_signed_execution(SignedExecution::sign_legacy(body, &env.keys[index], rng).unwrap()).unwrap()
+    let call = CreditsCall::TransferPublic { recipient: env.address(index), amount: 1 };
+    signed_execution(env, &env.keys[index], &call, salt, rng)
 }
 
 /// Returns the confirmed form of `transaction` in `block`.
@@ -290,36 +283,6 @@ fn confirmed_of<'a>(
         .iter()
         .find(|confirmed| confirmed.to_unconfirmed_transaction_id().unwrap() == transaction.id())
         .unwrap_or_else(|| panic!("Transaction {} is not confirmed in block {}", transaction.id(), block.height()))
-}
-
-/// Assembles a block from the given confirmed transactions, and returns the error messages of
-/// `check_speculate` and of `add_next_block` on it.
-fn block_errors(
-    env: &Env,
-    confirmed: Vec<ConfirmedTransaction<CurrentNetwork>>,
-    rng: &mut TestRng,
-) -> (String, String) {
-    let state = env.next_state();
-    let (ratifications, _, _, operations) =
-        env.vm.speculate(state, CurrentNetwork::BLOCK_TIME as i64, None, vec![], &None.into(), [].iter(), rng).unwrap();
-    let transactions = Transactions::from(&confirmed);
-    let (block, state) = env.block_from_parts(ratifications, transactions, vec![], operations, rng);
-    let check_error = env
-        .vm
-        .check_speculate(
-            state,
-            CurrentNetwork::BLOCK_TIME as i64,
-            block.ratifications(),
-            block.solutions(),
-            block.transactions(),
-            rng,
-        )
-        .unwrap_err()
-        .to_string();
-    let height = env.height();
-    let add_error = env.vm.add_next_block(&block).unwrap_err().to_string();
-    assert_eq!(env.height(), height);
-    (check_error, add_error)
 }
 
 /// Asserts that every permutation of `transactions` gives each transaction the outcome `expected`
@@ -608,7 +571,7 @@ fn test_proof_switch_consensus_rule() {
     // A block that accepts the execution is refused before its proof would be checked.
     let fee_operations = rejected.finalize_operations().clone();
     let forged = ConfirmedTransaction::accepted_execute(0, unproven.clone(), fee_operations.clone()).unwrap();
-    for error in <[String; 2]>::from(block_errors(&env, vec![forged], rng)) {
+    for error in assert_block_refused(&env, vec![forged], rng) {
         assert!(error.contains("accepts execution") && error.contains("while proofs are disabled"), "{error}");
     }
     // A block that rejects an execution with a proof fee is refused before the fee proof would be checked.
@@ -625,7 +588,7 @@ fn test_proof_switch_consensus_rule() {
         fee_operations,
     )
     .unwrap();
-    for error in <[String; 2]>::from(block_errors(&env, vec![forged], rng)) {
+    for error in assert_block_refused(&env, vec![forged], rng) {
         assert!(error.contains("not a signature while proofs are disabled"), "{error}");
     }
     // The block checker accepts the builder's block.
@@ -826,7 +789,7 @@ fn test_protocol_vote_starts_with_the_signed_execution_version() {
     let accepted = ConfirmedTransaction::accepted_builtin(0, vote.clone(), vec![operation; 3]).unwrap();
     let rejected = ConfirmedTransaction::rejected_builtin(0, vote.clone(), vec![operation]).unwrap();
     for forged in [accepted, rejected] {
-        let (_, add_error) = block_errors(&env, vec![forged], rng);
+        let [_, add_error] = assert_block_refused(&env, vec![forged], rng);
         assert!(add_error.contains("Built-in 'protocol_vote' transactions are inactive"), "{add_error}");
     }
     let block = env.add_block(&[vote.clone(), transfer.clone()], rng);
@@ -1602,7 +1565,7 @@ fn test_proof_switch_refuses_forged_deployment() {
 
     // A block that accepts the deployment is refused.
     let forged = ConfirmedTransaction::accepted_deploy(0, deployment.clone(), fee_operations.clone()).unwrap();
-    let (check_error, add_error) = block_errors(&env, vec![forged], rng);
+    let [check_error, add_error] = assert_block_refused(&env, vec![forged], rng);
     assert!(check_error.contains("accepts deployment"), "{check_error}");
     assert!(add_error.contains("accepts deployment") && add_error.contains("while proofs are disabled"), "{add_error}");
 
@@ -1627,7 +1590,7 @@ fn test_proof_switch_refuses_forged_deployment() {
         fee_operations,
     )
     .unwrap();
-    for error in <[String; 2]>::from(block_errors(&env, vec![forged], rng)) {
+    for error in assert_block_refused(&env, vec![forged], rng) {
         assert!(error.contains("not a signature while proofs are disabled"), "{error}");
     }
     assert!(!env.vm.contains_program(&ProgramID::from_str("proof_switch_forged.aleo").unwrap()));
@@ -1920,7 +1883,7 @@ fn test_protocol_vote_with_a_wrong_id_signature_or_domain_refused() {
         assert_eq!(outcome(&block, twin), "accepted");
         let operations = confirmed_of(&block, twin).finalize_operations().clone();
         let confirmed = ConfirmedTransaction::accepted_builtin(0, forged.clone(), operations).unwrap();
-        let (check_error, add_error) = block_errors(&env, vec![confirmed], rng);
+        let [check_error, add_error] = assert_block_refused(&env, vec![confirmed], rng);
         assert!(check_error.contains(expected_error), "{check_error}");
         assert!(add_error.contains(expected_error), "{add_error}");
     }
@@ -2022,6 +1985,6 @@ fn test_protocol_vote_unpayable_fee_aborted() {
     let vote = enable(&env);
     let unpayable = submit_entries(&env, submitter, vote, entries(&env, &QUORUM, &vote, rng), 3, rng);
     let rejected = ConfirmedTransaction::rejected_builtin(0, unpayable, vec![fee_debit]).unwrap();
-    let (check_error, add_error) = block_errors(&env, vec![rejected], rng);
+    let [check_error, add_error] = assert_block_refused(&env, vec![rejected], rng);
     assert!(!check_error.is_empty() && !add_error.is_empty());
 }
