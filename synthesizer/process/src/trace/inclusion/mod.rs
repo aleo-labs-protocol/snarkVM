@@ -572,6 +572,12 @@ mod tests {
     /// variable indexes and coefficients, but no values.
     const INCLUSION_V2_R1CS_DIGEST: &str = "b1e8ae4b62c2721e67efa46ddcaf10c48d14112e89b39d24032f3a166d87fc32";
 
+    /// Returns the hex of the structural digest of the constraint system of `sample`.
+    fn r1cs_digest(sample: &InclusionV2Assignment<CurrentNetwork>) -> Result<String> {
+        let digest = sample.to_circuit_r1cs::<AleoV0>()?.structural_digest(0, 0, 0);
+        Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
     /// Locks the size and the structure of the inclusion V2 circuit. The circuit must fit Varuna's 2^16 constraint
     /// and variable domains.
     ///
@@ -585,9 +591,7 @@ mod tests {
         let rng = &mut TestRng::default();
         for (num_leaves, leaf_index, is_global) in [(1, 0, true), (5, 3, true), (6, 5, false)] {
             let sample = sample_v2_assignment(num_leaves, leaf_index, is_global, rng)?;
-            let digest = sample.to_circuit_r1cs::<AleoV0>()?.structural_digest(0, 0, 0);
-            let digest = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-            assert_eq!(digest, INCLUSION_V2_R1CS_DIGEST, "R1CS digest");
+            assert_eq!(r1cs_digest(&sample)?, INCLUSION_V2_R1CS_DIGEST, "R1CS digest");
             let assignment = sample.to_circuit_assignment::<AleoV0>()?;
             assert!(is_satisfied(&assignment));
             let num_public = assignment.num_public();
@@ -630,7 +634,8 @@ mod tests {
     /// The keys are indexed from one sample: a global record in a tree of one leaf, with the upgrade check passed at
     /// an upgrade leaf index of zero. A proof of any other witness verifies against them only if its constraint
     /// system is the same. It is for a local spend with the check failed at the largest upgrade leaf index, a global
-    /// spend at a leaf index above 2^31, and the testnet circuit.
+    /// spend at a leaf index above 2^31, and the testnet circuit. The two spends also have the structural digest of
+    /// the key sample.
     #[test]
     fn test_inclusion_v2_r1cs_is_witness_independent() -> Result<()> {
         let rng = &mut TestRng::default();
@@ -651,8 +656,9 @@ mod tests {
             *local_tree.root(),
             false,
             u32::MAX,
-        )?
-        .to_circuit_assignment::<AleoV0>()?;
+        )?;
+        assert_eq!(r1cs_digest(&local)?, INCLUSION_V2_R1CS_DIGEST, "R1CS digest");
+        let local = local.to_circuit_assignment::<AleoV0>()?;
         assert!(is_satisfied(&local));
         compare_constraints(&key_sample, &local)?;
 
@@ -661,8 +667,9 @@ mod tests {
         let (path, root) = sample_commitments_path(commitment, 0x8000_0005, rng)?;
         let (gamma, serial_number) = sample_serial_number(commitment, rng)?;
         let high =
-            InclusionV2Assignment::new_global(path, commitment, gamma, serial_number, root, Field::rand(rng), true, 7)
-                .to_circuit_assignment::<AleoV0>()?;
+            InclusionV2Assignment::new_global(path, commitment, gamma, serial_number, root, Field::rand(rng), true, 7);
+        assert_eq!(r1cs_digest(&high)?, INCLUSION_V2_R1CS_DIGEST, "R1CS digest");
+        let high = high.to_circuit_assignment::<AleoV0>()?;
         assert!(is_satisfied(&high));
         compare_constraints(&key_sample, &high)?;
 
