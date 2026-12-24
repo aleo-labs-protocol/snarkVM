@@ -526,6 +526,14 @@ pub trait Network:
         bail!("{} cannot load its inclusion proving key against an SRS", Self::NAME)
     }
 
+    /// Sets the inclusion_v2 proving key to the key in `file`, read against `srs` so that it shares its powers. `file`
+    /// must be the shipped inclusion_v2 proving key file, which this checks by its size and checksum. Call it before
+    /// anything proves inclusion. Fails if the key is already set, if `file` is not the shipped file, or if `srs`
+    /// does not hold the powers the key needs. A failed load leaves the key unset.
+    fn load_inclusion_v2_proving_key(_file: &[u8], _srs: &UniversalParams<Self::PairingCurve>) -> Result<()> {
+        bail!("{} cannot load its inclusion_v2 proving key against an SRS", Self::NAME)
+    }
+
     #[cfg(not(feature = "wasm"))]
     /// Returns the `proving key` for the translation circuit.
     fn translation_credits_proving_key() -> &'static Arc<VarunaProvingKey<Self>>;
