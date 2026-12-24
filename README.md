@@ -8,15 +8,28 @@ The first V25 block accepts short identities, proof-less transfers, staking, pro
 
 A public transfer or staking transaction is a signed call to `credits.aleo` (variant 4). The body names the program, edition 0, function and up to 16 ordered plaintext inputs. The VM checks the allowlist, restrictions and input types, then evaluates the function with the payer as both signer and caller. A failed body pays nothing. The VM debits the public fee and runs the resulting future through the program’s finalize interpreter. A failed finalize keeps only the fee. Accepted and rejected receipts use tags 6 and 7. The only built-in (variant 3) is `protocol_vote`, with receipt tags 4 and 5.
 
-Legacy payers sign under `aleo/signed_execution/v1` for calls and `aleo/builtin/v1` for votes. Transaction leaves commit to the respective variant and the hash of `aleo/signed_execution/intent/v1` or `aleo/builtin/intent/v1` followed by the body. The VM uses the personalization `Aleo_Sig_PubCall` to new-identity calls, over the 65-byte signer followed by the body. Votes retain `Aleo_Sig_BuiltIn`. Call inputs use standard plaintext encoding, including literal 18 for a short identity. Only the signer, authorization and vote entries use address kind bytes here.
+Legacy payers sign under `aleo/signed_execution/v1` for calls and `aleo/builtin/v1` for votes. Transaction leaves commit to the respective variant and the hash of `aleo/signed_execution/intent/v1` or `aleo/builtin/intent/v1` followed by the body. The VM uses the personalization `Aleo_Sig_PubCall` for new-identity calls, over the 65-byte signer followed by the body. Votes retain `Aleo_Sig_BuiltIn`. Call inputs use standard plaintext encoding, including literal 18 for a short identity. Only the signer, authorization and vote entries use address kind bytes here.
 
-Both kinds of address can send and receive public credits through `transfer_public`. V25 prices every address at 65 bytes in finalize. The transfer charge is 1,596 microcredits, plus storage and 1,000 for authorization. A legacy transfer occupies 425 bytes and costs at least 3,021 microcredits. An ML-DSA-65 transfer between short identities occupies 5,722 bytes and costs at least 9,144 microcredits. The 2,730-microcredit ARC-53 fixture checks wire compatibility only.
+A wallet should quote `transfer_public` with the actual payer scheme and recipient. From V25, finalize prices both kinds of address at 65 bytes. Each transfer costs 1,596 microcredits for finalize and 1,000 for authorization, plus storage. For a signed transaction of `n` bytes, storage costs `max(n, floor(n² / 5000))` microcredits.
+
+| Payer | Recipient | Bytes | Storage | Minimum fee (microcredits) |
+| --- | --- | ---: | ---: | ---: |
+| Legacy | Legacy | 425 | 425 | 3,021 |
+| Legacy | Short | 458 | 458 | 3,054 |
+| P-521 | Legacy | 627 | 627 | 3,223 |
+| P-521 | Short | 660 | 660 | 3,256 |
+| ML-DSA-65 | Legacy | 5,689 | 6,472 | 9,068 |
+| ML-DSA-65 | Short | 5,722 | 6,548 | 9,144 |
+
+The 2,730 and approximately 8,850 microcredit examples in [ARC-54](https://github.com/aleo-labs-protocol/ARCs/tree/master/arc-0054#signed-transactions) use the lower finalize cost. The [wire tests](ledger/block/tests/builtin_transfer.rs) preserve the original ARC-53 fixture and check the V25 minimum separately.
 
 The other permitted functions are `bond_validator`, `bond_public`, `unbond_public`, `claim_unbond_public` and `set_validator_state`. Delegators can choose a validator and a withdrawal address of either kind. The program permits delegating before the validator registers. An existing position can be topped up with the same validator and withdrawal destination. The withdrawal authority can unbond, a validator's withdrawal authority can force an exit, and anyone can submit a matured claim. Proceeds always go to the registered withdrawal destination.
 
 The V25 finalize charges in microcredits are 5,943 for `bond_validator`, 5,211 for `bond_public`, 11,245 for `unbond_public`, 1,920 for `claim_unbond_public` and 859 for `set_validator_state`. A 456-byte legacy delegation costs 6,667 microcredits including storage and authorization. A vote costs 24,820 compute units plus 67,490 per legacy signature, 115,000 per ML-DSA-65 signature and 540,000 per P-521 signature. Divide the sum by 25 and round down to get the finalize cost in microcredits.
 
-Changing validator keys creates a new validator. Unbond the old stake, wait for maturity and claim the funds. Transfer the credits to the new identity and submit a fresh `bond_validator`. Each delegator must also unbond, wait, claim and delegate again. Commission and voting weight do not carry over. Operators should stagger exits so the remaining validators can still reach quorum.
+A new validator key creates a separate staking position. The operator unbonds, waits for maturity, claims, funds the new identity and calls `bond_validator` with the chosen commission. Stagger exits so the current and recent committees can still reach quorum.
+
+When the old validator leaves the committee, its delegators stop earning rewards. Their balances stay bonded to the old address. The exit does not start their unbonding period. Each delegator must unbond, wait until the height in `unbonding`, claim to the registered withdrawal address and delegate again. A new `bond_public` cannot redirect an existing position. The delegator can keep the same wallet.
 
 ## Identity and signing
 
@@ -36,7 +49,7 @@ Wallets supply the receive hash. For scheme 1, the wallet manages the independen
 
 An external signer can request the digest with `ShortIdentity::signing_digest`. Use `IdentitySignature::from_parts` to assemble the response, then verify it against the expected identity, context and message. The lowercase `signid1` text form is provisional.
 
-A signer hashes the short identity followed by the message with a separate personalization for each use. ML-DSA-65 signs the digest with an empty context. P-521 uses SHA-512. The local signer produces low-S signatures. Both valid S forms verify under the same ARC-51 checks. A built-in transaction ID covers the body and stays the same for either signature.
+A signer hashes the short identity followed by the message with a separate personalization for each use. ML-DSA-65 signs the digest with an empty context. P-521 uses SHA-512. The local signer produces low-S signatures. Both valid S forms verify under the same ARC-51 checks. Changing the payer signature alone preserves the transaction ID. A validator endorsement is part of the vote body, so changing it changes the ID.
 
 A standalone identity signature carries the scheme, the signing public key, the receive hash and the signature bytes. The signature occupies 5,326 bytes for ML-DSA-65 and 264 bytes for P-521. P-521 is a classical option. Validators use the same format for proposals, endorsements, votes and handshakes. A verifier derives the identity from the key and receive hash before checking the signature. Votes use the committed committee and batches use the committee for their round.
 
@@ -57,7 +70,8 @@ A subdag with one typed certificate uses version 2. With two or more it uses ver
 For a proof switch, all voters approve the same five values. Legacy validators sign the five field elements of the ARC-53 literal with members in this order — `aleo_proof_switch: true`, `network_id: u16`, `system: 'varuna'`, `action: u8`, `nonce: u64`, `expires: u32`. New identities sign the 17 bytes starting at the function tag in the transaction. The count and entries follow the signed message.
 
 ```text
-vote            = network_id (u16) || system (u8) || action (u8) || nonce (u64) || expires (u32)
+vote            = network_id (u16) || 0x01 || action (u8) || nonce (u64) || expires (u32)                 # Varuna
+                | network_id (u16) || 0x00 || action (u8) || duration (u32) || nonce (u64) || expires (u32) # freeze or thaw
 message         = 0x0c || vote
 voter_digest    = BLAKE2b-512["Aleo_Sig_VoteMsg"](voter_short || message)
 arguments       = vote || count (u8) || entries
@@ -71,11 +85,19 @@ The short form in a digest is exactly 65 bytes, including the version byte. The 
 
 Keep legacy validator keys separate from general message signing. The legacy vote has no separate signing domain. Its five fields can also encode a 136-byte message.
 
-The Varuna system byte is 1. Actions 1 and 2 disable and enable proofs. The deployment freeze instead uses control byte 0 and actions 1 and 2 for freeze and thaw. It inserts a little-endian u32 duration between action and nonce, giving a 21-byte identity message including the tag. Legacy validators sign the unchanged ARC-48 literal. The controls have separate nonces. Once the tip reaches V25, the VM refuses executions of `submit_votes`. The expiry is exclusive. The [wire test](ledger/block/tests/builtin_transfer.rs) checks `0c010001010000000000000000a4010000` for a disable vote on network 1 with nonce 0 and expiry 420. A vote can carry up to 64 entries. With 64 legacy entries and a legacy payer it occupies 10,669 bytes. Forty ML-DSA-65 entries alone occupy 215,680 bytes.
+The Varuna system byte is 1. Actions 1 and 2 disable and enable proofs. The deployment freeze instead uses control byte 0 and actions 1 and 2 for freeze and thaw. Both freeze and thaw include a little-endian u32 duration between action and nonce. Thaw uses zero. Both messages occupy 21 bytes including the tag. Legacy validators sign the unchanged ARC-48 literal. The controls have separate nonces. Once the tip reaches V25, the VM refuses executions of `submit_votes`. The expiry is exclusive. The [wire tests](ledger/block/tests/builtin_transfer.rs) check these little-endian messages for network 1 and expiry 420.
+
+| Control | Nonce | Duration | Message bytes before hashing |
+| --- | ---: | ---: | --- |
+| Disable Varuna | 0 | Omitted | `0c010001010000000000000000a4010000` |
+| Freeze | 7 | 61 | `0c010000013d0000000700000000000000a4010000` |
+| Thaw | 7 | 0 | `0c01000002000000000700000000000000a4010000` |
+
+A vote can carry up to 64 entries. With 64 legacy entries and a legacy payer it occupies 10,669 bytes. Forty ML-DSA-65 entries alone occupy 215,680 bytes.
 
 ## Programs and private value
 
-Finalize code can store, compare, hash and commit to short identityes, including in compound values. Old-pool proof inputs and outputs, callers, signers and record owners remain legacy. Conversions that require a curve point and legacy fixed-width serialization reject short identities. Existing program identifiers are unchanged.
+Finalize code can store, compare, hash and commit to short identities, including in compound values. Old-pool proof inputs and outputs, callers, signers and record owners remain legacy. Conversions that require a curve point and legacy fixed-width serialization reject short identities. Existing program identifiers are unchanged.
 
 V25 checks new declarations against the largest public encoding, including 520 bits per address and type and length metadata. A struct member must fit in 65,535 bits. For an address array the size is `34 + n × (16 + 26 + 520)` bits. A new member can hold 116 addresses. An upgrade can retain a larger pre-V25 declaration because the VM checks that its layout is unchanged. New declarations that reuse it must pass the V25 check. Existing raw size, nesting and runtime limits still apply.
 
