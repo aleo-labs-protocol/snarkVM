@@ -221,8 +221,7 @@ pub enum TransitionOutputMap {
 #[non_exhaustive]
 pub enum TransactionMap {
     ID = DataID::TransactionIDMap as u16,
-    SignedExecution = DataID::TransactionSignedExecutionMap as u16,
-    Builtin = DataID::TransactionBuiltinMap as u16,
+    SignedTransaction = DataID::TransactionSignedTransactionMap as u16,
 }
 
 /// The RocksDB map prefix for transition-related entries.
@@ -412,11 +411,8 @@ enum DataID {
     ProgramKeyHistoryMap,
     ProgramHistoryRangeMap,
 
-    // Signed executions, keyed by transaction ID.
-    TransactionSignedExecutionMap,
-
-    // Built-in transactions, keyed by transaction ID.
-    TransactionBuiltinMap,
+    // Signed transactions (built-in transactions and signed executions), keyed by transaction ID.
+    TransactionSignedTransactionMap,
 
     // Testing
     #[cfg(test)]
