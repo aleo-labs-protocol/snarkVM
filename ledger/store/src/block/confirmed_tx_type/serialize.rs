@@ -46,6 +46,18 @@ impl<N: Network> Serialize for ConfirmedTxType<N> {
                     confirmed_tx_type.serialize_field("rejected", rejected)?;
                     confirmed_tx_type.end()
                 }
+                Self::AcceptedSignedExecution(index) => {
+                    let mut confirmed_tx_type = serializer.serialize_struct("ConfirmedTxType", 2)?;
+                    confirmed_tx_type.serialize_field("type", "AcceptedSignedExecution")?;
+                    confirmed_tx_type.serialize_field("index", index)?;
+                    confirmed_tx_type.end()
+                }
+                Self::RejectedSignedExecution(index) => {
+                    let mut confirmed_tx_type = serializer.serialize_struct("ConfirmedTxType", 2)?;
+                    confirmed_tx_type.serialize_field("type", "RejectedSignedExecution")?;
+                    confirmed_tx_type.serialize_field("index", index)?;
+                    confirmed_tx_type.end()
+                }
             },
             false => ToBytesSerializer::serialize_with_size_encoding(self, serializer),
         }
@@ -84,6 +96,14 @@ impl<'de, N: Network> Deserialize<'de> for ConfirmedTxType<N> {
                             .map_err(de::Error::custom)?;
                         Ok(Self::RejectedExecute(index, rejected))
                     }
+                    "AcceptedSignedExecution" => Ok(Self::AcceptedSignedExecution(
+                        DeserializeExt::take_from_value::<D>(&mut confirmed_tx_type, "index")
+                            .map_err(de::Error::custom)?,
+                    )),
+                    "RejectedSignedExecution" => Ok(Self::RejectedSignedExecution(
+                        DeserializeExt::take_from_value::<D>(&mut confirmed_tx_type, "index")
+                            .map_err(de::Error::custom)?,
+                    )),
                     _ => Err(de::Error::custom(error("Invalid confirmed transaction type"))),
                 }
             }
