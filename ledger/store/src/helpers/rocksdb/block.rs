@@ -19,7 +19,7 @@ use crate::{
     ConfirmedTxType,
     TransactionStore,
     TransitionStore,
-    block::{BLOCK_TREE_CACHE_PREFIX, block_tree_cache_path},
+    block::{BLOCK_TREE_CACHE_PREFIX, CommitmentsMapsWrite, block_tree_cache_path},
     helpers::{
         rocksdb::{
             BlockMap,
@@ -82,6 +82,16 @@ pub struct BlockDB<N: Network> {
     rejected_deployment_or_execution_map: DataMap<Field<N>, Rejected<N>>,
     /// The block metadata map.
     block_metadata_map: DataMap<BlockMetadataKey, Vec<u8>>,
+    /// The commitment leaf map.
+    commitment_leaf_map: DataMap<u32, Field<N>>,
+    /// The commitment count map.
+    commitment_count_map: DataMap<u32, u64>,
+    /// The commitments root map.
+    commitments_root_map: DataMap<u32, Field<N>>,
+    /// The reverse commitments root map.
+    reverse_commitments_root_map: DataMap<Field<N>, u32>,
+    /// The reverse commitment leaf map.
+    reverse_commitment_leaf_map: DataMap<Field<N>, u32>,
     /// The transaction store.
     transaction_store: TransactionStore<N, TransactionDB<N>>,
 }
@@ -108,6 +118,11 @@ impl<N: Network> BlockStorage<N> for BlockDB<N> {
     type ConfirmedTransactionsMap = DataMap<N::TransactionID, (N::BlockHash, ConfirmedTxType<N>, Vec<FinalizeOperation<N>>)>;
     type RejectedDeploymentOrExecutionMap = DataMap<Field<N>, Rejected<N>>;
     type BlockMetadataMap = DataMap<BlockMetadataKey, Vec<u8>>;
+    type CommitmentLeafMap = DataMap<u32, Field<N>>;
+    type CommitmentCountMap = DataMap<u32, u64>;
+    type CommitmentsRootMap = DataMap<u32, Field<N>>;
+    type ReverseCommitmentsRootMap = DataMap<Field<N>, u32>;
+    type ReverseCommitmentLeafMap = DataMap<Field<N>, u32>;
     type TransactionStorage = TransactionDB<N>;
     type TransitionStorage = TransitionDB<N>;
 
@@ -137,7 +152,12 @@ impl<N: Network> BlockStorage<N> for BlockDB<N> {
             rejected_or_aborted_transaction_id_map: internal::RocksDB::open_map(N::ID, storage.clone(), MapID::Block(BlockMap::RejectedOrAbortedTransactionID))?,
             confirmed_transactions_map: internal::RocksDB::open_map(N::ID, storage.clone(), MapID::Block(BlockMap::ConfirmedTransactions))?,
             rejected_deployment_or_execution_map: internal::RocksDB::open_map(N::ID, storage.clone(), MapID::Block(BlockMap::RejectedDeploymentOrExecution))?,
-            block_metadata_map: internal::RocksDB::open_map(N::ID, storage, MapID::Block(BlockMap::Metadata))?,
+            block_metadata_map: internal::RocksDB::open_map(N::ID, storage.clone(), MapID::Block(BlockMap::Metadata))?,
+            commitment_leaf_map: internal::RocksDB::open_map(N::ID, storage.clone(), MapID::Block(BlockMap::CommitmentLeaf))?,
+            commitment_count_map: internal::RocksDB::open_map(N::ID, storage.clone(), MapID::Block(BlockMap::CommitmentCount))?,
+            commitments_root_map: internal::RocksDB::open_map(N::ID, storage.clone(), MapID::Block(BlockMap::CommitmentsRoot))?,
+            reverse_commitments_root_map: internal::RocksDB::open_map(N::ID, storage.clone(), MapID::Block(BlockMap::ReverseCommitmentsRoot))?,
+            reverse_commitment_leaf_map: internal::RocksDB::open_map(N::ID, storage, MapID::Block(BlockMap::ReverseCommitmentLeaf))?,
             transaction_store,
         })
     }
@@ -253,6 +273,23 @@ impl<N: Network> BlockStorage<N> for BlockDB<N> {
         self.block_metadata_map.put_outside_batch(&key, &value)
     }
 
+    fn record_commitments_counter(&self) -> Box<dyn FnOnce() -> usize + '_> {
+        // A count over all records takes time proportional to their number, so it counts a snapshot.
+        Box::new(self.transaction_store.transition_store().output_store().record_map().len_at_snapshot())
+    }
+
+    fn write_commitments_outside_batch(&self, write: CommitmentsMapsWrite<N>) -> Result<()> {
+        let mut batch = rocksdb::WriteBatch::default();
+        self.commitment_leaf_map.add_to_write_batch(&mut batch, write.leaves)?;
+        self.reverse_commitment_leaf_map.add_to_write_batch(&mut batch, write.leaf_indexes)?;
+        self.commitment_count_map.add_to_write_batch(&mut batch, write.counts)?;
+        self.commitments_root_map.add_to_write_batch(&mut batch, write.roots)?;
+        self.reverse_commitments_root_map.add_to_write_batch(&mut batch, write.first_heights)?;
+        self.block_metadata_map
+            .add_to_write_batch(&mut batch, write.watermark.map(|value| (BlockMetadataKey::CommitmentsTree, value)))?;
+        self.commitment_leaf_map.write_outside_batch(batch)
+    }
+
     fn background_error_count(&self) -> u64 {
         // Any map can be used to retrieve the common RocksDB instance.
         self.id_map().background_error_count()
@@ -266,6 +303,31 @@ impl<N: Network> BlockStorage<N> for BlockDB<N> {
     /// Returns the block metadata map.
     fn block_metadata_map(&self) -> &Self::BlockMetadataMap {
         &self.block_metadata_map
+    }
+
+    /// Returns the commitment leaf map.
+    fn commitment_leaf_map(&self) -> &Self::CommitmentLeafMap {
+        &self.commitment_leaf_map
+    }
+
+    /// Returns the commitment count map.
+    fn commitment_count_map(&self) -> &Self::CommitmentCountMap {
+        &self.commitment_count_map
+    }
+
+    /// Returns the commitments root map.
+    fn commitments_root_map(&self) -> &Self::CommitmentsRootMap {
+        &self.commitments_root_map
+    }
+
+    /// Returns the reverse commitments root map.
+    fn reverse_commitments_root_map(&self) -> &Self::ReverseCommitmentsRootMap {
+        &self.reverse_commitments_root_map
+    }
+
+    /// Returns the reverse commitment leaf map.
+    fn reverse_commitment_leaf_map(&self) -> &Self::ReverseCommitmentLeafMap {
+        &self.reverse_commitment_leaf_map
     }
 
     /// Returns the transaction store.

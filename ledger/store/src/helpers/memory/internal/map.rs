@@ -476,6 +476,23 @@ impl<
         map.retain(|_, value| retain(value));
         Ok((map.len(), before - map.len()))
     }
+
+    /// Applies `operations` now, outside the atomic batch, whether or not one is in progress: each writes
+    /// its value, or removes its key if the value is `None`.
+    pub(crate) fn write_outside_batch(&self, operations: impl IntoIterator<Item = (K, Option<V>)>) -> Result<()> {
+        let operations = operations
+            .into_iter()
+            .map(|(key, value)| Ok((bincode::serialize(&key)?, value)))
+            .collect::<Result<Vec<_>>>()?;
+        let mut map = self.map.write();
+        for (key, value) in operations {
+            match value {
+                Some(value) => map.insert(key, value),
+                None => map.remove(&key),
+            };
+        }
+        Ok(())
+    }
 }
 
 impl<

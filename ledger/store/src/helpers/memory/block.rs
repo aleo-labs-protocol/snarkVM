@@ -19,6 +19,7 @@ use crate::{
     ConfirmedTxType,
     TransactionStore,
     TransitionStore,
+    block::CommitmentsMapsWrite,
     helpers::{
         memory::{MemoryMap, TransactionMemory, TransitionMemory},
         traits::MapRead,
@@ -72,6 +73,16 @@ pub struct BlockMemory<N: Network> {
     rejected_deployment_or_execution_map: MemoryMap<Field<N>, Rejected<N>>,
     /// The block metadata map.
     block_metadata_map: MemoryMap<BlockMetadataKey, Vec<u8>>,
+    /// The commitment leaf map.
+    commitment_leaf_map: MemoryMap<u32, Field<N>>,
+    /// The commitment count map.
+    commitment_count_map: MemoryMap<u32, u64>,
+    /// The commitments root map.
+    commitments_root_map: MemoryMap<u32, Field<N>>,
+    /// The reverse commitments root map.
+    reverse_commitments_root_map: MemoryMap<Field<N>, u32>,
+    /// The reverse commitment leaf map.
+    reverse_commitment_leaf_map: MemoryMap<Field<N>, u32>,
     /// The transaction store.
     transaction_store: TransactionStore<N, TransactionMemory<N>>,
 }
@@ -98,6 +109,11 @@ impl<N: Network> BlockStorage<N> for BlockMemory<N> {
     type ConfirmedTransactionsMap = MemoryMap<N::TransactionID, (N::BlockHash, ConfirmedTxType<N>, Vec<FinalizeOperation<N>>)>;
     type RejectedDeploymentOrExecutionMap = MemoryMap<Field<N>, Rejected<N>>;
     type BlockMetadataMap = MemoryMap<BlockMetadataKey, Vec<u8>>;
+    type CommitmentLeafMap = MemoryMap<u32, Field<N>>;
+    type CommitmentCountMap = MemoryMap<u32, u64>;
+    type CommitmentsRootMap = MemoryMap<u32, Field<N>>;
+    type ReverseCommitmentsRootMap = MemoryMap<Field<N>, u32>;
+    type ReverseCommitmentLeafMap = MemoryMap<Field<N>, u32>;
     type TransactionStorage = TransactionMemory<N>;
     type TransitionStorage = TransitionMemory<N>;
 
@@ -127,6 +143,11 @@ impl<N: Network> BlockStorage<N> for BlockMemory<N> {
             confirmed_transactions_map: MemoryMap::default(),
             rejected_deployment_or_execution_map: MemoryMap::default(),
             block_metadata_map: MemoryMap::default(),
+            commitment_leaf_map: MemoryMap::default(),
+            commitment_count_map: MemoryMap::default(),
+            commitments_root_map: MemoryMap::default(),
+            reverse_commitments_root_map: MemoryMap::default(),
+            reverse_commitment_leaf_map: MemoryMap::default(),
             transaction_store,
         })
     }
@@ -221,9 +242,44 @@ impl<N: Network> BlockStorage<N> for BlockMemory<N> {
         &self.block_metadata_map
     }
 
+    /// Returns the commitment leaf map.
+    fn commitment_leaf_map(&self) -> &Self::CommitmentLeafMap {
+        &self.commitment_leaf_map
+    }
+
+    /// Returns the commitment count map.
+    fn commitment_count_map(&self) -> &Self::CommitmentCountMap {
+        &self.commitment_count_map
+    }
+
+    /// Returns the commitments root map.
+    fn commitments_root_map(&self) -> &Self::CommitmentsRootMap {
+        &self.commitments_root_map
+    }
+
+    /// Returns the reverse commitments root map.
+    fn reverse_commitments_root_map(&self) -> &Self::ReverseCommitmentsRootMap {
+        &self.reverse_commitments_root_map
+    }
+
+    /// Returns the reverse commitment leaf map.
+    fn reverse_commitment_leaf_map(&self) -> &Self::ReverseCommitmentLeafMap {
+        &self.reverse_commitment_leaf_map
+    }
+
     /// Keeps only the certificate rows whose value `retain` accepts.
     fn retain_certificate_indexes(&self, retain: impl Fn(&(u32, u64)) -> bool + Sync) -> Result<(usize, usize)> {
         self.certificate_map.retain_all(retain)
+    }
+
+    fn write_commitments_outside_batch(&self, write: CommitmentsMapsWrite<N>) -> Result<()> {
+        // The leaves go before their indexes, the counts and the roots, and the watermark last, as in a batch.
+        self.commitment_leaf_map.write_outside_batch(write.leaves)?;
+        self.reverse_commitment_leaf_map.write_outside_batch(write.leaf_indexes)?;
+        self.commitment_count_map.write_outside_batch(write.counts)?;
+        self.commitments_root_map.write_outside_batch(write.roots)?;
+        self.reverse_commitments_root_map.write_outside_batch(write.first_heights)?;
+        self.block_metadata_map.write_outside_batch(write.watermark.map(|value| (BlockMetadataKey::CommitmentsTree, value)))
     }
 
     /// Returns the transaction store.
