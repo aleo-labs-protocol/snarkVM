@@ -1137,9 +1137,9 @@ mod tests {
         Ok(())
     }
 
-    /// Returns the variables of `assignment`, other than the constant one, whose value plus one leaves satisfied every
-    /// constraint that mentions them. Every variable must be in a constraint. A free private variable must be the
-    /// inverse witness of the check that the walk reaches `root`.
+    /// Returns the variables of `assignment`, other than the constant one, whose value plus one or minus one leaves
+    /// satisfied every constraint that mentions them. Every variable must be in a constraint. A free private variable
+    /// must be the inverse witness of the check that the walk reaches `root`.
     fn free_variables(
         assignment: &circuit::Assignment<<CurrentNetwork as Environment>::Field>,
         root: Field<CurrentNetwork>,
@@ -1182,15 +1182,18 @@ mod tests {
                 Index::Public(i) => public[i] += delta,
                 Index::Private(i) => private[i] += delta,
             };
-            bump(&mut public, &mut private, F::one());
-            let evaluate = |row: &[(F, Index)]| {
-                row.iter().fold(F::zero(), |sum, (coefficient, index)| match index {
-                    Index::Public(i) => sum + *coefficient * public[*i],
-                    Index::Private(i) => sum + *coefficient * private[*i],
-                })
-            };
-            let is_free = uses(&index).iter().all(|&i| evaluate(&cs.a[i]) * evaluate(&cs.b[i]) == evaluate(&cs.c[i]));
-            bump(&mut public, &mut private, -F::one());
+            let mut is_free = false;
+            for delta in [F::one(), -F::one()] {
+                bump(&mut public, &mut private, delta);
+                let evaluate = |row: &[(F, Index)]| {
+                    row.iter().fold(F::zero(), |sum, (coefficient, index)| match index {
+                        Index::Public(i) => sum + *coefficient * public[*i],
+                        Index::Private(i) => sum + *coefficient * private[*i],
+                    })
+                };
+                is_free |= uses(&index).iter().all(|&i| evaluate(&cs.a[i]) * evaluate(&cs.b[i]) == evaluate(&cs.c[i]));
+                bump(&mut public, &mut private, -delta);
+            }
             if !is_free {
                 continue;
             }
@@ -1226,6 +1229,11 @@ mod tests {
     ///   root of a local spend. `Field::ternary` enforces `is_global * (commitments_root - local_commitments_root) =
     ///   root - local_commitments_root`, in which the unselected root cancels. The verifier fixes both roots.
     ///
+    /// The test moves each variable up by one and down by one, and a variable is bound if both moves leave a constraint
+    /// unsatisfied. Every `Boolean` carries `(1 - b) * b = 0`, so a set bit that moves up fails that constraint
+    /// whatever else reads it. The move down flips a set bit, and the move up flips a clear bit. The samples have odd
+    /// and even leaf indexes.
+    ///
     /// The test changes one variable at a time, so it shows only that each variable is bound by its own constraints.
     /// It does not show soundness: a prover who changes several variables together, for example a sibling of a local
     /// spend above `LOCAL_COMMITMENTS_DEPTH` and the nodes it reaches, may still satisfy the circuit, as
@@ -1245,7 +1253,7 @@ mod tests {
         let local = sample_v2_assignment(6, 5, false, rng)?.to_circuit_assignment::<AleoV0>()?;
         let local_root = Field::new(local.public_inputs()[2].value());
         for (name, (assignment, root, is_global)) in [
-            ("credits.aleo/transfer_private", global("credits.aleo", "transfer_private", upgrade_leaf_index + 5, rng)?),
+            ("credits.aleo/transfer_private", global("credits.aleo", "transfer_private", upgrade_leaf_index + 6, rng)?),
             ("credits.aleo/upgrade", global("credits.aleo", "upgrade", upgrade_leaf_index - 5, rng)?),
             ("token.aleo/transfer", global("token.aleo", "transfer", 3, rng)?),
             ("local", (local, local_root, false)),
