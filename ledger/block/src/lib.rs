@@ -689,14 +689,26 @@ pub mod test_helpers {
         })
     }
 
-    /// Returns the shipped genesis block, or `None` under `dev-network`, whose genesis targets reject it.
+    /// The coinbase target of the shipped mainnet and testnet genesis blocks.
+    const SHIPPED_GENESIS_COINBASE_TARGET: u64 = (1u64 << 29) - 1;
+    /// The proof target of the shipped mainnet and testnet genesis blocks.
+    const SHIPPED_GENESIS_PROOF_TARGET: u64 = 1u64 << 27;
+
+    /// Returns `true` if the genesis targets of `N` are those of the shipped genesis blocks. `dev-network`
+    /// lowers them, and a shipped genesis block then fails to decode.
+    pub(crate) fn has_shipped_genesis_targets<N: Network>() -> bool {
+        N::GENESIS_COINBASE_TARGET == SHIPPED_GENESIS_COINBASE_TARGET
+            && N::GENESIS_PROOF_TARGET == SHIPPED_GENESIS_PROOF_TARGET
+    }
+
+    /// Returns the shipped genesis block, or `None` if the genesis targets reject it, as under `dev-network`.
     pub(crate) fn shipped_genesis_block() -> Option<Block<CurrentNetwork>> {
         let block = Block::read_le(CurrentNetwork::genesis_bytes());
-        // `dev-network` lowers the consensus heights and the genesis targets together.
-        if CurrentNetwork::CONSENSUS_VERSION_HEIGHTS() == &CurrentNetwork::_CONSENSUS_VERSION_HEIGHTS {
-            Some(block.expect("a build without dev-network must decode the shipped genesis block"))
+        if has_shipped_genesis_targets::<CurrentNetwork>() {
+            Some(block.expect("a build with the shipped genesis targets must decode the shipped genesis block"))
         } else {
-            let error = block.expect_err("a dev-network build must reject the shipped genesis block").to_string();
+            let error = block.expect_err("a build with other genesis targets must reject the shipped genesis block");
+            let error = error.to_string();
             assert!(error.contains("Invalid coinbase target for genesis block"), "{error}");
             None
         }
@@ -781,6 +793,7 @@ pub mod test_helpers {
             ratifications.to_ratifications_root().unwrap(),
             Field::zero(),
             Field::zero(),
+            None,
             Metadata::genesis().unwrap(),
         )
         .unwrap();
