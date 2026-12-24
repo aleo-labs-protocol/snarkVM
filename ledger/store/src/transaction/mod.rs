@@ -61,10 +61,9 @@ pub enum TransactionType {
 pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + Sync {
     /// The mapping of `transaction ID` to `transaction type`.
     type IDMap: for<'a> Map<'a, N::TransactionID, TransactionType>;
-    /// The mapping of `transaction ID` to `signed execution`.
-    type SignedExecutionMap: for<'a> Map<'a, N::TransactionID, Transaction<N>>;
-    /// The mapping of `transaction ID` to `built-in transaction`.
-    type BuiltinMap: for<'a> Map<'a, N::TransactionID, Transaction<N>>;
+    /// The mapping of `transaction ID` to `signed transaction`: a built-in transaction or a signed
+    /// execution.
+    type SignedTransactionMap: for<'a> Map<'a, N::TransactionID, Transaction<N>>;
     /// The deployment storage.
     type DeploymentStorage: DeploymentStorage<N, FeeStorage = Self::FeeStorage>;
     /// The execution storage.
@@ -79,10 +78,8 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
 
     /// Returns the ID map.
     fn id_map(&self) -> &Self::IDMap;
-    /// Returns the signed execution map.
-    fn signed_execution_map(&self) -> &Self::SignedExecutionMap;
-    /// Returns the built-in map.
-    fn builtin_map(&self) -> &Self::BuiltinMap;
+    /// Returns the signed transaction map.
+    fn signed_transaction_map(&self) -> &Self::SignedTransactionMap;
     /// Returns the deployment store.
     fn deployment_store(&self) -> &DeploymentStore<N, Self::DeploymentStorage>;
     /// Returns the execution store.
@@ -104,8 +101,7 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
     /// Starts an atomic batch write operation.
     fn start_atomic(&self) {
         self.id_map().start_atomic();
-        self.signed_execution_map().start_atomic();
-        self.builtin_map().start_atomic();
+        self.signed_transaction_map().start_atomic();
         self.deployment_store().start_atomic();
         self.execution_store().start_atomic();
         self.fee_store().start_atomic();
@@ -114,8 +110,7 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
     /// Checks if an atomic batch is in progress.
     fn is_atomic_in_progress(&self) -> bool {
         self.id_map().is_atomic_in_progress()
-            || self.signed_execution_map().is_atomic_in_progress()
-            || self.builtin_map().is_atomic_in_progress()
+            || self.signed_transaction_map().is_atomic_in_progress()
             || self.deployment_store().is_atomic_in_progress()
             || self.execution_store().is_atomic_in_progress()
             || self.fee_store().is_atomic_in_progress()
@@ -124,8 +119,7 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
     /// Checkpoints the atomic batch.
     fn atomic_checkpoint(&self) {
         self.id_map().atomic_checkpoint();
-        self.signed_execution_map().atomic_checkpoint();
-        self.builtin_map().atomic_checkpoint();
+        self.signed_transaction_map().atomic_checkpoint();
         self.deployment_store().atomic_checkpoint();
         self.execution_store().atomic_checkpoint();
         self.fee_store().atomic_checkpoint();
@@ -134,8 +128,7 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
     /// Clears the latest atomic batch checkpoint.
     fn clear_latest_checkpoint(&self) {
         self.id_map().clear_latest_checkpoint();
-        self.signed_execution_map().clear_latest_checkpoint();
-        self.builtin_map().clear_latest_checkpoint();
+        self.signed_transaction_map().clear_latest_checkpoint();
         self.deployment_store().clear_latest_checkpoint();
         self.execution_store().clear_latest_checkpoint();
         self.fee_store().clear_latest_checkpoint();
@@ -144,8 +137,7 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
     /// Rewinds the atomic batch to the previous checkpoint.
     fn atomic_rewind(&self) {
         self.id_map().atomic_rewind();
-        self.signed_execution_map().atomic_rewind();
-        self.builtin_map().atomic_rewind();
+        self.signed_transaction_map().atomic_rewind();
         self.deployment_store().atomic_rewind();
         self.execution_store().atomic_rewind();
         self.fee_store().atomic_rewind();
@@ -154,8 +146,7 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
     /// Aborts an atomic batch write operation.
     fn abort_atomic(&self) {
         self.id_map().abort_atomic();
-        self.signed_execution_map().abort_atomic();
-        self.builtin_map().abort_atomic();
+        self.signed_transaction_map().abort_atomic();
         self.deployment_store().abort_atomic();
         self.execution_store().abort_atomic();
         self.fee_store().abort_atomic();
@@ -164,34 +155,24 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
     /// Finishes an atomic batch write operation.
     fn finish_atomic(&self) -> Result<()> {
         self.id_map().finish_atomic()?;
-        self.signed_execution_map().finish_atomic()?;
-        self.builtin_map().finish_atomic()?;
+        self.signed_transaction_map().finish_atomic()?;
         self.deployment_store().finish_atomic()?;
         self.execution_store().finish_atomic()?;
         self.fee_store().finish_atomic()
     }
 
-    /// Marks the storage as one that may hold a signed execution, so that builds which do not know
-    /// that type refuse to open it. Storage without a schema version does nothing.
-    fn allow_signed_executions(&self) -> Result<()> {
-        Ok(())
-    }
-
-    /// Marks the storage as one that may hold a built-in transaction, so that builds which do not know
-    /// that type refuse to open it. Storage without a schema version does nothing.
-    fn allow_builtins(&self) -> Result<()> {
+    /// Marks the storage as one that may hold a signed transaction (a built-in transaction or a
+    /// signed execution), so that builds which do not know those types refuse to open it. Storage
+    /// without a schema version does nothing.
+    fn allow_signed_transactions(&self) -> Result<()> {
         Ok(())
     }
 
     /// Stores the given `transaction` into storage.
     fn insert(&self, transaction: &Transaction<N>) -> Result<()> {
-        // Mark the storage before it holds the first signed execution.
-        if transaction.is_signed_execution() {
-            self.allow_signed_executions()?;
-        }
-        // Mark the storage before it holds the first built-in transaction.
-        if transaction.is_builtin() {
-            self.allow_builtins()?;
+        // Mark the storage before it holds the first built-in transaction or signed execution.
+        if transaction.is_builtin() || transaction.is_signed_execution() {
+            self.allow_signed_transactions()?;
         }
 
         atomic_batch_scope!(self, {
@@ -225,7 +206,7 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
                     // Store the transaction type.
                     self.id_map().insert(*id, TransactionType::Builtin)?;
                     // Store the built-in transaction.
-                    self.builtin_map().insert(*id, transaction.clone())?;
+                    self.signed_transaction_map().insert(*id, transaction.clone())?;
                 }
                 Transaction::SignedExecution(id, _) => {
                     // A signed execution keeps its ID when it is rejected, so a second insert of the same ID is
@@ -238,7 +219,7 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
                     // Store the transaction type.
                     self.id_map().insert(*id, TransactionType::SignedExecution)?;
                     // Store the signed execution.
-                    self.signed_execution_map().insert(*id, transaction.clone())?;
+                    self.signed_transaction_map().insert(*id, transaction.clone())?;
                 }
             }
             Ok(())
@@ -263,10 +244,10 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
                 TransactionType::Execute => self.execution_store().remove(transaction_id)?,
                 // Remove the fee transaction.
                 TransactionType::Fee => self.fee_store().remove(transaction_id)?,
-                // Remove the signed execution.
-                TransactionType::SignedExecution => self.signed_execution_map().remove(transaction_id)?,
-                // Remove the built-in transaction.
-                TransactionType::Builtin => self.builtin_map().remove(transaction_id)?,
+                // Remove the built-in transaction or the signed execution.
+                TransactionType::Builtin | TransactionType::SignedExecution => {
+                    self.signed_transaction_map().remove(transaction_id)?
+                }
             }
             Ok(())
         })
@@ -343,8 +324,9 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
                 Some(fee) => Ok(Some(Transaction::Fee(*transaction_id, fee))),
                 None => bail!("Failed to get fee for transaction '{transaction_id}'"),
             },
-            // Return the signed execution.
-            TransactionType::SignedExecution => match self.signed_execution_map().get_confirmed(transaction_id)? {
+            // Return the signed execution. The map also holds the built-in transactions, so the stored
+            // value must be the variant that the ID map names.
+            TransactionType::SignedExecution => match self.signed_transaction_map().get_confirmed(transaction_id)? {
                 Some(transaction) => {
                     ensure!(
                         matches!(transaction.as_ref(), Transaction::SignedExecution(id, _) if id == transaction_id),
@@ -354,8 +336,9 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
                 }
                 None => bail!("Failed to get signed execution '{transaction_id}'"),
             },
-            // Return the built-in transaction.
-            TransactionType::Builtin => match self.builtin_map().get_confirmed(transaction_id)? {
+            // Return the built-in transaction. The map also holds the signed executions, so the stored
+            // value must be the variant that the ID map names.
+            TransactionType::Builtin => match self.signed_transaction_map().get_confirmed(transaction_id)? {
                 Some(transaction) => {
                     ensure!(
                         matches!(transaction.as_ref(), Transaction::Builtin(id, _) if id == transaction_id),
@@ -835,33 +818,67 @@ mod tests {
         check_insert_rollback_reinsert(sample_builtin_transaction(rng));
     }
 
-    /// A built-in transaction and a signed execution each have their own map and transaction type.
     #[test]
-    fn test_builtin_and_signed_execution_are_stored_apart() {
+    fn test_builtin_and_signed_execution_share_a_map() {
+        let transition_store = TransitionStore::<_, TransitionMemory<_>>::open(StorageMode::new_test(None)).unwrap();
+        let store = TransactionStore::<_, TransactionMemory<_>>::open(transition_store).unwrap();
+        check_builtin_and_signed_execution_share_a_map(store);
+    }
+
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_builtin_and_signed_execution_share_a_map_rocksdb() {
+        use crate::helpers::rocksdb::{TransactionDB, TransitionDB};
+
+        let storage_mode = StorageMode::new_test(Some(std::sync::Arc::new(tempfile::tempdir().unwrap())));
+        let transition_store = TransitionStore::<_, TransitionDB<_>>::open(storage_mode).unwrap();
+        let store = TransactionStore::<_, TransactionDB<_>>::open(transition_store).unwrap();
+        check_builtin_and_signed_execution_share_a_map(store);
+    }
+
+    /// A built-in transaction and a signed execution share one map, and each has its own transaction
+    /// type. A read returns the variant that the ID map names, and refuses the other variant.
+    fn check_builtin_and_signed_execution_share_a_map<T: TransactionStorage<console::network::MainnetV0>>(
+        store: TransactionStore<console::network::MainnetV0, T>,
+    ) {
         let rng = &mut TestRng::default();
         let builtin = sample_builtin_transaction(rng);
         let signed_execution = sample_signed_execution_transaction(rng);
-
-        let transition_store = TransitionStore::<_, TransitionMemory<_>>::open(StorageMode::new_test(None)).unwrap();
-        let store = TransactionStore::<_, TransactionMemory<_>>::open(transition_store).unwrap();
+        let (builtin_id, signed_execution_id) = (builtin.id(), signed_execution.id());
         store.insert(&builtin).unwrap();
         store.insert(&signed_execution).unwrap();
 
+        // Each ID has its own type, and the one map holds both transactions.
         let storage = &store.storage;
-        assert!(storage.id_map().get_confirmed(&builtin.id()).unwrap().unwrap().as_ref() == &TransactionType::Builtin);
-        assert!(
-            storage.id_map().get_confirmed(&signed_execution.id()).unwrap().unwrap().as_ref()
-                == &TransactionType::SignedExecution
-        );
-        assert!(storage.builtin_map().contains_key_confirmed(&builtin.id()).unwrap());
-        assert!(!storage.builtin_map().contains_key_confirmed(&signed_execution.id()).unwrap());
-        assert!(storage.signed_execution_map().contains_key_confirmed(&signed_execution.id()).unwrap());
-        assert!(!storage.signed_execution_map().contains_key_confirmed(&builtin.id()).unwrap());
+        let type_of = |id| *storage.id_map().get_confirmed(id).unwrap().unwrap();
+        let is_in_map = |id| storage.signed_transaction_map().contains_key_confirmed(id).unwrap();
+        assert!(type_of(&builtin_id) == TransactionType::Builtin);
+        assert!(type_of(&signed_execution_id) == TransactionType::SignedExecution);
+        assert!(is_in_map(&builtin_id) && is_in_map(&signed_execution_id));
+
+        // Each read returns its own variant.
+        assert!(builtin.is_builtin() && signed_execution.is_signed_execution());
+        assert_eq!(store.get_transaction(&builtin_id).unwrap(), Some(builtin.clone()));
+        assert_eq!(store.get_transaction(&signed_execution_id).unwrap(), Some(signed_execution.clone()));
+
+        // A stored value is refused if the ID map names the other variant for its ID.
+        storage.id_map().insert(builtin_id, TransactionType::SignedExecution).unwrap();
+        storage.id_map().insert(signed_execution_id, TransactionType::Builtin).unwrap();
+        let error = store.get_transaction(&builtin_id).unwrap_err().to_string();
+        assert!(error.contains("Corrupt signed execution"), "{error}");
+        let error = store.get_transaction(&signed_execution_id).unwrap_err().to_string();
+        assert!(error.contains("Corrupt built-in transaction"), "{error}");
+        storage.id_map().insert(builtin_id, TransactionType::Builtin).unwrap();
+        storage.id_map().insert(signed_execution_id, TransactionType::SignedExecution).unwrap();
 
         // Removing one leaves the other.
-        store.remove(&builtin.id()).unwrap();
-        assert!(store.get_transaction(&builtin.id()).unwrap().is_none());
-        assert_eq!(store.get_transaction(&signed_execution.id()).unwrap(), Some(signed_execution));
+        store.remove(&builtin_id).unwrap();
+        assert!(store.get_transaction(&builtin_id).unwrap().is_none());
+        assert!(!is_in_map(&builtin_id) && is_in_map(&signed_execution_id));
+        assert_eq!(store.get_transaction(&signed_execution_id).unwrap(), Some(signed_execution.clone()));
+        store.remove(&signed_execution_id).unwrap();
+        assert!(store.get_transaction(&signed_execution_id).unwrap().is_none());
+        assert!(!is_in_map(&signed_execution_id));
     }
 
     /// Checks insert, rollback, duplicate, get and remove for a transaction that the store keeps whole.

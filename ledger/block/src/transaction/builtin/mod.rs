@@ -125,11 +125,6 @@ impl<N: Network> BuiltinBody<N> {
         intent_minimum_base_fee::<N>(self.to_bytes_le()?.len(), self.action.compute_charge())
     }
 
-    /// Returns the checked sum of the base and priority fees in microcredits.
-    pub fn total_fee(&self) -> Result<u64> {
-        self.header.total_fee()
-    }
-
     /// Returns the commitment to the unsigned intent stored in the transaction leaf.
     pub fn intent_field(&self) -> Result<Field<N>> {
         intent_field(INTENT_DOMAIN, &self.to_bytes_le()?)

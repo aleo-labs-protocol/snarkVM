@@ -213,7 +213,7 @@ pub(super) fn assert_block_read_from_storage(env: &Env, block: &Block<CurrentNet
 
 /// Asserts that a block which lists the given confirmed transactions fails `check_speculate` and
 /// `add_next_block`, and leaves the tip unchanged. Returns the error of each, in that order.
-fn assert_block_refused(
+pub(super) fn assert_block_refused(
     env: &Env,
     confirmed: Vec<ConfirmedTransaction<CurrentNetwork>>,
     rng: &mut TestRng,

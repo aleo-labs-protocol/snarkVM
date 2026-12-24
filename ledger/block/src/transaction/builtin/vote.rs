@@ -477,12 +477,8 @@ impl<N: Network> ProtocolVote<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        ConfirmedTransaction,
-        transaction::intent::{LEGACY_AUTHORIZATION_SIZE, LEGACY_SIGNATURE_SIZE, OPERATION_COST},
-    };
+    use crate::transaction::intent::{LEGACY_AUTHORIZATION_SIZE, LEGACY_SIGNATURE_SIZE, OPERATION_COST};
     use console::{account::PrivateKey, network::MainnetV0};
-    use snarkvm_synthesizer_program::FinalizeOperation;
 
     type CurrentNetwork = MainnetV0;
 
@@ -583,8 +579,6 @@ mod tests {
         assert!(!enable.disables());
     }
 
-    /// The signed fields cover the system. No second system exists, so the member is changed in the
-    /// value: the fields change, and a signature over the vote does not verify over them.
     #[test]
     fn test_proof_switch_vote_num_fields() {
         for system in ProofSystem::ALL {
@@ -597,6 +591,8 @@ mod tests {
         }
     }
 
+    /// The signed fields cover the system. No second system exists, so the member is changed in the
+    /// value: the fields change, and a signature over the vote does not verify over them.
     #[test]
     fn test_signed_fields_cover_the_system() {
         let rng = &mut TestRng::default();
@@ -643,8 +639,8 @@ mod tests {
     }
 
     /// Returns a signed `protocol_vote` built-in that carries a proof switch vote with `count`
-    /// entries, and the body's signer key.
-    fn vote_transaction(count: usize, rng: &mut TestRng) -> (Transaction<CurrentNetwork>, PrivateKey<CurrentNetwork>) {
+    /// entries.
+    fn vote_transaction(count: usize, rng: &mut TestRng) -> Transaction<CurrentNetwork> {
         transaction_of(vote_message(ProofSwitchVote::ACTION_DISABLE, 0, 10), count, rng)
     }
 
@@ -654,8 +650,8 @@ mod tests {
     #[test]
     fn test_protocol_vote_transaction_round_trips() {
         let rng = &mut TestRng::default();
-        let (small, _) = vote_transaction(0, rng);
-        let (full, _) = vote_transaction(MAX_PROTOCOL_VOTE_ENTRIES, rng);
+        let small = vote_transaction(0, rng);
+        let full = vote_transaction(MAX_PROTOCOL_VOTE_ENTRIES, rng);
         for transaction in [&small, &full] {
             let bytes = transaction.to_bytes_le().unwrap();
             assert_eq!(Transaction::<CurrentNetwork>::from_bytes_le(&bytes).unwrap(), *transaction);
@@ -700,13 +696,13 @@ mod tests {
         assert_eq!(full_size, 10_669);
         assert_eq!(full.builtin().unwrap().body.header.base_fee, 197_532);
         // A vote with 40 entries is 6,805 bytes, and its minimum base fee is 119,237 microcredits.
-        let (forty, _) = vote_transaction(40, rng);
+        let forty = vote_transaction(40, rng);
         assert_eq!(forty.to_bytes_le().unwrap().len(), 6_805);
         assert_eq!(charge(&forty), 108_976);
         assert_eq!(forty.builtin().unwrap().body.header.base_fee, 119_237);
 
         // Sixty-five entries are refused by the constructor and by the reader.
-        let (one_more, _) = vote_transaction(1, rng);
+        let one_more = vote_transaction(1, rng);
         let BuiltinAction::ProtocolVote(one) = &one_more.builtin().unwrap().body.action;
         let BuiltinAction::ProtocolVote(sixty_four) = &full.builtin().unwrap().body.action;
         let mut entries = sixty_four.entries.clone();
@@ -739,7 +735,7 @@ mod tests {
     #[test]
     fn test_protocol_vote_system_encoding() {
         let rng = &mut TestRng::default();
-        let (transaction, _) = vote_transaction(2, rng);
+        let transaction = vote_transaction(2, rng);
         let body = &transaction.builtin().unwrap().body;
 
         // The control key follows the body version, the network, the genesis hash, the tag and the
@@ -795,48 +791,17 @@ mod tests {
         assert!(ProtocolVote::new(vote, entries).is_err());
     }
 
-    /// An accepted `protocol_vote` holds the fee debit and at least one more finalize operation; the VM
-    /// writes the window and the nonce. A rejected one holds the fee debit alone.
-    #[test]
-    fn test_confirmed_protocol_vote_operation_count() {
-        let rng = &mut TestRng::default();
-        let (transaction, _) = vote_transaction(3, rng);
-        let write = |rng: &mut TestRng| {
-            FinalizeOperation::<CurrentNetwork>::UpdateKeyValue(
-                Uniform::rand(rng),
-                Uniform::rand(rng),
-                Uniform::rand(rng),
-            )
-        };
-        for (count, is_valid) in [(0, false), (1, false), (2, true), (4, true)] {
-            let operations = (0..count).map(|_| write(rng)).collect();
-            let confirmed = ConfirmedTransaction::accepted_builtin(0, transaction.clone(), operations);
-            assert_eq!(confirmed.is_ok(), is_valid, "{count}");
-        }
-        let operations: Vec<_> = (0..3).map(|_| write(rng)).collect();
-        let accepted = ConfirmedTransaction::accepted_builtin(0, transaction.clone(), operations).unwrap();
-        let rejected = ConfirmedTransaction::rejected_builtin(0, transaction.clone(), vec![write(rng)]).unwrap();
-        for confirmed in [accepted, rejected] {
-            assert_eq!(confirmed.id(), transaction.id());
-            assert_eq!(confirmed.to_unconfirmed_transaction_id().unwrap(), transaction.id());
-            assert_eq!(ConfirmedTransaction::from_bytes_le(&confirmed.to_bytes_le().unwrap()).unwrap(), confirmed);
-            let json = serde_json::to_string(&confirmed).unwrap();
-            assert_eq!(serde_json::from_str::<ConfirmedTransaction<CurrentNetwork>>(&json).unwrap(), confirmed);
-        }
-    }
-
     /// A deployment freeze vote on `nonce` that expires at `expires`.
     fn freeze_message(action: u8, duration: u32, nonce: u64, expires: u32) -> FreezeVote {
         FreezeVote { network_id: CurrentNetwork::ID, action, duration, nonce, expires }
     }
 
-    /// Returns a signed `protocol_vote` built-in that carries `vote` with `count` entries, and the
-    /// body's signer key.
+    /// Returns a signed `protocol_vote` built-in that carries `vote` with `count` entries.
     fn transaction_of(
         vote: impl Into<ProtocolVoteMessage>,
         count: usize,
         rng: &mut TestRng,
-    ) -> (Transaction<CurrentNetwork>, PrivateKey<CurrentNetwork>) {
+    ) -> Transaction<CurrentNetwork> {
         let vote = vote.into();
         let fields = vote.to_fields::<CurrentNetwork>().unwrap();
         let entries = (0..count)
@@ -856,7 +821,7 @@ mod tests {
             BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(vote, entries).unwrap())),
         )
         .unwrap();
-        (Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, rng).unwrap()).unwrap(), key)
+        Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, rng).unwrap()).unwrap()
     }
 
     /// The arguments of a vote with no entries are the network ID, the control key, the other members
@@ -976,7 +941,7 @@ mod tests {
             |transaction: &Transaction<CurrentNetwork>| transaction.builtin().unwrap().body.action.compute_charge();
         let cases = [(0, 365, 2_361), (40, 6_805, 119_248), (MAX_PROTOCOL_VOTE_ENTRIES, 10_669, 197_549)];
         for (count, switch_size, base_fee) in cases {
-            let (transaction, _) = transaction_of(freeze, count, rng);
+            let transaction = transaction_of(freeze, count, rng);
             let bytes = transaction.to_bytes_le().unwrap();
             assert_eq!(Transaction::<CurrentNetwork>::from_bytes_le(&bytes).unwrap(), transaction);
             // A decode of the whole transaction refuses a trailing byte. A read from a stream leaves it there.
@@ -1008,7 +973,7 @@ mod tests {
             assert_eq!(vote.entries.len(), count);
 
             // A proof switch vote with as many entries is four bytes shorter, and has the same compute charge.
-            let (other, _) = transaction_of(switch, count, rng);
+            let other = transaction_of(switch, count, rng);
             assert_eq!(other.to_bytes_le().unwrap().len(), switch_size);
             assert_eq!(bytes.len(), switch_size + 4);
             assert_eq!(charge(&transaction), charge(&other));
@@ -1025,7 +990,7 @@ mod tests {
     fn test_freeze_vote_encoding() {
         let rng = &mut TestRng::default();
         let freeze = freeze_message(ACTION_FREEZE, 28_800, 5, 10);
-        let (transaction, _) = transaction_of(freeze, 2, rng);
+        let transaction = transaction_of(freeze, 2, rng);
         let body = &transaction.builtin().unwrap().body;
 
         // The control key follows the body version, the network, the genesis hash, the tag and the

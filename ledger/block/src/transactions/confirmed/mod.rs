@@ -423,8 +423,8 @@ impl<N: Network> ConfirmedTransaction<N> {
             | ConfirmedTransaction::AcceptedExecute(..)
             | ConfirmedTransaction::AcceptedBuiltin(..)
             | ConfirmedTransaction::AcceptedSignedExecution(..)
-            | ConfirmedTransaction::RejectedBuiltin(..) => Ok(None),
-            ConfirmedTransaction::RejectedSignedExecution(..) => Ok(None),
+            | ConfirmedTransaction::RejectedBuiltin(..)
+            | ConfirmedTransaction::RejectedSignedExecution(..) => Ok(None),
             ConfirmedTransaction::RejectedDeploy(_, _, rejected, _) => Ok(Some(rejected.to_id()?)),
             ConfirmedTransaction::RejectedExecute(_, _, rejected, _) => Ok(Some(rejected.to_id()?)),
         }
@@ -437,8 +437,8 @@ impl<N: Network> ConfirmedTransaction<N> {
             | ConfirmedTransaction::AcceptedExecute(..)
             | ConfirmedTransaction::AcceptedBuiltin(..)
             | ConfirmedTransaction::AcceptedSignedExecution(..)
-            | ConfirmedTransaction::RejectedBuiltin(..) => None,
-            ConfirmedTransaction::RejectedSignedExecution(..) => None,
+            | ConfirmedTransaction::RejectedBuiltin(..)
+            | ConfirmedTransaction::RejectedSignedExecution(..) => None,
             ConfirmedTransaction::RejectedDeploy(_, _, rejected, _) => Some(rejected),
             ConfirmedTransaction::RejectedExecute(_, _, rejected, _) => Some(rejected),
         }
@@ -454,8 +454,8 @@ impl<N: Network> ConfirmedTransaction<N> {
             | Self::AcceptedExecute(_, transaction, _)
             | Self::AcceptedBuiltin(_, transaction, _)
             | Self::AcceptedSignedExecution(_, transaction, _)
-            | Self::RejectedBuiltin(_, transaction, _) => Ok(transaction.id()),
-            Self::RejectedSignedExecution(_, transaction, _) => Ok(transaction.id()),
+            | Self::RejectedBuiltin(_, transaction, _)
+            | Self::RejectedSignedExecution(_, transaction, _) => Ok(transaction.id()),
             Self::RejectedDeploy(_, fee_transaction, rejected, _)
             | Self::RejectedExecute(_, fee_transaction, rejected, _) => {
                 Ok(rejected.to_unconfirmed_id(&fee_transaction.fee_transition())?.into())
@@ -473,8 +473,8 @@ impl<N: Network> ConfirmedTransaction<N> {
             | Self::AcceptedExecute(_, transaction, _)
             | Self::AcceptedBuiltin(_, transaction, _)
             | Self::AcceptedSignedExecution(_, transaction, _)
-            | Self::RejectedBuiltin(_, transaction, _) => Ok(transaction.clone()),
-            Self::RejectedSignedExecution(_, transaction, _) => Ok(transaction.clone()),
+            | Self::RejectedBuiltin(_, transaction, _)
+            | Self::RejectedSignedExecution(_, transaction, _) => Ok(transaction.clone()),
             Self::RejectedDeploy(_, fee_transaction, rejected, _) => Transaction::from_deployment(
                 rejected
                     .program_owner()
