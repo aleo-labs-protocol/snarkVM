@@ -31,7 +31,7 @@ use snarkvm_ledger_test_helpers::sample_credits_call;
 pub(super) const PRIORITY_FEE: u64 = 5;
 
 /// The compute spend of a `transfer_public` signed execution at the signed execution version.
-pub(super) const TRANSFER_PUBLIC_SPEND: u64 = 1_305;
+pub(super) const TRANSFER_PUBLIC_SPEND: u64 = 1_596;
 
 /// Returns the first block height of the signed execution version.
 pub(super) fn activation_height() -> u32 {

@@ -240,7 +240,8 @@ fn vector_transfer_public() -> Result<()> {
     assert_eq!(body.to_bytes_le()?, unsigned);
     assert_eq!(SignedExecutionBody::from_bytes_le(&unsigned)?, body);
     assert_eq!(body.intent_field()?, intent);
-    assert_eq!(body.minimum_base_fee()?, BASE_FEE);
+    // The ARC-53 vector fixes the old quote. ARC-54 prices address slots at 65 bytes.
+    assert_eq!(body.minimum_base_fee()?, 3_021);
     assert_eq!(BASE_FEE, 2_730);
     assert_eq!(body.total_fee()?, 2_737);
     assert_eq!(body.call.function()?, SignedFunction::TransferPublic);
