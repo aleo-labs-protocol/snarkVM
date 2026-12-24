@@ -35,7 +35,7 @@ impl<N: Network> Plaintext<N> {
         match self {
             Self::Literal(Literal::Address(crate::Identity::New(_)), _) if !identity_slots => return false,
             Self::Literal(Literal::Address(crate::Identity::Old(address)), _) if identity_slots => {
-                let end = bits.len() + 520;
+                let end = bits.len() + Literal::<N>::SHORT_IDENTITY_BITS;
                 0u8.write_bits_le(bits);
                 address.write_bits_le(bits);
                 bits.resize(end, false);

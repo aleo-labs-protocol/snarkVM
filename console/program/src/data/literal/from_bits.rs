@@ -50,10 +50,10 @@ impl<N: Network> Literal<N> {
                 }
             }
             17 => Literal::Identifier(Box::new(IdentifierLiteral::from_bits_le(literal)?)),
-            18 if literal.len() == ShortIdentity::SIZE_IN_BYTES * 8 => Literal::Address(crate::Identity::New(
-                ShortIdentity::from_bytes_le(&Vec::<u8>::from_bits_le(literal)?)?,
-            )),
-            18.. => bail!("Failed to initialize literal variant {variant} from bits (LE)"),
+            Self::SHORT_IDENTITY_VARIANT if literal.len() == Self::SHORT_IDENTITY_BITS => Literal::Address(
+                crate::Identity::New(ShortIdentity::from_bytes_le(&Vec::<u8>::from_bits_le(literal)?)?),
+            ),
+            _ => bail!("Failed to initialize literal variant {variant} from bits (LE)"),
         };
         Ok(literal)
     }
@@ -92,10 +92,10 @@ impl<N: Network> Literal<N> {
                 }
             }
             17 => Literal::Identifier(Box::new(IdentifierLiteral::from_bits_be(literal)?)),
-            18 if literal.len() == ShortIdentity::SIZE_IN_BYTES * 8 => Literal::Address(crate::Identity::New(
-                ShortIdentity::from_bytes_le(&Vec::<u8>::from_bits_be(literal)?)?,
-            )),
-            18.. => bail!("Failed to initialize literal variant {variant} from bits (BE)"),
+            Self::SHORT_IDENTITY_VARIANT if literal.len() == Self::SHORT_IDENTITY_BITS => Literal::Address(
+                crate::Identity::New(ShortIdentity::from_bytes_le(&Vec::<u8>::from_bits_be(literal)?)?),
+            ),
+            _ => bail!("Failed to initialize literal variant {variant} from bits (BE)"),
         };
         Ok(literal)
     }
