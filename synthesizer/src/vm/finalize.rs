@@ -689,10 +689,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     continue 'outer;
                 }
 
-                // The speculative balance of the signer of a built-in transaction after its fee.
-                let mut builtin_balance_after_fee = None;
-                // The speculative balance of the signer of a signed execution after its fee.
-                let mut signed_execution_balance_after_fee = None;
+                // The speculative balance of the signer of a built-in transaction or a signed execution
+                // after its fee.
+                let mut intent_balance_after_fee = None;
                 // Determine whether to skip this transaction.
                 let is_unverified = match self.should_abort_transaction(
                     &transaction,
@@ -713,38 +712,27 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         continue 'outer;
                     }
                     ShouldAbortResult::Finalize(compute_spend) => {
-                        // Abort a built-in transaction whose signer cannot pay the fee from the speculative
-                        // balance, before its compute spend is counted. `finalize_builtin` debits the fee from
-                        // this balance.
+                        // Abort a built-in transaction or a signed execution whose signer cannot pay the fee
+                        // from the speculative balance, before its compute spend is counted. `finalize_builtin`
+                        // or `finalize_signed_execution` debits the fee from this balance.
                         //
                         // Hazard: a write to the finalize store between this read and that call would make the
                         // balance stale.
-                        if let Transaction::Builtin(_, signed) = &transaction {
-                            builtin_balance_after_fee =
-                                self.builtin_balance_after_fee(signed).map_err(|e| e.to_string())?;
-                            if builtin_balance_after_fee.is_none() {
-                                aborted.push((
-                                    transaction.clone(),
-                                    "Insufficient public balance for the built-in fee".to_string(),
-                                ));
-                                // Continue to the next transaction.
-                                continue 'outer;
-                            }
-                        }
-                        // Abort a signed execution whose signer cannot pay the fee from the speculative
-                        // balance, before its compute spend is counted. `finalize_signed_execution` debits the
-                        // fee from this balance.
-                        //
-                        // Hazard: a write to the finalize store between this read and that call would make the
-                        // balance stale.
-                        if let Transaction::SignedExecution(_, signed) = &transaction {
-                            signed_execution_balance_after_fee =
-                                self.signed_execution_balance_after_fee(signed).map_err(|e| e.to_string())?;
-                            if signed_execution_balance_after_fee.is_none() {
-                                aborted.push((
-                                    transaction.clone(),
-                                    "Insufficient public balance for the signed execution fee".to_string(),
-                                ));
+                        let balance_and_abort_reason = match &transaction {
+                            Transaction::Builtin(_, signed) => Some((
+                                self.builtin_balance_after_fee(signed),
+                                "Insufficient public balance for the built-in fee",
+                            )),
+                            Transaction::SignedExecution(_, signed) => Some((
+                                self.signed_execution_balance_after_fee(signed),
+                                "Insufficient public balance for the signed execution fee",
+                            )),
+                            Transaction::Deploy(..) | Transaction::Execute(..) | Transaction::Fee(..) => None,
+                        };
+                        if let Some((balance, abort_reason)) = balance_and_abort_reason {
+                            intent_balance_after_fee = balance.map_err(|e| e.to_string())?;
+                            if intent_balance_after_fee.is_none() {
+                                aborted.push((transaction.clone(), abort_reason.to_string()));
                                 // Continue to the next transaction.
                                 continue 'outer;
                             }
@@ -953,7 +941,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     Transaction::Builtin(_, signed) => {
                         // Finalize the built-in transaction in a nested checkpoint.
                         let confirmed = match self
-                            .finalize_builtin(signed, state, &mut vote_committee, builtin_balance_after_fee)
+                            .finalize_builtin(signed, state, &mut vote_committee, intent_balance_after_fee)
                             .map_err(|e| e.to_string())?
                         {
                             IntentOutcome::Accepted(operations) => {
@@ -970,7 +958,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     Transaction::SignedExecution(_, signed) => {
                         // Finalize the signed execution in a nested checkpoint.
                         let confirmed = match self
-                            .finalize_signed_execution(&process, signed, state, signed_execution_balance_after_fee)
+                            .finalize_signed_execution(&process, signed, state, intent_balance_after_fee)
                             .map_err(|e| e.to_string())?
                         {
                             IntentOutcome::Accepted(operations) => ConfirmedTransaction::accepted_signed_execution(
