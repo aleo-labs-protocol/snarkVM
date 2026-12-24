@@ -115,7 +115,7 @@ fn execute(
     Ok((trace, global))
 }
 
-/// Verifies `execution` with inclusion V2 and the given upgrade leaf index.
+/// Verifies `execution` with the given inclusion version.
 fn verify(
     process: &Process<CurrentNetwork>,
     execution: &Execution<CurrentNetwork>,

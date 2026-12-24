@@ -253,7 +253,7 @@ impl<N: Network> QueryTrait<N> for RestQuery<N> {
     /// Returns a record commitments root, and the path of each of the given `commitment`s against it.
     /// The node answers with the JSON of `(root, paths)`.
     fn get_commitment_paths(&self, commitments: &[Field<N>]) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
-        // See `get_state_paths_for_commitments`.
+        // For no commitments, the root is the current one, as the trait requires.
         if commitments.is_empty() {
             return Ok((self.current_commitments_root()?, Vec::new()));
         }
@@ -277,7 +277,7 @@ impl<N: Network> QueryTrait<N> for RestQuery<N> {
         &self,
         commitments: &[Field<N>],
     ) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
-        // See `get_state_paths_for_commitments`.
+        // For no commitments, the root is the current one, as the trait requires.
         if commitments.is_empty() {
             return Ok((self.current_commitments_root_async().await?, Vec::new()));
         }
@@ -623,6 +623,20 @@ mod tests {
         Ok(())
     }
 
+    /// For no commitments, a query makes one request, for the current root, and returns that root and no paths.
+    #[test]
+    fn test_commitment_paths_route_for_no_commitments() -> Result<()> {
+        use snarkvm_console::{network::prelude::*, types::Field};
+
+        let root = Field::<CurrentNetwork>::from_u64(123);
+        let (url, requests) = recording_node(serde_json::to_string(&root)?);
+        let query = RestQuery::<CurrentNetwork>::from_str(&url)?;
+        assert_eq!(query.get_commitment_paths(&[])?, (root, vec![]));
+        assert_eq!(requests.recv()?, "GET /testnet/commitmentsRoot/latest HTTP/1.1");
+        assert!(requests.try_recv().is_err());
+        Ok(())
+    }
+
     /// A JSON error of a node without a chain of causes. A node leaves an empty chain out.
     const ERROR: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 52\r\n\r\n{\"message\":\"Missing block\",\"error_type\":\"not_found\"}";
 
@@ -815,6 +829,22 @@ mod tests {
                 .build()
                 .expect("a single-threaded runtime")
                 .block_on(future)
+        }
+
+        /// For no commitments, a query makes one request, for the current root, and returns that root and no paths.
+        #[test]
+        fn test_commitment_paths_route_for_no_commitments() -> Result<()> {
+            use snarkvm_console::{network::prelude::*, types::Field};
+
+            block_on(async {
+                let root = Field::<CurrentNetwork>::from_u64(123);
+                let (url, requests) = recording_node(serde_json::to_string(&root)?);
+                let query = RestQuery::<CurrentNetwork>::from_str(&url)?;
+                assert_eq!(query.get_commitment_paths_async(&[]).await?, (root, vec![]));
+                assert_eq!(requests.recv()?, "GET /testnet/commitmentsRoot/latest HTTP/1.1");
+                assert!(requests.try_recv().is_err());
+                Ok(())
+            })
         }
 
         /// The async stall bound is a gap between reads, so a body that keeps moving arrives
