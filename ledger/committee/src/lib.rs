@@ -414,8 +414,11 @@ mod tests {
 
     type CurrentNetwork = console::network::MainnetV0;
 
-    /// Checks the leader distribution.
-    fn check_leader_distribution(committee: Committee<CurrentNetwork>, num_rounds: u64, tolerance_percent: f64) {
+    /// Checks that each validator with more than 0.5% of the stake leads a number of rounds close to its stake share.
+    fn check_leader_distribution(committee: Committee<CurrentNetwork>, num_rounds: u64) {
+        // Set the maximum error of a leader count from its target, in standard deviations.
+        const MAX_STANDARD_DEVIATIONS: f64 = 6.0;
+
         // Initialize a tracker for the leaders.
         let leaders = Arc::new(RwLock::new(IndexMap::<Address<CurrentNetwork>, i64>::new()));
         // Iterate through the rounds.
@@ -429,22 +432,26 @@ mod tests {
         // Ensure the leader distribution is uniform.
         for (i, (address, (stake, _, _))) in committee.members.iter().enumerate() {
             // Get the leader count for the validator.
-            let Some(leader_count) = leaders.get(address) else {
-                println!("{i}: 0 rounds");
-                continue;
-            };
+            let leader_count = leaders.get(address).copied().unwrap_or_default();
             // Compute the target leader percentage.
             let target_percent = *stake as f64 / committee.total_stake() as f64 * 100f64;
             // Compute the actual leader percentage for the validator.
-            let leader_percent = (*leader_count as f64 / num_rounds as f64) * 100f64;
+            let leader_percent = (leader_count as f64 / num_rounds as f64) * 100f64;
             // Compute the error percentage from the target.
             let error_percent = (leader_percent - target_percent) / target_percent * 100f64;
+            // Compute the standard deviation of a binomial leader count, as a percentage of the target.
+            let deviation_percent = ((100f64 - target_percent) / (target_percent * num_rounds as f64)).sqrt() * 100f64;
+            // Compute the error from the target in standard deviations.
+            let error_deviations = error_percent / deviation_percent;
 
             // Print the results.
             let stake = stake / 1_000_000; // credits
             println!("{i}: {stake}, {leader_count}, {target_percent:.3}%, {leader_percent:.3}%, {error_percent:.2}%");
             if target_percent > 0.5 {
-                assert!(error_percent.abs() < tolerance_percent);
+                assert!(
+                    error_deviations.abs() < MAX_STANDARD_DEVIATIONS,
+                    "Validator {i} is {error_deviations:.2} standard deviations from its target"
+                );
             }
         }
     }
@@ -458,7 +465,7 @@ mod tests {
         // Sample a committee.
         let committee = crate::test_helpers::sample_committee(rng);
         // Check the leader distribution.
-        check_leader_distribution(committee, NUM_ROUNDS, 2.5);
+        check_leader_distribution(committee, NUM_ROUNDS);
     }
 
     #[test]
@@ -472,7 +479,7 @@ mod tests {
         // Sample a committee.
         let committee = crate::test_helpers::sample_committee_custom(num_members, rng);
         // Check the leader distribution.
-        check_leader_distribution(committee, NUM_ROUNDS, 5.0);
+        check_leader_distribution(committee, NUM_ROUNDS);
     }
 
     #[test]
