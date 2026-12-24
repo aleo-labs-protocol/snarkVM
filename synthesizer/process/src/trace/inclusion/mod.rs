@@ -929,13 +929,21 @@ mod tests {
         assert!(!accepts(local_path, (root, local_root), true)?);
 
         // Another commitment with the path of commitment 3 is in neither tree.
-        let outsider = |path: CommitmentsPath<CurrentNetwork>, is_global: bool| {
-            let commitment = Field::rand(&mut TestRng::default());
-            let (gamma, serial_number) = sample_serial_number(commitment, &mut TestRng::default())?;
-            let assignment =
-                InclusionV2Assignment::new_global(path, commitment, gamma, serial_number, root, local_root, true, 0);
+        let outsider = |is_global: bool, rng: &mut TestRng| {
+            let commitment = Field::rand(rng);
+            ensure!(!commitments.contains(&commitment), "The sampled commitment is in a tree");
+            let (gamma, serial_number) = sample_serial_number(commitment, rng)?;
             let assignment = match is_global {
-                true => assignment,
+                true => InclusionV2Assignment::new_global(
+                    global.prove(3, &leaves[3])?,
+                    commitment,
+                    gamma,
+                    serial_number,
+                    root,
+                    local_root,
+                    true,
+                    0,
+                ),
                 false => InclusionV2Assignment::new_local(
                     &local.prove(2, &leaves[3])?,
                     commitment,
@@ -949,8 +957,8 @@ mod tests {
             };
             Ok::<_, Error>(synthesize(&assignment)?.1)
         };
-        assert!(!outsider(global.prove(3, &leaves[3])?, true)?);
-        assert!(!outsider(global.prove(3, &leaves[3])?, false)?);
+        assert!(!outsider(true, rng)?);
+        assert!(!outsider(false, rng)?);
         Ok(())
     }
 
