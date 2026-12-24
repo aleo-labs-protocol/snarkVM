@@ -171,6 +171,10 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// The subDAG check and the content check each hold `advance_lock` for reading.
     /// If the ledger advances between them, the content check rejects the block.
     ///
+    /// From `ConsensusVersion::V25` on, the content check first waits until the record commitments tree of
+    /// the block store is ready, and fails if the tree stays behind. That failure says nothing about the block.
+    /// The check does not wait for a block that is not at the next height.
+    ///
     /// # Panics
     /// This function panics if called from an async context.
     pub fn check_next_block<R: CryptoRng + Rng>(&self, block: &Block<N>, rng: &mut R) -> Result<()> {
@@ -192,6 +196,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// # Notes
     /// - This check can only succeed for pending blocks that are a direct successor of the latest block in the ledger.
     /// - This function holds `advance_lock` for reading, so the ledger does not advance during its execution.
+    /// - From `ConsensusVersion::V25` on, this function first waits until the record commitments tree of the block
+    ///   store is ready, and fails if the tree stays behind. That failure says nothing about the block.
+    ///   It does not wait for a block that is not at the next height.
     /// - Even though this function may return `Ok(block)`, advancing the ledger to this block may still fail, if there was an update to the ledger
     ///   *between* calling `check_block_content` and `advance_to_next_block`.
     ///   If your implementation requires atomicity across these two steps, you need to implement your own locking mechanism.
@@ -215,7 +222,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         rng: &mut R,
     ) -> Result<(), CheckBlockError<N>> {
         // Hold this lock for the whole check, so that the ledger does not advance during it.
-        let _advance_guard = self.advance_lock.read();
+        let _advance_guard = self.lock_advance_for_next_block(Some(block.height()), || self.advance_lock.read())?;
         let LatestBlock { block: latest_block, epoch_hash: latest_epoch_hash, .. } = self.latest_snapshot();
         let latest_block_timestamp = latest_block.timestamp();
 
