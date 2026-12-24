@@ -31,8 +31,10 @@ use console::{
 const INTENT_DOMAIN: &[u8] = b"aleo/builtin/intent/v1";
 /// The fixed part of the compute cost of `protocol_vote`, before the compute discount.
 const PROTOCOL_VOTE_FIXED_COST: u64 = 24_820;
-/// The compute cost of each entry of `protocol_vote`, before the compute discount.
-const PROTOCOL_VOTE_ENTRY_COST: u64 = 67_490;
+// Per-entry compute costs before the discount, including signature verification and stake reads.
+const LEGACY_VOTE_COST: u64 = 67_490;
+const ML_DSA_65_VOTE_COST: u64 = 115_000;
+const P521_VOTE_COST: u64 = 540_000;
 /// The tag of `protocol_vote`. It starts the payload of the body. No other tag has an encoding.
 const PROTOCOL_VOTE_TAG: u8 = 12;
 
@@ -69,9 +71,8 @@ impl<N: Network> BuiltinAction<N> {
 
     /// Returns the compute charge in microcredits, which equals the compute spend of the action.
     ///
-    /// A protocol vote has no finalize scope. Its charge is `PROTOCOL_VOTE_FIXED_COST` plus
-    /// `PROTOCOL_VOTE_ENTRY_COST` for each entry, divided by `N::ARC_0005_COMPUTE_DISCOUNT`. The
-    /// compute spend of a vote prices its signature checks, reads and writes at these costs.
+    /// A protocol vote has no finalize scope. Add the cost of each voter's signing scheme to
+    /// `PROTOCOL_VOTE_FIXED_COST`, then divide the total by `N::ARC_0005_COMPUTE_DISCOUNT`.
     ///
     /// The charge is that of every consensus version from the version of the action to the latest. A
     /// consensus version that changes the cost of a command that a vote is priced by must make the
@@ -191,9 +192,9 @@ impl<N: Network> ProtocolVote<N> {
         use console::account::AccountSignature;
         let total = self.entries.iter().fold(PROTOCOL_VOTE_FIXED_COST, |total, (_, signature)| {
             total.saturating_add(match signature {
-                AccountSignature::Old(_) => PROTOCOL_VOTE_ENTRY_COST,
-                AccountSignature::New(s) if s.is_ml_dsa_65() => 115_000,
-                AccountSignature::New(_) => 540_000,
+                AccountSignature::Old(_) => LEGACY_VOTE_COST,
+                AccountSignature::New(s) if s.is_ml_dsa_65() => ML_DSA_65_VOTE_COST,
+                AccountSignature::New(_) => P521_VOTE_COST,
             })
         });
         total / N::ARC_0005_COMPUTE_DISCOUNT

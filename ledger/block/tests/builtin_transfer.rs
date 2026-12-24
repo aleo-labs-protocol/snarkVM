@@ -367,6 +367,11 @@ fn short_identity_transfers_use_signer_scheme_and_full_wire_fee() -> Result<()> 
     assert_eq!(*id, transaction.id());
     assert_eq!(decoded.to_bytes_le()?, alternate);
 
+    body.action = IntentAction::transfer_public(legacy, 100_000_000);
+    body.base_fee = body.minimum_base_fee_for(BuiltinScheme::P521)?;
+    let payment = CurrentTransaction::from_intent(SignedIntent::sign_p521(body.clone(), &p521)?)?;
+    assert_eq!((payment.to_bytes_le()?.len(), body.base_fee), (627, 3_223));
+
     body.signer = Identity::New(ml_dsa_address);
     body.action = IntentAction::transfer_public(Identity::New(p521_address), 100_000_000);
     body.base_fee = body.minimum_base_fee_for(BuiltinScheme::MlDsa65)?;
@@ -960,6 +965,10 @@ fn protocol_vote_mixed_signatures_and_limits() -> Result<()> {
         assert!(!sig.verify_vote(sig.identity(), &changed));
     }
     entries.push((Identity::New(sig.identity()), AccountSignature::New(sig.clone())));
+    let p521 = P521SigningKey::from_slice(&[7; 65])?;
+    let endorsement =
+        IdentitySignature::sign_vote(IdentitySigningKey::P521(&p521), ReceiveHash::ZERO_TAG, &signing_bytes)?;
+    entries.push((Identity::New(endorsement.identity()), AccountSignature::New(endorsement)));
     let mut payload = ProtocolVote::new(vote, entries)?;
     assert!(payload.verify_signatures()?);
     let mut full_committee = body.clone();
@@ -984,6 +993,8 @@ fn protocol_vote_mixed_signatures_and_limits() -> Result<()> {
     assert!(!payload.verify_signatures()?);
     payload.vote = vote.into();
     body.action = IntentAction::ProtocolVote(Box::new(payload));
+    // The compute discount applies once to the fixed charge and all three endorsements.
+    assert_eq!(body.finalize_cost()?, 29_892);
     body.base_fee = body.minimum_base_fee()?;
     let tx = CurrentTransaction::from_intent(SignedIntent::sign_legacy(body, &payer, &mut rng)?)?;
     assert_eq!(CurrentTransaction::from_bytes_le(&tx.to_bytes_le()?)?, tx);
@@ -1098,6 +1109,8 @@ fn freeze_vote_transcript_and_maximum_endorsements() -> Result<()> {
     let vote = FreezeVote { network_id: 1, action: 1, duration: 61, nonce: 7, expires: 420 };
     let message = ProtocolVoteMessage::from(vote).signing_bytes()?;
     assert_eq!(hex(&message), "0c010000013d0000000700000000000000a4010000");
+    let thaw = ProtocolVoteMessage::from(FreezeVote { action: 2, duration: 0, ..vote });
+    assert_eq!(hex(&thaw.signing_bytes()?), "0c01000002000000000700000000000000a4010000");
     let key = MlDsa65SigningKey::from_seed(&[71; 32]);
     let sig = IdentitySignature::sign_vote(IdentitySigningKey::MlDsa65(&key), ReceiveHash::ZERO_TAG, &message)?;
     let entry = (Identity::New(sig.identity()), AccountSignature::New(sig));
