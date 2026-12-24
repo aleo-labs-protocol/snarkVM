@@ -171,6 +171,23 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         Ok(())
     }
 
+    /// Ensures the compute spend of the transaction `id` is within the transaction spend limit at
+    /// `consensus_version`. The error names the transaction as `kind`.
+    pub(super) fn ensure_within_transaction_spend_limit(
+        kind: &str,
+        id: &N::TransactionID,
+        compute_spend: u64,
+        consensus_version: ConsensusVersion,
+    ) -> Result<()> {
+        let transaction_spend_limit = consensus_config_value_by_version!(N, TRANSACTION_SPEND_LIMIT, consensus_version)
+            .ok_or_else(|| anyhow!("Failed to fetch transaction spend limit"))?;
+        ensure!(
+            compute_spend <= transaction_spend_limit,
+            "{kind} '{id}' exceeds the transaction spend limit with compute_spend: '{compute_spend}'"
+        );
+        Ok(())
+    }
+
     /// Returns an error if `transaction` uses the built-in freeze program before
     /// [`DEPLOYMENT_FREEZE_CONSENSUS_VERSION`]: if it has a transition of the program, including a
     /// nested or dynamic call, or deploys a program that imports it.
@@ -290,6 +307,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // Ensure the transaction ID is unique.
         if self.block_store().contains_transaction_id(&transaction.id())? {
             bail!("Transaction '{}' already exists in the ledger", transaction.id())
+        }
+
+        // A signed execution has no proof and no fee transition: check it for the block after the tip.
+        if let Transaction::SignedExecution(_, signed) = transaction {
+            return self.check_signed_execution_for_next_block(transaction, signed, rejected_id, current_block_height);
         }
 
         // Compute the Merkle root of the transaction.
@@ -884,6 +906,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 }
             }
             Transaction::Fee(..) => { /* no-op */ }
+            Transaction::SignedExecution(id, _) => {
+                bail!("Signed execution '{id}' is checked by 'check_signed_execution_at'")
+            }
         }
 
         // Because the Stacks in the Process may have changed, recreate the cache key.
@@ -922,9 +947,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     ) -> Result<()> {
         let current_height = self.block_store().current_block_height();
         let consensus_version = N::CONSENSUS_VERSION(current_height)?;
-        // Get the transaction spend limit.
-        let transaction_spend_limit = consensus_config_value_by_version!(N, TRANSACTION_SPEND_LIMIT, consensus_version)
-            .ok_or_else(|| anyhow::anyhow!("Failed to fetch transaction spend limit"))?;
         match transaction {
             Transaction::Deploy(id, deployment_id, _, deployment, fee) => {
                 // Ensure the rejected ID is not present.
@@ -935,10 +957,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 // Comparison logic before ConsensusVersion::V10 has been pruned to simplify the code.
                 if consensus_version >= ConsensusVersion::V10 {
                     let compute_spend = deploy_compute_cost_in_microcredits(cost_details, consensus_version);
-                    ensure!(
-                        compute_spend <= transaction_spend_limit,
-                        "Transaction '{id}' exceeds the transaction spend limit with compute_spend: '{compute_spend}'"
-                    );
+                    Self::ensure_within_transaction_spend_limit("Transaction", id, compute_spend, consensus_version)?;
                 }
                 // Ensure the fee is sufficient to cover the cost.
                 if *fee.base_amount()? < minimum_cost {
@@ -966,10 +985,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         // Comparison logic before ConsensusVersion::V10 has been pruned to simplify the code.
                         if consensus_version >= ConsensusVersion::V10 {
                             let compute_spend = execute_compute_cost_in_microcredits(cost_details, consensus_version);
-                            ensure!(
-                                compute_spend <= transaction_spend_limit,
-                                "Transaction '{id}' exceeds the transaction spend limit with compute_spend: '{compute_spend}'"
-                            );
+                            Self::ensure_within_transaction_spend_limit(
+                                "Transaction",
+                                id,
+                                compute_spend,
+                                consensus_version,
+                            )?;
                         }
                         // Ensure the fee is sufficient to cover the cost.
                         if *fee.base_amount()? < minimum_cost {
@@ -988,6 +1009,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     // Ensure the fee can be safely skipped.
                     ensure!(!is_fee_required, "Transaction '{id}' is missing a fee (execution)");
                 }
+            }
+            // A signed execution is checked in full here, as `check_transaction` checks it.
+            Transaction::SignedExecution(_, signed) => {
+                self.check_signed_execution_for_next_block(transaction, signed, rejected_id, current_height)?;
             }
             // Note: This transaction type does not need to check the fee amount, because:
             //  1. The fee is guaranteed to be non-zero by the constructor of `Transaction::Fee`.
