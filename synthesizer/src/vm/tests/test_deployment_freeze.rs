@@ -85,13 +85,13 @@ fn genesis_with_stakes(stakes: &[u64], rng: &mut TestRng) -> (Vec<PrivateKey<Cur
 }
 
 /// A test network: a VM on the quorum genesis, and the validator keys.
-struct Env {
-    vm: VM<CurrentNetwork, LedgerType>,
-    keys: Vec<PrivateKey<CurrentNetwork>>,
+pub(super) struct Env {
+    pub(super) vm: VM<CurrentNetwork, LedgerType>,
+    pub(super) keys: Vec<PrivateKey<CurrentNetwork>>,
 }
 
 impl Env {
-    fn new(rng: &mut TestRng) -> Self {
+    pub(super) fn new(rng: &mut TestRng) -> Self {
         let (keys, genesis) = quorum_genesis(rng);
         Self::from_genesis(keys, &genesis)
     }
@@ -102,16 +102,16 @@ impl Env {
         Self { vm, keys }
     }
 
-    fn address(&self, index: usize) -> Address<CurrentNetwork> {
+    pub(super) fn address(&self, index: usize) -> Address<CurrentNetwork> {
         Address::try_from(&self.keys[index]).unwrap()
     }
 
-    fn height(&self) -> u32 {
+    pub(super) fn height(&self) -> u32 {
         self.vm.block_store().current_block_height()
     }
 
     /// Builds the next block, without reward ratifications, and returns it with its finalize state.
-    fn next_block(
+    pub(super) fn next_block(
         &self,
         transactions: &[Transaction<CurrentNetwork>],
         rng: &mut TestRng,
@@ -137,16 +137,12 @@ impl Env {
         rng: &mut TestRng,
     ) -> (Block<CurrentNetwork>, FinalizeGlobalState) {
         let vm = &self.vm;
-        let block_hash = vm.block_store().get_block_hash(vm.block_store().max_height().unwrap()).unwrap().unwrap();
-        let previous_block = vm.block_store().get_block(&block_hash).unwrap().unwrap();
-        let height = previous_block.height() + 1;
         let time_since_last_block = CurrentNetwork::BLOCK_TIME as i64;
-        let timestamp = previous_block.timestamp().saturating_add(time_since_last_block);
-        let state = FinalizeGlobalState::from(height as u64, height, Some(timestamp), [0u8; 32], None, None);
+        let state = self.next_state();
         let (ratifications, transactions, aborted_transaction_ids, ratified_finalize_operations) = if verify {
             vm.speculate(state, time_since_last_block, None, vec![], &None.into(), transactions.iter(), rng).unwrap()
         } else {
-            let deployments_frozen = vm.is_deployment_frozen_at(height).unwrap();
+            let deployments_frozen = vm.is_deployment_frozen_at(state.block_height()).unwrap();
             let (ratifications, confirmed, aborted, operations) = vm
                 .atomic_speculate(
                     state,
@@ -161,6 +157,37 @@ impl Env {
             let aborted = aborted.iter().map(|(transaction, _)| transaction.id()).collect();
             (ratifications, confirmed.into_iter().collect(), aborted, operations)
         };
+        self.block_from_parts(ratifications, transactions, aborted_transaction_ids, ratified_finalize_operations, rng)
+    }
+
+    /// Returns the finalize state of the next block.
+    pub(super) fn next_state(&self) -> FinalizeGlobalState {
+        let previous_block = self.previous_block();
+        let height = previous_block.height() + 1;
+        let timestamp = previous_block.timestamp().saturating_add(CurrentNetwork::BLOCK_TIME as i64);
+        FinalizeGlobalState::from(height as u64, height, Some(timestamp), [0u8; 32], None, None)
+    }
+
+    fn previous_block(&self) -> Block<CurrentNetwork> {
+        let vm = &self.vm;
+        let block_hash = vm.block_store().get_block_hash(vm.block_store().max_height().unwrap()).unwrap().unwrap();
+        vm.block_store().get_block(&block_hash).unwrap().unwrap()
+    }
+
+    /// Assembles the next block from the given parts, which a caller may have tampered with.
+    pub(super) fn block_from_parts(
+        &self,
+        ratifications: Ratifications<CurrentNetwork>,
+        transactions: Transactions<CurrentNetwork>,
+        aborted_transaction_ids: Vec<<CurrentNetwork as Network>::TransactionID>,
+        ratified_finalize_operations: Vec<FinalizeOperation<CurrentNetwork>>,
+        rng: &mut TestRng,
+    ) -> (Block<CurrentNetwork>, FinalizeGlobalState) {
+        let vm = &self.vm;
+        let previous_block = self.previous_block();
+        let state = self.next_state();
+        let height = state.block_height();
+        let timestamp = state.block_timestamp().unwrap();
         let metadata = Metadata::new(
             CurrentNetwork::ID,
             previous_block.round() + 1,
@@ -201,7 +228,11 @@ impl Env {
     }
 
     /// Builds the next block, checks it with `check_speculate`, adds it, and returns it.
-    fn add_block(&self, transactions: &[Transaction<CurrentNetwork>], rng: &mut TestRng) -> Block<CurrentNetwork> {
+    pub(super) fn add_block(
+        &self,
+        transactions: &[Transaction<CurrentNetwork>],
+        rng: &mut TestRng,
+    ) -> Block<CurrentNetwork> {
         self.add_built_block(self.next_block(transactions, rng), rng)
     }
 
@@ -228,7 +259,7 @@ impl Env {
         self.add_built_block(self.next_block_unverified(transactions, rng), rng)
     }
 
-    fn add_built_block(
+    pub(super) fn add_built_block(
         &self,
         (block, state): (Block<CurrentNetwork>, FinalizeGlobalState),
         rng: &mut TestRng,
@@ -248,21 +279,26 @@ impl Env {
     }
 
     /// Adds empty blocks until the tip is at `height`.
-    fn advance_to(&self, height: u32, rng: &mut TestRng) {
+    pub(super) fn advance_to(&self, height: u32, rng: &mut TestRng) {
         while self.height() < height {
             self.add_block(&[], rng);
         }
     }
 
     /// Returns the committed value of `{program}/{name}[key]`.
-    fn mapping(&self, program: &str, name: &str, key: Plaintext<CurrentNetwork>) -> Option<Value<CurrentNetwork>> {
+    pub(super) fn mapping(
+        &self,
+        program: &str,
+        name: &str,
+        key: Plaintext<CurrentNetwork>,
+    ) -> Option<Value<CurrentNetwork>> {
         self.vm
             .finalize_store()
             .get_value_confirmed(ProgramID::from_str(program).unwrap(), Identifier::from_str(name).unwrap(), &key)
             .unwrap()
     }
 
-    fn public_balance(&self, address: Address<CurrentNetwork>) -> u64 {
+    pub(super) fn public_balance(&self, address: Address<CurrentNetwork>) -> u64 {
         match self.mapping("credits.aleo", "account", Plaintext::from(Literal::Address(address))) {
             Some(Value::Plaintext(Plaintext::Literal(Literal::U64(balance), _))) => *balance,
             value => panic!("Unexpected balance {value:?}"),
@@ -317,7 +353,7 @@ impl Env {
     }
 
     /// Builds a `credits.aleo/{function}` transaction signed by `key`.
-    fn credits(
+    pub(super) fn credits(
         &self,
         key: &PrivateKey<CurrentNetwork>,
         function: &str,
@@ -627,16 +663,13 @@ fn env_at_activation(rng: &mut TestRng) -> Env {
 }
 
 /// Returns `(accepted, rejected deploys, aborted)` for the given transaction in the block.
-fn outcome(block: &Block<CurrentNetwork>, transaction: &Transaction<CurrentNetwork>) -> &'static str {
+pub(super) fn outcome(block: &Block<CurrentNetwork>, transaction: &Transaction<CurrentNetwork>) -> &'static str {
     if block.aborted_transaction_ids().contains(&transaction.id()) {
         return "aborted";
     }
     for confirmed in block.transactions().iter() {
         if confirmed.to_unconfirmed_transaction_id().unwrap() == transaction.id() {
-            return match confirmed {
-                ConfirmedTransaction::AcceptedDeploy(..) | ConfirmedTransaction::AcceptedExecute(..) => "accepted",
-                ConfirmedTransaction::RejectedDeploy(..) | ConfirmedTransaction::RejectedExecute(..) => "rejected",
-            };
+            return if confirmed.is_accepted() { "accepted" } else { "rejected" };
         }
     }
     panic!("Transaction {} is not in block {}", transaction.id(), block.height());
