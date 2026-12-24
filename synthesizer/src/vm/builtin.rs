@@ -191,7 +191,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 key.clone(),
                 window.to_value()?,
             )?,
-            store.update_key_value(program_id, Identifier::from_str(NONCE_MAPPING)?, key, amount_value(next_nonce))?,
+            store.update_key_value(
+                program_id,
+                Identifier::from_str(NONCE_MAPPING)?,
+                key,
+                Value::from(Literal::U64(U64::new(next_nonce))),
+            )?,
         ]))
     }
 
@@ -286,9 +291,4 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         self.protocol_vote_committee_builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(committee)
     }
-}
-
-/// Returns the `u64` mapping value for `amount`.
-fn amount_value<N: Network>(amount: u64) -> Value<N> {
-    Value::from(Literal::U64(U64::new(amount)))
 }
