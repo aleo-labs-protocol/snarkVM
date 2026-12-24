@@ -1039,7 +1039,9 @@ mod tests {
         let local = CurrentNetwork::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&leaves)?;
         let commitments_root = Field::rand(rng);
 
-        // Flags that the upgrade check of a global record at any leaf index would reject.
+        // The upgrade check of a global record rejects `(true, u32::MAX)` at every leaf index below `u32::MAX`, and
+        // `(false, 0)` at every leaf index. It accepts `(true, 0)`, the pair of a transition outside `credits.aleo`, at
+        // every leaf index.
         for (is_record_leaf_index_reached, upgrade_leaf_index) in [(true, u32::MAX), (false, 0), (true, 0)] {
             for index in 0..commitments.len() {
                 let (gamma, serial_number) = sample_serial_number(commitments[index], rng)?;
@@ -1310,8 +1312,6 @@ mod tests {
         Ok(())
     }
 
-    /// Every record output of the earlier transitions of an execution can be spent, from every position of the local
-    /// commitments tree, against the local commitments root the verifier computes for the spending transition.
     /// A local spend cannot prove a record at a padding position of a partly filled local tree. The path of the last
     /// record is moved to the position after it, with that record's leaf hash as its sibling at level 0.
     #[test]
@@ -1344,6 +1344,8 @@ mod tests {
         Ok(())
     }
 
+    /// Every record output of the earlier transitions of an execution can be spent, from every position of the local
+    /// commitments tree, against the local commitments root the verifier computes for the spending transition.
     #[test]
     fn test_local_spends() -> Result<()> {
         let rng = &mut TestRng::default();

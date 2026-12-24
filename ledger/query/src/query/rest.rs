@@ -253,7 +253,7 @@ impl<N: Network> QueryTrait<N> for RestQuery<N> {
     /// Returns a record commitments root, and the path of each of the given `commitment`s against it.
     /// The node answers with the JSON of `(root, paths)`.
     fn get_commitment_paths(&self, commitments: &[Field<N>]) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
-        // See `get_state_paths_for_commitments`.
+        // For no commitments, the root is the current one, as the trait requires.
         if commitments.is_empty() {
             return Ok((self.current_commitments_root()?, Vec::new()));
         }
@@ -277,7 +277,7 @@ impl<N: Network> QueryTrait<N> for RestQuery<N> {
         &self,
         commitments: &[Field<N>],
     ) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
-        // See `get_state_paths_for_commitments`.
+        // For no commitments, the root is the current one, as the trait requires.
         if commitments.is_empty() {
             return Ok((self.current_commitments_root_async().await?, Vec::new()));
         }
