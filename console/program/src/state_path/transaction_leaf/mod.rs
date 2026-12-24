@@ -21,7 +21,7 @@ mod to_bits;
 use snarkvm_console_network::prelude::*;
 use snarkvm_console_types::Field;
 
-/// The Merkle leaf for a function, transition or proof-less intent in the transaction.
+/// The Merkle leaf for a function, transition or signed intent in the transaction.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct TransactionLeaf<N: Network> {
     /// The variant of the Merkle leaf.
@@ -53,8 +53,8 @@ impl<N: Network> TransactionLeaf<N> {
         Self { variant: 3, index: 0, id }
     }
 
-    /// Initializes the single leaf of a proof-less execution, whose ID is the intent field.
-    pub const fn new_proofless_execution(id: Field<N>) -> Self {
+    /// Initializes the single leaf of a signed execution, whose ID is the intent field.
+    pub const fn new_signed_execution(id: Field<N>) -> Self {
         Self { variant: 4, index: 0, id }
     }
 
@@ -114,10 +114,10 @@ mod tests {
     }
 
     #[test]
-    fn test_new_proofless_execution() -> Result<()> {
+    fn test_new_signed_execution() -> Result<()> {
         let mut rng = TestRng::default();
         let id: Field<CurrentNetwork> = Uniform::rand(&mut rng);
-        let leaf = TransactionLeaf::new_proofless_execution(id);
+        let leaf = TransactionLeaf::new_signed_execution(id);
         assert_eq!(leaf.variant(), 4);
         assert_eq!(leaf.index(), 0);
         assert_eq!(leaf.id(), id);

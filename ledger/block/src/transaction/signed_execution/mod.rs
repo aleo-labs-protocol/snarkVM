@@ -21,17 +21,17 @@ use super::{
     *,
 };
 use console::{
-    account::{PrivateKey, ProoflessDomain},
+    account::{IntentDomain, PrivateKey},
     program::{Identifier, Plaintext, ProgramID},
     types::Address,
 };
 
-/// The consensus version from which a block may contain proof-less executions.
-pub const PROOFLESS_EXECUTION_CONSENSUS_VERSION: ConsensusVersion = ConsensusVersion::V25;
+/// The consensus version from which a block may contain signed executions.
+pub const SIGNED_EXECUTION_CONSENSUS_VERSION: ConsensusVersion = ConsensusVersion::V25;
 
 /// The domain that prefixes the body bytes in the transaction leaf.
-const INTENT_DOMAIN: &[u8] = b"aleo/proofless/intent/v1";
-/// The compute charge of `bond_validator`, in microcredits. See `ProoflessFunction::compute_charge`.
+const INTENT_DOMAIN: &[u8] = b"aleo/signed_execution/intent/v1";
+/// The compute charge of `bond_validator`, in microcredits. See `SignedFunction::compute_charge`.
 const BOND_VALIDATOR_COMPUTE_CHARGE: u64 = 4_702;
 /// The compute charge of `bond_public`, in microcredits.
 const BOND_PUBLIC_COMPUTE_CHARGE: u64 = 4_102;
@@ -43,12 +43,12 @@ const CLAIM_UNBOND_PUBLIC_COMPUTE_CHARGE: u64 = 1_735;
 const SET_VALIDATOR_STATE_COMPUTE_CHARGE: u64 = 714;
 /// The compute charge of `transfer_public`, in microcredits.
 const TRANSFER_PUBLIC_COMPUTE_CHARGE: u64 = 1_305;
-/// A program function that a proof-less execution may call. Each is a function of `credits.aleo`.
+/// A program function that a signed execution may call. Each is a function of `credits.aleo`.
 ///
-/// The encoding of a proof-less execution names any program function. This is the set that a block
+/// The encoding of a signed execution names any program function. This is the set that a block
 /// accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProoflessFunction {
+pub enum SignedFunction {
     /// `credits.aleo/bond_validator`.
     BondValidator,
     /// `credits.aleo/bond_public`.
@@ -63,8 +63,8 @@ pub enum ProoflessFunction {
     TransferPublic,
 }
 
-impl ProoflessFunction {
-    /// Every function that a proof-less execution may call.
+impl SignedFunction {
+    /// Every function that a signed execution may call.
     pub const ALL: [Self; 6] = [
         Self::BondValidator,
         Self::BondPublic,
@@ -74,7 +74,7 @@ impl ProoflessFunction {
         Self::TransferPublic,
     ];
 
-    /// Returns the function that `program_id/function_name` names, or `None` if a proof-less execution
+    /// Returns the function that `program_id/function_name` names, or `None` if a signed execution
     /// may not call it.
     pub fn find<N: Network>(program_id: &ProgramID<N>, function_name: &Identifier<N>) -> Option<Self> {
         if *program_id != ProgramID::credits() {
@@ -96,7 +96,7 @@ impl ProoflessFunction {
         }
     }
 
-    /// Returns the consensus version from which a block may contain a proof-less execution of this function.
+    /// Returns the consensus version from which a block may contain a signed execution of this function.
     pub const fn consensus_version(&self) -> ConsensusVersion {
         match self {
             Self::BondValidator
@@ -104,7 +104,7 @@ impl ProoflessFunction {
             | Self::UnbondPublic
             | Self::ClaimUnbondPublic
             | Self::SetValidatorState
-            | Self::TransferPublic => PROOFLESS_EXECUTION_CONSENSUS_VERSION,
+            | Self::TransferPublic => SIGNED_EXECUTION_CONSENSUS_VERSION,
         }
     }
 
@@ -112,7 +112,7 @@ impl ProoflessFunction {
     /// pays in its base fee for the function's finalize scope. That is the finalize cost of the scope,
     /// divided by `N::ARC_0005_COMPUTE_DISCOUNT`, and it equals the compute spend of the call.
     ///
-    /// The charges are those of every consensus version from `PROOFLESS_EXECUTION_CONSENSUS_VERSION` to
+    /// The charges are those of every consensus version from `SIGNED_EXECUTION_CONSENSUS_VERSION` to
     /// the latest. A consensus version that changes the finalize cost of one of these scopes must make
     /// the charge depend on the consensus version, or the charge will differ from what an execution
     /// pays.
@@ -132,7 +132,7 @@ impl ProoflessFunction {
 /// function in order. Every input is public. The signer of the body is the signer and the caller of
 /// the function.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProoflessCall<N: Network> {
+pub struct SignedCall<N: Network> {
     pub program_id: ProgramID<N>,
     /// The edition of the program that the call is for. A block accepts the call only while the
     /// program is at this edition.
@@ -141,7 +141,7 @@ pub struct ProoflessCall<N: Network> {
     pub inputs: Vec<Plaintext<N>>,
 }
 
-impl<N: Network> ProoflessCall<N> {
+impl<N: Network> SignedCall<N> {
     /// Initializes a call of `program_id/function_name` at `edition` with the given inputs.
     pub fn new(
         program_id: ProgramID<N>,
@@ -149,26 +149,26 @@ impl<N: Network> ProoflessCall<N> {
         function_name: Identifier<N>,
         inputs: Vec<Plaintext<N>>,
     ) -> Result<Self> {
-        ensure!(inputs.len() <= N::MAX_INPUTS, "A proof-less call holds at most {} inputs", N::MAX_INPUTS);
+        ensure!(inputs.len() <= N::MAX_INPUTS, "A signed call holds at most {} inputs", N::MAX_INPUTS);
         Ok(Self { program_id, edition, function_name, inputs })
     }
 
-    /// Returns the function that the call names, if a proof-less execution may call it.
-    pub fn function(&self) -> Result<ProoflessFunction> {
-        ProoflessFunction::find(&self.program_id, &self.function_name)
-            .ok_or_else(|| anyhow!("A proof-less execution may not call '{}/{}'", self.program_id, self.function_name))
+    /// Returns the function that the call names, if a signed execution may call it.
+    pub fn function(&self) -> Result<SignedFunction> {
+        SignedFunction::find(&self.program_id, &self.function_name)
+            .ok_or_else(|| anyhow!("A signed execution may not call '{}/{}'", self.program_id, self.function_name))
     }
 }
 
-/// The canonical unsigned intent for a proof-less execution: the header of a proof-less transaction and
+/// The canonical unsigned intent for a signed execution: the header of a signed transaction and
 /// the call.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProoflessBody<N: Network> {
+pub struct SignedExecutionBody<N: Network> {
     pub header: IntentHeader<N>,
-    pub call: ProoflessCall<N>,
+    pub call: SignedCall<N>,
 }
 
-impl<N: Network> ProoflessBody<N> {
+impl<N: Network> SignedExecutionBody<N> {
     /// Initializes a body for this network, at the minimum base fee.
     pub fn new(
         genesis: N::BlockHash,
@@ -177,7 +177,7 @@ impl<N: Network> ProoflessBody<N> {
         priority_fee: u64,
         salt: [u8; 32],
         signer: Address<N>,
-        call: ProoflessCall<N>,
+        call: SignedCall<N>,
     ) -> Result<Self> {
         let header = IntentHeader::new(genesis, state_root, expires_at, priority_fee, salt, signer);
         let mut body = Self { header, call };
@@ -186,8 +186,8 @@ impl<N: Network> ProoflessBody<N> {
     }
 
     /// Returns the minimum base fee for the complete transaction (see `intent_minimum_base_fee`), with
-    /// the compute charge of the function (see [`ProoflessFunction::compute_charge`]). A call that a
-    /// proof-less execution may not make has no minimum base fee.
+    /// the compute charge of the function (see [`SignedFunction::compute_charge`]). A call that a
+    /// signed execution may not make has no minimum base fee.
     pub fn minimum_base_fee(&self) -> Result<u64> {
         let compute_charge = self.call.function()?.compute_charge();
         intent_minimum_base_fee::<N>(self.to_bytes_le()?.len(), compute_charge)
@@ -204,7 +204,7 @@ impl<N: Network> ProoflessBody<N> {
     }
 
     /// Checks everything that does not depend on ledger state: `IntentHeader::validate`, and that a
-    /// proof-less execution may call the function.
+    /// signed execution may call the function.
     ///
     /// This does not check the inputs of the call, nor what the body of the function asserts about them:
     /// the program defines both, and the VM evaluates the body of the function against the program that it
@@ -216,21 +216,25 @@ impl<N: Network> ProoflessBody<N> {
     }
 }
 
-/// A proof-less execution: a call of a program function, with one authorization for the call and its
+/// A signed execution: a call of a program function, with one authorization for the call and its
 /// fees.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProoflessExecution<N: Network> {
-    pub body: ProoflessBody<N>,
+pub struct SignedExecution<N: Network> {
+    pub body: SignedExecutionBody<N>,
     authorization: IntentAuthorization<N>,
 }
 
-impl<N: Network> ProoflessExecution<N> {
-    /// Signs a proof-less execution with the Aleo account key of the body's signer, under
-    /// `ProoflessDomain::Execution` (see `IntentAuthorization::sign_legacy`).
-    pub fn sign_legacy<R: Rng + CryptoRng>(body: ProoflessBody<N>, key: &PrivateKey<N>, rng: &mut R) -> Result<Self> {
+impl<N: Network> SignedExecution<N> {
+    /// Signs a signed execution with the Aleo account key of the body's signer, under
+    /// `IntentDomain::Execution` (see `IntentAuthorization::sign_legacy`).
+    pub fn sign_legacy<R: Rng + CryptoRng>(
+        body: SignedExecutionBody<N>,
+        key: &PrivateKey<N>,
+        rng: &mut R,
+    ) -> Result<Self> {
         body.validate()?;
         let authorization = IntentAuthorization::sign_legacy(
-            ProoflessDomain::Execution,
+            IntentDomain::Execution,
             &body.header.signer,
             &body.to_bytes_le()?,
             key,
@@ -240,11 +244,11 @@ impl<N: Network> ProoflessExecution<N> {
     }
 
     /// Verifies the authorization of the body, after `IntentHeader::validate`. This does not check the
-    /// call: a proof-less execution of a function outside the allowed set passes.
+    /// call: a signed execution of a function outside the allowed set passes.
     pub fn verify_authorization(&self) -> Result<()> {
         let body = &self.body;
         body.header.validate()?;
-        self.authorization.verify(ProoflessDomain::Execution, &body.header.signer, &body.to_bytes_le()?)
+        self.authorization.verify(IntentDomain::Execution, &body.header.signer, &body.to_bytes_le()?)
     }
 
     /// Verifies the intent and its authorization. Inclusion checks use the candidate ledger state.

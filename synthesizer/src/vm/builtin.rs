@@ -19,11 +19,11 @@
 //! `aleo_protocol_controls.aleo/freeze[k]` and `nonce[k]`, where `k` is the key of the control that the
 //! vote is on: the deployment freeze, or the switch of the proof system that the vote names.
 //!
-//! A built-in transaction is a proof-less transaction. The checks of the header of its body, its fee
-//! and the frame of its finalization are those of every proof-less transaction (see the methods named
-//! for the intent in `proofless_execution.rs`).
+//! A built-in transaction is a signed transaction. The checks of the header of its body, its fee
+//! and the frame of its finalization are those of every signed transaction (see the methods named
+//! for the intent in `signed_execution.rs`).
 
-use super::{proofless_execution::IntentOutcome, *};
+use super::{signed_execution::IntentOutcome, *};
 
 use snarkvm_ledger_block::{BuiltinAction, ProtocolVote, SignedBuiltin};
 use snarkvm_synthesizer_process::aleo_protocol_controls::{
@@ -117,11 +117,15 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// `committee` holds the committee that the tally of a protocol vote builds (see
     /// `tally_protocol_vote`). The caller passes `None` for the first built-in of a block, and the
     /// same value for every later built-in of that block.
+    ///
+    /// `balance_after_fee` is the result of `builtin_balance_after_fee` for `signed`, if the caller read
+    /// it with no write to the finalize store since. `None` reads it here.
     pub(super) fn finalize_builtin(
         &self,
         signed: &SignedBuiltin<N>,
         state: FinalizeGlobalState,
         committee: &mut Option<Committee<N>>,
+        balance_after_fee: Option<u64>,
     ) -> Result<IntentOutcome<N>> {
         let height = state.block_height();
         let body = &signed.body;
@@ -131,8 +135,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             body.function_name()
         );
         let description = format!("built-in '{}'", body.function_name());
-        self.finalize_intent(&body.header, body.minimum_base_fee()?, &description, || match &body.action {
-            BuiltinAction::ProtocolVote(vote) => self.finalize_builtin_protocol_vote(vote, state, committee),
+        self.finalize_intent(&body.header, body.minimum_base_fee()?, &description, balance_after_fee, || {
+            match &body.action {
+                BuiltinAction::ProtocolVote(vote) => self.finalize_builtin_protocol_vote(vote, state, committee),
+            }
         })
     }
 }
@@ -151,8 +157,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         if !N::CONSENSUS_VERSION(height).is_ok_and(|version| version >= vote.vote.consensus_version()) {
             return Ok(false);
         }
-        // The round is the starting round of the tallied committee, which the tally does not read.
-        Ok(self.tally_protocol_vote(vote, height, 0, false, &mut None)?.is_some())
+        Ok(self.tally_protocol_vote(vote, height, false, &mut None)?.is_some())
     }
 
     /// Tallies a protocol vote in the block at `state`, and applies it if it passes. Returns `None`
@@ -170,9 +175,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         committee: &mut Option<Committee<N>>,
     ) -> Result<Option<Vec<FinalizeOperation<N>>>> {
         let height = state.block_height();
-        let Some((window, next_nonce)) =
-            self.tally_protocol_vote(vote, height, state.block_round(), true, committee)?
-        else {
+        let Some((window, next_nonce)) = self.tally_protocol_vote(vote, height, true, committee)? else {
             return Ok(None);
         };
 
@@ -187,7 +190,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 key.clone(),
                 window.to_value()?,
             )?,
-            store.update_key_value(program_id, Identifier::from_str(NONCE_MAPPING)?, key, amount_value(next_nonce))?,
+            store.update_key_value(
+                program_id,
+                Identifier::from_str(NONCE_MAPPING)?,
+                key,
+                Value::from(Literal::U64(U64::new(next_nonce))),
+            )?,
         ]))
     }
 
@@ -200,8 +208,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// The nonce and the window are those of the control that the vote is on. They are read from the
     /// speculative state of the block in progress if `speculative` is set, and from the committed
     /// state otherwise. The committee is always the one in the committed state after the previous
-    /// block, as the block rewards read it, so bonds earlier in the block do not count. `round` is
-    /// its starting round.
+    /// block, as the block rewards read it, so bonds earlier in the block do not count.
     ///
     /// The committee is needed only by a vote that passes every check on the message, the state and
     /// the list of signers. The tally reads it from `committee`, or builds it into `committee` if
@@ -211,7 +218,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         &self,
         vote: &ProtocolVote<N>,
         height: u32,
-        round: u64,
         speculative: bool,
         committee: &mut Option<Committee<N>>,
     ) -> Result<Option<(FreezeWindow, u64)>> {
@@ -234,7 +240,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // stake reaches the threshold, so a list short of it costs no verification.
         let committee = match committee {
             Some(committee) => committee,
-            None => committee.insert(self.committed_committee(round)?),
+            None => committee.insert(self.committed_committee()?),
         };
         if !signers.iter().all(|address| committee.is_committee_member(*address))
             || !committee.is_quorum_threshold_reached(&signers)
@@ -331,21 +337,17 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         }
     }
 
-    /// Returns the committee with starting round `round`, built from the committed
-    /// `credits.aleo/committee` and `delegated` mappings.
-    fn committed_committee(&self, round: u64) -> Result<Committee<N>> {
+    /// Returns the committee built from the committed `credits.aleo/committee` and `delegated`
+    /// mappings. Its starting round is 0, whatever the round of the block: the tally reads only the
+    /// members and their stake. Do not read the starting round or the ID of this value.
+    fn committed_committee(&self) -> Result<Committee<N>> {
         let store = self.finalize_store();
         let credits = ProgramID::credits();
         let committee_map = store.get_mapping_confirmed(credits, Identifier::from_str("committee")?)?;
         let delegated_map = store.get_mapping_confirmed(credits, Identifier::from_str("delegated")?)?;
-        let committee = committee_and_delegated_maps_into_committee(round, committee_map, delegated_map)?;
+        let committee = committee_and_delegated_maps_into_committee(0, committee_map, delegated_map)?;
         #[cfg(test)]
         self.protocol_vote_committee_builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(committee)
     }
-}
-
-/// Returns the `u64` mapping value for `amount`.
-fn amount_value<N: Network>(amount: u64) -> Value<N> {
-    Value::from(Literal::U64(U64::new(amount)))
 }

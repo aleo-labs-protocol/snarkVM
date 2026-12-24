@@ -276,8 +276,8 @@ pub trait DeploymentStorage<N: Network>: crate::sealed::Sealed + Clone + Send + 
             Transaction::Execute(..) => bail!("Attempted to insert an execute transaction into deployment storage."),
             Transaction::Fee(..) => bail!("Attempted to insert fee transaction into deployment storage."),
             Transaction::Builtin(..) => bail!("Attempted to insert a built-in transaction into deployment storage."),
-            Transaction::ProoflessExecution(..) => {
-                bail!("Attempted to insert a proof-less execution into deployment storage.")
+            Transaction::SignedExecution(..) => {
+                bail!("Attempted to insert a signed execution into deployment storage.")
             }
         };
 

@@ -18,121 +18,25 @@ use crate::{
     ComputeKeyCache,
     Field,
     IdentitySignature,
-    KemBinding,
+    IdentitySigningKey,
     MlDsa65SigningKey,
     P521SigningKey,
     PrivateKey,
+    ReceiveHash,
+    ShortIdentity,
     Signature,
-    TAddress,
-    ZSigningKey,
+    identity::{BFT_PEER_DOMAIN, ENDORSE_DOMAIN, LEGACY, ML_DSA_65, P2P_PEER_DOMAIN, P521, PROPOSE_DOMAIN},
 };
 
-use crate::{Deserialize, Deserializer, Display, Formatter, Serialize, Serializer, de};
+use crate::{AccountSignature, Identity};
 use snarkvm_console_network::prelude::*;
 use std::io;
-
-const LEGACY: u8 = 0;
-const ML_DSA_65: u8 = 1;
-const P521: u8 = 2;
-
-/// The account that is authorized to sign as a validator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ValidatorIdentity<N: Network> {
-    Legacy(Address<N>),
-    Transparent(TAddress),
-}
-
-impl<N: Network> From<Address<N>> for ValidatorIdentity<N> {
-    fn from(address: Address<N>) -> Self {
-        Self::Legacy(address)
-    }
-}
-
-impl<N: Network> ToBytes for ValidatorIdentity<N> {
-    fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
-        match self {
-            Self::Legacy(address) => {
-                0u8.write_le(&mut writer)?;
-                address.write_le(writer)
-            }
-            Self::Transparent(address) => {
-                1u8.write_le(&mut writer)?;
-                address.write_le(writer)
-            }
-        }
-    }
-}
-
-impl<N: Network> FromBytes for ValidatorIdentity<N> {
-    fn from_bytes_le(mut bytes: &[u8]) -> Result<Self> {
-        let identity = Self::read_le(&mut bytes)?;
-        ensure!(bytes.is_empty(), "Trailing validator identity bytes");
-        Ok(identity)
-    }
-
-    fn read_le<R: Read>(mut reader: R) -> IoResult<Self> {
-        match u8::read_le(&mut reader)? {
-            0 => Ok(Self::Legacy(Address::read_le(reader)?)),
-            1 => Ok(Self::Transparent(TAddress::read_le(reader)?)),
-            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "Unsupported validator identity")),
-        }
-    }
-}
-
-impl<N: Network> Display for ValidatorIdentity<N> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Legacy(a) => Display::fmt(a, f),
-            Self::Transparent(a) => Display::fmt(a, f),
-        }
-    }
-}
-
-impl<N: Network> Serialize for ValidatorIdentity<N> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if serializer.is_human_readable() {
-            serializer.collect_str(self)
-        } else {
-            ToBytesSerializer::serialize_with_size_encoding(self, serializer)
-        }
-    }
-}
-
-impl<'de, N: Network> Deserialize<'de> for ValidatorIdentity<N> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        if !deserializer.is_human_readable() {
-            return FromBytesDeserializer::<Self>::deserialize_with_size_encoding(deserializer, "validator identity");
-        }
-        let text = String::deserialize(deserializer)?;
-        if text.len() == TAddress::TEXT_LENGTH {
-            text.parse().map(Self::Transparent).map_err(de::Error::custom)
-        } else {
-            text.parse().map(Self::Legacy).map_err(de::Error::custom)
-        }
-    }
-}
-
-impl<N: Network> ValidatorIdentity<N> {
-    pub fn legacy(self) -> Result<Address<N>> {
-        match self {
-            Self::Legacy(address) => Ok(address),
-            Self::Transparent(_) => bail!("Expected a legacy validator"),
-        }
-    }
-}
 
 /// The private key used to authorize a validator's consensus messages.
 pub enum ValidatorSigningKey<N: Network> {
     Legacy(PrivateKey<N>),
-    P521(Box<P521SigningKey>, KemBinding),
-    MlDsa65(Box<MlDsa65SigningKey>, KemBinding),
-}
-
-/// An authorization for one consensus message.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum ValidatorSignature<N: Network> {
-    Legacy(Signature<N>),
-    Transparent(IdentitySignature),
+    P521(Box<P521SigningKey>, ReceiveHash),
+    MlDsa65(Box<MlDsa65SigningKey>, ReceiveHash),
 }
 
 /// The role determines the personalization of a validator signature.
@@ -146,14 +50,14 @@ pub enum ValidatorSigningContext<'a, N: Network> {
 impl<N: Network> ValidatorSigningContext<'_, N> {
     fn domain(&self) -> &'static [u8; 16] {
         match self {
-            Self::BatchAuthor { .. } => b"Aleo_Sig_Propose",
-            Self::BatchEndorsement { .. } => b"Aleo_Sig_Endorse",
-            Self::PeerAuth { .. } => b"Aleo_Sig_BftPeer",
-            Self::P2pPeer { .. } => b"Aleo_Sig_P2pPeer",
+            Self::BatchAuthor { .. } => PROPOSE_DOMAIN,
+            Self::BatchEndorsement { .. } => ENDORSE_DOMAIN,
+            Self::PeerAuth { .. } => BFT_PEER_DOMAIN,
+            Self::P2pPeer { .. } => P2P_PEER_DOMAIN,
         }
     }
 
-    fn transparent_message(&self) -> Result<Vec<u8>> {
+    fn identity_message(&self) -> Result<Vec<u8>> {
         match self {
             Self::BatchAuthor { batch_id } | Self::BatchEndorsement { batch_id } => batch_id.to_bytes_le(),
             Self::PeerAuth { binding } | Self::P2pPeer { binding } => Ok(binding.to_vec()),
@@ -163,12 +67,12 @@ impl<N: Network> ValidatorSigningContext<'_, N> {
 
 impl<N: Network> ValidatorSigningKey<N> {
     /// Returns the public identity bound to this signing key.
-    pub fn identity(&self) -> Result<ValidatorIdentity<N>> {
+    pub fn identity(&self) -> Result<Identity<N>> {
         Ok(match self {
-            Self::Legacy(key) => ValidatorIdentity::Legacy(Address::try_from(key)?),
-            Self::P521(key, kem) => ValidatorIdentity::Transparent(TAddress::from_signer(ZSigningKey::P521(key), *kem)),
+            Self::Legacy(key) => Identity::Old(Address::try_from(key)?),
+            Self::P521(key, kem) => Identity::New(ShortIdentity::from_signer(IdentitySigningKey::P521(key), *kem)),
             Self::MlDsa65(key, kem) => {
-                ValidatorIdentity::Transparent(TAddress::from_signer(ZSigningKey::MlDsa65(key), *kem))
+                Identity::New(ShortIdentity::from_signer(IdentitySigningKey::MlDsa65(key), *kem))
             }
         })
     }
@@ -178,44 +82,44 @@ impl<N: Network> ValidatorSigningKey<N> {
         &self,
         context: &ValidatorSigningContext<'_, N>,
         rng: &mut R,
-    ) -> Result<ValidatorSignature<N>> {
+    ) -> Result<AccountSignature<N>> {
         Ok(match self {
-            Self::Legacy(key) => ValidatorSignature::Legacy(match context {
+            Self::Legacy(key) => AccountSignature::Old(match context {
                 ValidatorSigningContext::BatchAuthor { batch_id, .. }
                 | ValidatorSigningContext::BatchEndorsement { batch_id, .. } => key.sign(&[*batch_id], rng)?,
                 ValidatorSigningContext::PeerAuth { binding, .. }
                 | ValidatorSigningContext::P2pPeer { binding, .. } => key.sign_bytes(binding, rng)?,
             }),
-            Self::P521(key, kem) => ValidatorSignature::Transparent(IdentitySignature::sign(
-                ZSigningKey::P521(key),
+            Self::P521(key, kem) => AccountSignature::New(IdentitySignature::sign(
+                IdentitySigningKey::P521(key),
                 *kem,
                 context.domain(),
-                &context.transparent_message()?,
+                &context.identity_message()?,
             )?),
-            Self::MlDsa65(key, kem) => ValidatorSignature::Transparent(IdentitySignature::sign_validator_ml_dsa(
+            Self::MlDsa65(key, kem) => AccountSignature::New(IdentitySignature::sign_validator_ml_dsa(
                 key,
                 *kem,
                 context.domain(),
-                &context.transparent_message()?,
+                &context.identity_message()?,
                 rng,
             )?),
         })
     }
 }
 
-impl<N: Network> ValidatorSignature<N> {
+impl<N: Network> AccountSignature<N> {
     /// Derives the claimed identity from the public key. Verification authenticates the claim.
-    pub fn identity(&self) -> Result<ValidatorIdentity<N>> {
+    pub fn identity(&self) -> Result<Identity<N>> {
         Ok(match self {
-            Self::Legacy(signature) => ValidatorIdentity::Legacy(signature.to_address()),
-            Self::Transparent(sig) => ValidatorIdentity::Transparent(sig.identity()),
+            Self::Old(signature) => Identity::Old(signature.to_address()),
+            Self::New(sig) => Identity::New(sig.identity()),
         })
     }
 
     /// Checks the signature and returns the authenticated validator identity.
-    pub fn verify(&self, context: &ValidatorSigningContext<'_, N>) -> Result<ValidatorIdentity<N>> {
+    pub fn verify(&self, context: &ValidatorSigningContext<'_, N>) -> Result<Identity<N>> {
         match self {
-            Self::Legacy(signature) => {
+            Self::Old(signature) => {
                 let address = match context {
                     ValidatorSigningContext::BatchAuthor { batch_id, .. }
                     | ValidatorSigningContext::BatchEndorsement { batch_id, .. } => signature
@@ -228,17 +132,17 @@ impl<N: Network> ValidatorSignature<N> {
                         address
                     }
                 };
-                Ok(ValidatorIdentity::Legacy(address))
+                Ok(Identity::Old(address))
             }
-            Self::Transparent(sig) => {
-                sig.verify(context.domain(), &context.transparent_message()?)?;
-                Ok(ValidatorIdentity::Transparent(sig.identity()))
+            Self::New(sig) => {
+                sig.verify(context.domain(), &context.identity_message()?)?;
+                Ok(Identity::New(sig.identity()))
             }
         }
     }
 
     /// Verifies the message and its binding to an expected validator identity.
-    pub fn verify_for(&self, identity: &ValidatorIdentity<N>, context: &ValidatorSigningContext<'_, N>) -> Result<()> {
+    pub fn verify_for(&self, identity: &Identity<N>, context: &ValidatorSigningContext<'_, N>) -> Result<()> {
         ensure!(self.verify(context)? == *identity, "Validator signature does not match the expected identity");
         Ok(())
     }
@@ -246,7 +150,7 @@ impl<N: Network> ValidatorSignature<N> {
     /// Returns the unwrapped signature in the legacy scheme.
     pub const fn as_legacy(&self) -> Option<&Signature<N>> {
         match self {
-            Self::Legacy(signature) => Some(signature),
+            Self::Old(signature) => Some(signature),
             _ => None,
         }
     }
@@ -258,14 +162,14 @@ impl<N: Network> ValidatorSignature<N> {
 
     fn read_envelope<R: Read>(mut reader: R, read_legacy: impl FnOnce(R) -> IoResult<Signature<N>>) -> IoResult<Self> {
         match u8::read_le(&mut reader)? {
-            LEGACY => Ok(Self::Legacy(read_legacy(reader)?)),
-            tag @ (ML_DSA_65 | P521) => Ok(Self::Transparent(IdentitySignature::read_tagged(tag, reader)?)),
+            LEGACY => Ok(Self::Old(read_legacy(reader)?)),
+            tag @ (ML_DSA_65 | P521) => Ok(Self::New(IdentitySignature::read_tagged(tag, reader)?)),
             _ => Err(io::Error::new(io::ErrorKind::InvalidData, "Unknown validator signature scheme")),
         }
     }
 }
 
-impl<N: Network> FromBytes for ValidatorSignature<N> {
+impl<N: Network> FromBytes for AccountSignature<N> {
     fn read_le<R: Read>(reader: R) -> IoResult<Self> {
         Self::read_envelope(reader, Signature::read_le)
     }
@@ -281,14 +185,14 @@ impl<N: Network> FromBytes for ValidatorSignature<N> {
     }
 }
 
-impl<N: Network> ToBytes for ValidatorSignature<N> {
+impl<N: Network> ToBytes for AccountSignature<N> {
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         match self {
-            Self::Legacy(signature) => {
+            Self::Old(signature) => {
                 LEGACY.write_le(&mut writer)?;
                 signature.write_le(writer)
             }
-            Self::Transparent(sig) => sig.write_le(writer),
+            Self::New(sig) => sig.write_le(writer),
         }
     }
 }

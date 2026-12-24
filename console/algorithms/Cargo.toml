@@ -73,7 +73,7 @@ workspace = true
 features = [ "const_generics", "const_new" ]
 
 [dependencies.tiny-keccak]
-version = "=2.0.2"
+version = "2"
 features = [ "keccak", "sha3" ]
 
 [dev-dependencies.snarkvm-curves]

@@ -256,12 +256,16 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
                 .ok_or(anyhow!("Failed to fetch committee lookback for round {penultimate_round}"))?
         };
 
+        // Determine the commitments root that the block header must contain. No header contains one.
+        let expected_commitments_root = None;
+
         let (expected_existing_solution_ids, expected_existing_transaction_ids) =
             match self.vm.check_block_content_inner(
                 block,
                 &latest_block,
                 latest_block_timestamp,
                 self.latest_state_root(),
+                expected_commitments_root,
                 &previous_committee_lookback,
                 &committee_lookback,
                 self.puzzle(),

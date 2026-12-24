@@ -25,13 +25,19 @@
 
 use super::{
     test_deployment_freeze::{self, Env, QUORUM, SHORT, outcome, sign_literal, small_program},
-    test_proofless_execution::{CreditsCall, speculate_with_spend_limit},
-    test_proofless_staking::{entry, proofless_execution, value},
+    test_signed_execution::{
+        CreditsCall,
+        assert_block_read_from_storage,
+        assert_block_refused,
+        assert_stored,
+        speculate_with_spend_limit,
+    },
+    test_signed_staking::{entry, signed_execution, value},
     *,
 };
-use crate::vm::PROOFLESS_EXECUTION_CONSENSUS_VERSION;
+use crate::vm::SIGNED_EXECUTION_CONSENSUS_VERSION;
 
-use console::account::{ProoflessDomain, Signature};
+use console::account::{IntentDomain, Signature};
 use itertools::Itertools;
 use snarkvm_ledger_block::{
     BuiltinAction,
@@ -39,12 +45,9 @@ use snarkvm_ledger_block::{
     Execution,
     MAX_PROTOCOL_VOTE_ENTRIES,
     ProofSwitchVote,
-    ProoflessBody,
-    ProoflessExecution,
     ProtocolVote,
     Rejected,
     SignedBuiltin,
-    Transactions,
 };
 use snarkvm_ledger_committee::{MIN_DELEGATOR_STAKE, MIN_VALIDATOR_STAKE};
 use snarkvm_synthesizer_process::aleo_protocol_controls::{
@@ -102,28 +105,16 @@ fn switch_nonce(env: &Env) -> u64 {
     }
 }
 
-/// Writes `freeze[1u8]` directly into committed state, bypassing the vote.
-fn write_switch(env: &Env, start: u32, end: u32) {
-    env.vm
-        .finalize_store()
-        .insert_key_value(
-            protocol_controls_program_id::<CurrentNetwork>(),
-            Identifier::from_str(FREEZE_MAPPING).unwrap(),
-            key_1u8(),
-            FreezeWindow { start, end }.to_value().unwrap(),
-        )
-        .unwrap();
-}
-
-/// Writes `freeze[0u8]` directly into committed state, over a value that is already there.
-fn overwrite_freeze(env: &Env, start: u32, end: u32) {
+/// Writes `freeze[key]` directly into committed state, bypassing every vote. It sets the key, or
+/// replaces the value that is already there.
+fn write_window(env: &Env, key: u8, window: FreezeWindow) {
     env.vm
         .finalize_store()
         .update_key_value(
             protocol_controls_program_id::<CurrentNetwork>(),
             Identifier::from_str(FREEZE_MAPPING).unwrap(),
-            control_key(DEPLOYMENT_FREEZE_KEY),
-            FreezeWindow { start, end }.to_value().unwrap(),
+            control_key(key),
+            window.to_value().unwrap(),
         )
         .unwrap();
 }
@@ -235,21 +226,25 @@ fn proven_transfer(env: &Env, index: usize, rng: &mut TestRng) -> Transaction<Cu
     env.credits(&env.keys[index], "transfer_public", &[address, "1u64".to_string()], rng)
 }
 
-/// Returns a proof-less `transfer_public` of 1 microcredit from validator `index` to itself.
-fn proofless_transfer(env: &Env, index: usize, salt: u8, rng: &mut TestRng) -> Transaction<CurrentNetwork> {
-    let block_store = env.vm.block_store();
-    let body = ProoflessBody::new(
-        block_store.get_block_hash(0).unwrap().unwrap(),
-        block_store.current_state_root(),
-        env.height() + 11,
-        0,
-        [salt; 32],
-        env.address(index),
-        CreditsCall::TransferPublic { recipient: env.address(index), amount: 1 }.to_call(),
-    )
-    .unwrap();
-    Transaction::from_proofless_execution(ProoflessExecution::sign_legacy(body, &env.keys[index], rng).unwrap())
-        .unwrap()
+/// Returns a `fee_public` of `amount` microcredits from validator `index`, with a proof, for the
+/// deployment or execution with the ID `id`.
+fn proved_fee(
+    env: &Env,
+    index: usize,
+    amount: u64,
+    id: Field<CurrentNetwork>,
+    rng: &mut TestRng,
+) -> Fee<CurrentNetwork> {
+    let fee = env.vm.authorize_fee_public(&env.keys[index], amount, 0, id, rng).unwrap();
+    let fee = crate::vm::test_helpers::prove_fee_authorization(&env.vm, fee, rng).unwrap();
+    assert!(fee.proof().is_some() && !fee.is_fee_private());
+    fee
+}
+
+/// Returns a signed `transfer_public` of 1 microcredit from validator `index` to itself.
+fn signed_transfer(env: &Env, index: usize, salt: u8, rng: &mut TestRng) -> Transaction<CurrentNetwork> {
+    let call = CreditsCall::TransferPublic { recipient: env.address(index), amount: 1 };
+    signed_execution(env, &env.keys[index], &call, salt, rng)
 }
 
 /// Returns the confirmed form of `transaction` in `block`.
@@ -258,36 +253,6 @@ fn confirmed_of<'a>(
     transaction: &Transaction<CurrentNetwork>,
 ) -> &'a ConfirmedTransaction<CurrentNetwork> {
     test_deployment_freeze::confirmed(block, transaction)
-}
-
-/// Assembles a block from the given confirmed transactions, and returns the error messages of
-/// `check_speculate` and of `add_next_block` on it.
-fn block_errors(
-    env: &Env,
-    confirmed: Vec<ConfirmedTransaction<CurrentNetwork>>,
-    rng: &mut TestRng,
-) -> (String, String) {
-    let state = env.next_state();
-    let (ratifications, _, _, operations) =
-        env.vm.speculate(state, CurrentNetwork::BLOCK_TIME as i64, None, vec![], &None.into(), [].iter(), rng).unwrap();
-    let transactions = Transactions::from(&confirmed);
-    let (block, state) = env.block_from_parts(ratifications, transactions, vec![], operations, rng);
-    let check_error = env
-        .vm
-        .check_speculate(
-            state,
-            CurrentNetwork::BLOCK_TIME as i64,
-            block.ratifications(),
-            block.solutions(),
-            block.transactions(),
-            rng,
-        )
-        .unwrap_err()
-        .to_string();
-    let height = env.height();
-    let add_error = env.vm.add_next_block(&block).unwrap_err().to_string();
-    assert_eq!(env.height(), height);
-    (check_error, add_error)
 }
 
 /// Asserts that every permutation of `transactions` gives each transaction the outcome `expected`
@@ -341,9 +306,9 @@ fn restart(env: Env) -> Env {
 
 #[test]
 fn test_proof_switch_version_is_test_height_28() {
-    // The test heights below assume V25 at 28, and that votes start with proof-less executions.
+    // The test heights below assume V25 at 28, and that votes start with signed executions.
     assert_eq!(PROOF_SWITCH_CONSENSUS_VERSION, ConsensusVersion::V25);
-    assert_eq!(PROOF_SWITCH_CONSENSUS_VERSION, PROOFLESS_EXECUTION_CONSENSUS_VERSION);
+    assert_eq!(PROOF_SWITCH_CONSENSUS_VERSION, SIGNED_EXECUTION_CONSENSUS_VERSION);
     assert_eq!(activation_height(), 28);
     assert_eq!(first_signed_fee_height(), 29);
     assert_eq!(ProofSystem::Varuna.control_key(), 1);
@@ -465,7 +430,7 @@ fn test_proof_switch_vote_threshold_and_failures() {
 /// The rule end to end: a vote, a transfer and an execution in one block in every order; from the
 /// next block, an execution with a signed fee is rejected and charged without its proof being
 /// checked, one with a private fee or a proof `fee_public` is aborted and not charged, a deployment
-/// is frozen and charged, and a proof-less transfer is accepted; `check_speculate` and `add_next_block` refuse a block that accepts an
+/// is frozen and charged, and a signed transfer is accepted; `check_speculate` and `add_next_block` refuse a block that accepts an
 /// execution or rejects one with a proof fee; an enable restores executions and deployments from the next block.
 #[test]
 #[ignore = "slow"]
@@ -475,11 +440,11 @@ fn test_proof_switch_consensus_rule() {
     let credits = ProgramID::<CurrentNetwork>::credits();
     let credits_edition = env.vm.process().get_latest_edition_for_program(&credits);
 
-    // Block 29: a proven execution, a proof-less transfer, a private
+    // Block 29: a proven execution, a signed transfer, a private
     // credits record for validator 1, and the disable vote. Every order accepts them all, as the
     // rule reads committed state.
     let vote = submit(&env, &QUORUM, disable(&env), 1, rng);
-    let transfer = proofless_transfer(&env, 2, 1, rng);
+    let transfer = signed_transfer(&env, 2, 1, rng);
     let execution = proven_transfer(&env, 3, rng);
     assert_outcomes_in_every_order(&env, &[vote.clone(), transfer.clone(), execution.clone()], &["accepted"; 3], rng);
     let to_private = env.transfer_to_private(1, rng);
@@ -500,12 +465,12 @@ fn test_proof_switch_consensus_rule() {
     }
 
     // Block 30, the first disabled block. An execution with a signed fee and no proof is rejected,
-    // with its fee charged: the proof is never checked. A proof-less transfer is accepted. A
+    // with its fee charged: the proof is never checked. A signed transfer is accepted. A
     // deployment is frozen and charged. An execution with a private fee or a proof `fee_public` is
     // aborted.
     let unproven = unproven_transfer(&env, 3, rng);
     assert!(env.vm.check_transaction(&unproven, None, rng).is_err());
-    let transfer = proofless_transfer(&env, 2, 2, rng);
+    let transfer = signed_transfer(&env, 2, 2, rng);
     let deployment = env.deploy(0, "proof_switch_frozen", rng);
     let address = env.address(1).to_string();
     let private_fee = env
@@ -536,10 +501,7 @@ fn test_proof_switch_consensus_rule() {
     // too: its fee proof is never checked, so its payer is not charged.
     let proof_fee_execution = {
         let execution = proven_transfer(&env, 1, rng).execution().unwrap().clone();
-        let fee =
-            env.vm.authorize_fee_public(&env.keys[1], 10_000, 0, execution.to_execution_id().unwrap(), rng).unwrap();
-        let fee = crate::vm::test_helpers::prove_fee_authorization(&env.vm, fee, rng).unwrap();
-        assert!(fee.proof().is_some() && !fee.is_fee_private());
+        let fee = proved_fee(&env, 1, 10_000, execution.to_execution_id().unwrap(), rng);
         Transaction::from_execution(execution, Some(fee)).unwrap()
     };
     let error = env.vm.check_disabled_execution_cheap(&proof_fee_execution, consensus_version).unwrap_err().to_string();
@@ -576,16 +538,11 @@ fn test_proof_switch_consensus_rule() {
     // A block that accepts the execution is refused before its proof would be checked.
     let fee_operations = rejected.finalize_operations().clone();
     let forged = ConfirmedTransaction::accepted_execute(0, unproven.clone(), fee_operations.clone()).unwrap();
-    for error in <[String; 2]>::from(block_errors(&env, vec![forged], rng)) {
+    for error in assert_block_refused(&env, vec![forged], rng) {
         assert!(error.contains("accepts execution") && error.contains("while proofs are disabled"), "{error}");
     }
     // A block that rejects an execution with a proof fee is refused before the fee proof would be checked.
-    let proof_fee = env
-        .vm
-        .authorize_fee_public(&env.keys[3], 10_000, 0, unproven.execution().unwrap().to_execution_id().unwrap(), rng)
-        .unwrap();
-    let proof_fee = crate::vm::test_helpers::prove_fee_authorization(&env.vm, proof_fee, rng).unwrap();
-    assert!(proof_fee.proof().is_some());
+    let proof_fee = proved_fee(&env, 3, 10_000, unproven.execution().unwrap().to_execution_id().unwrap(), rng);
     let forged = ConfirmedTransaction::rejected_execute(
         0,
         Transaction::from_fee(proof_fee).unwrap(),
@@ -593,7 +550,7 @@ fn test_proof_switch_consensus_rule() {
         fee_operations,
     )
     .unwrap();
-    for error in <[String; 2]>::from(block_errors(&env, vec![forged], rng)) {
+    for error in assert_block_refused(&env, vec![forged], rng) {
         assert!(error.contains("not a signature while proofs are disabled"), "{error}");
     }
     // The block checker accepts the builder's block.
@@ -615,7 +572,7 @@ fn test_proof_switch_consensus_rule() {
     // Block 31: an enable vote, a transfer and a proven execution in every order. The execution is
     // rejected in this block whatever its position, because the rule reads committed state.
     let enable_vote = submit(&env, &QUORUM, enable(&env), 3, rng);
-    let transfer = proofless_transfer(&env, 2, 3, rng);
+    let transfer = signed_transfer(&env, 2, 3, rng);
     let execution = proven_transfer(&env, 3, rng);
     assert_outcomes_in_every_order(
         &env,
@@ -667,7 +624,7 @@ fn test_proof_switch_and_deployment_freeze_coexist() {
     assert_eq!(switch_value(&env), Some(FreezeWindow { start: start + 1, end: u32::MAX }));
 
     // Block 30: both in force. Block 31: an enable passes; the deployment freeze still rejects deployments.
-    let execution = proven_transfer(&env, 3, rng);
+    let execution = unproven_transfer(&env, 3, rng);
     let deployment = env.deploy(1, "proof_switch_coexist_b", rng);
     let block = env.add_block(&[execution.clone(), deployment.clone()], rng);
     assert_eq!(outcome(&block, &execution), "rejected");
@@ -692,9 +649,9 @@ fn test_proof_switch_and_deployment_freeze_coexist() {
     assert_eq!(block.height(), start + 4);
     assert_eq!(outcome(&block, &deployment), "accepted");
     assert_eq!(switch_nonce(&env), 3);
-    overwrite_freeze(&env, start + 5, start + 7);
+    write_window(&env, DEPLOYMENT_FREEZE_KEY, FreezeWindow { start: start + 5, end: start + 7 });
     for _ in 0..3 {
-        let execution = proven_transfer(&env, 3, rng);
+        let execution = unproven_transfer(&env, 3, rng);
         let deployment = env.deploy(0, &format!("proof_switch_coexist_{}", env.height()), rng);
         let block = env.add_block(&[execution.clone(), deployment.clone()], rng);
         assert_eq!(outcome(&block, &execution), "rejected", "block {}", block.height());
@@ -731,7 +688,7 @@ fn test_proof_switch_activation() {
     assert_eq!(switch_nonce(&env), 0);
 
     // A switch written into the mappings before the version is ignored until the version starts.
-    write_switch(&env, 0, u32::MAX);
+    write_window(&env, ProofSystem::Varuna.control_key(), FreezeWindow { start: 0, end: u32::MAX });
     assert!(!env.vm.are_proofs_disabled_at(activation_height() - 1).unwrap());
     assert!(env.vm.are_proofs_disabled_at(activation_height()).unwrap());
     assert_eq!(env.vm.proof_switch(ProofSystem::Varuna, activation_height() - 1).unwrap(), None);
@@ -765,14 +722,14 @@ fn test_proof_switch_activation() {
     assert_eq!(outcome(&block, &execution), "accepted");
 }
 
-/// A `protocol_vote` built-in starts with proof-less executions. Before the version, a vote and a
-/// proof-less `transfer_public` are refused and aborted, and a block that confirms the vote is
+/// A `protocol_vote` built-in starts with signed executions. Before the version, a vote and a
+/// signed `transfer_public` are refused and aborted, and a block that confirms the vote is
 /// refused. The first block of the version accepts both,
 /// in either order, and a disable passed in it is in force from the second block. There, an
 /// execution with a signed fee is rejected and charged, and one with a proof fee is aborted.
 #[test]
 #[ignore = "slow"]
-fn test_protocol_vote_starts_with_the_proofless_execution_version() {
+fn test_protocol_vote_starts_with_the_signed_execution_version() {
     let rng = &mut TestRng::default();
     let env = Env::new(rng);
     env.advance_to(activation_height() - 2, rng);
@@ -782,7 +739,7 @@ fn test_protocol_vote_starts_with_the_proofless_execution_version() {
     // Before the version, `check_transaction` refuses the vote and the transfer, the vote would not
     // pass, and the block aborts both.
     let vote = submit(&env, &QUORUM, disable(&env), 1, rng);
-    let transfer = proofless_transfer(&env, 2, 1, rng);
+    let transfer = signed_transfer(&env, 2, 1, rng);
     let error = env.vm.check_transaction(&vote, None, rng).unwrap_err().to_string();
     assert!(error.contains("Built-in 'protocol_vote' transactions are inactive"), "{error}");
     assert!(env.vm.check_transaction(&transfer, None, rng).is_err());
@@ -794,7 +751,7 @@ fn test_protocol_vote_starts_with_the_proofless_execution_version() {
     let accepted = ConfirmedTransaction::accepted_builtin(0, vote.clone(), vec![operation; 3]).unwrap();
     let rejected = ConfirmedTransaction::rejected_builtin(0, vote.clone(), vec![operation]).unwrap();
     for forged in [accepted, rejected] {
-        let (_, add_error) = block_errors(&env, vec![forged], rng);
+        let [_, add_error] = assert_block_refused(&env, vec![forged], rng);
         assert!(add_error.contains("Built-in 'protocol_vote' transactions are inactive"), "{add_error}");
     }
     let block = env.add_block(&[vote.clone(), transfer.clone()], rng);
@@ -806,7 +763,7 @@ fn test_protocol_vote_starts_with_the_proofless_execution_version() {
 
     // The first block of the version accepts a vote and a transfer, in either order.
     let vote = submit(&env, &QUORUM, disable(&env), 2, rng);
-    let transfer = proofless_transfer(&env, 2, 2, rng);
+    let transfer = signed_transfer(&env, 2, 2, rng);
     env.vm.check_transaction(&vote, None, rng).unwrap();
     env.vm.check_transaction(&transfer, None, rng).unwrap();
     assert!(would_pass(&env, &vote));
@@ -830,10 +787,7 @@ fn test_protocol_vote_starts_with_the_proofless_execution_version() {
     let signed = unproven_transfer(&env, 3, rng);
     let proved = {
         let execution = proven_transfer(&env, 0, rng).execution().unwrap().clone();
-        let fee =
-            env.vm.authorize_fee_public(&env.keys[0], 10_000, 0, execution.to_execution_id().unwrap(), rng).unwrap();
-        let fee = crate::vm::test_helpers::prove_fee_authorization(&env.vm, fee, rng).unwrap();
-        assert!(fee.proof().is_some());
+        let fee = proved_fee(&env, 0, 10_000, execution.to_execution_id().unwrap(), rng);
         Transaction::from_execution(execution, Some(fee)).unwrap()
     };
     let (signed_payer_before, proved_payer_before) =
@@ -847,7 +801,7 @@ fn test_protocol_vote_starts_with_the_proofless_execution_version() {
 }
 
 /// The restrictions list does not apply to a protocol vote. A restriction on `aleo_protocol_controls.aleo`
-/// leaves a vote alone, while a restriction on `credits.aleo/transfer_public` refuses a proof-less transfer.
+/// leaves a vote alone, while a restriction on `credits.aleo/transfer_public` refuses a signed transfer.
 #[test]
 #[ignore = "slow"]
 fn test_protocol_vote_ignores_restrictions() {
@@ -866,7 +820,7 @@ fn test_protocol_vote_ignores_restrictions() {
     );
     env.vm.restrictions = Restrictions::from_str(&restrictions).unwrap();
     let vote = submit(&env, &QUORUM, disable(&env), 1, rng);
-    let transfer = proofless_transfer(&env, 2, 1, rng);
+    let transfer = signed_transfer(&env, 2, 1, rng);
     env.vm.check_transaction(&vote, None, rng).unwrap();
     let error = env.vm.check_transaction(&transfer, None, rng).unwrap_err().to_string();
     assert!(error.contains("restriction"), "{error}");
@@ -907,7 +861,6 @@ fn test_proof_switch_vote_touches_its_system_key_only() {
     // The window under key `2u8` is not the switch of `varuna`.
     assert_eq!(env.vm.proof_switch(varuna, height + 1).unwrap(), None);
     assert!(!env.vm.are_proofs_disabled_at(height + 1).unwrap());
-    assert!(!env.vm.are_proofs_disabled_at(height + 1).unwrap());
 
     // A disable of `varuna` on nonce 0 passes: the tally reads `nonce[1u8]`, which is absent. A vote
     // on the nonce of key `0u8` or of key `2u8` is on a stale nonce.
@@ -930,7 +883,6 @@ fn test_proof_switch_vote_touches_its_system_key_only() {
     assert_eq!(switch_value(&env), Some(window));
     assert_eq!(switch_nonce(&env), 1);
     assert_eq!(env.vm.proof_switch(varuna, block.height() + 1).unwrap(), Some(window));
-    assert!(env.vm.are_proofs_disabled_at(block.height() + 1).unwrap());
     assert!(env.vm.are_proofs_disabled_at(block.height() + 1).unwrap());
     assert_eq!([read_control(&env, DEPLOYMENT_FREEZE_KEY), read_control(&env, 2)], others);
     assert_eq!((count(FREEZE_MAPPING), count(NONCE_MAPPING)), (3, 3));
@@ -1275,9 +1227,9 @@ fn test_proof_switch_survives_restart() {
     assert!(env.vm.are_proofs_disabled_at(height + 1).unwrap());
     assert_eq!(env.vm.proof_switch_policy_at(ProofSystem::Varuna, height + 1).unwrap(), Some(window));
 
-    // It rejects and charges an execution, and accepts a proof-less transfer.
+    // It rejects and charges an execution, and accepts a signed transfer.
     let execution = proven_transfer(&env, 3, rng);
-    let transfer = proofless_transfer(&env, 2, 1, rng);
+    let transfer = signed_transfer(&env, 2, 1, rng);
     let balance_before = env.public_balance(env.address(3));
     let block = env.add_block(&[execution.clone(), transfer.clone()], rng);
     assert_eq!(block.height(), height + 1);
@@ -1304,7 +1256,7 @@ fn test_proof_switch_survives_restart() {
 }
 
 /// A new VM that is given the blocks of a chain from genesis reproduces the chain. The chain holds a
-/// disable, an execution and a deployment that are rejected and charged, a proof-less transfer while
+/// disable, an execution and a deployment that are rejected and charged, a signed transfer while
 /// proofs are disabled, an enable, and an execution and a deployment after it. Every block passes
 /// `check_speculate` on the new VM with the finalize root of its header, and leaves the new VM
 /// with the finalize state and the state root that the first VM had after that block.
@@ -1325,11 +1277,11 @@ fn test_proof_switch_replay_from_genesis() {
     assert_eq!(outcome(&block, &vote), "accepted");
     states.push(committed_state(&env));
 
-    // Block 30: an execution without a proof and a deployment are rejected and charged; a proof-less
+    // Block 30: an execution without a proof and a deployment are rejected and charged; a signed
     // transfer is accepted.
     let unproven = unproven_transfer(&env, 3, rng);
     let frozen = env.deploy(0, "proof_switch_replay_a", rng);
-    let transfer = proofless_transfer(&env, 2, 1, rng);
+    let transfer = signed_transfer(&env, 2, 1, rng);
     let block = env.add_block(&[unproven.clone(), frozen.clone(), transfer.clone()], rng);
     assert_eq!(outcome(&block, &unproven), "rejected");
     assert_eq!(outcome(&block, &frozen), "rejected");
@@ -1510,7 +1462,7 @@ fn test_proof_switch_activation_block_changes_no_state() {
     let names_before = mapping_names(&env);
     let (checksum_before, _) = committed_state(&env);
     assert!(ratified_operations(&env, rng).is_empty());
-    let transfer = proofless_transfer(&env, 2, 1, rng);
+    let transfer = signed_transfer(&env, 2, 1, rng);
     let (block, state) = env.next_block(std::slice::from_ref(&transfer), rng);
     assert_eq!(block.height(), activation_height());
     assert_eq!(outcome(&block, &transfer), "accepted");
@@ -1570,24 +1522,13 @@ fn test_proof_switch_refuses_forged_deployment() {
 
     // A block that accepts the deployment is refused.
     let forged = ConfirmedTransaction::accepted_deploy(0, deployment.clone(), fee_operations.clone()).unwrap();
-    let (check_error, add_error) = block_errors(&env, vec![forged], rng);
+    let [check_error, add_error] = assert_block_refused(&env, vec![forged], rng);
     assert!(check_error.contains("accepts deployment"), "{check_error}");
     assert!(add_error.contains("accepts deployment") && add_error.contains("while proofs are disabled"), "{add_error}");
 
     // A block that rejects the deployment with a proof fee is refused.
     let (owner, inner) = (deployment.owner().unwrap(), deployment.deployment().unwrap());
-    let proof_fee = env
-        .vm
-        .authorize_fee_public(
-            &env.keys[0],
-            *deployment.base_fee_amount().unwrap(),
-            0,
-            inner.to_deployment_id().unwrap(),
-            rng,
-        )
-        .unwrap();
-    let proof_fee = crate::vm::test_helpers::prove_fee_authorization(&env.vm, proof_fee, rng).unwrap();
-    assert!(proof_fee.proof().is_some());
+    let proof_fee = proved_fee(&env, 0, *deployment.base_fee_amount().unwrap(), inner.to_deployment_id().unwrap(), rng);
     let forged = ConfirmedTransaction::rejected_deploy(
         0,
         Transaction::from_fee(proof_fee).unwrap(),
@@ -1595,7 +1536,7 @@ fn test_proof_switch_refuses_forged_deployment() {
         fee_operations,
     )
     .unwrap();
-    for error in <[String; 2]>::from(block_errors(&env, vec![forged], rng)) {
+    for error in assert_block_refused(&env, vec![forged], rng) {
         assert!(error.contains("not a signature while proofs are disabled"), "{error}");
     }
     assert!(!env.vm.contains_program(&ProgramID::from_str("proof_switch_forged.aleo").unwrap()));
@@ -1653,12 +1594,12 @@ fn test_proof_switch_boundary_heights() {
     }
 }
 
-/// While proofs are disabled, a staking function as an execution is rejected, and each proof-less
-/// staking call is accepted. A validator that bonds with a proof-less execution is in the committee of the next
+/// While proofs are disabled, a staking function as an execution is rejected, and each signed
+/// staking call is accepted. A validator that bonds with a signed execution is in the committee of the next
 /// block, and its signature counts in the tally of a vote from then on.
 #[test]
 #[ignore = "slow"]
-fn test_proof_switch_proofless_staking_while_disabled() {
+fn test_proof_switch_signed_staking_while_disabled() {
     /// The number of blocks between an unbond and the first block that accepts its claim.
     const UNBONDING_BLOCKS: u32 = 360;
     /// One credit, in microcredits.
@@ -1673,10 +1614,10 @@ fn test_proof_switch_proofless_staking_while_disabled() {
     let delegator = Address::try_from(&delegator_key).unwrap();
     let withdrawal = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap();
 
-    // Block 29: the quorum disables proofs, and proof-less transfers fund a new validator and a delegator.
+    // Block 29: the quorum disables proofs, and signed transfers fund a new validator and a delegator.
     let vote = submit(&env, &QUORUM, disable(&env), 0, rng);
     let fund = |recipient, amount, salt, rng: &mut TestRng| {
-        proofless_execution(&env, &env.keys[1], &CreditsCall::TransferPublic { recipient, amount }, salt, rng)
+        signed_execution(&env, &env.keys[1], &CreditsCall::TransferPublic { recipient, amount }, salt, rng)
     };
     let funds = [fund(newcomer, m + CREDIT, 1, rng), fund(delegator, MIN_DELEGATOR_STAKE + CREDIT, 2, rng)];
     let block = env.add_block(&[vote.clone(), funds[0].clone(), funds[1].clone()], rng);
@@ -1687,7 +1628,7 @@ fn test_proof_switch_proofless_staking_while_disabled() {
     assert!(env.vm.are_proofs_disabled_at(env.height() + 1).unwrap());
 
     // Block 30, with proofs disabled. An execution of a staking function is rejected. The new validator
-    // bonds, the delegator bonds to validator 2 and unbonds, and validator 2 closes, all with proof-less executions.
+    // bonds, the delegator bonds to validator 2 and unbonds, and validator 2 closes, all with signed executions.
     // An enable vote with the signature of the new validator fails: its bond is not committed yet.
     let execution = env.credits(&env.keys[0], "set_validator_state", &["false".to_string()], rng);
     let bond_validator = CreditsCall::BondValidator { withdrawal, amount: m, commission: 0 };
@@ -1695,10 +1636,10 @@ fn test_proof_switch_proofless_staking_while_disabled() {
         CreditsCall::BondPublic { validator: env.address(2), withdrawal: delegator, amount: MIN_DELEGATOR_STAKE };
     let unbond_public = CreditsCall::UnbondPublic { staker: delegator, amount: MIN_DELEGATOR_STAKE };
     let staking = [
-        proofless_execution(&env, &env.keys[4], &bond_validator, 0, rng),
-        proofless_execution(&env, &delegator_key, &bond_public, 0, rng),
-        proofless_execution(&env, &env.keys[2], &CreditsCall::SetValidatorState { is_open: false }, 0, rng),
-        proofless_execution(&env, &delegator_key, &unbond_public, 0, rng),
+        signed_execution(&env, &env.keys[4], &bond_validator, 0, rng),
+        signed_execution(&env, &delegator_key, &bond_public, 0, rng),
+        signed_execution(&env, &env.keys[2], &CreditsCall::SetValidatorState { is_open: false }, 0, rng),
+        signed_execution(&env, &delegator_key, &unbond_public, 0, rng),
     ];
     let with_newcomer = [0, 1, 3, 4];
     let too_early = submit(&env, &with_newcomer, enable(&env), 1, rng);
@@ -1720,14 +1661,14 @@ fn test_proof_switch_proofless_staking_while_disabled() {
         value(&format!("{{ microcredits: {MIN_DELEGATOR_STAKE}u64, height: {claim_height}u32 }}"))
     );
 
-    // Proofs stay disabled until the unbonding height. There, a proof-less execution claims for the delegator.
+    // Proofs stay disabled until the unbonding height. There, a signed execution claims for the delegator.
     // The committee holds 7M+3, so validators 0, 1 and 3, with 4M+2, miss the threshold, and pass
-    // it with the M of the validator that bonded with a proof-less execution.
+    // it with the M of the validator that bonded with a signed execution.
     env.advance_to(claim_height - 1, rng);
     assert!(env.vm.are_proofs_disabled_at(claim_height).unwrap());
     let threshold = (7 * m + 3) * 2 / 3 + 1;
     assert!(4 * m + 2 < threshold && threshold <= 5 * m + 2);
-    let claim = proofless_execution(&env, &env.keys[3], &CreditsCall::ClaimUnbondPublic { staker: delegator }, 0, rng);
+    let claim = signed_execution(&env, &env.keys[3], &CreditsCall::ClaimUnbondPublic { staker: delegator }, 0, rng);
     let short = submit(&env, &SHORT, enable(&env), 1, rng);
     let passing = submit(&env, &with_newcomer, enable(&env), 2, rng);
     assert!(!would_pass(&env, &short));
@@ -1744,18 +1685,18 @@ fn test_proof_switch_proofless_staking_while_disabled() {
     assert!(!env.vm.are_proofs_disabled_at(env.height() + 1).unwrap());
 }
 
-/// A block with a vote and a proof-less execution confirms each under its own variant: a vote that passes and a
-/// vote that fails as an accepted and a rejected built-in transaction, and the transfer as an accepted proof-less
+/// A block with a vote and a signed execution confirms each under its own variant: a vote that passes and a
+/// vote that fails as an accepted and a rejected built-in transaction, and the transfer as an accepted signed
 /// execution. Block storage returns each transaction as it was confirmed.
 #[test]
 #[ignore = "slow"]
-fn test_vote_and_proofless_execution_confirm_under_their_own_variants() {
+fn test_vote_and_signed_execution_confirm_under_their_own_variants() {
     let rng = &mut TestRng::default();
     let env = env_at_activation(rng);
 
     let passing = submit(&env, &QUORUM, disable(&env), 1, rng);
     let failing = submit(&env, &SHORT, disable(&env), 2, rng);
-    let transfer = proofless_transfer(&env, 2, 1, rng);
+    let transfer = signed_transfer(&env, 2, 1, rng);
     // The transaction variant follows the version byte.
     assert_eq!(passing.to_bytes_le().unwrap()[..2], [1, 3]);
     assert_eq!(failing.to_bytes_le().unwrap()[..2], [1, 3]);
@@ -1765,7 +1706,7 @@ fn test_vote_and_proofless_execution_confirm_under_their_own_variants() {
     assert_eq!(block.height(), first_signed_fee_height());
     assert!(matches!(confirmed_of(&block, &passing), ConfirmedTransaction::AcceptedBuiltin(..)));
     assert!(matches!(confirmed_of(&block, &failing), ConfirmedTransaction::RejectedBuiltin(..)));
-    assert!(matches!(confirmed_of(&block, &transfer), ConfirmedTransaction::AcceptedProoflessExecution(..)));
+    assert!(matches!(confirmed_of(&block, &transfer), ConfirmedTransaction::AcceptedSignedExecution(..)));
     for (transaction, tag, num_finalize) in [(&passing, 4, 3), (&failing, 5, 1), (&transfer, 6, 3)] {
         let confirmed = confirmed_of(&block, transaction);
         assert_eq!(confirmed.to_bytes_le().unwrap()[0], tag);
@@ -1784,8 +1725,59 @@ fn test_vote_and_proofless_execution_confirm_under_their_own_variants() {
     }
 }
 
+/// A block that aborts the ID of a confirmed vote does not hide the block that confirms the vote. The ID of a
+/// rejected vote is that of a rejected transaction while its block is stored. The ID of an accepted vote is
+/// that of an aborted transaction only while a stored block aborts it.
+#[test]
+#[ignore = "slow"]
+fn test_protocol_vote_aborted_in_a_later_block_stays_readable() {
+    let rng = &mut TestRng::default();
+    let env = env_at_activation(rng);
+    let block_store = env.vm.block_store();
+    let is_rejected_or_aborted = |transaction: &Transaction<CurrentNetwork>| {
+        block_store.contains_rejected_or_aborted_transaction_id(&transaction.id()).unwrap()
+    };
+
+    let passing = submit(&env, &QUORUM, disable(&env), 1, rng);
+    let failing = submit(&env, &SHORT, disable(&env), 2, rng);
+    let block = env.add_block(&[failing.clone(), passing.clone()], rng);
+    assert_eq!(outcome(&block, &passing), "accepted");
+    assert_eq!(outcome(&block, &failing), "rejected");
+    assert_eq!(confirmed_of(&block, &failing).to_unconfirmed_transaction_id().unwrap(), failing.id());
+    assert!(!is_rejected_or_aborted(&passing));
+    assert!(is_rejected_or_aborted(&failing));
+
+    // A second inclusion of each vote is aborted. The stores still return each vote from the first block.
+    let aborting_block = env.add_block(&[passing.clone(), failing.clone()], rng);
+    for vote in [&passing, &failing] {
+        assert_eq!(outcome(&aborting_block, vote), "aborted");
+        assert_stored(&env, &block, vote);
+        assert!(is_rejected_or_aborted(vote));
+    }
+    assert_block_read_from_storage(&env, &aborting_block, rng);
+    assert_eq!(block_store.get_block(&block.hash()).unwrap(), Some(block.clone()));
+
+    // Without the blocks after the first one, only the rejected vote has the ID of a rejected transaction.
+    block_store.remove_last_n(env.height() - block.height()).unwrap();
+    assert_eq!(env.height(), block.height());
+    for vote in [&passing, &failing] {
+        assert_stored(&env, &block, vote);
+    }
+    assert!(!is_rejected_or_aborted(&passing));
+    assert!(is_rejected_or_aborted(&failing));
+    // Without the first block, both IDs are unknown.
+    block_store.remove_last_n(1).unwrap();
+    for vote in [&passing, &failing] {
+        assert!(!is_rejected_or_aborted(vote));
+        assert!(!block_store.contains_transaction_id(&vote.id()).unwrap());
+        assert_eq!(block_store.get_transaction(&vote.id()).unwrap(), None);
+        assert_eq!(block_store.get_confirmed_transaction(&vote.id()).unwrap(), None);
+        assert_eq!(block_store.find_block_hash(&vote.id()).unwrap(), None);
+    }
+}
+
 /// The VM refuses a built-in transaction under another ID, one with the signature of another body, and one with
-/// a signature of its body under the domain of a proof-less execution. A read that trusts the ID and the signature
+/// a signature of its body under the domain of a signed execution. A read that trusts the ID and the signature
 /// returns each of them.
 #[test]
 #[ignore = "slow"]
@@ -1804,11 +1796,11 @@ fn test_protocol_vote_with_a_wrong_id_signature_or_domain_refused() {
     signed.body = second.builtin().unwrap().body.clone();
     let wrong_signature = Transaction::Builtin(second.id(), Box::new(signed));
     assert_eq!(*wrong_signature.id(), wrong_signature.to_root().unwrap());
-    // A body under its own ID, with a signature of the submitter over it under the domain of a proof-less
+    // A body under its own ID, with a signature of the submitter over it under the domain of a signed
     // execution.
     let body = &third.builtin().unwrap().body;
     let unsigned = body.to_bytes_le().unwrap();
-    let signature = Signature::sign_proofless(&env.keys[0], ProoflessDomain::Execution, &unsigned, rng).unwrap();
+    let signature = Signature::sign_intent(&env.keys[0], IntentDomain::Execution, &unsigned, rng).unwrap();
     let wire = [
         &[1, 3][..],
         &third.id().to_bytes_le().unwrap(),
@@ -1825,9 +1817,9 @@ fn test_protocol_vote_with_a_wrong_id_signature_or_domain_refused() {
 
     // Each case has a valid twin with the same body, and so with the same finalize operations.
     for (forged, twin, expected_error) in [
-        (&wrong_id, &valid, "Incorrect proof-less transaction ID"),
-        (&wrong_signature, &second, "Invalid legacy proof-less transaction signature"),
-        (&wrong_domain, &third, "Invalid legacy proof-less transaction signature"),
+        (&wrong_id, &valid, "Incorrect signed transaction ID"),
+        (&wrong_signature, &second, "Invalid legacy signed transaction signature"),
+        (&wrong_domain, &third, "Invalid legacy signed transaction signature"),
     ] {
         // The checks at inclusion refuse it.
         let error = env.vm.check_transaction(forged, None, rng).unwrap_err().to_string();
@@ -1837,7 +1829,7 @@ fn test_protocol_vote_with_a_wrong_id_signature_or_domain_refused() {
         assert_eq!(outcome(&block, twin), "accepted");
         let operations = confirmed_of(&block, twin).finalize_operations().clone();
         let confirmed = ConfirmedTransaction::accepted_builtin(0, forged.clone(), operations).unwrap();
-        let (check_error, add_error) = block_errors(&env, vec![confirmed], rng);
+        let [check_error, add_error] = assert_block_refused(&env, vec![confirmed], rng);
         assert!(check_error.contains(expected_error), "{check_error}");
         assert!(add_error.contains(expected_error), "{add_error}");
     }
@@ -1909,7 +1901,7 @@ fn test_protocol_vote_unpayable_fee_aborted() {
     let vote = disable(&env);
     let fee = *submit_entries(&env, submitter, vote, entries(&env, &QUORUM, &vote, rng), 0, rng).fee_amount().unwrap();
     let funding =
-        proofless_execution(&env, &env.keys[0], &CreditsCall::TransferPublic { recipient: payer, amount: fee }, 0, rng);
+        signed_execution(&env, &env.keys[0], &CreditsCall::TransferPublic { recipient: payer, amount: fee }, 0, rng);
     let block = env.add_block(std::slice::from_ref(&funding), rng);
     assert_eq!(outcome(&block, &funding), "accepted");
     assert_eq!(env.public_balance(payer), fee);
@@ -1939,6 +1931,6 @@ fn test_protocol_vote_unpayable_fee_aborted() {
     let vote = enable(&env);
     let unpayable = submit_entries(&env, submitter, vote, entries(&env, &QUORUM, &vote, rng), 3, rng);
     let rejected = ConfirmedTransaction::rejected_builtin(0, unpayable, vec![fee_debit]).unwrap();
-    let (check_error, add_error) = block_errors(&env, vec![rejected], rng);
+    let [check_error, add_error] = assert_block_refused(&env, vec![rejected], rng);
     assert!(!check_error.is_empty() && !add_error.is_empty());
 }

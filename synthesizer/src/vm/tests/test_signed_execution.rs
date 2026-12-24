@@ -13,32 +13,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Proof-less execution of `transfer_public`s through the VM: the activation version, the checks at
+//! Signed execution of `transfer_public`s through the VM: the activation version, the checks at
 //! inclusion, the three finalize outcomes, the block spend limit, and the block checker's refusals.
-//! The proof-less staking calls are in `test_proofless_staking`.
+//! The signed staking calls are in `test_signed_staking`.
 
 use super::{
     test_deployment_freeze::{Env, outcome},
     *,
 };
-use crate::vm::PROOFLESS_EXECUTION_CONSENSUS_VERSION;
+use crate::vm::SIGNED_EXECUTION_CONSENSUS_VERSION;
 
-use console::account::{ProoflessDomain, Signature};
-use snarkvm_ledger_block::{IntentHeader, ProoflessBody, ProoflessCall, ProoflessExecution, Transactions};
+use console::account::{IntentDomain, Signature};
+use snarkvm_ledger_block::{IntentHeader, SignedCall, SignedExecution, SignedExecutionBody, Transactions};
 use snarkvm_ledger_test_helpers::sample_credits_call;
 
-/// The priority fee of every proof-less execution in these tests.
+/// The priority fee of every signed execution in these tests.
 pub(super) const PRIORITY_FEE: u64 = 5;
 
-/// The compute spend of a `transfer_public` proof-less execution at the proof-less execution version.
+/// The compute spend of a `transfer_public` signed execution at the signed execution version.
 pub(super) const TRANSFER_PUBLIC_SPEND: u64 = 1_305;
 
-/// Returns the first block height of the proof-less execution version.
+/// Returns the first block height of the signed execution version.
 pub(super) fn activation_height() -> u32 {
-    CurrentNetwork::CONSENSUS_HEIGHT(PROOFLESS_EXECUTION_CONSENSUS_VERSION).unwrap()
+    CurrentNetwork::CONSENSUS_HEIGHT(SIGNED_EXECUTION_CONSENSUS_VERSION).unwrap()
 }
 
-/// Returns an env whose next block is the first of the proof-less execution version.
+/// Returns an env whose next block is the first of the signed execution version.
 pub(super) fn env_before_activation(rng: &mut TestRng) -> Env {
     let env = Env::new(rng);
     env.advance_to(activation_height() - 1, rng);
@@ -54,11 +54,11 @@ fn body(
     amount: u64,
     blocks_valid: u32,
     salt: u8,
-) -> ProoflessBody<CurrentNetwork> {
+) -> SignedExecutionBody<CurrentNetwork> {
     call_body(env, signer, CreditsCall::TransferPublic { recipient, amount }, blocks_valid, salt)
 }
 
-/// A call of a `credits.aleo` function that a proof-less execution may make, with its inputs by name.
+/// A call of a `credits.aleo` function that a signed execution may make, with its inputs by name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CreditsCall {
     BondValidator { withdrawal: Address<CurrentNetwork>, amount: u64, commission: u8 },
@@ -101,18 +101,18 @@ impl CreditsCall {
         }
     }
 
-    /// Returns the proof-less call of the function with these inputs.
-    pub(super) fn to_call(self) -> ProoflessCall<CurrentNetwork> {
+    /// Returns the signed call of the function with these inputs.
+    pub(super) fn to_call(self) -> SignedCall<CurrentNetwork> {
         sample_credits_call(self.function_name(), self.inputs())
     }
 
-    /// Returns the compute spend of a proof-less execution of the function.
+    /// Returns the compute spend of a signed execution of the function.
     pub(super) fn compute_spend(&self) -> u64 {
-        proofless_execution_compute_spend_in_microcredits(self.to_call().function().unwrap())
+        signed_execution_compute_spend_in_microcredits(self.to_call().function().unwrap())
     }
 }
 
-/// Returns an unsigned proof-less execution of `call` from `signer` for the env's next block, at the minimum
+/// Returns the unsigned body of a signed execution of `call` from `signer` for the env's next block, at the minimum
 /// base fee, which expires `blocks_valid` blocks after that block.
 pub(super) fn call_body(
     env: &Env,
@@ -120,9 +120,9 @@ pub(super) fn call_body(
     call: CreditsCall,
     blocks_valid: u32,
     salt: u8,
-) -> ProoflessBody<CurrentNetwork> {
+) -> SignedExecutionBody<CurrentNetwork> {
     let block_store = env.vm.block_store();
-    ProoflessBody::new(
+    SignedExecutionBody::new(
         block_store.get_block_hash(0).unwrap().unwrap(),
         block_store.current_state_root(),
         env.height() + 1 + blocks_valid,
@@ -136,25 +136,25 @@ pub(super) fn call_body(
 
 /// Signs `body` with `key` and wraps it in a transaction.
 pub(super) fn sign(
-    body: ProoflessBody<CurrentNetwork>,
+    body: SignedExecutionBody<CurrentNetwork>,
     key: &PrivateKey<CurrentNetwork>,
     rng: &mut TestRng,
 ) -> Transaction<CurrentNetwork> {
-    Transaction::from_proofless_execution(ProoflessExecution::sign_legacy(body, key, rng).unwrap()).unwrap()
+    Transaction::from_signed_execution(SignedExecution::sign_legacy(body, key, rng).unwrap()).unwrap()
 }
 
 /// Signs `body` with `key` and wraps it in a transaction, without the checks of
-/// `ProoflessExecution::sign_legacy` on the call.
+/// `SignedExecution::sign_legacy` on the call.
 pub(super) fn sign_unchecked(
-    body: &ProoflessBody<CurrentNetwork>,
+    body: &SignedExecutionBody<CurrentNetwork>,
     key: &PrivateKey<CurrentNetwork>,
     rng: &mut TestRng,
 ) -> Transaction<CurrentNetwork> {
     let unsigned = body.to_bytes_le().unwrap();
-    let signature = Signature::sign_proofless(key, ProoflessDomain::Execution, &unsigned, rng).unwrap();
+    let signature = Signature::sign_intent(key, IntentDomain::Execution, &unsigned, rng).unwrap();
     let signed =
         [&unsigned[..], &[0], &body.header.signer.to_bytes_le().unwrap(), &signature.to_bytes_le().unwrap()].concat();
-    Transaction::from_proofless_execution(ProoflessExecution::from_bytes_le(&signed).unwrap()).unwrap()
+    Transaction::from_signed_execution(SignedExecution::from_bytes_le(&signed).unwrap()).unwrap()
 }
 
 /// Returns a signed `transfer_public` of `amount` from validator `signer` to `recipient`, valid for
@@ -186,9 +186,34 @@ pub(super) fn confirmed_operations(
     block.transactions().get(&transaction.id()).unwrap().finalize_operations().clone()
 }
 
+/// The number of blocks that the block store keeps in memory: `get_block` reads a block from storage
+/// once this many blocks follow it.
+const BLOCK_CACHE_SIZE: u32 = 10;
+
+/// Asserts that block storage returns `transaction`, which `block` confirms, under its ID: alone, in
+/// its confirmed form, and in the transactions of `block`.
+pub(super) fn assert_stored(env: &Env, block: &Block<CurrentNetwork>, transaction: &Transaction<CurrentNetwork>) {
+    let store = env.vm.block_store();
+    let id = transaction.id();
+    let confirmed = block.transactions().get(&id).unwrap();
+    assert!(store.contains_transaction_id(&id).unwrap());
+    assert_eq!(store.get_transaction(&id).unwrap().as_ref(), Some(transaction));
+    assert_eq!(store.get_unconfirmed_transaction(&id).unwrap().as_ref(), Some(transaction));
+    assert_eq!(store.get_confirmed_transaction(&id).unwrap().as_ref(), Some(confirmed));
+    assert_eq!(store.find_block_hash(&id).unwrap(), Some(block.hash()));
+    assert_eq!(store.get_block_transactions(&block.hash()).unwrap().as_ref(), Some(block.transactions()));
+    assert_eq!(env.vm.transaction_store().get_transaction(&id).unwrap().as_ref(), Some(transaction));
+}
+
+/// Adds blocks until `get_block` reads `block` from storage, and asserts that it returns `block`.
+pub(super) fn assert_block_read_from_storage(env: &Env, block: &Block<CurrentNetwork>, rng: &mut TestRng) {
+    env.advance_to(block.height() + BLOCK_CACHE_SIZE + 1, rng);
+    assert_eq!(env.vm.block_store().get_block(&block.hash()).unwrap().as_ref(), Some(block));
+}
+
 /// Asserts that a block which lists the given confirmed transactions fails `check_speculate` and
 /// `add_next_block`, and leaves the tip unchanged. Returns the error of each, in that order.
-fn assert_block_refused(
+pub(super) fn assert_block_refused(
     env: &Env,
     confirmed: Vec<ConfirmedTransaction<CurrentNetwork>>,
     rng: &mut TestRng,
@@ -216,13 +241,13 @@ fn assert_block_refused(
 }
 
 #[test]
-fn test_proofless_execution_version_is_test_height_28() {
+fn test_signed_execution_version_is_test_height_28() {
     assert_eq!(activation_height(), 28);
 }
 
 #[test]
 #[ignore = "slow"]
-fn test_proofless_execution_refused_before_activation() {
+fn test_signed_execution_refused_before_activation() {
     let rng = &mut TestRng::default();
     let env = Env::new(rng);
     env.advance_to(activation_height() - 2, rng);
@@ -248,7 +273,7 @@ fn test_proofless_execution_refused_before_activation() {
 
 #[test]
 #[ignore = "slow"]
-fn test_proofless_execution_transfer_public_accepted() {
+fn test_signed_execution_transfer_public_accepted() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let signer = env.address(1);
@@ -263,7 +288,7 @@ fn test_proofless_execution_transfer_public_accepted() {
     assert_eq!(outcome(&block, &transaction), "accepted");
     assert!(block.aborted_transaction_ids().is_empty());
     let confirmed = block.transactions().get(&transaction.id()).unwrap();
-    assert!(matches!(confirmed, ConfirmedTransaction::AcceptedProoflessExecution(0, _, _)));
+    assert!(matches!(confirmed, ConfirmedTransaction::AcceptedSignedExecution(0, _, _)));
     assert_eq!(confirmed.num_finalize(), 3);
     assert_eq!(env.public_balance(signer), signer_before - amount - fee);
     assert_eq!(env.public_balance(recipient), amount);
@@ -279,25 +304,36 @@ fn test_proofless_execution_transfer_public_accepted() {
     assert_eq!(vm.transaction_store().get_transaction(&id).unwrap(), Some(transaction.clone()));
     assert!(vm.finalize_store().get_rejected_reason(&id).unwrap().is_none());
 
+    assert!(!vm.block_store().contains_rejected_or_aborted_transaction_id(&id).unwrap());
+    assert_stored(&env, &block, &transaction);
+
     // The transaction is in the ledger: a second inclusion is refused, then aborted.
     let error = vm.check_transaction(&transaction, None, rng).unwrap_err().to_string();
     assert!(error.contains("already exists"), "{error}");
-    let block = env.add_block(std::slice::from_ref(&transaction), rng);
-    assert_eq!(outcome(&block, &transaction), "aborted");
+    let aborting_block = env.add_block(std::slice::from_ref(&transaction), rng);
+    assert_eq!(outcome(&aborting_block, &transaction), "aborted");
     assert_eq!(env.public_balance(recipient), amount);
+    // The block that aborts the ID does not hide the block that confirms it.
+    assert!(vm.block_store().contains_rejected_or_aborted_transaction_id(&id).unwrap());
+    assert_stored(&env, &block, &transaction);
 
     // A transfer to the signer debits the fee, then writes the debit and the credit of the amount.
     let signer_before = env.public_balance(signer);
-    let transaction = transfer(&env, 1, signer, amount, 2, rng);
-    let block = env.add_block(std::slice::from_ref(&transaction), rng);
-    assert_eq!(outcome(&block, &transaction), "accepted");
-    assert_eq!(block.transactions().get(&transaction.id()).unwrap().num_finalize(), 3);
-    assert_eq!(env.public_balance(signer), signer_before - total_fee(&transaction));
+    let self_transfer = transfer(&env, 1, signer, amount, 2, rng);
+    let self_transfer_block = env.add_block(std::slice::from_ref(&self_transfer), rng);
+    assert_eq!(outcome(&self_transfer_block, &self_transfer), "accepted");
+    assert_eq!(self_transfer_block.transactions().get(&self_transfer.id()).unwrap().num_finalize(), 3);
+    assert_eq!(env.public_balance(signer), signer_before - total_fee(&self_transfer));
+
+    // Storage returns the block that confirms the aborted ID, and the block that aborts it.
+    assert_block_read_from_storage(&env, &aborting_block, rng);
+    assert_eq!(vm.block_store().get_block(&block.hash()).unwrap(), Some(block.clone()));
+    assert_stored(&env, &block, &transaction);
 }
 
 #[test]
 #[ignore = "slow"]
-fn test_proofless_execution_self_transfer_writes_as_transfer_public() {
+fn test_signed_execution_self_transfer_writes_as_transfer_public() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let signer = env.address(1);
@@ -311,7 +347,7 @@ fn test_proofless_execution_self_transfer_writes_as_transfer_public() {
     assert_eq!(operations.len(), 3);
     assert_eq!(env.public_balance(signer), signer_before - total_fee(&transaction));
 
-    // After the fee debit, the proof-less execution writes what `credits.aleo/transfer_public` from the signer to
+    // After the fee debit, the signed execution writes what `credits.aleo/transfer_public` from the signer to
     // itself writes on the same balance: the same keys, with the same values, in the same order.
     let inputs = [signer.to_string(), format!("{amount}u64")];
     let execution = env.credits(&env.keys[1], "transfer_public", &inputs, rng);
@@ -321,12 +357,10 @@ fn test_proofless_execution_self_transfer_writes_as_transfer_public() {
     assert!(matches!(executed, ConfirmedTransaction::AcceptedExecute(..)));
     assert_eq!(operations[1..], executed.finalize_operations()[..2]);
 
-    // The accepted and the rejected forms of the proof-less execution list the same ID, and differ in the finalize
+    // The accepted and the rejected forms of the signed execution list the same ID, and differ in the finalize
     // root.
-    let accepted =
-        ConfirmedTransaction::accepted_proofless_execution(0, transaction.clone(), operations.clone()).unwrap();
-    let rejected =
-        ConfirmedTransaction::rejected_proofless_execution(0, transaction, operations[..1].to_vec()).unwrap();
+    let accepted = ConfirmedTransaction::accepted_signed_execution(0, transaction.clone(), operations.clone()).unwrap();
+    let rejected = ConfirmedTransaction::rejected_signed_execution(0, transaction, operations[..1].to_vec()).unwrap();
     let (accepted, rejected) = (Transactions::from(&[accepted]), Transactions::from(&[rejected]));
     assert_eq!(accepted.to_transactions_root().unwrap(), rejected.to_transactions_root().unwrap());
     assert_ne!(accepted.to_finalize_root(vec![]).unwrap(), rejected.to_finalize_root(vec![]).unwrap());
@@ -334,7 +368,7 @@ fn test_proofless_execution_self_transfer_writes_as_transfer_public() {
 
 #[test]
 #[ignore = "slow"]
-fn test_proofless_execution_duplicate_candidates_confirm_once() {
+fn test_signed_execution_duplicate_candidates_confirm_once() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let recipient = fresh_address(rng);
@@ -350,7 +384,7 @@ fn test_proofless_execution_duplicate_candidates_confirm_once() {
 
 #[test]
 #[ignore = "slow"]
-fn test_proofless_execution_duplicate_variants_add_no_spend() {
+fn test_signed_execution_duplicate_variants_add_no_spend() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let recipient = fresh_address(rng);
@@ -374,7 +408,7 @@ fn test_proofless_execution_duplicate_variants_add_no_spend() {
     assert_eq!(aborted.len(), 2);
     for ((transaction, reason), variant) in aborted.iter().zip_eq(&variants[1..]) {
         assert_eq!(transaction, variant);
-        assert_eq!(reason, "Duplicate proof-less execution ID");
+        assert_eq!(reason, "Duplicate signed execution ID");
     }
     check_with_spend_limit(&env, &ratifications, &confirmed, limit, rng).unwrap();
 
@@ -391,17 +425,17 @@ fn test_proofless_execution_duplicate_variants_add_no_spend() {
     env.vm.add_next_block(&block).unwrap();
     assert_eq!(env.public_balance(recipient), 3);
 
-    // A variant of a proof-less execution in the ledger is aborted, and adds no spend either.
+    // A variant of a signed execution in the ledger is aborted, and adds no spend either.
     let late = transfer(&env, 3, recipient, 1, 2, rng);
     let (_, confirmed, aborted) = speculate_with_spend_limit(&env, &[variants[1].clone(), late.clone()], spend);
     let confirmed_ids: Vec<_> = confirmed.iter().map(|tx| tx.to_unconfirmed_transaction_id().unwrap()).collect();
     assert_eq!(confirmed_ids, vec![late.id()]);
-    assert_eq!(aborted, vec![(variants[1].clone(), "Duplicate proof-less execution ID".to_string())]);
+    assert_eq!(aborted, vec![(variants[1].clone(), "Duplicate signed execution ID".to_string())]);
 }
 
 #[test]
 #[ignore = "slow"]
-fn test_proofless_execution_transfer_public_rejected_on_overdraft() {
+fn test_signed_execution_transfer_public_rejected_on_overdraft() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let signer = env.address(1);
@@ -414,7 +448,7 @@ fn test_proofless_execution_transfer_public_rejected_on_overdraft() {
     let block = env.add_block(std::slice::from_ref(&transaction), rng);
     assert_eq!(outcome(&block, &transaction), "rejected");
     let confirmed = block.transactions().get(&transaction.id()).unwrap();
-    assert!(matches!(confirmed, ConfirmedTransaction::RejectedProoflessExecution(0, _, _)));
+    assert!(matches!(confirmed, ConfirmedTransaction::RejectedSignedExecution(0, _, _)));
     assert_eq!(confirmed.num_finalize(), 1);
     assert_eq!(confirmed.to_unconfirmed_transaction_id().unwrap(), transaction.id());
     assert_eq!(confirmed.to_rejected_id().unwrap(), None);
@@ -428,25 +462,50 @@ fn test_proofless_execution_transfer_public_rejected_on_overdraft() {
         env.vm.finalize_store().get_rejected_reason(&transaction.id()).unwrap(),
         Some(RejectedReason::VM(Some((credits, edition)), Some(Identifier::from_str("transfer_public").unwrap())))
     );
-    // The stores return the rejected transaction under its own ID.
-    assert_eq!(env.vm.block_store().get_transaction(&transaction.id()).unwrap(), Some(transaction.clone()));
-    assert_eq!(env.vm.block_store().get_confirmed_transaction(&transaction.id()).unwrap().as_ref(), Some(confirmed));
-    assert!(env.vm.block_store().contains_transaction_id(&transaction.id()).unwrap());
+    // The stores return the rejected transaction under its own ID, and know that it was rejected.
+    let id = transaction.id();
+    assert_stored(&env, &block, &transaction);
+    assert!(env.vm.block_store().contains_rejected_or_aborted_transaction_id(&id).unwrap());
 
-    // A block that lists the rejected proof-less execution as accepted is refused.
+    // A block that lists the rejected signed execution as accepted is refused.
     let operations = confirmed_operations(&block, &transaction);
     let rejected_as_accepted = transfer(&env, 1, recipient, u64::MAX, 2, rng);
     let fake_operations = [operations.clone(), operations.clone(), operations].concat();
     assert_block_refused(
         &env,
-        vec![ConfirmedTransaction::accepted_proofless_execution(0, rejected_as_accepted, fake_operations).unwrap()],
+        vec![ConfirmedTransaction::accepted_signed_execution(0, rejected_as_accepted, fake_operations).unwrap()],
         rng,
     );
+
+    // A second inclusion is refused, then aborted. The block that aborts the ID does not hide the block
+    // that rejects it.
+    let error = env.vm.check_transaction(&transaction, None, rng).unwrap_err().to_string();
+    assert!(error.contains("already exists"), "{error}");
+    let aborting_block = env.add_block(std::slice::from_ref(&transaction), rng);
+    assert_eq!(outcome(&aborting_block, &transaction), "aborted");
+    assert_eq!(env.public_balance(signer), signer_before - fee);
+    assert_stored(&env, &block, &transaction);
+    assert!(env.vm.block_store().contains_rejected_or_aborted_transaction_id(&id).unwrap());
+    assert_block_read_from_storage(&env, &aborting_block, rng);
+    assert_eq!(env.vm.block_store().get_block(&block.hash()).unwrap(), Some(block.clone()));
+
+    // Without the blocks after the rejection, the ID is still that of a rejected transaction.
+    env.vm.block_store().remove_last_n(env.height() - block.height()).unwrap();
+    assert_eq!(env.height(), block.height());
+    assert_stored(&env, &block, &transaction);
+    assert!(env.vm.block_store().contains_rejected_or_aborted_transaction_id(&id).unwrap());
+    // Without the block of the rejection, the ID is unknown.
+    env.vm.block_store().remove_last_n(1).unwrap();
+    assert!(!env.vm.block_store().contains_rejected_or_aborted_transaction_id(&id).unwrap());
+    assert!(!env.vm.block_store().contains_transaction_id(&id).unwrap());
+    assert_eq!(env.vm.block_store().get_transaction(&id).unwrap(), None);
+    assert_eq!(env.vm.block_store().get_confirmed_transaction(&id).unwrap(), None);
+    assert_eq!(env.vm.block_store().find_block_hash(&id).unwrap(), None);
 }
 
 #[test]
 #[ignore = "slow"]
-fn test_proofless_execution_signer_balance_covers_the_fee() {
+fn test_signed_execution_signer_balance_covers_the_fee() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let keys: Vec<_> = (0..3).map(|_| PrivateKey::<CurrentNetwork>::new(rng).unwrap()).collect();
@@ -485,7 +544,7 @@ fn test_proofless_execution_signer_balance_covers_the_fee() {
 
 #[test]
 #[ignore = "slow"]
-fn test_proofless_execution_unpayable_fee_aborted() {
+fn test_signed_execution_unpayable_fee_aborted() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let payer_key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
@@ -496,7 +555,7 @@ fn test_proofless_execution_unpayable_fee_aborted() {
     let block = env.add_block(std::slice::from_ref(&funding), rng);
     assert_eq!(outcome(&block, &funding), "accepted");
 
-    // The confirmed balance of the payer covers either fee, so the checks at inclusion accept both proof-less
+    // The confirmed balance of the payer covers either fee, so the checks at inclusion accept both signed
     // executions. In the block, the first spends the balance, and the second cannot pay its fee: speculation aborts it.
     let spends_all = sign(body(&env, payer, recipient, fee, 10, 2), &payer_key, rng);
     let unpayable = sign(body(&env, payer, recipient, 1, 10, 3), &payer_key, rng);
@@ -508,7 +567,7 @@ fn test_proofless_execution_unpayable_fee_aborted() {
     assert_eq!(confirmed.len(), 1);
     assert_eq!(aborted, vec![(
         unpayable.clone(),
-        "Insufficient public balance for the proof-less execution fee".to_string()
+        "Insufficient public balance for the signed execution fee".to_string()
     )]);
     let block = env.add_block(&candidates, rng);
     assert_eq!(outcome(&block, &spends_all), "accepted");
@@ -518,7 +577,7 @@ fn test_proofless_execution_unpayable_fee_aborted() {
     assert!(env.vm.block_store().contains_transaction_id(&unpayable.id()).unwrap());
     assert!(env.vm.block_store().get_transaction(&unpayable.id()).is_err());
 
-    // A block that lists an unpayable proof-less execution as accepted or rejected is refused.
+    // A block that lists an unpayable signed execution as accepted or rejected is refused.
     let funded = transfer(&env, 0, recipient, 1, 4, rng);
     let funded_block = env.next_block(std::slice::from_ref(&funded), rng).0;
     let operations = confirmed_operations(&funded_block, &funded);
@@ -526,19 +585,19 @@ fn test_proofless_execution_unpayable_fee_aborted() {
     let unpayable = sign(body(&env, payer, recipient, 1, 10, 5), &payer_key, rng);
     assert_block_refused(
         &env,
-        vec![ConfirmedTransaction::accepted_proofless_execution(0, unpayable.clone(), operations.clone()).unwrap()],
+        vec![ConfirmedTransaction::accepted_signed_execution(0, unpayable.clone(), operations.clone()).unwrap()],
         rng,
     );
     assert_block_refused(
         &env,
-        vec![ConfirmedTransaction::rejected_proofless_execution(0, unpayable, operations[..1].to_vec()).unwrap()],
+        vec![ConfirmedTransaction::rejected_signed_execution(0, unpayable, operations[..1].to_vec()).unwrap()],
         rng,
     );
 }
 
 #[test]
 #[ignore = "slow"]
-fn test_proofless_execution_unpayable_fees_add_no_spend() {
+fn test_signed_execution_unpayable_fees_add_no_spend() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let payer_key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
@@ -551,28 +610,28 @@ fn test_proofless_execution_unpayable_fees_add_no_spend() {
     let block = env.add_block(std::slice::from_ref(&funding), rng);
     assert_eq!(outcome(&block, &funding), "accepted");
 
-    // The confirmed balance of the payer covers one fee, so the checks at inclusion accept each proof-less execution.
-    let proofless_executions: Vec<_> =
+    // The confirmed balance of the payer covers one fee, so the checks at inclusion accept each signed execution.
+    let signed_executions: Vec<_> =
         (2..6).map(|salt| sign(body(&env, payer, recipient, 1, 10, salt), &payer_key, rng)).collect();
-    for transaction in &proofless_executions {
+    for transaction in &signed_executions {
         env.vm.check_transaction(transaction, None, rng).unwrap();
     }
     let honest: Vec<_> = (1..4).map(|signer| transfer(&env, signer, recipient, 1, 6, rng)).collect();
-    let candidates = [proofless_executions.clone(), honest.clone()].concat();
+    let candidates = [signed_executions.clone(), honest.clone()].concat();
     let limit = 4 * spend;
 
-    // Under a limit of the honest transfers and one proof-less execution, the first proof-less execution pays its fee.
+    // Under a limit of the honest transfers and one signed execution, the first signed execution pays its fee.
     // The others cannot pay theirs: they are aborted before their spend is counted, and the honest transfers are
     // confirmed.
     let (ratifications, confirmed, aborted) = speculate_with_spend_limit(&env, &candidates, limit);
     let confirmed_ids: Vec<_> = confirmed.iter().map(|tx| tx.to_unconfirmed_transaction_id().unwrap()).collect();
-    let expected_ids: Vec<_> = [&proofless_executions[0]].into_iter().chain(&honest).map(Transaction::id).collect();
+    let expected_ids: Vec<_> = [&signed_executions[0]].into_iter().chain(&honest).map(Transaction::id).collect();
     assert_eq!(confirmed_ids, expected_ids);
     assert!(confirmed.iter().all(ConfirmedTransaction::is_accepted));
-    assert_eq!(aborted.len(), proofless_executions.len() - 1);
-    for ((transaction, reason), unpayable) in aborted.iter().zip_eq(&proofless_executions[1..]) {
+    assert_eq!(aborted.len(), signed_executions.len() - 1);
+    for ((transaction, reason), unpayable) in aborted.iter().zip_eq(&signed_executions[1..]) {
         assert_eq!(transaction, unpayable);
-        assert_eq!(reason, "Insufficient public balance for the proof-less execution fee");
+        assert_eq!(reason, "Insufficient public balance for the signed execution fee");
     }
     check_with_spend_limit(&env, &ratifications, &confirmed, limit, rng).unwrap();
 
@@ -582,7 +641,7 @@ fn test_proofless_execution_unpayable_fees_add_no_spend() {
     let (ratifications, transactions, aborted_ids, operations) =
         env.vm.speculate(state, time_since_last_block, None, vec![], &None.into(), candidates.iter(), rng).unwrap();
     assert_eq!(transactions, confirmed);
-    assert_eq!(aborted_ids, proofless_executions[1..].iter().map(Transaction::id).collect::<Vec<_>>());
+    assert_eq!(aborted_ids, signed_executions[1..].iter().map(Transaction::id).collect::<Vec<_>>());
     let (block, _) = env.block_from_parts(ratifications, transactions, aborted_ids, operations, rng);
     check_with_spend_limit(&env, block.ratifications(), block.transactions(), limit, rng).unwrap();
     env.vm.add_next_block(&block).unwrap();
@@ -592,7 +651,7 @@ fn test_proofless_execution_unpayable_fees_add_no_spend() {
 
 #[test]
 #[ignore = "slow"]
-fn test_proofless_execution_expiry_and_state_root() {
+fn test_signed_execution_expiry_and_state_root() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let signer = env.address(3);
@@ -601,9 +660,9 @@ fn test_proofless_execution_expiry_and_state_root() {
         env.vm.check_transaction(transaction, None, rng).map_err(|error| error.to_string())
     };
 
-    // A proof-less execution expires at `expires_at`: the block at that height refuses it.
+    // A signed execution expires at `expires_at`: the block at that height refuses it.
     let expired = sign(body(&env, signer, recipient, 1, 0, 1), &env.keys[3], rng);
-    assert_eq!(expired.proofless_execution().unwrap().body.header.expires_at, env.height() + 1);
+    assert_eq!(expired.signed_execution().unwrap().body.header.expires_at, env.height() + 1);
     assert!(check(&expired, rng).unwrap_err().contains("expired"));
     let block = env.add_block(std::slice::from_ref(&expired), rng);
     assert_eq!(outcome(&block, &expired), "aborted");
@@ -638,7 +697,7 @@ fn test_proofless_execution_expiry_and_state_root() {
 
 #[test]
 #[ignore = "slow"]
-fn test_proofless_execution_with_a_wrong_id_or_signature_refused() {
+fn test_signed_execution_with_a_wrong_id_or_signature_refused() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let recipient = fresh_address(rng);
@@ -647,18 +706,18 @@ fn test_proofless_execution_with_a_wrong_id_or_signature_refused() {
 
     // A valid body and its signature under another ID.
     let other_id = Field::<CurrentNetwork>::rand(rng).into();
-    let wrong_id = Transaction::ProoflessExecution(other_id, Box::new(valid.proofless_execution().unwrap().clone()));
+    let wrong_id = Transaction::SignedExecution(other_id, Box::new(valid.signed_execution().unwrap().clone()));
     // A body under its own ID, with the signature of another body. A read that trusts the ID and the signature
     // returns such transactions, so the VM refuses them.
-    let mut signed = valid.proofless_execution().unwrap().clone();
-    signed.body = larger.proofless_execution().unwrap().body.clone();
-    let wrong_signature = Transaction::ProoflessExecution(larger.id(), Box::new(signed));
+    let mut signed = valid.signed_execution().unwrap().clone();
+    signed.body = larger.signed_execution().unwrap().body.clone();
+    let wrong_signature = Transaction::SignedExecution(larger.id(), Box::new(signed));
     assert_eq!(*wrong_signature.id(), wrong_signature.to_root().unwrap());
 
     // Each case has a valid twin with the same body, and so with the same finalize operations.
     for (forged, twin, expected_error) in [
-        (&wrong_id, &valid, "Incorrect proof-less transaction ID"),
-        (&wrong_signature, &larger, "Invalid legacy proof-less transaction signature"),
+        (&wrong_id, &valid, "Incorrect signed transaction ID"),
+        (&wrong_signature, &larger, "Invalid legacy signed transaction signature"),
     ] {
         // The checks at inclusion refuse it.
         let error = env.vm.check_transaction(forged, None, rng).unwrap_err().to_string();
@@ -667,7 +726,7 @@ fn test_proofless_execution_with_a_wrong_id_or_signature_refused() {
         let (block, _) = env.next_block(std::slice::from_ref(twin), rng);
         assert_eq!(outcome(&block, twin), "accepted");
         let confirmed =
-            ConfirmedTransaction::accepted_proofless_execution(0, forged.clone(), confirmed_operations(&block, twin))
+            ConfirmedTransaction::accepted_signed_execution(0, forged.clone(), confirmed_operations(&block, twin))
                 .unwrap();
         for error in assert_block_refused(&env, vec![confirmed], rng) {
             assert!(error.contains(expected_error), "{error}");
@@ -684,7 +743,7 @@ fn test_proofless_execution_with_a_wrong_id_or_signature_refused() {
 
 #[test]
 #[ignore = "slow"]
-fn test_proofless_execution_restrictions() {
+fn test_signed_execution_restrictions() {
     let rng = &mut TestRng::default();
     let mut env = env_before_activation(rng);
     let (restricted, other) = (fresh_address(rng), fresh_address(rng));
@@ -731,14 +790,14 @@ fn test_proofless_execution_restrictions() {
     let (ratifications, solutions, transactions) = (block.ratifications(), block.solutions(), block.transactions());
     assert!(env.vm.check_speculate(state, time_since_last_block, ratifications, solutions, transactions, rng).is_err());
     // `add_next_block` runs on the VM of the sequential thread, which keeps the restrictions it was built with, so
-    // this calls the check that it runs on the proof-less executions of a block.
-    assert!(env.vm.check_proofless_executions_for_finalize(block.height(), transactions).is_err());
+    // this calls the check that it runs on the signed executions of a block.
+    assert!(env.vm.check_signed_executions_for_finalize(block.height(), transactions).is_err());
 }
 
-/// A proof-less execution meets a restriction at the height of the tip that its block extends, as an execution does.
+/// A signed execution meets a restriction at the height of the tip that its block extends, as an execution does.
 #[test]
 #[ignore = "slow"]
-fn test_proofless_execution_restriction_height() {
+fn test_signed_execution_restriction_height() {
     let rng = &mut TestRng::default();
     let mut env = env_before_activation(rng);
     let tip = env.vm.block_store().current_block_height();
@@ -756,13 +815,13 @@ fn test_proofless_execution_restriction_height() {
 
     // The next block extends a tip below the range, so the checks at inclusion and the checks of the block
     // accept a transfer. `add_next_block` runs on a VM that keeps the restrictions it was built with, so the
-    // check that it runs on the proof-less executions of a block is called here.
+    // check that it runs on the signed executions of a block is called here.
     let first = transfer(&env, 1, fresh_address(rng), 1, 1, rng);
     env.vm.check_transaction(&first, None, rng).unwrap();
     let (block, state) = env.next_block(std::slice::from_ref(&first), rng);
     assert_eq!(block.height(), tip + 1);
     assert_eq!(outcome(&block, &first), "accepted");
-    env.vm.check_proofless_executions_for_finalize(block.height(), block.transactions()).unwrap();
+    env.vm.check_signed_executions_for_finalize(block.height(), block.transactions()).unwrap();
     env.add_built_block((block, state), rng);
 
     // The block after it extends a tip within the range, so a transfer is refused.
@@ -799,7 +858,7 @@ fn assert_refused_and_aborted(
     let (block, _) = env.next_block(std::slice::from_ref(twin), rng);
     assert_eq!(outcome(&block, twin), "accepted");
     let operations = confirmed_operations(&block, twin);
-    let confirmed = ConfirmedTransaction::accepted_proofless_execution(0, transaction.clone(), operations).unwrap();
+    let confirmed = ConfirmedTransaction::accepted_signed_execution(0, transaction.clone(), operations).unwrap();
     for error in assert_block_refused(env, vec![confirmed], rng) {
         assert!(!error.is_empty());
     }
@@ -809,11 +868,11 @@ fn assert_refused_and_aborted(
     assert_eq!(outcome(&block, valid), "accepted", "{expected}");
 }
 
-/// A proof-less execution names any program function. The VM accepts the six functions of `credits.aleo`
+/// A signed execution names any program function. The VM accepts the six functions of `credits.aleo`
 /// and refuses every other call, although it has an encoding.
 #[test]
 #[ignore = "slow"]
-fn test_proofless_execution_outside_the_allowed_set_refused() {
+fn test_signed_execution_outside_the_allowed_set_refused() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let recipient = fresh_address(rng);
@@ -833,7 +892,7 @@ fn test_proofless_execution_outside_the_allowed_set_refused() {
     .enumerate()
     {
         let salt = u8::try_from(salt).unwrap() + 1;
-        let call = ProoflessCall::new(
+        let call = SignedCall::new(
             ProgramID::from_str(program).unwrap(),
             0,
             Identifier::from_str(function).unwrap(),
@@ -842,7 +901,7 @@ fn test_proofless_execution_outside_the_allowed_set_refused() {
         .unwrap();
         // The body pays more than the minimum base fee of any allowed call. A call outside the set has none.
         let header = IntentHeader { salt: [salt; 32], base_fee: 100_000, ..template.header };
-        let body = ProoflessBody { call, header };
+        let body = SignedExecutionBody { call, header };
         assert!(body.minimum_base_fee().is_err());
         let transaction = sign_unchecked(&body, &env.keys[1], rng);
         assert!(
@@ -859,10 +918,10 @@ fn test_proofless_execution_outside_the_allowed_set_refused() {
     assert_eq!(env.public_balance(recipient), 4);
 }
 
-/// A proof-less execution names the edition of its program. The VM refuses a call for another edition.
+/// A signed execution names the edition of its program. The VM refuses a call for another edition.
 #[test]
 #[ignore = "slow"]
-fn test_proofless_execution_of_another_edition_refused() {
+fn test_signed_execution_of_another_edition_refused() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let recipient = fresh_address(rng);
@@ -886,11 +945,11 @@ fn test_proofless_execution_of_another_edition_refused() {
     assert_eq!(env.public_balance(recipient), 3);
 }
 
-/// The inputs of a proof-less execution are the inputs of its function, in number, order and type. The VM
+/// The inputs of a signed execution are the inputs of its function, in number, order and type. The VM
 /// refuses a call with other inputs, although it has an encoding.
 #[test]
 #[ignore = "slow"]
-fn test_proofless_execution_with_wrong_inputs_refused() {
+fn test_signed_execution_with_wrong_inputs_refused() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let recipient = fresh_address(rng);
@@ -915,8 +974,8 @@ fn test_proofless_execution_with_wrong_inputs_refused() {
     {
         let salt = u8::try_from(salt).unwrap() + 1;
         let template = body(&env, env.address(1), recipient, 1, 10, salt);
-        let call = ProoflessCall { inputs, ..template.call.clone() };
-        let body = ProoflessBody::new(
+        let call = SignedCall { inputs, ..template.call.clone() };
+        let body = SignedExecutionBody::new(
             template.header.genesis,
             template.header.state_root,
             template.header.expires_at,
@@ -935,7 +994,7 @@ fn test_proofless_execution_with_wrong_inputs_refused() {
     assert_eq!(env.public_balance(recipient), 8);
 }
 
-/// Returns the compute spend of a `transfer_public` proof-less execution.
+/// Returns the compute spend of a `transfer_public` signed execution.
 fn transfer_spend(env: &Env) -> u64 {
     CreditsCall::TransferPublic { recipient: env.address(0), amount: 1 }.compute_spend()
 }
@@ -998,30 +1057,30 @@ fn check_with_spend_limit(
 
 #[test]
 #[ignore = "slow"]
-fn test_proofless_execution_compute_spend_matches_execution() {
+fn test_signed_execution_compute_spend_matches_execution() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let recipient = fresh_address(rng);
     let consensus_version = CurrentNetwork::CONSENSUS_VERSION(env.height() + 1).unwrap();
     let process = env.vm.process();
 
-    // The spend of the proof-less execution is the spend of an execution of `credits.aleo/transfer_public`.
+    // The spend of the signed execution is the spend of an execution of `credits.aleo/transfer_public`.
     let execution = env.credits(&env.keys[1], "transfer_public", &[recipient.to_string(), "1u64".to_string()], rng);
     let execution_spend = transaction_compute_spend_in_microcredits(process, &execution, consensus_version).unwrap();
-    let proofless_execution = transfer(&env, 0, recipient, 1, 0, rng);
-    let proofless_execution_spend =
-        transaction_compute_spend_in_microcredits(process, &proofless_execution, consensus_version).unwrap();
-    assert_eq!(proofless_execution_spend, execution_spend);
-    assert_eq!(proofless_execution_spend, transfer_spend(&env));
-    assert_eq!(proofless_execution_spend, TRANSFER_PUBLIC_SPEND);
+    let signed_execution = transfer(&env, 0, recipient, 1, 0, rng);
+    let signed_execution_spend =
+        transaction_compute_spend_in_microcredits(process, &signed_execution, consensus_version).unwrap();
+    assert_eq!(signed_execution_spend, execution_spend);
+    assert_eq!(signed_execution_spend, transfer_spend(&env));
+    assert_eq!(signed_execution_spend, TRANSFER_PUBLIC_SPEND);
 
-    // The base fee of the proof-less execution charges its compute spend, as the base fee of the execution does.
-    assert_eq!(total_fee(&proofless_execution), 1_000 + 425 + proofless_execution_spend + PRIORITY_FEE);
+    // The base fee of the signed execution charges its compute spend, as the base fee of the execution does.
+    assert_eq!(total_fee(&signed_execution), 1_000 + 425 + signed_execution_spend + PRIORITY_FEE);
 }
 
 #[test]
 #[ignore = "slow"]
-fn test_proofless_execution_base_fee_without_the_compute_charge_refused() {
+fn test_signed_execution_base_fee_without_the_compute_charge_refused() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let signer = env.address(3);
@@ -1036,9 +1095,9 @@ fn test_proofless_execution_base_fee_without_the_compute_charge_refused() {
     let error = env.vm.check_transaction(&storage_only, None, rng).unwrap_err().to_string();
     assert!(error.contains("insufficient base fee"), "{error}");
 
-    // The minimum base fee adds the compute spend, and a proof-less execution that pays it is accepted.
+    // The minimum base fee adds the compute spend, and a signed execution that pays it is accepted.
     let full = sign(body(&env, signer, recipient, 1, 10, 2), &env.keys[3], rng);
-    assert_eq!(full.proofless_execution().unwrap().body.header.base_fee, 1_000 + size + spend);
+    assert_eq!(full.signed_execution().unwrap().body.header.base_fee, 1_000 + size + spend);
     env.vm.check_transaction(&full, None, rng).unwrap();
     let block = env.add_block(&[storage_only.clone(), full.clone()], rng);
     assert_eq!(outcome(&block, &storage_only), "aborted");
@@ -1047,7 +1106,7 @@ fn test_proofless_execution_base_fee_without_the_compute_charge_refused() {
 
 #[test]
 #[ignore = "slow"]
-fn test_proofless_execution_block_spend_limit_with_executions() {
+fn test_signed_execution_block_spend_limit_with_executions() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let recipient = fresh_address(rng);
@@ -1074,7 +1133,7 @@ fn test_proofless_execution_block_spend_limit_with_executions() {
         assert_eq!(reason, &format!("Exceeds the block spend limit with compute_spend: '{spend}'"));
     }
 
-    // One microcredit less aborts the third candidate, which is a proof-less execution.
+    // One microcredit less aborts the third candidate, which is a signed execution.
     let (_, fewer, aborted) = speculate_with_spend_limit(&env, &candidates, 3 * spend - 1);
     assert_eq!(fewer.len(), 2);
     assert_eq!(
@@ -1084,12 +1143,12 @@ fn test_proofless_execution_block_spend_limit_with_executions() {
 
     // The checker accepts the builder's block under the same limit.
     check_with_spend_limit(&env, &ratifications, &confirmed, 3 * spend, rng).unwrap();
-    // The checker refuses a block whose confirmed transactions cross the limit at a proof-less execution.
+    // The checker refuses a block whose confirmed transactions cross the limit at a signed execution.
     assert!(check_with_spend_limit(&env, &ratifications, &confirmed, 3 * spend - 1, rng).is_err());
 
-    // The checker refuses a block whose confirmed proof-less executions alone cross the limit.
-    let proofless_executions = [candidates[0].clone(), candidates[2].clone(), candidates[3].clone()];
-    let (ratifications, confirmed, aborted) = speculate_with_spend_limit(&env, &proofless_executions, 3 * spend);
+    // The checker refuses a block whose confirmed signed executions alone cross the limit.
+    let signed_executions = [candidates[0].clone(), candidates[2].clone(), candidates[3].clone()];
+    let (ratifications, confirmed, aborted) = speculate_with_spend_limit(&env, &signed_executions, 3 * spend);
     assert_eq!(confirmed.len(), 3);
     assert!(aborted.is_empty());
     check_with_spend_limit(&env, &ratifications, &confirmed, 3 * spend, rng).unwrap();
@@ -1098,8 +1157,8 @@ fn test_proofless_execution_block_spend_limit_with_executions() {
 
 #[test]
 #[ignore = "slow"]
-fn test_proofless_execution_count_is_bounded_by_block_spend_only() {
-    /// The number of proof-less execution candidates.
+fn test_signed_execution_count_is_bounded_by_block_spend_only() {
+    /// The number of signed execution candidates.
     const NUM_TRANSACTIONS: usize = 130;
 
     let rng = &mut TestRng::default();

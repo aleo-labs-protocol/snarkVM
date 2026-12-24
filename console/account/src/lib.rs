@@ -24,21 +24,17 @@ pub use snarkvm_console_types::{Address, Field, Group, Scalar};
 
 mod address;
 
-mod z_address;
-pub use z_address::{ZAddress, ZSigningKey, ZViewKey};
-
-mod t_address;
-pub use t_address::{
+mod identity;
+pub use identity::{
+    AccountSignature,
+    Identity,
     IdentitySignature,
-    KemBinding,
+    IdentitySigningKey,
     MlDsa65SigningKey,
     P521SigningKey,
-    TAddress,
+    ReceiveHash,
+    ShortIdentity,
     p521_builtin_public_key,
-    sign_ml_dsa_65_builtin_call,
-    sign_ml_dsa_65_builtin_call_with_binding,
-    sign_p521_builtin_call,
-    sign_p521_builtin_call_with_binding,
 };
 
 pub mod compute_key;
@@ -54,7 +50,7 @@ pub mod signature;
 pub use signature::*;
 
 mod validator;
-pub use validator::{ValidatorIdentity, ValidatorSignature, ValidatorSigningContext, ValidatorSigningKey};
+pub use validator::{ValidatorSigningContext, ValidatorSigningKey};
 
 pub mod view_key;
 pub use view_key::*;

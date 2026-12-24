@@ -19,7 +19,7 @@ use super::{
 };
 use serde_json::{Value, json};
 
-impl<N: Network> ProoflessExecution<N> {
+impl<N: Network> SignedExecution<N> {
     pub(in crate::transaction) fn to_json(&self) -> Result<Value> {
         let body = &self.body;
         let call = json!({
@@ -41,10 +41,10 @@ impl<N: Network> ProoflessExecution<N> {
             .iter()
             .map(|input| canonical_str::<D::Error, Plaintext<N>>(input, "inputs"))
             .collect::<Result<Vec<_>, _>>()?;
-        let call = ProoflessCall::new(program_id, edition, function_name, inputs).map_err(de::Error::custom)?;
+        let call = SignedCall::new(program_id, edition, function_name, inputs).map_err(de::Error::custom)?;
         let header = IntentHeader::take_from_json::<D>(&mut fields)?;
         ensure_consumed::<D::Error>(&fields)?;
         let authorization = IntentAuthorization::take_from_json::<D>(&header.signer, &mut value)?;
-        Ok(Self { body: ProoflessBody { header, call }, authorization })
+        Ok(Self { body: SignedExecutionBody { header, call }, authorization })
     }
 }
