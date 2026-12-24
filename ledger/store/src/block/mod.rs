@@ -2262,6 +2262,7 @@ pub(crate) mod test_chain {
                         ratifications.to_ratifications_root().unwrap(),
                         Field::zero(),
                         Field::zero(),
+                        None,
                         Metadata::genesis().unwrap(),
                     )
                     .unwrap()
@@ -2287,6 +2288,7 @@ pub(crate) mod test_chain {
                         Field::from_u32(1),
                         Field::from_u32(1),
                         Field::from_u32(1),
+                        None,
                         metadata,
                     )
                     .unwrap()
@@ -3550,6 +3552,7 @@ mod tests {
             Field::from_u32(1),
             Field::from_u32(1),
             Field::from_u32(1),
+            None,
             metadata,
         )
         .unwrap();
