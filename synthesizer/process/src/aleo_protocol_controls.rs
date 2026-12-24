@@ -372,8 +372,12 @@ impl FreezeWindow {
     }
 
     /// Returns `true` if a node should turn deployments away when building or admitting for the
-    /// block at the given height. This is node policy, not consensus: it applies from the block
-    /// after the freeze passes (before `start`, during `FREEZE_DELAY`) until `end`.
+    /// block at the given height. For the deployment freeze this is node policy, not consensus: it
+    /// applies from the block after the freeze passes (before `start`, during `FREEZE_DELAY`) until
+    /// `end`.
+    ///
+    /// The tally of a proof switch vote reads this as a consensus rule: it tells whether a disable is
+    /// in force or pending. A change of this function changes the outcome of a vote.
     pub const fn is_policy_active_at(&self, block_height: u32) -> bool {
         block_height < self.end
     }
