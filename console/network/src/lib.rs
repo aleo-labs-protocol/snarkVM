@@ -97,6 +97,7 @@ use snarkvm_algorithms::{
     srs::{UniversalProver, UniversalVerifier},
 };
 use snarkvm_console_algorithms::{BHP512, BHP1024, Poseidon2, Poseidon4, Poseidon8};
+pub use snarkvm_console_algorithms::{Blake2b512, ECDSAP521Sha512, MLDSA65};
 use snarkvm_console_collections::merkle_tree::{MerklePath, MerkleTree};
 use snarkvm_console_types::{Field, Group, GroupWindowTable, Scalar};
 use snarkvm_curves::PairingEngine;

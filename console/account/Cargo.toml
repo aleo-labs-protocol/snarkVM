@@ -23,6 +23,13 @@ features = [ "address", "boolean", "field", "group", "scalar" ]
 [dependencies.bs58]
 version = "0.5"
 
+[dependencies.ml-dsa]
+workspace = true
+features = [ "alloc", "rand_core", "zeroize" ]
+
+[dependencies.p521]
+workspace = true
+
 [dependencies.tracing]
 workspace = true
 
@@ -33,7 +40,13 @@ features = [ "derive" ]
 [dev-dependencies.bincode]
 workspace = true
 
+[dev-dependencies.hex]
+workspace = true
+
 [dev-dependencies.criterion]
+workspace = true
+
+[dev-dependencies.sha2]
 workspace = true
 
 [dev-dependencies.serde_json]
