@@ -153,8 +153,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         if !is_proof_switch_enforced::<N>(height) {
             return Ok(false);
         }
-        // The round is the starting round of the tallied committee, which the tally does not read.
-        Ok(self.tally_protocol_vote(vote, height, 0, false, &mut None)?.is_some())
+        Ok(self.tally_protocol_vote(vote, height, false, &mut None)?.is_some())
     }
 
     /// Tallies a proof switch vote in the block at `state`, and applies it if it passes. Returns
@@ -172,7 +171,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         committee: &mut Option<Committee<N>>,
     ) -> Result<Option<Vec<FinalizeOperation<N>>>> {
         let height = state.block_height();
-        let Some(nonce) = self.tally_protocol_vote(vote, height, state.block_round(), true, committee)? else {
+        let Some(nonce) = self.tally_protocol_vote(vote, height, true, committee)? else {
             return Ok(None);
         };
 
@@ -206,7 +205,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// read from the speculative state of the block in progress if `speculative` is set, and from
     /// the committed state otherwise. The committee is always the one in the committed state after
     /// the previous block, as the block rewards read it, so bonds earlier in the block do not count.
-    /// `round` is its starting round.
     ///
     /// The committee is needed only by a vote that passes every check on the message, the state and
     /// the list of signers. The tally reads it from `committee`, or builds it into `committee` if
@@ -216,7 +214,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         &self,
         vote: &ProtocolVote<N>,
         height: u32,
-        round: u64,
         speculative: bool,
         committee: &mut Option<Committee<N>>,
     ) -> Result<Option<u64>> {
@@ -262,7 +259,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // stake reaches the threshold, so a list short of it costs no verification.
         let committee = match committee {
             Some(committee) => committee,
-            None => committee.insert(self.committed_committee(round)?),
+            None => committee.insert(self.committed_committee()?),
         };
         if !signers.iter().all(|address| committee.is_committee_member(*address))
             || !committee.is_quorum_threshold_reached(&signers)
@@ -276,14 +273,15 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         Ok(Some(nonce))
     }
 
-    /// Returns the committee with starting round `round`, built from the committed
-    /// `credits.aleo/committee` and `delegated` mappings.
-    fn committed_committee(&self, round: u64) -> Result<Committee<N>> {
+    /// Returns the committee built from the committed `credits.aleo/committee` and `delegated`
+    /// mappings. Its starting round is 0, whatever the round of the block: the tally reads only the
+    /// members and their stake. Do not read the starting round or the ID of this value.
+    fn committed_committee(&self) -> Result<Committee<N>> {
         let store = self.finalize_store();
         let credits = ProgramID::credits();
         let committee_map = store.get_mapping_confirmed(credits, Identifier::from_str("committee")?)?;
         let delegated_map = store.get_mapping_confirmed(credits, Identifier::from_str("delegated")?)?;
-        let committee = committee_and_delegated_maps_into_committee(round, committee_map, delegated_map)?;
+        let committee = committee_and_delegated_maps_into_committee(0, committee_map, delegated_map)?;
         #[cfg(test)]
         self.protocol_vote_committee_builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(committee)
