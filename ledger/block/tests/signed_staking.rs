@@ -109,7 +109,7 @@ fn cases() -> Result<Vec<Case>> {
             inputs: vec![Literal::from(withdrawal), amount(microcredits), Literal::U8(U8::new(15))],
             input_bytes: [address_bytes(&withdrawal)?, amount_bytes.clone(), vec![0, 9, 0, 15]].concat(),
             size: 428,
-            compute: 4_702,
+            compute: 5_943,
         },
         Case {
             function: SignedFunction::BondPublic,
@@ -117,7 +117,7 @@ fn cases() -> Result<Vec<Case>> {
             inputs: vec![Literal::from(validator), Literal::from(withdrawal), amount(microcredits)],
             input_bytes: [address_bytes(&validator)?, address_bytes(&withdrawal)?, amount_bytes.clone()].concat(),
             size: 456,
-            compute: 4_102,
+            compute: 5_211,
         },
         Case {
             function: SignedFunction::UnbondPublic,
@@ -125,7 +125,7 @@ fn cases() -> Result<Vec<Case>> {
             inputs: vec![Literal::from(staker), amount(microcredits)],
             input_bytes: [address_bytes(&staker)?, amount_bytes.clone()].concat(),
             size: 423,
-            compute: 9_397,
+            compute: 11_245,
         },
         Case {
             function: SignedFunction::ClaimUnbondPublic,
@@ -133,7 +133,7 @@ fn cases() -> Result<Vec<Case>> {
             inputs: vec![Literal::from(staker)],
             input_bytes: address_bytes(&staker)?,
             size: 418,
-            compute: 1_735,
+            compute: 1_920,
         },
         Case {
             function: SignedFunction::SetValidatorState,
@@ -141,7 +141,7 @@ fn cases() -> Result<Vec<Case>> {
             inputs: vec![Literal::Boolean(Boolean::new(true))],
             input_bytes: vec![0, 1, 0, 1],
             size: 387,
-            compute: 714,
+            compute: 859,
         },
         Case {
             function: SignedFunction::TransferPublic,
@@ -149,7 +149,7 @@ fn cases() -> Result<Vec<Case>> {
             inputs: vec![Literal::from(recipient), amount(microcredits)],
             input_bytes: [address_bytes(&recipient)?, amount_bytes].concat(),
             size: 425,
-            compute: 1_305,
+            compute: 1_596,
         },
     ])
 }
