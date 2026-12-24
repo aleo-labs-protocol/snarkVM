@@ -31,7 +31,7 @@ use snarkvm_ledger_test_helpers::sample_credits_call;
 pub(super) const PRIORITY_FEE: u64 = 5;
 
 /// The compute spend of a `transfer_public` signed execution at the signed execution version.
-pub(super) const TRANSFER_PUBLIC_SPEND: u64 = 1_305;
+pub(super) const TRANSFER_PUBLIC_SPEND: u64 = 1_596;
 
 /// Returns the first block height of the signed execution version.
 pub(super) fn activation_height() -> u32 {
@@ -87,16 +87,16 @@ impl CreditsCall {
         let amount = |amount: u64| Literal::U64(U64::new(amount));
         match *self {
             Self::BondValidator { withdrawal, amount: microcredits, commission } => {
-                vec![Literal::Address(withdrawal), amount(microcredits), Literal::U8(U8::new(commission))]
+                vec![Literal::from(withdrawal), amount(microcredits), Literal::U8(U8::new(commission))]
             }
             Self::BondPublic { validator, withdrawal, amount: microcredits } => {
-                vec![Literal::Address(validator), Literal::Address(withdrawal), amount(microcredits)]
+                vec![Literal::from(validator), Literal::from(withdrawal), amount(microcredits)]
             }
-            Self::UnbondPublic { staker, amount: microcredits } => vec![Literal::Address(staker), amount(microcredits)],
-            Self::ClaimUnbondPublic { staker } => vec![Literal::Address(staker)],
+            Self::UnbondPublic { staker, amount: microcredits } => vec![Literal::from(staker), amount(microcredits)],
+            Self::ClaimUnbondPublic { staker } => vec![Literal::from(staker)],
             Self::SetValidatorState { is_open } => vec![Literal::Boolean(console::types::Boolean::new(is_open))],
             Self::TransferPublic { recipient, amount: microcredits } => {
-                vec![Literal::Address(recipient), amount(microcredits)]
+                vec![Literal::from(recipient), amount(microcredits)]
             }
         }
     }
@@ -261,7 +261,7 @@ fn test_signed_execution_refused_before_activation() {
     let block = env.add_block(std::slice::from_ref(&transaction), rng);
     assert_eq!(block.height(), activation_height() - 1);
     assert_eq!(outcome(&block, &transaction), "aborted");
-    assert_eq!(env.mapping("credits.aleo", "account", Plaintext::from(Literal::Address(recipient))), None);
+    assert_eq!(env.mapping("credits.aleo", "account", Plaintext::from(Literal::from(recipient))), None);
 
     // The same transaction, signed for the activation block, is accepted there.
     let transaction = transfer(&env, 1, recipient, 1_000_000, 1, rng);
@@ -453,7 +453,7 @@ fn test_signed_execution_transfer_public_rejected_on_overdraft() {
     assert_eq!(confirmed.to_unconfirmed_transaction_id().unwrap(), transaction.id());
     assert_eq!(confirmed.to_rejected_id().unwrap(), None);
     assert_eq!(env.public_balance(signer), signer_before - fee);
-    assert_eq!(env.mapping("credits.aleo", "account", Plaintext::from(Literal::Address(recipient))), None);
+    assert_eq!(env.mapping("credits.aleo", "account", Plaintext::from(Literal::from(recipient))), None);
 
     // The rejection is recorded against `credits.aleo/transfer_public`.
     let credits = ProgramID::credits();
@@ -536,10 +536,17 @@ fn test_signed_execution_signer_balance_covers_the_fee() {
     assert_eq!(outcome(&block, &transactions[0]), "aborted");
     assert_eq!(outcome(&block, &transactions[1]), "aborted");
     assert_eq!(outcome(&block, &transactions[2]), "rejected");
-    assert_eq!(env.mapping("credits.aleo", "account", Plaintext::from(Literal::Address(signers[0]))), None);
+    assert_eq!(
+        env.mapping(
+            "credits.aleo",
+            "account",
+            Plaintext::from(Literal::Address(console::account::Identity::Old(signers[0])))
+        ),
+        None
+    );
     assert_eq!(env.public_balance(signers[1]), fee - 1);
     assert_eq!(env.public_balance(signers[2]), 0);
-    assert_eq!(env.mapping("credits.aleo", "account", Plaintext::from(Literal::Address(recipient))), None);
+    assert_eq!(env.mapping("credits.aleo", "account", Plaintext::from(Literal::from(recipient))), None);
 }
 
 #[test]
@@ -778,7 +785,7 @@ fn test_signed_execution_restrictions() {
     assert_eq!(outcome(&block, &claim), "aborted");
     assert_eq!(outcome(&block, &to_restricted), "aborted");
     assert_eq!(outcome(&block, &to_other), "accepted");
-    assert_eq!(env.mapping("credits.aleo", "account", Plaintext::from(Literal::Address(restricted))), None);
+    assert_eq!(env.mapping("credits.aleo", "account", Plaintext::from(Literal::from(restricted))), None);
 
     // A block built without the restrictions, which accepts a transfer to `restricted`, is refused.
     let restrictions = std::mem::replace(&mut env.vm.restrictions, Restrictions::new_blank().unwrap());
@@ -876,7 +883,7 @@ fn test_signed_execution_outside_the_allowed_set_refused() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let recipient = fresh_address(rng);
-    let inputs = [Literal::Address(recipient), Literal::U64(U64::new(1))];
+    let inputs = [Literal::from(recipient), Literal::U64(U64::new(1))];
     let template = body(&env, env.address(1), recipient, 1, 10, 0);
 
     for (salt, (program, function)) in [
@@ -953,7 +960,7 @@ fn test_signed_execution_with_wrong_inputs_refused() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let recipient = fresh_address(rng);
-    let (address, amount) = (Plaintext::from(Literal::Address(recipient)), Plaintext::from(Literal::U64(U64::new(1))));
+    let (address, amount) = (Plaintext::from(Literal::from(recipient)), Plaintext::from(Literal::U64(U64::new(1))));
     let other_type = Plaintext::from(Literal::U32(console::types::U32::new(1)));
     let structure = Plaintext::<CurrentNetwork>::from_str("{ amount: 1u64 }").unwrap();
     let array = Plaintext::<CurrentNetwork>::from_str("[1u64, 2u64]").unwrap();

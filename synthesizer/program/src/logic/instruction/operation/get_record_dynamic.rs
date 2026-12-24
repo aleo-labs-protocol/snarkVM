@@ -158,6 +158,12 @@ impl<N: Network> GetRecordDynamic<N> {
         vec![self.destination.clone()]
     }
 
+    /// Returns the destination register type.
+    #[inline]
+    pub const fn destination_type(&self) -> &PlaintextType<N> {
+        &self.plaintext_type
+    }
+
     /// Returns whether this instruction refers to an external struct.
     #[inline]
     pub fn contains_external_struct(&self) -> bool {

@@ -825,7 +825,7 @@ pub fn sample_bond_validator_call(
     amount: u64,
     commission: u8,
 ) -> SignedCall<CurrentNetwork> {
-    let inputs = vec![Literal::Address(withdrawal), Literal::U64(U64::new(amount)), Literal::U8(U8::new(commission))];
+    let inputs = vec![Literal::from(withdrawal), Literal::U64(U64::new(amount)), Literal::U8(U8::new(commission))];
     crate::sample_credits_call("bond_validator", inputs)
 }
 
@@ -836,20 +836,20 @@ pub fn sample_bond_public_call(
     withdrawal: Address<CurrentNetwork>,
     amount: u64,
 ) -> SignedCall<CurrentNetwork> {
-    let inputs = vec![Literal::Address(validator), Literal::Address(withdrawal), Literal::U64(U64::new(amount))];
+    let inputs = vec![Literal::from(validator), Literal::from(withdrawal), Literal::U64(U64::new(amount))];
     crate::sample_credits_call("bond_public", inputs)
 }
 
 /// Returns a signed call of `credits.aleo/unbond_public`.
 #[inline]
 pub fn sample_unbond_public_call(staker: Address<CurrentNetwork>, amount: u64) -> SignedCall<CurrentNetwork> {
-    crate::sample_credits_call("unbond_public", vec![Literal::Address(staker), Literal::U64(U64::new(amount))])
+    crate::sample_credits_call("unbond_public", vec![Literal::from(staker), Literal::U64(U64::new(amount))])
 }
 
 /// Returns a signed call of `credits.aleo/claim_unbond_public`.
 #[inline]
 pub fn sample_claim_unbond_public_call(staker: Address<CurrentNetwork>) -> SignedCall<CurrentNetwork> {
-    crate::sample_credits_call("claim_unbond_public", vec![Literal::Address(staker)])
+    crate::sample_credits_call("claim_unbond_public", vec![Literal::from(staker)])
 }
 
 /// Returns a signed call of `credits.aleo/set_validator_state`.
@@ -861,7 +861,7 @@ pub fn sample_set_validator_state_call(is_open: bool) -> SignedCall<CurrentNetwo
 /// Returns a signed call of `credits.aleo/transfer_public`.
 #[inline]
 pub fn sample_transfer_public_call(recipient: Address<CurrentNetwork>, amount: u64) -> SignedCall<CurrentNetwork> {
-    crate::sample_credits_call("transfer_public", vec![Literal::Address(recipient), Literal::U64(U64::new(amount))])
+    crate::sample_credits_call("transfer_public", vec![Literal::from(recipient), Literal::U64(U64::new(amount))])
 }
 
 /// Samples a built-in transaction of `protocol_vote` from a random signer, with two entries, for a random genesis

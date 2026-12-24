@@ -1361,7 +1361,7 @@ fn test_proof_switch_vote_committee_changes_after_signing() {
     let mut env = env_at_activation(rng);
     let m = MIN_VALIDATOR_STAKE;
     let in_committee = |env: &Env, address: Address<CurrentNetwork>| {
-        env.mapping("credits.aleo", "committee", Plaintext::from(Literal::Address(address))).is_some()
+        env.mapping("credits.aleo", "committee", Plaintext::from(Literal::from(address))).is_some()
     };
 
     // The four validators sign while they are the committee, with stakes M+1, M+1, 2M+1 and 2M.

@@ -2161,7 +2161,7 @@ function do:
             .get_value_confirmed(
                 credits_program_id,
                 account_mapping_name,
-                &Plaintext::from(Literal::Address(caller_address)),
+                &Plaintext::from(Literal::from(caller_address)),
             )
             .unwrap()
         {
@@ -2198,7 +2198,7 @@ function do:
             .get_value_confirmed(
                 credits_program_id,
                 account_mapping_name,
-                &Plaintext::from(Literal::Address(caller_address)),
+                &Plaintext::from(Literal::from(caller_address)),
             )
             .unwrap()
         {
@@ -2213,7 +2213,7 @@ function do:
             .get_value_confirmed(
                 credits_program_id,
                 account_mapping_name,
-                &Plaintext::from(Literal::Address(recipient_address)),
+                &Plaintext::from(Literal::from(recipient_address)),
             )
             .unwrap()
         {
@@ -2252,7 +2252,7 @@ function do:
             .get_value_confirmed(
                 credits_program_id,
                 account_mapping_name,
-                &Plaintext::from(Literal::Address(caller_address)),
+                &Plaintext::from(Literal::from(caller_address)),
             )
             .unwrap()
         {
@@ -2289,7 +2289,7 @@ function do:
             .get_value_confirmed(
                 credits_program_id,
                 account_mapping_name,
-                &Plaintext::from(Literal::Address(caller_address)),
+                &Plaintext::from(Literal::from(caller_address)),
             )
             .unwrap()
         {
@@ -2304,7 +2304,7 @@ function do:
             .get_value_confirmed(
                 credits_program_id,
                 account_mapping_name,
-                &Plaintext::from(Literal::Address(recipient_address)),
+                &Plaintext::from(Literal::from(recipient_address)),
             )
             .unwrap()
         {
@@ -2343,7 +2343,7 @@ function do:
             .get_value_confirmed(
                 credits_program_id,
                 account_mapping_name,
-                &Plaintext::from(Literal::Address(caller_address)),
+                &Plaintext::from(Literal::from(caller_address)),
             )
             .unwrap()
         {
@@ -2414,7 +2414,7 @@ finalize transfer_public:
             .get_value_confirmed(
                 credits_program_id,
                 account_mapping_name,
-                &Plaintext::from(Literal::Address(caller_address)),
+                &Plaintext::from(Literal::from(caller_address)),
             )
             .unwrap()
         {
@@ -2429,7 +2429,7 @@ finalize transfer_public:
             .get_value_confirmed(
                 credits_program_id,
                 account_mapping_name,
-                &Plaintext::from(Literal::Address(wrapper_program_address)),
+                &Plaintext::from(Literal::from(wrapper_program_address)),
             )
             .unwrap()
         {
@@ -2466,7 +2466,7 @@ finalize transfer_public:
             .get_value_confirmed(
                 credits_program_id,
                 account_mapping_name,
-                &Plaintext::from(Literal::Address(caller_address)),
+                &Plaintext::from(Literal::from(caller_address)),
             )
             .unwrap()
         {
@@ -2481,7 +2481,7 @@ finalize transfer_public:
             .get_value_confirmed(
                 credits_program_id,
                 account_mapping_name,
-                &Plaintext::from(Literal::Address(wrapper_program_address)),
+                &Plaintext::from(Literal::from(wrapper_program_address)),
             )
             .unwrap()
         {
@@ -2496,7 +2496,7 @@ finalize transfer_public:
             .get_value_confirmed(
                 credits_program_id,
                 account_mapping_name,
-                &Plaintext::from(Literal::Address(recipient_address)),
+                &Plaintext::from(Literal::from(recipient_address)),
             )
             .unwrap()
         {
@@ -2535,7 +2535,7 @@ finalize transfer_public:
             .get_value_confirmed(
                 credits_program_id,
                 account_mapping_name,
-                &Plaintext::from(Literal::Address(caller_address)),
+                &Plaintext::from(Literal::from(caller_address)),
             )
             .unwrap()
         {
@@ -2605,7 +2605,7 @@ finalize transfer_public_as_signer:
             .get_value_confirmed(
                 credits_program_id,
                 account_mapping_name,
-                &Plaintext::from(Literal::Address(caller_address)),
+                &Plaintext::from(Literal::from(caller_address)),
             )
             .unwrap()
         {
@@ -2620,7 +2620,7 @@ finalize transfer_public_as_signer:
             .get_value_confirmed(
                 credits_program_id,
                 account_mapping_name,
-                &Plaintext::from(Literal::Address(wrapper_program_address)),
+                &Plaintext::from(Literal::from(wrapper_program_address)),
             )
             .unwrap();
         assert!(balance.is_none());
@@ -2631,7 +2631,7 @@ finalize transfer_public_as_signer:
             .get_value_confirmed(
                 credits_program_id,
                 account_mapping_name,
-                &Plaintext::from(Literal::Address(recipient_address)),
+                &Plaintext::from(Literal::from(recipient_address)),
             )
             .unwrap()
         {
@@ -2667,7 +2667,7 @@ finalize transfer_public_as_signer:
             .get_value_confirmed(
                 credits_program_id,
                 account_mapping_name,
-                &Plaintext::from(Literal::Address(caller_address)),
+                &Plaintext::from(Literal::from(caller_address)),
             )
             .unwrap()
         {
@@ -2682,7 +2682,7 @@ finalize transfer_public_as_signer:
             .get_value_confirmed(
                 credits_program_id,
                 account_mapping_name,
-                &Plaintext::from(Literal::Address(recipient_address)),
+                &Plaintext::from(Literal::from(recipient_address)),
             )
             .unwrap();
         assert!(balance.is_none());
@@ -2737,7 +2737,7 @@ finalize transfer_public_to_private:
             .get_value_confirmed(
                 credits_program_id,
                 account_mapping_name,
-                &Plaintext::from(Literal::Address(caller_address)),
+                &Plaintext::from(Literal::from(caller_address)),
             )
             .unwrap()
         {
@@ -2774,7 +2774,7 @@ finalize transfer_public_to_private:
             .get_value_confirmed(
                 credits_program_id,
                 account_mapping_name,
-                &Plaintext::from(Literal::Address(caller_address)),
+                &Plaintext::from(Literal::from(caller_address)),
             )
             .unwrap()
         {
@@ -2790,7 +2790,9 @@ finalize transfer_public_to_private:
             .get_value_confirmed(
                 credits_program_id,
                 account_mapping_name,
-                &Plaintext::from(Literal::Address(wrapper_program_id.to_address().unwrap())),
+                &Plaintext::from(Literal::Address(console::account::Identity::Old(
+                    wrapper_program_id.to_address().unwrap(),
+                ))),
             )
             .unwrap()
         {
@@ -2805,7 +2807,7 @@ finalize transfer_public_to_private:
             .get_value_confirmed(
                 credits_program_id,
                 account_mapping_name,
-                &Plaintext::from(Literal::Address(recipient_address)),
+                &Plaintext::from(Literal::from(recipient_address)),
             )
             .unwrap();
         assert!(balance.is_none());

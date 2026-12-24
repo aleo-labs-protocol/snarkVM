@@ -56,11 +56,11 @@ const COMMITTEE_SIZE_KEY: &str = "aleo1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq
 const DELEGATORS_KEY: &str = "aleo1qgqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqanmpl0";
 
 /// The compute spend of each signed staking call at the signed execution version.
-const BOND_VALIDATOR_SPEND: u64 = 4_702;
-const BOND_PUBLIC_SPEND: u64 = 4_102;
-const UNBOND_PUBLIC_SPEND: u64 = 9_397;
-const CLAIM_UNBOND_PUBLIC_SPEND: u64 = 1_735;
-const SET_VALIDATOR_STATE_SPEND: u64 = 714;
+const BOND_VALIDATOR_SPEND: u64 = 5_943;
+const BOND_PUBLIC_SPEND: u64 = 5_211;
+const UNBOND_PUBLIC_SPEND: u64 = 11_245;
+const CLAIM_UNBOND_PUBLIC_SPEND: u64 = 1_920;
+const SET_VALIDATOR_STATE_SPEND: u64 = 859;
 
 /// Returns a new account: its key and its address.
 fn account(rng: &mut TestRng) -> (CurrentKey, CurrentAddress) {
@@ -108,7 +108,7 @@ fn entries(env: &Env, name: &str) -> Vec<(Plaintext<CurrentNetwork>, Value<Curre
 
 /// Returns the committed value of `credits.aleo/{name}[{address}]`.
 pub(super) fn entry(env: &Env, name: &str, address: CurrentAddress) -> Option<Value<CurrentNetwork>> {
-    env.mapping("credits.aleo", name, Plaintext::from(Literal::Address(address)))
+    env.mapping("credits.aleo", name, Plaintext::from(Literal::from(address)))
 }
 
 /// Returns the value that `literal` spells.
@@ -161,7 +161,7 @@ fn state_without_fees(env: &Env, fees: &HashMap<CurrentAddress, u64>) -> Vec<Vec
         let mut mapping: Vec<_> = entries(env, name)
             .into_iter()
             .map(|(key, value)| match (name, &key) {
-                ("account", Plaintext::Literal(Literal::Address(address), _)) => {
+                ("account", Plaintext::Literal(Literal::Address(console::account::Identity::Old(address)), _)) => {
                     let balance = microcredits(&value) + fees.get(address).copied().unwrap_or(0);
                     (key.to_string(), balance.to_string())
                 }

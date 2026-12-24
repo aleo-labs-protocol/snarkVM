@@ -20,7 +20,7 @@ impl<N: Network> DynamicRecord<N> {
     pub fn find<A: Into<Access<N>> + Copy + Debug>(&self, path: &[A]) -> Result<Value<N>> {
         // If the path is of length one, check if the path is requesting the `owner`.
         if path.len() == 1 && path[0].into() == Access::Member(Identifier::from_str("owner")?) {
-            Ok(Value::Plaintext(Plaintext::from(Literal::Address(self.owner))))
+            Ok(Value::Plaintext(Plaintext::from(Literal::Address(crate::Identity::Old(self.owner)))))
         } else {
             bail!("Only the 'owner' of a dynamic record can be accessed directly, use 'get.record.dynamic' instead.")
         }

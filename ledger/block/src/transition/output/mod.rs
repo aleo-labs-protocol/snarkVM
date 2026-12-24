@@ -278,6 +278,12 @@ impl<N: Network> Output<N> {
     /// Returns `true` if the output is well-formed.
     /// If the optional value exists, this method checks that it hashes to the output ID.
     pub fn verify(&self, function_id: Field<N>, tcm: &Field<N>, index: usize) -> bool {
+        if matches!(self, Self::Constant(_,Some(p)) | Self::Public(_,Some(p)) if p.contains_identity()) {
+            return false;
+        }
+        if matches!(self, Self::Future(_,Some(f)) if f.contains_identity()) {
+            return false;
+        }
         // Ensure the hash of the value (if the value exists) is correct.
         let result = || match self {
             Output::Constant(hash, Some(output)) => {
@@ -332,6 +338,14 @@ impl<N: Network> Output<N> {
             }
             Output::Record(_, checksum, Some(record_ciphertext), sender_ciphertext)
             | Output::RecordWithDynamicID(_, checksum, Some(record_ciphertext), sender_ciphertext, _) => {
+                use console::program::Entry;
+                if record_ciphertext
+                    .data()
+                    .values()
+                    .any(|entry| matches!(entry, Entry::Public(p) | Entry::Constant(p) if p.contains_identity()))
+                {
+                    return Ok(false);
+                }
                 // Construct the checksum preimage.
                 let mut preimage = record_ciphertext.to_bits_le();
                 // If the record version is set to Version 0, ensure the sender ciphertext is `None`.

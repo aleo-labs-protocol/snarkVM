@@ -327,7 +327,7 @@ impl<N: Network> Process<N> {
         // count. The Varuna verifier pads inputs up to the domain size (the next power of two at
         // least as large as `num_public_inputs`) with zero field elements, so having fewer inputs
         // than the padded count is always valid.
-        #[cfg(not(feature = "dev_skip_checks"))]
+        #[cfg(not(all(feature = "dev_skip_checks", feature = "dev-network")))]
         {
             for (verifying_key, inputs_list) in &verifier_inputs {
                 let expected = verifying_key.circuit_info.num_public_inputs;

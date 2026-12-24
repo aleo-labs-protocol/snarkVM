@@ -169,6 +169,23 @@ pub trait Network:
     /// The maximum number of solutions that can be included per block.
     const MAX_SOLUTIONS: usize = 1 << Self::MAX_SOLUTIONS_AS_POWER_OF_TWO; // 4 solutions
 
+    /// Default V25 schedule for clients that cannot load a runtime height override.
+    const CREDITS_T_ACTIVATION_HEIGHT: Option<u32> = {
+        #[cfg(any(test, feature = "dev-network"))]
+        let schedule = Self::TEST_CONSENSUS_VERSION_HEIGHTS;
+        #[cfg(not(any(test, feature = "dev-network")))]
+        let schedule = Self::_CONSENSUS_VERSION_HEIGHTS;
+        let height = schedule[ConsensusVersion::V25 as usize - 1].1;
+        if height == u32::MAX { None } else { Some(height) }
+    };
+    const CREDITS_T_STAKING_HEIGHT: Option<u32> = Self::CREDITS_T_ACTIVATION_HEIGHT;
+    const CREDITS_T_LEGACY_DELEGATION_HEIGHT: Option<u32> = Self::CREDITS_T_ACTIVATION_HEIGHT;
+
+    /// Returns whether this block uses V25 identities and built-in transactions.
+    fn identities_active(height: u32) -> bool {
+        Self::CONSENSUS_HEIGHT(ConsensusVersion::V25).is_ok_and(|start| start != u32::MAX && height >= start)
+    }
+
     /// The starting supply of Aleo credits.
     const STARTING_SUPPLY: u64 = 1_500_000_000_000_000; // 1.5B credits
     /// The maximum supply of Aleo credits.
@@ -385,6 +402,8 @@ pub trait Network:
     /// Returns the consensus version which is active at the given height.
     #[allow(non_snake_case)]
     fn CONSENSUS_VERSION(seek_height: u32) -> anyhow::Result<ConsensusVersion> {
+        // The maximum height denotes an unscheduled upgrade, even at the end of the height range.
+        let seek_height = seek_height.min(u32::MAX - 1);
         match Self::CONSENSUS_VERSION_HEIGHTS().binary_search_by(|(_, height)| height.cmp(&seek_height)) {
             // If a consensus version was found at this height, return it.
             Ok(index) => Ok(Self::CONSENSUS_VERSION_HEIGHTS()[index].0),
@@ -398,6 +417,14 @@ pub trait Network:
                 }
             }
         }
+    }
+    /// Identity pricing applies to the first candidate block that can store the larger values.
+    fn transaction_fee_version(tip: u32) -> anyhow::Result<ConsensusVersion> {
+        let version = Self::CONSENSUS_VERSION(tip)?;
+        if !version.prices_identities() && Self::identities_active(tip.saturating_add(1)) {
+            return Ok(ConsensusVersion::V25);
+        }
+        Ok(version)
     }
     /// Returns the height at which a specified consensus version becomes active.
     #[allow(non_snake_case)]

@@ -1476,6 +1476,42 @@ impl<N: Network> ProgramCore<N> {
         command_contains || view_output_contains
     }
 
+    /// Checks identity literals without resolving imports or constructing a deployment stack.
+    pub fn check_identity_literals(&self, active: bool) -> Result<()> {
+        let identity =
+            |operand: &Operand<N>| matches!(operand, Operand::Literal(literal) if literal.is_identity_literal());
+        let instructions = self
+            .functions
+            .values()
+            .flat_map(|function| function.instructions())
+            .chain(self.closures.values().flat_map(|closure| closure.instructions()));
+        let mut outputs = self
+            .functions
+            .values()
+            .flat_map(|function| function.outputs())
+            .map(|output| output.operand())
+            .chain(self.closures.values().flat_map(|closure| closure.outputs()).map(|output| output.operand()));
+        ensure!(
+            !instructions.flat_map(|instruction| instruction.operands()).any(identity) && !outputs.any(identity),
+            "Identity literals cannot appear in a proved function or closure"
+        );
+        if !active {
+            let commands = self
+                .functions
+                .values()
+                .filter_map(|function| function.finalize_logic())
+                .flat_map(|finalize| finalize.commands())
+                .chain(self.constructor.iter().flat_map(|constructor| constructor.commands()))
+                .chain(self.views.values().flat_map(|view| view.commands()));
+            let mut outputs = self.views.values().flat_map(|view| view.outputs()).map(|output| output.operand());
+            ensure!(
+                !commands.flat_map(|command| command.operands()).any(identity) && !outputs.any(identity),
+                "Identity literals are inactive"
+            );
+        }
+        Ok(())
+    }
+
     /// Returns `true` if a program contains any V25 syntax.
     /// This includes the `ecdsa.verify.p521.sha512`, `mldsa65.verify` and `mldsa65.verify.ctx` opcodes.
     ///
@@ -2050,34 +2086,44 @@ constructor:
     }
 
     #[test]
+    fn test_historical_native_hash_array_limit() -> Result<()> {
+        for size in [512, 600, 2048, 2049] {
+            let program = Program::<CurrentNetwork>::from_str(&format!(
+                "program test.aleo; function foo: input r0 as field.public; hash.keccak256.native r0 into r1 as [boolean; {size}u32];"
+            ))?;
+            assert_eq!(program.exceeds_max_array_size(512), size > 2048);
+            let cast = Program::<CurrentNetwork>::from_str(&format!(
+                "program test.aleo; function foo: input r0 as field.public; cast r0 into r1 as [boolean; {size}u32];"
+            ))?;
+            assert_eq!(cast.exceeds_max_array_size(512), size > 512);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_exceeds_max_array_size() -> Result<()> {
-        // Each place that a program can declare an array type, with an array of 33 elements.
+        // Each place that a program can declare an array type, with an array of 2049 elements.
         let functions = [
-            "input r0 as [u8; 33u32].public;",
-            "input r0 as [[u8; 33u32]; 2u32].public;",
-            "input r0 as [[u8; 2u32]; 33u32].public;",
-            "input r0 as u8.public;\n    output r0 as [u8; 33u32].public;",
-            "input r0 as u8.public;\n    cast r0 into r1 as [u8; 33u32];",
-            "input r0 as u8.public;\n    serialize.bits.raw r0 (u8) into r1 ([boolean; 33u32]);",
-            "input r0 as u8.public;\n    deserialize.bits.raw r0 ([boolean; 33u32]) into r1 (u8);",
-            "input r0 as u8.public;\n    hash.keccak256.native r0 into r1 as [boolean; 33u32];",
-            "input r0 as u8.public;\n    hash.sha3_512.native.raw r0 into r1 as [boolean; 33u32];",
-            "input r0 as dynamic.record;\n    get.record.dynamic r0.data into r1 as [u8; 33u32];",
-            "input r0 as field.public;\n    call.dynamic r0 r0 r0 with r0 (as [u8; 33u32].public);",
-            "input r0 as field.public;\n    call.dynamic r0 r0 r0 into r1 (as [u8; 33u32].public);",
-            "input r0 as u8.public;\n    serialize.bits.raw r0 ([u8; 33u32]) into r1 ([boolean; 8u32]);",
-            "input r0 as u8.public;\n    deserialize.bits.raw r0 ([boolean; 8u32]) into r1 ([u8; 33u32]);",
-            "input r0 as u8.public;\n    hash.bhp256 r0 into r1 as [u8; 33u32];",
-            "input r0 as u8.public;\n    cast r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 r0 into r1 as [u8; 2u32];",
+            "input r0 as [u8; 2049u32].public;",
+            "input r0 as [[u8; 2049u32]; 2u32].public;",
+            "input r0 as [[u8; 2u32]; 2049u32].public;",
+            "input r0 as u8.public;\n    output r0 as [u8; 2049u32].public;",
+            "input r0 as u8.public;\n    cast r0 into r1 as [u8; 2049u32];",
+            "input r0 as u8.public;\n    serialize.bits.raw r0 (u8) into r1 ([boolean; 2049u32]);",
+            "input r0 as u8.public;\n    deserialize.bits.raw r0 ([boolean; 2049u32]) into r1 (u8);",
+            "input r0 as u8.public;\n    hash.keccak256.native r0 into r1 as [boolean; 2049u32];",
+            "input r0 as u8.public;\n    hash.sha3_512.native.raw r0 into r1 as [boolean; 2049u32];",
+            "input r0 as dynamic.record;\n    get.record.dynamic r0.data into r1 as [u8; 2049u32];",
+            "input r0 as field.public;\n    call.dynamic r0 r0 r0 with r0 (as [u8; 2049u32].public);",
+            "input r0 as field.public;\n    call.dynamic r0 r0 r0 into r1 (as [u8; 2049u32].public);",
         ]
         .map(|body| format!("program test.aleo;\nfunction foo:\n    {body}"));
 
         let commands = [
-            "cast r0 into r1 as [u8; 33u32];",
-            "hash.bhp256 r0 into r1 as [u8; 33u32];",
-            "hash.keccak256.native r0 into r1 as [boolean; 33u32];",
-            "get.dynamic r0 r0 r0[r0] into r1 as [u8; 33u32];",
-            "get.or_use.dynamic r0 r0 r0[r0] r0 into r1 as [u8; 33u32];",
+            "cast r0 into r1 as [u8; 2049u32];",
+            "hash.keccak256.native r0 into r1 as [boolean; 2049u32];",
+            "get.dynamic r0 r0 r0[r0] into r1 as [u8; 2049u32];",
+            "get.or_use.dynamic r0 r0 r0[r0] r0 into r1 as [u8; 2049u32];",
         ];
         let finalizes = commands.map(|command| {
             format!(
@@ -2101,18 +2147,18 @@ finalize foo:
         });
 
         let declarations = [
-            "struct data:\n    bytes as [u8; 33u32];",
-            "record data:\n    owner as address.private;\n    bytes as [u8; 33u32].private;",
-            "mapping data:\n    key as [u8; 33u32].public;\n    value as u8.public;",
-            "mapping data:\n    key as u8.public;\n    value as [u8; 33u32].public;",
-            "closure bar:\n    input r0 as [u8; 33u32];\n    is.eq r0 r0 into r1;",
+            "struct data:\n    bytes as [u8; 2049u32];",
+            "record data:\n    owner as address.private;\n    bytes as [u8; 2049u32].private;",
+            "mapping data:\n    key as [u8; 2049u32].public;\n    value as u8.public;",
+            "mapping data:\n    key as u8.public;\n    value as [u8; 2049u32].public;",
+            "closure bar:\n    input r0 as [u8; 2049u32];\n    is.eq r0 r0 into r1;",
         ]
         .map(|declaration| format!("program test.aleo;\n{declaration}\nfunction foo:"));
 
         for program in functions.iter().chain(&finalizes).chain(&constructors).chain(&views).chain(&declarations) {
             let parsed = Program::<CurrentNetwork>::from_str(program)?;
-            assert!(parsed.exceeds_max_array_size(32), "{program}");
-            assert!(!parsed.exceeds_max_array_size(33), "{program}");
+            assert!(parsed.exceeds_max_array_size(2048), "{program}");
+            assert!(!parsed.exceeds_max_array_size(2049), "{program}");
         }
         Ok(())
     }

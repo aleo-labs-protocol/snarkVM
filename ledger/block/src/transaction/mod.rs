@@ -749,7 +749,7 @@ pub mod test_helpers {
     pub fn sample_signed_execution_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
         let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
         let inputs = vec![
-            Plaintext::from(Literal::Address(Uniform::rand(rng))),
+            Plaintext::from(Literal::Address(console::account::Identity::Old(Uniform::rand(rng)))),
             Plaintext::from(Literal::U64(U64::new(rng.random()))),
         ];
         let function_name = Identifier::from_str("transfer_public").unwrap();

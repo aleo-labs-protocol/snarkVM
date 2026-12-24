@@ -256,7 +256,7 @@ mod tests {
     ) -> ConsoleRecord {
         let owner = match owner_is_private {
             true => console::Owner::Private(console::Plaintext::from(console::Literal::Address(
-                console::Address::rand(rng),
+                console::Identity::Old(console::Address::rand(rng)),
             ))),
             false => console::Owner::Public(console::Address::rand(rng)),
         };

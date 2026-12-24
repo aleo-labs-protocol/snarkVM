@@ -20,6 +20,11 @@ pub trait Visibility:
 {
     type Boolean: BooleanTrait;
 
+    /// Ciphertext is opaque until decryption. Plaintext rejects identities outside the record pool.
+    fn contains_record_identity(&self) -> bool {
+        false
+    }
+
     /// Returns the number of field elements to encode `self`.
     fn size_in_fields(&self) -> Result<u16>;
 }

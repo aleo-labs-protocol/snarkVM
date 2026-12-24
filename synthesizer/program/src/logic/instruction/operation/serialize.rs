@@ -199,6 +199,7 @@ fn evaluate_serialize_internal<N: Network>(
     input: &Value<N>,
     destination_type: &ArrayType<N>,
 ) -> Result<Value<N>> {
+    ensure!(!input.contains_identity(), "Fixed-width serialization cannot encode identity literals");
     match (variant, destination_type) {
         (0, array_type) if array_type.is_bit_array() => {
             // Get the desired length of the array.

@@ -15,12 +15,24 @@
 
 use super::*;
 
+impl<N: Network> Literal<N> {
+    /// Parses a canonical short identity. Wallets project long destinations before signing.
+    pub fn parse_short_identity(string: &str) -> ParserResult<'_, ShortIdentity> {
+        map_res(recognize(pair(tag("aleo1"), many1(one_of("qpzry9x8gf2tvdw0s3jn54khce6mua7l")))), |text: &str| {
+            text.parse::<ShortIdentity>()
+        })(string)
+    }
+}
+
 impl<N: Network> Parser for Literal<N> {
     /// Parses a string into a literal.
     #[inline]
     fn parse(string: &str) -> ParserResult<'_, Self> {
         alt((
-            map(Address::<N>::parse, |literal| Self::Address(literal)),
+            alt((
+                map(Address::<N>::parse, Self::from),
+                map(Self::parse_short_identity, |short| Self::from(crate::Identity::New(short))),
+            )),
             map(Boolean::<N>::parse, |literal| Self::Boolean(literal)),
             map(Field::<N>::parse, |literal| Self::Field(literal)),
             map(Group::<N>::parse, |literal| Self::Group(literal)),
@@ -39,7 +51,7 @@ impl<N: Network> Parser for Literal<N> {
             map(IdentifierLiteral::<N>::parse, |literal| Self::Identifier(Box::new(literal))),
             map(StringType::<N>::parse, |literal| Self::String(literal)),
             // This allows users to implicitly declare program IDs as literals.
-            map_res(ProgramID::<N>::parse, |program_id| Ok::<Self, Error>(Self::Address(program_id.to_address()?))),
+            map_res(ProgramID::<N>::parse, |program_id| Ok::<Self, Error>(Self::from(program_id.to_address()?))),
         ))(string)
     }
 }
@@ -101,9 +113,26 @@ mod tests {
     type CurrentNetwork = MainnetV0;
 
     #[test]
+    fn test_mixed_address_selection() -> Result<()> {
+        use crate::Identity;
+        use snarkvm_console_account::ReceiveHash;
+        let old = Identity::<CurrentNetwork>::Old(Address::rand(&mut TestRng::default()));
+        let new = Identity::New(ShortIdentity::from_spend(&[3; 64], ReceiveHash::ZERO_TAG));
+        for (condition, expected) in [(true, old), (false, new)] {
+            let selected = Identity::ternary(&Boolean::new(condition), &old, &new);
+            assert_eq!(selected, expected);
+            let literal = Literal::from(selected);
+            assert_eq!(literal.to_string().parse::<Literal<CurrentNetwork>>()?, literal);
+            assert_eq!(Literal::from_bytes_le(&literal.to_bytes_le()?)?, literal);
+            assert_eq!(literal.variant(), if condition { 0 } else { 18 });
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_parse_program_id() -> Result<()> {
         let (remainder, candidate) = Literal::<CurrentNetwork>::parse("credits.aleo")?;
-        assert!(matches!(candidate, Literal::Address(_)));
+        assert!(matches!(candidate, Literal::Address(crate::Identity::Old(_))));
         assert_eq!(candidate.to_string(), "aleo1lqmly7ez2k48ajf5hs92ulphaqr05qm4n8qwzj8v0yprmasgpqgsez59gg");
         assert_eq!("", remainder);
 

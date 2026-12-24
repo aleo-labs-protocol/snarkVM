@@ -102,6 +102,7 @@ pub enum ConsensusVersion {
     V24 = 24,
     /// V25: Introduces the `ecdsa.verify.p521.sha512`, `mldsa65.verify` and `mldsa65.verify.ctx` opcodes.
     ///      Increases the maximum number of array elements to 8192.
+    ///      Activates short identities, typed validator signatures and identity pricing.
     ///      Retires the prover puzzle: blocks accept no solutions, and every solution that reaches a
     ///      committed subdag is aborted without being verified.
     ///      Accepts a `credits.aleo/fee_public` transition authorized by the payer's account signature in
@@ -153,6 +154,11 @@ impl FromBytes for ConsensusVersion {
 }
 
 impl ConsensusVersion {
+    /// Whether the fee schedule includes the native identity layout.
+    pub fn prices_identities(self) -> bool {
+        self >= Self::V25
+    }
+
     pub fn latest() -> Self {
         last::<ConsensusVersion>().expect("At least one ConsensusVersion should be defined.")
     }
@@ -754,6 +760,24 @@ mod tests {
         assert_eq!(varuna_version_from_consensus(ConsensusVersion::V23), VarunaVersion::V3);
         assert_eq!(varuna_version_from_consensus(ConsensusVersion::V24), VarunaVersion::V3);
         assert_eq!(varuna_version_from_consensus(ConsensusVersion::V25), VarunaVersion::V3);
+    }
+
+    #[test]
+    fn test_v25_identity_activation() -> anyhow::Result<()> {
+        let height = MainnetV0::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        assert!(!ConsensusVersion::V24.prices_identities());
+        assert!(ConsensusVersion::V25.prices_identities());
+        assert_eq!(MainnetV0::CONSENSUS_VERSION(u32::MAX)?.prices_identities(), MainnetV0::identities_active(u32::MAX));
+        if height == u32::MAX {
+            assert!(!MainnetV0::transaction_fee_version(height - 1)?.prices_identities());
+            return Ok(());
+        }
+        assert!(!MainnetV0::identities_active(height - 1));
+        assert!(MainnetV0::identities_active(height));
+        assert!(!MainnetV0::transaction_fee_version(height - 2)?.prices_identities());
+        assert_eq!(MainnetV0::transaction_fee_version(height - 1)?, ConsensusVersion::V25);
+        assert_eq!(MainnetV0::transaction_fee_version(height)?, ConsensusVersion::V25);
+        Ok(())
     }
 
     /// Ensure that every published consensus height table is well-formed.

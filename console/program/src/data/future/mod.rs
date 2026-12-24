@@ -58,6 +58,11 @@ impl<N: Network> Future<N> {
         &self.function_name
     }
 
+    /// Returns whether an argument contains an identity or identity signature.
+    pub fn contains_identity(&self) -> bool {
+        self.arguments.iter().any(Argument::contains_identity)
+    }
+
     /// Returns the arguments.
     #[inline]
     pub fn arguments(&self) -> &[Argument<N>] {

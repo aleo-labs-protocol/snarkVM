@@ -19,6 +19,47 @@ use crate::Stack;
 
 use console::network::prelude::*;
 
+#[test]
+fn test_v25_upgrade_preserves_existing_address_members() -> Result<()> {
+    let vm =
+        sample_vm_at_height(CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)? - 1, &mut TestRng::fixed(117));
+    let original = "program teams.aleo;
+        struct members:
+            accounts as [address; 117u32];
+        mapping rosters:
+            key as field.public;
+            value as members.public;
+        function echo:
+            input r0 as members.public;
+            output r0 as members.public;
+        constructor:
+            assert.eq true true;";
+    let old = Program::<CurrentNetwork>::from_str(original)?;
+    let max = CurrentNetwork::LATEST_MAX_PLAINTEXT_TYPE_SIZE_IN_BITS();
+    let fresh = Stack::new(vm.process(), &old)?;
+    check_program_plaintext_sizes(&old, &fresh, max, false, None)?;
+    assert!(check_program_plaintext_sizes(&old, &fresh, max, true, None).is_err());
+    vm.process().lock().add_program(&old)?;
+    let previous = vm.process().get_stack(old.id())?;
+    let validate = |suffix: &str, limit| -> Result<()> {
+        let candidate = Program::from_str(&format!("{original}\n{suffix}"))?;
+        let stack = Stack::new(vm.process(), &candidate)?;
+        check_program_plaintext_sizes(&candidate, &stack, limit, true, Some(previous.program()))
+    };
+    validate("", max)?;
+    validate("function next:\n    input r0 as u8.public;\n    output r0 as u8.public;", max)?;
+    assert!(validate("", 1024).unwrap_err().to_string().contains("maximum allowed size"));
+    for added in [
+        "struct oversized:\n    accounts as [address; 117u32];",
+        "mapping another:\n    key as field.public;\n    value as members.public;",
+        "function again:\n    input r0 as members.public;\n    output r0 as members.public;",
+    ] {
+        let error = validate(added, max).unwrap_err();
+        assert!(error.to_string().contains("u16::MAX bits"), "{error}");
+    }
+    Ok(())
+}
+
 /// Builds a VM advanced to V20 height, adds `imports` to the process, and runs
 /// `check_program_plaintext_sizes` against `program_text` using the V20 bit budget.
 fn run_check_at_v20_with_imports(imports: &[&str], program_text: &str) -> Result<()> {
@@ -33,7 +74,27 @@ fn run_check_at_v20_with_imports(imports: &[&str], program_text: &str) -> Result
     let program = Program::<CurrentNetwork>::from_str(program_text).unwrap();
     let stack = Stack::new(vm.process(), &program).unwrap();
     let max_bits = CurrentNetwork::LATEST_MAX_PLAINTEXT_TYPE_SIZE_IN_BITS();
-    check_program_plaintext_sizes(&program, &stack, max_bits)
+    check_program_plaintext_sizes(&program, &stack, max_bits, false, None)
+}
+
+#[test]
+fn test_v25_address_member_encoding() -> Result<()> {
+    let vm = sample_vm_at_height(CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)? - 1, &mut TestRng::default());
+    for length in [116, 117, 200] {
+        let program = Program::<CurrentNetwork>::from_str(&format!(
+            "program owners.aleo;
+            struct recipients:
+                accounts as [address; {length}u32];
+            function echo:
+                input r0 as field.public;
+                output r0 as field.public;"
+        ))?;
+        let stack = Stack::new(vm.process(), &program)?;
+        let max_bits = CurrentNetwork::LATEST_MAX_PLAINTEXT_TYPE_SIZE_IN_BITS();
+        check_program_plaintext_sizes(&program, &stack, max_bits, false, None)?;
+        assert_eq!(check_program_plaintext_sizes(&program, &stack, max_bits, true, None).is_ok(), length == 116);
+    }
+    Ok(())
 }
 
 /// Builds a VM advanced to V20 height and runs `check_program_plaintext_sizes`

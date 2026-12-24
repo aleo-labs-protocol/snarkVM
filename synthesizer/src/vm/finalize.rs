@@ -1861,7 +1861,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 // Get the first argument of the transition output if it is a `Future` with a `Plaintext` argument.
                 true => match transition.outputs().first() {
                     Some(Output::Future(_, Some(future))) => future.arguments().first().and_then(|arg| match arg {
-                        Argument::Plaintext(Plaintext::Literal(Literal::Address(address), _)) => Some(*address),
+                        Argument::Plaintext(Plaintext::Literal(
+                            Literal::Address(console::account::Identity::Old(address)),
+                            _,
+                        )) => Some(*address),
                         _ => None,
                     }),
                     _ => None,
@@ -1898,7 +1901,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     .into_iter()
                     .map(|(key, _)| match key {
                         // Extract the address from the key.
-                        Plaintext::Literal(Literal::Address(address), _) => Ok(address),
+                        Plaintext::Literal(Literal::Address(console::account::Identity::Old(address)), _) => {
+                            Ok(address)
+                        }
                         _ => Err(anyhow!("Invalid committee key (missing address) - {key}")),
                     })
                     .collect::<Result<HashSet<_>>>()
@@ -2121,7 +2126,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     let public_balances = public_balances
                         .iter()
                         .map(|(address, amount)| {
-                            (Plaintext::from(Literal::Address(*address)), Value::from(Literal::U64(U64::new(*amount))))
+                            (Plaintext::from(Literal::from(*address)), Value::from(Literal::U64(U64::new(*amount))))
                         })
                         .collect::<Vec<_>>();
 
@@ -2275,7 +2280,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     // Iterate over the proving rewards.
                     for (address, amount) in proving_rewards {
                         // Construct the key.
-                        let key = Plaintext::from(Literal::Address(address));
+                        let key = Plaintext::from(Literal::from(address));
                         // Retrieve the current public balance.
                         let value = store.get_value_speculative(program_id, account_mapping, &key)?;
                         // Compute the next public balance.
@@ -4451,7 +4456,7 @@ finalize compute:
             let mapping_name = Identifier::from_str("entries").unwrap();
             assert!(
                 !vm.finalize_store()
-                    .contains_key_confirmed(program_id, mapping_name, &Plaintext::from(Literal::Address(address)))
+                    .contains_key_confirmed(program_id, mapping_name, &Plaintext::from(Literal::from(address)))
                     .unwrap()
             );
 
@@ -4478,7 +4483,7 @@ finalize compute:
             // Check that the storage was updated correctly.
             let value = vm
                 .finalize_store()
-                .get_value_speculative(program_id, mapping_name, &Plaintext::from(Literal::Address(address)))
+                .get_value_speculative(program_id, mapping_name, &Plaintext::from(Literal::from(address)))
                 .unwrap()
                 .unwrap();
             let expected = Value::<CurrentNetwork>::from_str("3u8").unwrap();
@@ -4698,7 +4703,7 @@ finalize compute:
 
         // The minted and transferred amounts are visible at the heights that wrote them.
         let account = Identifier::from_str("account").unwrap();
-        let caller = Plaintext::from(Literal::Address(caller_address));
+        let caller = Plaintext::from(Literal::from(caller_address));
         let value_at = |height| store.get_value_at_height(program_id, account, &caller, height).unwrap();
         assert_eq!(value_at(first_height), None);
         assert_eq!(value_at(first_height + 1), Some(Value::from_str("20u64").unwrap()));

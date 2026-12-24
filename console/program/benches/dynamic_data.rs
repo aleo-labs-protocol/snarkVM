@@ -52,6 +52,7 @@ fn bench_dynamic_future(c: &mut Criterion) {
 }
 
 fn bench_dynamic_future_max_size(c: &mut Criterion) {
+    // Build a large array argument.
     let fields: Vec<String> = (0..NUM_FIELDS).map(|j| format!("{j}field")).collect();
     let large_array_str = format!("[ {} ]", fields.join(", "));
     let large_array_arg = Argument::Plaintext(Plaintext::from_str(&large_array_str).unwrap());
@@ -82,6 +83,7 @@ fn bench_dynamic_record(c: &mut Criterion) {
 }
 
 fn bench_dynamic_record_max_size(c: &mut Criterion) {
+    // Build a large array plaintext.
     let fields: Vec<String> = (0..NUM_FIELDS).map(|j| format!("{j}field")).collect();
     let large_array_str = format!("[ {} ]", fields.join(", "));
     let large_array_plaintext = Plaintext::<CurrentNetwork>::from_str(&large_array_str).unwrap();

@@ -23,11 +23,30 @@ impl<N: Network> FromBits for Plaintext<N> {
 
     /// Initializes a new plaintext from a list of big-endian bits *without* trailing zeros.
     fn from_bits_be(bits_be: &[bool]) -> Result<Self> {
-        Self::from_bits_be_internal(bits_be, 0)
+        let mut value = Self::from_bits_be_internal(bits_be, 0)?;
+        if value.contains_identity() {
+            value.clear_bit_cache();
+        }
+        Ok(value)
     }
 }
 
 impl<N: Network> Plaintext<N> {
+    fn clear_bit_cache(&mut self) {
+        let cache = match self {
+            Self::Literal(_, cache) => cache,
+            Self::Struct(members, cache) => {
+                members.values_mut().for_each(Self::clear_bit_cache);
+                cache
+            }
+            Self::Array(values, cache) => {
+                values.iter_mut().for_each(Self::clear_bit_cache);
+                cache
+            }
+        };
+        cache.take();
+    }
+
     /// Initializes a new plaintext from a list of little-endian bits *without* trailing zeros, while the depth of the data.
     fn from_bits_le_internal(bits_le: &[bool], depth: usize) -> Result<Self> {
         // Ensure that the depth is within the maximum limit.
@@ -62,6 +81,7 @@ impl<N: Network> Plaintext<N> {
         if variant == PlaintextType::<N>::LITERAL_PREFIX_BITS {
             let literal_variant = u8::from_bits_le(next_bits(8)?)?;
             let literal_size = u16::from_bits_le(next_bits(16)?)?;
+            let literal_variant = Literal::<N>::variant_from_plaintext(literal_variant, literal_size)?;
             let literal = Literal::from_bits_le(literal_variant, next_bits(literal_size as usize)?)?;
 
             // Cache the plaintext bits, and return the literal.
@@ -148,6 +168,7 @@ impl<N: Network> Plaintext<N> {
         if variant == PlaintextType::<N>::LITERAL_PREFIX_BITS {
             let literal_variant = u8::from_bits_be(next_bits(8)?)?;
             let literal_size = u16::from_bits_be(next_bits(16)?)?;
+            let literal_variant = Literal::<N>::variant_from_plaintext(literal_variant, literal_size)?;
             let literal = Literal::from_bits_be(literal_variant, next_bits(literal_size as usize)?)?;
 
             // Cache the plaintext bits, and return the literal.
@@ -204,6 +225,31 @@ mod tests {
     use snarkvm_console_network::MainnetV0;
 
     type CurrentNetwork = MainnetV0;
+
+    #[test]
+    fn test_short_identity_literal_and_plaintext_tags() -> Result<()> {
+        let mut bytes = [0x42; 65];
+        bytes[0] = 1;
+        let short = crate::ShortIdentity::try_from(bytes)?;
+        let literal = Literal::<CurrentNetwork>::from(crate::Identity::New(short));
+        let wire = [&[18, 0][..], &bytes].concat();
+        assert_eq!(literal.to_bytes_le()?, wire);
+        assert_eq!(Literal::read_le(&wire[..])?, literal);
+
+        let plaintext = Plaintext::<CurrentNetwork>::from(crate::Identity::New(short));
+        let mut le = [vec![false; 10], 520u16.to_bits_le(), bytes.to_bits_le()].concat();
+        let mut be = [vec![false; 10], 520u16.to_bits_be(), bytes.to_bits_be()].concat();
+        assert_eq!(plaintext.to_bits_be(), be);
+        assert_eq!(plaintext.to_bits_le(), le);
+        assert_eq!(Plaintext::<CurrentNetwork>::from_bits_be(&be)?.to_bits_le(), le);
+        assert_eq!(Plaintext::<CurrentNetwork>::from_bits_le(&le)?.to_bits_be(), be);
+
+        le[2..10].copy_from_slice(&18u8.to_bits_le());
+        be[2..10].copy_from_slice(&18u8.to_bits_be());
+        assert!(Plaintext::<CurrentNetwork>::from_bits_le(&le).is_err());
+        assert!(Plaintext::<CurrentNetwork>::from_bits_be(&be).is_err());
+        Ok(())
+    }
 
     // A helper function to get the depth of the plaintext.
     fn get_depth(plaintext: &Plaintext<CurrentNetwork>) -> usize {

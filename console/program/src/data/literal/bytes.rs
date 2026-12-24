@@ -20,7 +20,7 @@ impl<N: Network> FromBytes for Literal<N> {
     fn read_le<R: Read>(mut reader: R) -> IoResult<Self> {
         let index = u16::read_le(&mut reader)?;
         let literal = match index {
-            0 => Self::Address(Address::read_le(&mut reader)?),
+            0 => Self::from(Address::read_le(&mut reader)?),
             1 => Self::Boolean(Boolean::read_le(&mut reader)?),
             2 => Self::Field(Field::read_le(&mut reader)?),
             3 => Self::Group(Group::read_le(&mut reader)?),
@@ -38,7 +38,10 @@ impl<N: Network> FromBytes for Literal<N> {
             15 => Self::Signature(Box::new(Signature::read_le(&mut reader)?)),
             16 => Self::String(StringType::read_le(&mut reader)?),
             17 => Self::Identifier(Box::new(IdentifierLiteral::read_le(&mut reader)?)),
-            18.. => return Err(error(format!("Failed to decode literal variant {index}"))),
+            tag if tag == u16::from(Self::SHORT_IDENTITY_VARIANT) => {
+                Self::Address(crate::Identity::New(ShortIdentity::read_le(&mut reader)?))
+            }
+            _ => return Err(error(format!("Failed to decode literal variant {index}"))),
         };
         Ok(literal)
     }
@@ -47,80 +50,27 @@ impl<N: Network> FromBytes for Literal<N> {
 impl<N: Network> ToBytes for Literal<N> {
     /// Writes the literal to a buffer.
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
-        type Size = u16;
+        u16::from(self.variant()).write_le(&mut writer)?;
         match self {
-            Self::Address(primitive) => {
-                (0 as Size).write_le(&mut writer)?;
-                primitive.write_le(&mut writer)
-            }
-            Self::Boolean(primitive) => {
-                (1 as Size).write_le(&mut writer)?;
-                primitive.write_le(&mut writer)
-            }
-            Self::Field(primitive) => {
-                (2 as Size).write_le(&mut writer)?;
-                primitive.write_le(&mut writer)
-            }
-            Self::Group(primitive) => {
-                (3 as Size).write_le(&mut writer)?;
-                primitive.write_le(&mut writer)
-            }
-            Self::I8(primitive) => {
-                (4 as Size).write_le(&mut writer)?;
-                primitive.write_le(&mut writer)
-            }
-            Self::I16(primitive) => {
-                (5 as Size).write_le(&mut writer)?;
-                primitive.write_le(&mut writer)
-            }
-            Self::I32(primitive) => {
-                (6 as Size).write_le(&mut writer)?;
-                primitive.write_le(&mut writer)
-            }
-            Self::I64(primitive) => {
-                (7 as Size).write_le(&mut writer)?;
-                primitive.write_le(&mut writer)
-            }
-            Self::I128(primitive) => {
-                (8 as Size).write_le(&mut writer)?;
-                primitive.write_le(&mut writer)
-            }
-            Self::U8(primitive) => {
-                (9 as Size).write_le(&mut writer)?;
-                primitive.write_le(&mut writer)
-            }
-            Self::U16(primitive) => {
-                (10 as Size).write_le(&mut writer)?;
-                primitive.write_le(&mut writer)
-            }
-            Self::U32(primitive) => {
-                (11 as Size).write_le(&mut writer)?;
-                primitive.write_le(&mut writer)
-            }
-            Self::U64(primitive) => {
-                (12 as Size).write_le(&mut writer)?;
-                primitive.write_le(&mut writer)
-            }
-            Self::U128(primitive) => {
-                (13 as Size).write_le(&mut writer)?;
-                primitive.write_le(&mut writer)
-            }
-            Self::Scalar(primitive) => {
-                (14 as Size).write_le(&mut writer)?;
-                primitive.write_le(&mut writer)
-            }
-            Self::Signature(primitive) => {
-                (15 as Size).write_le(&mut writer)?;
-                primitive.write_le(&mut writer)
-            }
-            Self::String(primitive) => {
-                (16 as Size).write_le(&mut writer)?;
-                primitive.write_le(&mut writer)
-            }
-            Self::Identifier(primitive) => {
-                (17 as Size).write_le(&mut writer)?;
-                primitive.write_le(&mut writer)
-            }
+            Self::Address(crate::Identity::New(primitive)) => primitive.write_le(writer),
+            Self::Address(crate::Identity::Old(primitive)) => primitive.write_le(writer),
+            Self::Boolean(primitive) => primitive.write_le(writer),
+            Self::Field(primitive) => primitive.write_le(writer),
+            Self::Group(primitive) => primitive.write_le(writer),
+            Self::I8(primitive) => primitive.write_le(writer),
+            Self::I16(primitive) => primitive.write_le(writer),
+            Self::I32(primitive) => primitive.write_le(writer),
+            Self::I64(primitive) => primitive.write_le(writer),
+            Self::I128(primitive) => primitive.write_le(writer),
+            Self::U8(primitive) => primitive.write_le(writer),
+            Self::U16(primitive) => primitive.write_le(writer),
+            Self::U32(primitive) => primitive.write_le(writer),
+            Self::U64(primitive) => primitive.write_le(writer),
+            Self::U128(primitive) => primitive.write_le(writer),
+            Self::Scalar(primitive) => primitive.write_le(writer),
+            Self::Signature(primitive) => primitive.write_le(writer),
+            Self::String(primitive) => primitive.write_le(writer),
+            Self::Identifier(primitive) => primitive.write_le(writer),
         }
     }
 }
@@ -149,7 +99,7 @@ mod tests {
             let private_key = snarkvm_console_account::PrivateKey::<CurrentNetwork>::new(rng)?;
 
             // Address
-            check_bytes(Literal::<CurrentNetwork>::Address(Address::try_from(private_key)?))?;
+            check_bytes(Literal::<CurrentNetwork>::from(Address::try_from(private_key)?))?;
             // Boolean
             check_bytes(Literal::<CurrentNetwork>::Boolean(Boolean::new(Uniform::rand(rng))))?;
             // Field

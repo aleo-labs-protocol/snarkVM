@@ -93,7 +93,7 @@ fn vector_body() -> Result<(SignedExecutionBody<CurrentNetwork>, PrivateKey<Curr
     let key = PrivateKey::try_from(CurrentField::from_u64(SIGNER_KEY_SEED))?;
     let recipient =
         Address::try_from(PrivateKey::<CurrentNetwork>::try_from(CurrentField::from_u64(RECIPIENT_KEY_SEED))?)?;
-    let inputs = vec![Literal::Address(recipient), Literal::U64(U64::new(AMOUNT))];
+    let inputs = vec![Literal::from(recipient), Literal::U64(U64::new(AMOUNT))];
     let header = IntentHeader {
         network: CurrentNetwork::ID,
         genesis: CurrentField::from_u64(1).into(),
@@ -240,7 +240,8 @@ fn vector_transfer_public() -> Result<()> {
     assert_eq!(body.to_bytes_le()?, unsigned);
     assert_eq!(SignedExecutionBody::from_bytes_le(&unsigned)?, body);
     assert_eq!(body.intent_field()?, intent);
-    assert_eq!(body.minimum_base_fee()?, BASE_FEE);
+    // The ARC-53 vector fixes the old quote. ARC-54 prices address slots at 65 bytes.
+    assert_eq!(body.minimum_base_fee()?, 3_021);
     assert_eq!(BASE_FEE, 2_730);
     assert_eq!(body.total_fee()?, 2_737);
     assert_eq!(body.call.function()?, SignedFunction::TransferPublic);
@@ -354,7 +355,8 @@ fn builtin_domain_signatures_are_not_authorizations() -> Result<()> {
 #[test]
 fn calls_outside_the_allowed_set_have_an_encoding() -> Result<()> {
     let (vector, key) = vector_body()?;
-    let (recipient, amount) = (Literal::Address(vector.header.signer), Literal::U64(U64::new(1)));
+    let (recipient, amount) =
+        (Literal::Address(snarkvm_console::account::Identity::Old(vector.header.signer)), Literal::U64(U64::new(1)));
     for (program, edition, function) in [
         // Another function of `credits.aleo`, another program, and a program with a longer name.
         ("credits.aleo", 0, "transfer_public_as_signer"),
@@ -406,7 +408,8 @@ fn calls_outside_the_allowed_set_have_an_encoding() -> Result<()> {
 #[test]
 fn wrong_inputs_have_an_encoding() -> Result<()> {
     let (vector, key) = vector_body()?;
-    let (recipient, amount) = (Literal::Address(vector.header.signer), Literal::U64(U64::new(1)));
+    let (recipient, amount) =
+        (Literal::Address(snarkvm_console::account::Identity::Old(vector.header.signer)), Literal::U64(U64::new(1)));
     let struct_input = Plaintext::<CurrentNetwork>::from_str("{ amount: 1u64 }")?;
     let array_input = Plaintext::<CurrentNetwork>::from_str("[1u64, 2u64]")?;
     for inputs in [

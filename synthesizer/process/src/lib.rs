@@ -19,6 +19,9 @@
 // TODO (howardwu): Update the return type on `execute` after stabilizing the interface.
 #![allow(clippy::type_complexity)]
 
+#[cfg(all(feature = "dev_skip_checks", not(feature = "dev-network")))]
+compile_error!("snarkvm-synthesizer-process requires dev-network for dev_skip_checks");
+
 extern crate snarkvm_circuit as circuit;
 extern crate snarkvm_console as console;
 

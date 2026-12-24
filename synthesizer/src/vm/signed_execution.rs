@@ -151,7 +151,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             self.finalize_store().get_value_confirmed(
                 ProgramID::credits(),
                 Identifier::from_str("account")?,
-                &Plaintext::from(Literal::Address(header.signer)),
+                &Plaintext::from(Literal::Address(console::account::Identity::Old(header.signer))),
             )?
         else {
             bail!("Signed transaction signer '{}' has no public balance", header.signer)
@@ -247,7 +247,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         header: &IntentHeader<N>,
         minimum_base_fee: u64,
     ) -> Result<Option<u64>> {
-        let signer_key = Plaintext::from(Literal::Address(header.signer));
+        let signer_key = Plaintext::from(Literal::Address(console::account::Identity::Old(header.signer)));
         let signer_balance = self.intent_balance(&signer_key)?;
         Ok(signer_balance.checked_sub(Self::intent_fee(header, minimum_base_fee)?))
     }
@@ -312,7 +312,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             },
         };
         let account = Identifier::from_str("account")?;
-        let signer_key = Plaintext::from(Literal::Address(header.signer));
+        let signer_key = Plaintext::from(Literal::Address(console::account::Identity::Old(header.signer)));
 
         let store = self.finalize_store();
         ensure!(store.is_atomic_in_progress(), "The finalization of the {description} requires an atomic block scope");

@@ -46,7 +46,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         };
         // If the `CONSENSUS_VERSION` is less than `V9`, unset the program checksum and the owner.
         // Otherwise, swap the default owner with the address of the private key.
-        let consensus_version = N::CONSENSUS_VERSION(query.current_block_height()?)?;
+        let consensus_version = N::transaction_fee_version(query.current_block_height()?)?;
         if consensus_version < ConsensusVersion::V9 {
             deployment.set_program_checksum_raw(None);
             deployment.set_program_owner_raw(None)

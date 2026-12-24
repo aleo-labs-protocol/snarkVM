@@ -33,12 +33,13 @@ impl<A: Aleo> Inject for Owner<A, Plaintext<A>> {
     fn new(_: Mode, owner: Self::Primitive) -> Self {
         match owner {
             console::Owner::Public(owner) => Self::Public(Address::new(Mode::Private, owner)),
-            console::Owner::Private(console::Plaintext::Literal(console::Literal::Address(owner), ..)) => {
-                Self::Private(Plaintext::Literal(
-                    Literal::Address(Address::new(Mode::Private, owner)),
-                    Default::default(),
-                ))
-            }
+            console::Owner::Private(console::Plaintext::Literal(
+                console::Literal::Address(console::Identity::Old(owner)),
+                ..,
+            )) => Self::Private(Plaintext::Literal(
+                Literal::Address(Address::new(Mode::Private, owner)),
+                Default::default(),
+            )),
             _ => A::halt("Owner::<Plaintext>::new: Invalid primitive type for owner"),
         }
     }

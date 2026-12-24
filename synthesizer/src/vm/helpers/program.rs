@@ -109,82 +109,100 @@ pub fn check_program_plaintext_sizes<N: Network>(
     program: &Program<N>,
     stack: &Stack<N>,
     max_bits: usize,
+    identities: bool,
+    previous: Option<&Program<N>>,
 ) -> Result<()> {
     // Track the `(size, height)` of the `(program, struct)` pairs that have already been sized. This is shared by
     // every `check` below, since the declarations walked here overlap heavily; see `plaintext_size_in_bits_raw`.
     let mut memoized = HashMap::new();
 
-    // Check a single plaintext type against the budget.
-    let mut check =
-        |pt: &PlaintextType<N>| -> Result<()> { stack.check_plaintext_type_size(pt, max_bits, &mut memoized) };
+    // Stack::new requires upgrades to preserve all existing interfaces and struct layouts.
+    // The raw size limit applies to every declaration. Only new declarations need the
+    // additional bound for the largest identity-bearing encoding.
+    let mut encoded = HashMap::new();
+    let mut check = |pt: &PlaintextType<N>, inherited: bool| -> Result<()> {
+        stack.check_plaintext_type_size(pt, max_bits, &mut memoized)?;
+        if identities && !inherited {
+            stack.check_public_encoding(pt, false, &mut encoded)?;
+        }
+        Ok(())
+    };
 
     // Check function inputs, outputs, and finalize arguments.
-    for (_, function) in program.functions() {
+    for (name, function) in program.functions() {
+        let inherited = previous.is_some_and(|old| old.functions().contains_key(name));
         for input in function.inputs() {
             if let ValueType::Constant(pt) | ValueType::Public(pt) | ValueType::Private(pt) = input.value_type() {
-                check(pt)?;
+                check(pt, inherited)?;
             }
         }
         for output in function.outputs() {
             if let ValueType::Constant(pt) | ValueType::Public(pt) | ValueType::Private(pt) = output.value_type() {
-                check(pt)?;
+                check(pt, inherited)?;
             }
         }
         if let Some(finalize) = function.finalize_logic() {
             for input in finalize.inputs() {
                 if let FinalizeType::Plaintext(pt) = input.finalize_type() {
-                    check(pt)?;
+                    check(pt, inherited)?;
                 }
             }
         }
     }
 
     // Check view inputs and outputs.
-    for (_, view) in program.views() {
+    for (name, view) in program.views() {
+        let inherited = previous.is_some_and(|old| old.views().contains_key(name));
         for input in view.inputs() {
             if let FinalizeType::Plaintext(pt) = input.finalize_type() {
-                check(pt)?;
+                check(pt, inherited)?;
             }
         }
         for output in view.outputs() {
             if let FinalizeType::Plaintext(pt) = output.finalize_type() {
-                check(pt)?;
+                check(pt, inherited)?;
             }
         }
     }
 
-    // Check each struct member.
-    for (_, struct_) in program.structs() {
-        for (_, pt) in struct_.members() {
-            check(pt)?;
-        }
-    }
-
     // Check each record entry.
-    for (_, record) in program.records() {
+    for (name, record) in program.records() {
+        let inherited = previous.is_some_and(|old| old.records().contains_key(name));
         for (_, entry) in record.entries() {
             match entry {
-                EntryType::Constant(pt) | EntryType::Public(pt) | EntryType::Private(pt) => check(pt)?,
+                EntryType::Constant(pt) | EntryType::Public(pt) | EntryType::Private(pt) => check(pt, inherited)?,
             }
         }
     }
 
     // Check each mapping key and value.
-    for (_, mapping) in program.mappings() {
-        check(mapping.key().plaintext_type())?;
-        check(mapping.value().plaintext_type())?;
+    for (name, mapping) in program.mappings() {
+        let inherited = previous.is_some_and(|old| old.mappings().contains_key(name));
+        check(mapping.key().plaintext_type(), inherited)?;
+        check(mapping.value().plaintext_type(), inherited)?;
     }
 
     // Check closure inputs and outputs.
-    for (_, closure) in program.closures() {
+    for (name, closure) in program.closures() {
+        let inherited = previous.is_some_and(|old| old.closures().contains_key(name));
         for input in closure.inputs() {
             if let RegisterType::Plaintext(pt) = input.register_type() {
-                check(pt)?;
+                check(pt, inherited)?;
             }
         }
         for output in closure.outputs() {
             if let RegisterType::Plaintext(pt) = output.register_type() {
-                check(pt)?;
+                check(pt, inherited)?;
+            }
+        }
+    }
+
+    for (name, struct_) in program.structs() {
+        let inherited = previous.is_some_and(|old| old.structs().contains_key(name));
+        for (_, pt) in struct_.members() {
+            stack.check_plaintext_type_size(pt, max_bits, &mut memoized)?;
+            if identities && !inherited {
+                stack.check_public_encoding(pt, true, &mut encoded)?;
             }
         }
     }

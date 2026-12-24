@@ -320,7 +320,7 @@ impl Env {
     }
 
     pub(super) fn public_balance(&self, address: Address<CurrentNetwork>) -> u64 {
-        match self.mapping("credits.aleo", "account", Plaintext::from(Literal::Address(address))) {
+        match self.mapping("credits.aleo", "account", Plaintext::from(Literal::from(address))) {
             Some(Value::Plaintext(Plaintext::Literal(Literal::U64(balance), _))) => *balance,
             value => panic!("Unexpected balance {value:?}"),
         }
@@ -370,7 +370,7 @@ impl Env {
 
     /// Returns whether `address` is in the committee.
     fn in_committee(&self, address: Address<CurrentNetwork>) -> bool {
-        self.mapping("credits.aleo", "committee", Plaintext::from(Literal::Address(address))).is_some()
+        self.mapping("credits.aleo", "committee", Plaintext::from(Literal::from(address))).is_some()
     }
 
     /// Builds a `credits.aleo/{function}` transaction signed by `key`.

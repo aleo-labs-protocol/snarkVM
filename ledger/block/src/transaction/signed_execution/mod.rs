@@ -32,17 +32,17 @@ pub const SIGNED_EXECUTION_CONSENSUS_VERSION: ConsensusVersion = ConsensusVersio
 /// The domain that prefixes the body bytes in the transaction leaf.
 const INTENT_DOMAIN: &[u8] = b"aleo/signed_execution/intent/v1";
 /// The compute charge of `bond_validator`, in microcredits. See `SignedFunction::compute_charge`.
-const BOND_VALIDATOR_COMPUTE_CHARGE: u64 = 4_702;
+const BOND_VALIDATOR_COMPUTE_CHARGE: u64 = 5_943;
 /// The compute charge of `bond_public`, in microcredits.
-const BOND_PUBLIC_COMPUTE_CHARGE: u64 = 4_102;
+const BOND_PUBLIC_COMPUTE_CHARGE: u64 = 5_211;
 /// The compute charge of `unbond_public`, in microcredits.
-const UNBOND_PUBLIC_COMPUTE_CHARGE: u64 = 9_397;
+const UNBOND_PUBLIC_COMPUTE_CHARGE: u64 = 11_245;
 /// The compute charge of `claim_unbond_public`, in microcredits.
-const CLAIM_UNBOND_PUBLIC_COMPUTE_CHARGE: u64 = 1_735;
+const CLAIM_UNBOND_PUBLIC_COMPUTE_CHARGE: u64 = 1_920;
 /// The compute charge of `set_validator_state`, in microcredits.
-const SET_VALIDATOR_STATE_COMPUTE_CHARGE: u64 = 714;
+const SET_VALIDATOR_STATE_COMPUTE_CHARGE: u64 = 859;
 /// The compute charge of `transfer_public`, in microcredits.
-const TRANSFER_PUBLIC_COMPUTE_CHARGE: u64 = 1_305;
+const TRANSFER_PUBLIC_COMPUTE_CHARGE: u64 = 1_596;
 /// A program function that a signed execution may call. Each is a function of `credits.aleo`.
 ///
 /// The encoding of a signed execution names any program function. This is the set that a block
