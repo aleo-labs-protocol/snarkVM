@@ -216,7 +216,7 @@ impl<N: Network> Block<N> {
                 let signer = signature.to_address();
                 // Ensure the block is signed by a committee member.
                 ensure!(
-                    current_committee_lookback.is_legacy_signer(signer),
+                    current_committee_lookback.is_committee_member(signer),
                     "Beacon block {expected_height} has a signer not in the committee (found '{signer}')",
                 );
                 // Ensure the signature is valid.
