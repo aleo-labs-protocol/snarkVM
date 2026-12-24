@@ -150,6 +150,9 @@ impl Environment for MainnetV0 {
 /// The inclusion proving key, read from the shipped bytes or loaded against an SRS.
 static INCLUSION_PROVING_KEY: OnceLock<Arc<VarunaProvingKey<Console>>> = OnceLock::new();
 
+/// The inclusion_v2 proving key, read from the shipped bytes or loaded against an SRS.
+static INCLUSION_V2_PROVING_KEY: OnceLock<Arc<VarunaProvingKey<Console>>> = OnceLock::new();
+
 impl crate::sealed::Sealed for MainnetV0 {}
 
 impl Network for MainnetV0 {
@@ -388,8 +391,7 @@ impl Network for MainnetV0 {
     #[cfg(not(feature = "wasm"))]
     /// Returns the `proving key` for the inclusion_v2 circuit.
     fn inclusion_v2_proving_key() -> &'static Arc<VarunaProvingKey<Self>> {
-        static INSTANCE: OnceLock<Arc<VarunaProvingKey<Console>>> = OnceLock::new();
-        INSTANCE.get_or_init(|| {
+        INCLUSION_V2_PROVING_KEY.get_or_init(|| {
             // Skipping the first byte, which is the encoded version.
             Arc::new(
                 CircuitProvingKey::from_bytes_le(&snarkvm_parameters::mainnet::INCLUSION_V2_PROVING_KEY[1..])
@@ -398,11 +400,20 @@ impl Network for MainnetV0 {
         })
     }
 
+    /// Sets the inclusion_v2 proving key to the key in `file`, read against `srs` so that it shares its powers.
+    fn load_inclusion_v2_proving_key(file: &[u8], srs: &UniversalParams<Self::PairingCurve>) -> Result<()> {
+        ensure!(INCLUSION_V2_PROVING_KEY.get().is_none(), "The inclusion_v2 proving key is already loaded");
+        snarkvm_parameters::mainnet::InclusionV2Prover::verify_bytes(file)?;
+        let key = read_proving_key_with_srs::<Self>(file, srs)?;
+        INCLUSION_V2_PROVING_KEY
+            .set(Arc::new(key))
+            .map_err(|_| anyhow!("The inclusion_v2 proving key is already loaded"))
+    }
+
     #[cfg(feature = "wasm")]
     /// Returns the `proving key` for the inclusion_v2 circuit.
     fn inclusion_v2_proving_key(inclusion_key_bytes: Option<Vec<u8>>) -> &'static Arc<VarunaProvingKey<Self>> {
-        static INSTANCE: OnceLock<Arc<VarunaProvingKey<Console>>> = OnceLock::new();
-        INSTANCE.get_or_init(|| {
+        INCLUSION_V2_PROVING_KEY.get_or_init(|| {
             inclusion_key_bytes
                 .map(|bytes| {
                     snarkvm_parameters::mainnet::InclusionV2Prover::verify_bytes(&bytes)
