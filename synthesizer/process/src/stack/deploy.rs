@@ -844,7 +844,7 @@ fn plaintext_size_in_bits_raw<N: Network>(
     match plaintext_type {
         PlaintextType::Literal(literal_type) => {
             let size = match (encoded, literal_type) {
-                (true, LiteralType::Address) => 520,
+                (true, LiteralType::Address) => console::account::ShortIdentity::SIZE_IN_BYTES * 8,
                 _ => literal_type.size_in_bits::<N>() as usize,
             };
             Ok((size + if encoded { 26 } else { 0 }, 0))

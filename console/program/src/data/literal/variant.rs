@@ -16,28 +16,24 @@
 use super::*;
 
 impl<N: Network> Literal<N> {
-    /// Returns the variant of the literal.
+    pub(crate) const SHORT_IDENTITY_BITS: usize = ShortIdentity::SIZE_IN_BYTES * 8;
+    pub(crate) const SHORT_IDENTITY_VARIANT: u8 = 18;
+
+    /// The byte encoding distinguishes the two forms of an address.
     pub fn variant(&self) -> u8 {
         match self {
-            Self::Address(crate::Identity::New(..)) => 18,
-            Self::Address(crate::Identity::Old(..)) => LiteralType::Address.type_id(),
-            Self::Boolean(..) => LiteralType::Boolean.type_id(),
-            Self::Field(..) => LiteralType::Field.type_id(),
-            Self::Group(..) => LiteralType::Group.type_id(),
-            Self::I8(..) => LiteralType::I8.type_id(),
-            Self::I16(..) => LiteralType::I16.type_id(),
-            Self::I32(..) => LiteralType::I32.type_id(),
-            Self::I64(..) => LiteralType::I64.type_id(),
-            Self::I128(..) => LiteralType::I128.type_id(),
-            Self::U8(..) => LiteralType::U8.type_id(),
-            Self::U16(..) => LiteralType::U16.type_id(),
-            Self::U32(..) => LiteralType::U32.type_id(),
-            Self::U64(..) => LiteralType::U64.type_id(),
-            Self::U128(..) => LiteralType::U128.type_id(),
-            Self::Scalar(..) => LiteralType::Scalar.type_id(),
-            Self::Signature(..) => LiteralType::Signature.type_id(),
-            Self::String(..) => LiteralType::String.type_id(),
-            Self::Identifier(..) => LiteralType::Identifier.type_id(),
+            Self::Address(crate::Identity::New(_)) => Self::SHORT_IDENTITY_VARIANT,
+            _ => self.to_type().type_id(),
+        }
+    }
+
+    /// Plaintext bits identify an address by its type ID and distinguish the two forms by length.
+    pub(crate) fn variant_from_plaintext(type_id: u8, size: u16) -> Result<u8> {
+        ensure!(type_id != Self::SHORT_IDENTITY_VARIANT, "The plaintext type ID of an address is zero");
+        if type_id == LiteralType::Address.type_id() && usize::from(size) == Self::SHORT_IDENTITY_BITS {
+            Ok(Self::SHORT_IDENTITY_VARIANT)
+        } else {
+            Ok(type_id)
         }
     }
 }

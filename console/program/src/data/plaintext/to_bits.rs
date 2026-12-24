@@ -23,12 +23,7 @@ impl<N: Network> ToBits for Plaintext<N> {
                 // Compute the bits.
                 let bits = bits_le.get_or_init(|| {
                     let mut bits_le = PlaintextType::<N>::LITERAL_PREFIX_BITS.to_vec(); // Variant bits.
-                    (if matches!(literal, Literal::Address(crate::Identity::New(_))) {
-                        0u8
-                    } else {
-                        literal.variant()
-                    })
-                    .write_bits_le(&mut bits_le);
+                    literal.to_type().type_id().write_bits_le(&mut bits_le);
                     literal.size_in_bits().write_bits_le(&mut bits_le);
                     literal.write_bits_le(&mut bits_le);
                     bits_le
@@ -109,12 +104,7 @@ impl<N: Network> Plaintext<N> {
                 // Compute the bits.
                 let bits = (if cache { bits_be } else { &temporary }).get_or_init(|| {
                     let mut bits_be = PlaintextType::<N>::LITERAL_PREFIX_BITS.to_vec(); // Variant bits.
-                    (if matches!(literal, Literal::Address(crate::Identity::New(_))) {
-                        0u8
-                    } else {
-                        literal.variant()
-                    })
-                    .write_bits_be(&mut bits_be);
+                    literal.to_type().type_id().write_bits_be(&mut bits_be);
                     literal.size_in_bits().write_bits_be(&mut bits_be);
                     literal.write_bits_be(&mut bits_be);
                     bits_be
