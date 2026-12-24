@@ -57,9 +57,8 @@ pub const ACTION_THAW: u8 = 2;
 /// The `freeze_vote` payload a validator signs: a vote for one action on the current nonce, valid
 /// in blocks with `height < expires`.
 ///
-/// Validators sign [`FreezeVote::literal`] with `snarkos account sign --message '<literal>'`, which
-/// signs the literal's fields. Those fields include the member names and their order, so a payload
-/// counts only in exactly the program's form, which [`FreezeVote::parse`] enforces.
+/// Legacy validators sign the fields of [`FreezeVote::literal`]. Short identities sign the tagged
+/// bytes from [`ProtocolVoteMessage::signing_bytes`], including the duration even for a thaw.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FreezeVote {
     /// The network ID.
@@ -134,7 +133,7 @@ impl FreezeVote {
         }
     }
 
-    /// Returns the fields a validator signs: the fields of the literal parsed as a value.
+    /// Returns the fields a legacy validator signs: the fields of the literal parsed as a value.
     pub fn to_fields<N: Network>(&self) -> Result<Vec<Field<N>>> {
         // The literal is built from typed members, so it parses.
         Value::<N>::from_str(&self.literal())?.to_fields()
@@ -220,12 +219,9 @@ impl Display for ProofSystem {
 /// the system's current `aleo_protocol_controls.aleo/nonce[k]`, valid in blocks with
 /// `height < expires`. `k` is the system's control key.
 ///
-/// Validators sign [`ProofSwitchVote::literal`] with `snarkos account sign --message "<literal>"`,
-/// which signs the fields of the literal parsed as a value. Those fields include the member names
-/// and their order, so a signature counts only over exactly this form, which
-/// [`ProofSwitchVote::parse`] enforces. The first member is a tag that is always `true`; it differs
-/// from the tag of the deployment freeze vote, so no signature serves both controls. The fields
-/// include the name of the system, so no signature serves two systems.
+/// Legacy validators sign the fields of [`ProofSwitchVote::literal`]. The first member and the
+/// system name distinguish this payload from other controls. Short identities sign the tagged
+/// bytes from [`ProtocolVoteMessage::signing_bytes`], which include the system's control key.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ProofSwitchVote {
     /// The network ID.
@@ -302,7 +298,7 @@ impl ProofSwitchVote {
         }
     }
 
-    /// Returns the fields a validator signs: the fields of the literal parsed as a value.
+    /// Returns the fields a legacy validator signs: the fields of the literal parsed as a value.
     pub fn to_fields<N: Network>(&self) -> Result<Vec<Field<N>>> {
         // The literal is built from typed members, so it parses.
         Value::<N>::from_str(&self.literal())?.to_fields()
@@ -350,7 +346,7 @@ impl ProtocolVoteMessage {
         }
     }
 
-    /// Returns the message as the one-line literal validators sign.
+    /// Returns the one-line payload for the validator signing command.
     pub fn literal(&self) -> String {
         match self {
             Self::DeploymentFreeze(vote) => vote.literal(),
@@ -358,7 +354,7 @@ impl ProtocolVoteMessage {
         }
     }
 
-    /// Returns the fields a validator signs: the fields of the literal parsed as a value.
+    /// Returns the fields a legacy validator signs: the fields of the literal parsed as a value.
     pub fn to_fields<N: Network>(&self) -> Result<Vec<Field<N>>> {
         match self {
             Self::DeploymentFreeze(vote) => vote.to_fields(),

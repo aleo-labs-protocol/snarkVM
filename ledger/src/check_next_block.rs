@@ -398,7 +398,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         let mut participants = HashSet::with_capacity(certificate.signers().len() + 1);
         for identity in std::iter::once(certificate.author_identity()).chain(certificate.signer_identities()) {
             ensure!(
-                committee.contains_validator_identity(&identity)?,
+                committee.is_committee_member(identity),
                 "Certificate '{}' includes an ineligible validator in round {round}",
                 certificate.id(),
             );
