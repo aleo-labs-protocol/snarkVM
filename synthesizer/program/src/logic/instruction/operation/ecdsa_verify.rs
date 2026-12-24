@@ -675,7 +675,7 @@ mod tests {
     fn test_raw_ecdsa_matches_hash_for_mixed_addresses() -> Result<()> {
         use crate::HashVariant;
         use console::{
-            account::{MlDsa65SigningKey, TAddress},
+            account::{MlDsa65SigningKey, ShortIdentity},
             algorithms::RecoveryID,
             types::{Address, U8},
         };
@@ -691,9 +691,9 @@ mod tests {
         let public = byte_array(key.verifying_key().to_sec1_point(true).as_bytes());
         let eth = byte_array(&ECDSASignature::ethereum_address_from_public_key(key.verifying_key())?);
         let old = Address::<CurrentNetwork>::rand(&mut TestRng::fixed(54));
-        let short = TAddress::from_ml_dsa_65_public_key(&MlDsa65SigningKey::from_seed(&[3; 32]).public_key())?;
-        let old = Plaintext::from(Literal::Address(old));
-        let new = Plaintext::from(Literal::Transparent(short));
+        let short = ShortIdentity::from_ml_dsa_65_public_key(&MlDsa65SigningKey::from_seed(&[3; 32]).public_key())?;
+        let old = Plaintext::from(Literal::from(old));
+        let new = Plaintext::from(Literal::Address(console::account::Identity::New(short)));
         for n in [0, 1, 7, 8] {
             let mut elements = vec![old.clone(); 8];
             elements[..n].fill(new.clone());

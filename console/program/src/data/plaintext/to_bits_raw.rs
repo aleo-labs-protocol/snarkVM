@@ -33,8 +33,8 @@ impl<N: Network> Plaintext<N> {
     /// Writes raw bits until a short identity requires a wider layout.
     fn write_byte_input(&self, bits: &mut Vec<bool>, identity_slots: bool) -> bool {
         match self {
-            Self::Literal(Literal::Transparent(_), _) if !identity_slots => return false,
-            Self::Literal(Literal::Address(address), _) if identity_slots => {
+            Self::Literal(Literal::Address(crate::Identity::New(_)), _) if !identity_slots => return false,
+            Self::Literal(Literal::Address(crate::Identity::Old(address)), _) if identity_slots => {
                 let end = bits.len() + 520;
                 0u8.write_bits_le(bits);
                 address.write_bits_le(bits);

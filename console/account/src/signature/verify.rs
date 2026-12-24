@@ -88,9 +88,9 @@ impl<N: Network> Signature<N> {
         self.verify_bounded_challenge(address, message, g_r)
     }
 
-    /// Verifies only a canonical domain-separated built-in message, bounded by its wire format.
+    /// Verifies a built-in message under the built-in domain and its separate size bound.
     pub fn verify_builtin(&self, address: &Address<N>, body: &[u8]) -> Result<bool> {
-        let message = Self::proofless_message(ProoflessDomain::Builtin, body)?;
+        let message = Self::intent_message(IntentDomain::Builtin, body)?;
         let g_r = || N::g_scalar_multiply(&self.response) + (self.compute_key.pk_sig() * self.challenge);
         Ok(self.verify_bounded_challenge(address, &message, g_r) && *address == self.to_address())
     }

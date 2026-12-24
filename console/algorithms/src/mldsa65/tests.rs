@@ -15,6 +15,7 @@
 
 use super::{mldsa65_acvp_vector as vector, *};
 use ml_dsa::{EncodedSignature, ExpandedSigningKey, KeySizeUser, Seed};
+use serde::Deserialize;
 
 /// The size of an encoded ML-DSA-65 signature in bytes.
 const SIGNATURE_SIZE_IN_BYTES: usize = 3309;
@@ -114,4 +115,131 @@ fn test_malformed_key_or_signature_is_rejected() {
         assert!(!MLDSA65::verify(&[byte; SIGNATURE_SIZE_IN_BYTES], &key, &message, &[]));
     }
     assert!(Signature::<MlDsa65>::try_from(&[0xff; SIGNATURE_SIZE_IN_BYTES][..]).is_err());
+}
+
+#[derive(Deserialize)]
+struct WycheproofFile {
+    algorithm: String,
+    #[serde(rename = "numberOfTests")]
+    number_of_tests: usize,
+    #[serde(rename = "testGroups")]
+    test_groups: Vec<WycheproofGroup>,
+}
+
+#[derive(Deserialize)]
+struct WycheproofGroup {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(rename = "publicKey")]
+    public_key: String,
+    tests: Vec<WycheproofTest>,
+}
+
+#[derive(Deserialize)]
+struct WycheproofTest {
+    #[serde(rename = "tcId")]
+    tc_id: usize,
+    comment: String,
+    flags: Vec<String>,
+    msg: String,
+    #[serde(default)]
+    ctx: String,
+    sig: String,
+    result: String,
+}
+
+/// Runs every test of Wycheproof `mldsa_65_verify_test.json` through `MLDSA65::verify`.
+///
+/// A test without a `ctx` has the empty context. The file also holds keys and signatures of the wrong
+/// length and contexts of 256 bytes, which `MLDSA65::verify` must reject.
+///
+/// The file has no `acceptable` tests. If a future version adds one, this test fails, so that its
+/// expected result is decided explicitly.
+#[test]
+fn test_mldsa65_wycheproof() {
+    let file: WycheproofFile =
+        serde_json::from_str(include_str!("./resources/wycheproof_mldsa_65_verify_test.json")).unwrap();
+    assert_eq!(file.algorithm, "ML-DSA-65");
+
+    let (mut num_tests, mut num_valid, mut num_invalid) = (0, 0, 0);
+    let mut mismatches = Vec::new();
+    for group in &file.test_groups {
+        assert_eq!(group.kind, "MlDsaVerify");
+        let key = hex::decode(&group.public_key).unwrap();
+        for test in &group.tests {
+            num_tests += 1;
+            let expected = match test.result.as_str() {
+                "valid" => {
+                    num_valid += 1;
+                    true
+                }
+                "invalid" => {
+                    num_invalid += 1;
+                    false
+                }
+                result => panic!("Test {} has result '{result}', which has no expected outcome", test.tc_id),
+            };
+            let (message, context, signature) =
+                (hex::decode(&test.msg).unwrap(), hex::decode(&test.ctx).unwrap(), hex::decode(&test.sig).unwrap());
+            let result = MLDSA65::verify(&signature, &key, &message, &context);
+            if result != expected {
+                mismatches.push((test.tc_id, &test.comment, &test.flags, result, expected));
+            }
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "Tests with an unexpected result (tcId, comment, flags, result, expected): {mismatches:#?}"
+    );
+    assert_eq!(num_tests, file.number_of_tests);
+    assert_eq!((num_tests, num_valid, num_invalid), (210, 79, 131));
+}
+
+#[derive(Deserialize)]
+struct AcvpFile {
+    #[serde(rename = "numberOfTests")]
+    number_of_tests: usize,
+    groups: Vec<AcvpGroup>,
+}
+
+#[derive(Deserialize)]
+struct AcvpGroup {
+    tests: Vec<AcvpTest>,
+}
+
+#[derive(Deserialize)]
+struct AcvpTest {
+    #[serde(rename = "tcId")]
+    tc_id: usize,
+    pk: String,
+    message: String,
+    context: String,
+    signature: String,
+    #[serde(rename = "testPassed")]
+    test_passed: bool,
+    #[serde(default)]
+    reason: String,
+}
+
+/// Runs every pure ML-DSA-65 sigVer test of NIST ACVP over the external interface through `MLDSA65::verify`.
+/// See `resources/NOTICE.md`.
+#[test]
+fn test_mldsa65_acvp() {
+    let file: AcvpFile = serde_json::from_str(include_str!("./resources/acvp_mldsa_65_pure.json")).unwrap();
+
+    let (mut num_tests, mut num_valid) = (0, 0);
+    let mut mismatches = Vec::new();
+    for test in file.groups.iter().flat_map(|group| &group.tests) {
+        num_tests += 1;
+        num_valid += usize::from(test.test_passed);
+        let (key, message) = (hex::decode(&test.pk).unwrap(), hex::decode(&test.message).unwrap());
+        let (context, signature) = (hex::decode(&test.context).unwrap(), hex::decode(&test.signature).unwrap());
+        let result = MLDSA65::verify(&signature, &key, &message, &context);
+        if result != test.test_passed {
+            mismatches.push((test.tc_id, &test.reason, result, test.test_passed));
+        }
+    }
+    assert!(mismatches.is_empty(), "Tests with an unexpected result (tcId, reason, result, expected): {mismatches:#?}");
+    assert_eq!(num_tests, file.number_of_tests);
+    assert_eq!((num_tests, num_valid), (15, 3));
 }

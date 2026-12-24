@@ -18,7 +18,7 @@
 use crate::helpers::sample::{byte_array, nested_byte_array, sample_finalize_registers, shared_process};
 
 use console::{
-    account::{MlDsa65SigningKey, sign_ml_dsa_65_builtin_call},
+    account::{IdentitySignature, IdentitySigningKey, MlDsa65SigningKey, ReceiveHash},
     algorithms::mldsa65_acvp_vector as vector,
     network::MainnetV0,
     prelude::*,
@@ -215,19 +215,20 @@ fn test_mldsa65_verify_ctx_finalize() -> Result<()> {
 }
 
 #[test]
-fn test_mldsa65_verify_t_address_transcript() -> Result<()> {
+fn test_mldsa65_verify_short_identity_transcript() -> Result<()> {
     let key = MlDsa65SigningKey::from_seed(&[42; 32]);
     let public_key = key.public_key();
     let body = b"123400";
-    let signature = sign_ml_dsa_65_builtin_call(&key, body)?;
+    let envelope = IdentitySignature::sign_builtin(IdentitySigningKey::MlDsa65(&key), ReceiveHash::ZERO_TAG, body)?;
+    let (_, _, signature) = envelope.parts();
 
     // BLAKE2b-512 with Aleo_Sig_BuiltIn personalization over the public-only identity and body.
     let digest = hex::decode(
         "ef92f2a75e5128445951e7460ff4dab1ebdadce87d2bedd16a5d8bf59d4c9653249644e6acfc37abb94af20be7fa9c7f00471feb319771871dd0506abdd4e19b",
     )?;
-    assert!(finalize_signature("[u8; 64u32]", &signature, &public_key, byte_array(&digest))?);
-    assert!(!finalize_signature("[u8; 6u32]", &signature, &public_key, byte_array(body))?);
-    assert!(!finalize_with_context(&signature, &public_key, &digest, b"Aleo_Sig_BuiltIn")?);
+    assert!(finalize_signature("[u8; 64u32]", signature, &public_key, byte_array(&digest))?);
+    assert!(!finalize_signature("[u8; 6u32]", signature, &public_key, byte_array(body))?);
+    assert!(!finalize_with_context(signature, &public_key, &digest, b"Aleo_Sig_BuiltIn")?);
     Ok(())
 }
 

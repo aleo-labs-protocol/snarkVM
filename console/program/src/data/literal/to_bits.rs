@@ -31,8 +31,8 @@ impl<N: Network> ToBits for &Literal<N> {
     /// Returns the little-endian bits of the literal.
     fn write_bits_le(&self, vec: &mut Vec<bool>) {
         match self {
-            Literal::Address(literal) => literal.write_bits_le(vec),
-            Literal::Transparent(address) => address.as_bytes().write_bits_le(vec),
+            Literal::Address(crate::Identity::Old(literal)) => literal.write_bits_le(vec),
+            Literal::Address(crate::Identity::New(address)) => address.as_bytes().write_bits_le(vec),
             Literal::Boolean(literal) => literal.write_bits_le(vec),
             Literal::Field(literal) => literal.write_bits_le(vec),
             Literal::Group(literal) => literal.write_bits_le(vec),
@@ -56,8 +56,8 @@ impl<N: Network> ToBits for &Literal<N> {
     /// Returns the big-endian bits of the literal.
     fn write_bits_be(&self, vec: &mut Vec<bool>) {
         match self {
-            Literal::Address(literal) => literal.write_bits_be(vec),
-            Literal::Transparent(address) => address.as_bytes().write_bits_be(vec),
+            Literal::Address(crate::Identity::Old(literal)) => literal.write_bits_be(vec),
+            Literal::Address(crate::Identity::New(address)) => address.as_bytes().write_bits_be(vec),
             Literal::Boolean(literal) => literal.write_bits_be(vec),
             Literal::Field(literal) => literal.write_bits_be(vec),
             Literal::Group(literal) => literal.write_bits_be(vec),

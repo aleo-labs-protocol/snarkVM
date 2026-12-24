@@ -1133,7 +1133,7 @@ mod tests {
         }
         for (address, balance) in balances {
             let account = Identifier::from_str("account").unwrap();
-            let key = Plaintext::from(Literal::Address(*address));
+            let key = Plaintext::from(Literal::from(*address));
             store.insert_key_value(ProgramID::credits(), account, key, u64_value(*balance)).unwrap();
         }
         store
@@ -1150,14 +1150,14 @@ mod tests {
     }
 
     fn address_value(address: Address<CurrentNetwork>) -> Value<CurrentNetwork> {
-        Value::from(Literal::Address(address))
+        Value::from(Literal::from(address))
     }
 
     fn u64_value(value: u64) -> Value<CurrentNetwork> {
         Value::from(Literal::U64(U64::new(value)))
     }
 
-    /// For each function that a proof-less execution may call, `Stack::evaluate_function_without_request` returns
+    /// For each function that a signed execution may call, `Stack::evaluate_function_without_request` returns
     /// the future of the transition of an execution of the same call, and `finalize_function_without_transition`
     /// on the arguments of that future returns the finalize operations that `finalize_execution` returns for the
     /// transition, on the same state.
@@ -1283,7 +1283,7 @@ mod tests {
 
         // The stake is back in the public balance of the withdrawal address.
         let account = Identifier::from_str("account").unwrap();
-        let key = Plaintext::from(Literal::Address(delegator_withdrawal));
+        let key = Plaintext::from(Literal::from(delegator_withdrawal));
         let balance = direct_store.get_value_confirmed(ProgramID::credits(), account, &key).unwrap();
         assert_eq!(balance, Some(u64_value(DELEGATOR_STAKE)));
 
@@ -1349,9 +1349,7 @@ mod tests {
         assert_eq!(run("transfer_public", transfer(10)).unwrap().len(), 2);
         let account = Identifier::from_str("account").unwrap();
         let balance = |address| {
-            store
-                .get_value_confirmed(ProgramID::credits(), account, &Plaintext::from(Literal::Address(address)))
-                .unwrap()
+            store.get_value_confirmed(ProgramID::credits(), account, &Plaintext::from(Literal::from(address))).unwrap()
         };
         assert_eq!(balance(sender), Some(u64_value(90)));
         assert_eq!(balance(receiver), Some(u64_value(u64::MAX)));

@@ -97,12 +97,20 @@ impl<N: Network, A: circuit::Aleo<Network = N>> RegistersTrait<N> for Registers<
             Operand::Register(register) => register,
             // If the operand is the program ID, load the program address.
             Operand::ProgramID(program_id) => {
-                return Ok(Value::Plaintext(Plaintext::from(Literal::Address(program_id.to_address()?))));
+                return Ok(Value::Plaintext(Plaintext::from(Literal::from(program_id.to_address()?))));
             }
             // If the operand is the signer, load the value of the signer.
-            Operand::Signer => return Ok(Value::Plaintext(Plaintext::from(Literal::Address(self.signer()?)))),
+            Operand::Signer => {
+                return Ok(Value::Plaintext(Plaintext::from(Literal::Address(console::account::Identity::Old(
+                    self.signer()?,
+                )))));
+            }
             // If the operand is the caller, load the value of the caller.
-            Operand::Caller => return Ok(Value::Plaintext(Plaintext::from(Literal::Address(self.caller()?)))),
+            Operand::Caller => {
+                return Ok(Value::Plaintext(Plaintext::from(Literal::Address(console::account::Identity::Old(
+                    self.caller()?,
+                )))));
+            }
             // If the operand is the Aleo generator, retrieve the Aleo generator.
             Operand::AleoGenerator => {
                 return N::g_powers()

@@ -450,7 +450,7 @@ mod tests {
                     Trace::verify_fee_proof(VarunaVersion::V1, InclusionVersion::V0, verifier_inputs, &fee).unwrap();
                 }
                 Transaction::Builtin(id, _) => panic!("Built-in transaction '{id}' has no fee transition"),
-                Transaction::ProoflessExecution(id, _) => panic!("Proof-less execution '{id}' has no fee transition"),
+                Transaction::SignedExecution(id, _) => panic!("Signed execution '{id}' has no fee transition"),
             }
         }
     }
@@ -622,7 +622,7 @@ mod tests {
         total: u64,
     ) -> Output<MainnetV0> {
         let future = console::program::Future::new(program_id, function_name, vec![
-            Argument::Plaintext(Plaintext::from(Literal::Address(payer))),
+            Argument::Plaintext(Plaintext::from(Literal::from(payer))),
             Argument::Plaintext(Plaintext::from(Literal::U64(U64::new(total)))),
         ]);
         let id = OutputID::future(function_id, &Value::Future(future.clone()), tcm, 3).unwrap();

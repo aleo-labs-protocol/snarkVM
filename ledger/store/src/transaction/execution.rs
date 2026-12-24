@@ -127,8 +127,8 @@ pub trait ExecutionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + S
             Transaction::Execute(transaction_id, _, execution, fee) => (transaction_id, execution, fee),
             Transaction::Fee(..) => bail!("Attempted to insert a fee transaction into execution storage."),
             Transaction::Builtin(..) => bail!("Attempted to insert a built-in transaction into execution storage."),
-            Transaction::ProoflessExecution(..) => {
-                bail!("Attempted to insert a proof-less execution into execution storage.")
+            Transaction::SignedExecution(..) => {
+                bail!("Attempted to insert a signed execution into execution storage.")
             }
         };
 

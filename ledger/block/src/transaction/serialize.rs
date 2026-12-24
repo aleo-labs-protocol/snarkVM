@@ -55,12 +55,11 @@ impl<N: Network> Serialize for Transaction<N> {
                     transaction.serialize_field("builtin", &signed.to_json().map_err(ser::Error::custom)?)?;
                     transaction.end()
                 }
-                Self::ProoflessExecution(id, signed) => {
+                Self::SignedExecution(id, signed) => {
                     let mut transaction = serializer.serialize_struct("Transaction", 3)?;
-                    transaction.serialize_field("type", "proofless_execution")?;
+                    transaction.serialize_field("type", "signed_execution")?;
                     transaction.serialize_field("id", &id)?;
-                    transaction
-                        .serialize_field("proofless_execution", &signed.to_json().map_err(ser::Error::custom)?)?;
+                    transaction.serialize_field("signed_execution", &signed.to_json().map_err(ser::Error::custom)?)?;
                     transaction.end()
                 }
             },
@@ -123,18 +122,18 @@ impl<'de, N: Network> Deserialize<'de> for Transaction<N> {
                     // Construct the transaction.
                     Transaction::from_builtin(signed).map_err(de::Error::custom)?
                 }
-                Some("proofless_execution") => {
-                    // Refuse fields that the proof-less execution encoding does not define.
+                Some("signed_execution") => {
+                    // Refuse fields that the signed execution encoding does not define.
                     check_fields::<D::Error>(&transaction, |field| {
-                        matches!(field, "type" | "id" | "proofless_execution")
+                        matches!(field, "type" | "id" | "signed_execution")
                     })?;
-                    // Retrieve the proof-less execution.
-                    let signed = ProoflessExecution::from_json::<D>(DeserializeExt::take_from_value::<D>(
+                    // Retrieve the signed execution.
+                    let signed = SignedExecution::from_json::<D>(DeserializeExt::take_from_value::<D>(
                         &mut transaction,
-                        "proofless_execution",
+                        "signed_execution",
                     )?)?;
                     // Construct the transaction.
-                    Transaction::from_proofless_execution(signed).map_err(de::Error::custom)?
+                    Transaction::from_signed_execution(signed).map_err(de::Error::custom)?
                 }
                 _ => return Err(de::Error::custom("Invalid transaction type")),
             };
@@ -154,6 +153,8 @@ impl<'de, N: Network> Deserialize<'de> for Transaction<N> {
 mod tests {
     use super::*;
 
+    type CurrentNetwork = console::network::MainnetV0;
+
     #[test]
     fn test_serde_json() -> Result<()> {
         let rng = &mut TestRng::default();
@@ -168,7 +169,7 @@ mod tests {
             crate::transaction::test_helpers::sample_execution_transaction_with_fee(true, rng, 0),
             crate::transaction::test_helpers::sample_execution_transaction_with_fee(false, rng, 0),
             crate::transaction::test_helpers::sample_builtin_transaction(rng),
-            crate::transaction::test_helpers::sample_proofless_execution_transaction(rng),
+            crate::transaction::test_helpers::sample_signed_execution_transaction(rng),
         ]
         .into_iter()
         {
@@ -197,7 +198,7 @@ mod tests {
             crate::transaction::test_helpers::sample_execution_transaction_with_fee(true, rng, 0),
             crate::transaction::test_helpers::sample_execution_transaction_with_fee(false, rng, 0),
             crate::transaction::test_helpers::sample_builtin_transaction(rng),
-            crate::transaction::test_helpers::sample_proofless_execution_transaction(rng),
+            crate::transaction::test_helpers::sample_signed_execution_transaction(rng),
         ]
         .into_iter()
         {
@@ -209,6 +210,59 @@ mod tests {
             // Deserialize
             assert_eq!(expected, Transaction::read_le(&expected_bytes[..])?);
             assert_eq!(expected, bincode::deserialize(&expected_bytes_with_size_encoding[..])?);
+        }
+        Ok(())
+    }
+    #[test]
+    fn test_bincode_with_trailing_bytes() -> Result<()> {
+        use snarkvm_utilities::bytes::unchecked_deserialize;
+
+        let rng = &mut TestRng::default();
+
+        // Returns the bincode form of the bytes of `transaction` and one more byte: the length, then the payload.
+        let with_trailing_byte = |transaction: &Transaction<CurrentNetwork>| -> Result<Vec<u8>> {
+            let mut payload = transaction.to_bytes_le()?;
+            payload.push(0);
+            let mut bytes = (payload.len() as u64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(&payload);
+            Ok(bytes)
+        };
+
+        // A deployment, an execution and a fee transaction decode from a payload that holds one more byte.
+        for expected in [
+            crate::transaction::test_helpers::sample_deployment_transaction(2, Uniform::rand(rng), false, true, rng),
+            crate::transaction::test_helpers::sample_execution_transaction_with_fee(true, rng, 0),
+            crate::transaction::test_helpers::sample_execution_transaction_with_fee(false, rng, 0),
+            crate::transaction::test_helpers::sample_fee_public_transaction(rng),
+        ] {
+            let bytes = with_trailing_byte(&expected)?;
+            assert_eq!(expected, bincode::deserialize(&bytes[..])?);
+            assert_eq!(expected, unchecked_deserialize(&bytes[..])?);
+        }
+
+        // A built-in transaction and a signed execution do not, checked or not.
+        for (expected, trailing) in [
+            (
+                crate::transaction::test_helpers::sample_builtin_transaction(rng),
+                "Trailing bytes in built-in transaction",
+            ),
+            (
+                crate::transaction::test_helpers::sample_signed_execution_transaction(rng),
+                "Trailing bytes in signed execution transaction",
+            ),
+        ] {
+            let exact = bincode::serialize(&expected)?;
+            assert_eq!(expected, bincode::deserialize(&exact[..])?);
+            assert_eq!(expected, unchecked_deserialize(&exact[..])?);
+            let bytes = with_trailing_byte(&expected)?;
+            assert_eq!(bytes[8..bytes.len() - 1], exact[8..]);
+            for result in [
+                bincode::deserialize::<Transaction<CurrentNetwork>>(&bytes[..]),
+                unchecked_deserialize::<Transaction<CurrentNetwork>>(&bytes[..]),
+            ] {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(trailing), "{error}");
+            }
         }
         Ok(())
     }

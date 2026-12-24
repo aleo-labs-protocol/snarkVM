@@ -480,12 +480,12 @@ mod tests {
 
     #[test]
     fn test_nested_identity_scope() -> Result<()> {
-        use console::account::{MlDsa65SigningKey, TAddress};
+        use console::account::{MlDsa65SigningKey, ShortIdentity};
         let process = Process::<CurrentNetwork>::load()?;
         let stack = process.get_stack("credits.aleo")?;
-        let old = Plaintext::from(Literal::Address(Address::rand(&mut TestRng::fixed(117))));
-        let short = TAddress::from_ml_dsa_65_public_key(&MlDsa65SigningKey::from_seed(&[54; 32]).public_key())?;
-        let new = Plaintext::from(Literal::Transparent(short));
+        let old = Plaintext::from(Literal::from(Address::rand(&mut TestRng::fixed(117))));
+        let short = ShortIdentity::from_ml_dsa_65_public_key(&MlDsa65SigningKey::from_seed(&[54; 32]).public_key())?;
+        let new = Plaintext::from(Literal::Address(console::account::Identity::New(short)));
         let ty = PlaintextType::from_str("[[address; 2u32]; 2u32]")?;
         for inner in [old.clone(), new] {
             let mut row = vec![old.clone(); 2];

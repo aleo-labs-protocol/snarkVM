@@ -507,14 +507,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             return self.check_builtin_for_next_block(transaction, signed, rejected_id, current_block_height);
         }
 
-        // A proof-less execution has no proof and no fee transition: check it for the block after the tip.
-        if let Transaction::ProoflessExecution(_, signed) = transaction {
-            return self.check_proofless_execution_for_next_block(
-                transaction,
-                signed,
-                rejected_id,
-                current_block_height,
-            );
+        // A signed execution has no proof and no fee transition: check it for the block after the tip.
+        if let Transaction::SignedExecution(_, signed) = transaction {
+            return self.check_signed_execution_for_next_block(transaction, signed, rejected_id, current_block_height);
         }
 
         // Compute the Merkle root of the transaction.
@@ -981,8 +976,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             }
             Transaction::Fee(..) => { /* no-op */ }
             Transaction::Builtin(id, _) => bail!("Built-in transaction '{id}' is checked by 'check_builtin_at'"),
-            Transaction::ProoflessExecution(id, _) => {
-                bail!("Proof-less execution '{id}' is checked by 'check_proofless_execution_at'")
+            Transaction::SignedExecution(id, _) => {
+                bail!("Signed execution '{id}' is checked by 'check_signed_execution_at'")
             }
         }
 
@@ -1089,9 +1084,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             Transaction::Builtin(_, signed) => {
                 self.check_builtin_for_next_block(transaction, signed, rejected_id, current_height)?;
             }
-            // A proof-less execution is checked in full here, as `check_transaction` checks it.
-            Transaction::ProoflessExecution(_, signed) => {
-                self.check_proofless_execution_for_next_block(transaction, signed, rejected_id, current_height)?;
+            // A signed execution is checked in full here, as `check_transaction` checks it.
+            Transaction::SignedExecution(_, signed) => {
+                self.check_signed_execution_for_next_block(transaction, signed, rejected_id, current_height)?;
             }
             // Note: This transaction type does not need to check the fee amount, because:
             //  1. The fee is guaranteed to be non-zero by the constructor of `Transaction::Fee`.
@@ -1286,7 +1281,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 self.finalize_store().get_value_confirmed(
                     ProgramID::from_str("credits.aleo")?,
                     Identifier::from_str("account")?,
-                    &Plaintext::from(Literal::Address(payer)),
+                    &Plaintext::from(Literal::from(payer)),
                 )?
             else {
                 bail!("Fee verification failed: fee is public, but the payer account balance is missing");

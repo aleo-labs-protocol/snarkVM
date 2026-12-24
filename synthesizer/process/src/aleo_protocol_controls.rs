@@ -274,8 +274,12 @@ impl FreezeWindow {
     }
 
     /// Returns `true` if a node should turn deployments away when building or admitting for the
-    /// block at the given height. This is node policy, not consensus: it applies from the block
-    /// after the freeze passes (before `start`, during `FREEZE_DELAY`) until `end`.
+    /// block at the given height. For the deployment freeze this is node policy, not consensus: it
+    /// applies from the block after the freeze passes (before `start`, during `FREEZE_DELAY`) until
+    /// `end`.
+    ///
+    /// The tally of a proof switch vote reads this as a consensus rule: it tells whether a disable is
+    /// in force or pending. A change of this function changes the outcome of a vote.
     pub const fn is_policy_active_at(&self, block_height: u32) -> bool {
         block_height < self.end
     }
@@ -801,7 +805,7 @@ function check:
             store.initialize_mapping(credits, identifier(mapping)).unwrap();
         }
         for (member, stake) in members.iter().zip_eq(STAKES) {
-            let key = Plaintext::from(Literal::Address(*member));
+            let key = Plaintext::from(Literal::from(*member));
             let state = Value::from_str("{ is_open: true, commission: 0u8 }").unwrap();
             store.insert_key_value(credits, identifier("committee"), key.clone(), state).unwrap();
             let stake = Value::from(Literal::U64(U64::new(stake)));
@@ -809,7 +813,7 @@ function check:
         }
         // The number of committee members is under the zero address.
         let size = Value::from_str(&format!("{}u32", members.len())).unwrap();
-        let key = Plaintext::from(Literal::Address(Address::zero()));
+        let key = Plaintext::from(Literal::from(Address::zero()));
         store.insert_key_value(credits, identifier("metadata"), key, size).unwrap();
 
         let controls = protocol_controls_program_id::<CurrentNetwork>();

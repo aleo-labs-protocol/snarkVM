@@ -344,12 +344,13 @@ impl<N: Network, const VARIANT: u8> CastOperation<N, VARIANT> {
                 // Initialize the record owner.
                 let owner: Owner<N, Plaintext<N>> = match &inputs[0] {
                     // Ensure the entry is an address.
-                    Value::Plaintext(Plaintext::Literal(Literal::Address(owner), ..)) => {
-                        match record_type.owner().is_public() {
-                            true => Owner::Public(*owner),
-                            false => Owner::Private(Plaintext::Literal(Literal::Address(*owner), Default::default())),
-                        }
-                    }
+                    Value::Plaintext(Plaintext::Literal(
+                        Literal::Address(console::account::Identity::Old(owner)),
+                        ..,
+                    )) => match record_type.owner().is_public() {
+                        true => Owner::Public(*owner),
+                        false => Owner::Private(Plaintext::Literal(Literal::from(*owner), Default::default())),
+                    },
                     _ => bail!("Invalid record 'owner'"),
                 };
 

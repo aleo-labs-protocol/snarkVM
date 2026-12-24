@@ -79,12 +79,16 @@ impl<N: Network> Stack<N> {
                     Operand::Register(register) => registers.load(self, &Operand::Register(register.clone())),
                     // If the operand is the program ID, convert the program ID into an address.
                     Operand::ProgramID(program_id) => {
-                        Ok(Value::Plaintext(Plaintext::from(Literal::Address(program_id.to_address()?))))
+                        Ok(Value::Plaintext(Plaintext::from(Literal::from(program_id.to_address()?))))
                     }
                     // If the operand is the signer, retrieve the signer from the registers.
-                    Operand::Signer => Ok(Value::Plaintext(Plaintext::from(Literal::Address(registers.signer()?)))),
+                    Operand::Signer => Ok(Value::Plaintext(Plaintext::from(Literal::Address(
+                        console::account::Identity::Old(registers.signer()?),
+                    )))),
                     // If the operand is the caller, retrieve the caller from the registers.
-                    Operand::Caller => Ok(Value::Plaintext(Plaintext::from(Literal::Address(registers.caller()?)))),
+                    Operand::Caller => Ok(Value::Plaintext(Plaintext::from(Literal::Address(
+                        console::account::Identity::Old(registers.caller()?),
+                    )))),
                     // If the operand is the generator, retrieve the Aleo generator.
                     Operand::AleoGenerator => N::g_powers()
                         .first()
@@ -150,7 +154,7 @@ impl<N: Network> Stack<N> {
         let timer = timing_span!("Stack::evaluate_function_without_request").entered();
 
         let program_id = self.program.id();
-        let function = self.get_function(function_name)?;
+        let function = self.get_function_ref(function_name)?;
 
         // Ensure the function has a finalize scope: the effect of a call without a transition is its finalize.
         if function.finalize_logic().is_none() {
@@ -418,12 +422,16 @@ impl<N: Network> Stack<N> {
                     Operand::Register(register) => registers.load(self, &Operand::Register(register.clone())),
                     // If the operand is the program ID, convert the program ID into an address.
                     Operand::ProgramID(program_id) => {
-                        Ok(Value::Plaintext(Plaintext::from(Literal::Address(program_id.to_address()?))))
+                        Ok(Value::Plaintext(Plaintext::from(Literal::from(program_id.to_address()?))))
                     }
                     // If the operand is the signer, retrieve the signer from the registers.
-                    Operand::Signer => Ok(Value::Plaintext(Plaintext::from(Literal::Address(registers.signer()?)))),
+                    Operand::Signer => Ok(Value::Plaintext(Plaintext::from(Literal::Address(
+                        console::account::Identity::Old(registers.signer()?),
+                    )))),
                     // If the operand is the caller, retrieve the caller from the registers.
-                    Operand::Caller => Ok(Value::Plaintext(Plaintext::from(Literal::Address(registers.caller()?)))),
+                    Operand::Caller => Ok(Value::Plaintext(Plaintext::from(Literal::Address(
+                        console::account::Identity::Old(registers.caller()?),
+                    )))),
                     // If the operand is the generator, retrieve the Aleo generator.
                     Operand::AleoGenerator => N::g_powers()
                         .first()
@@ -643,7 +651,7 @@ finalize with_call:
     }
 
     fn address_input(address: Address<CurrentNetwork>) -> Plaintext<CurrentNetwork> {
-        Plaintext::from(Literal::Address(address))
+        Plaintext::from(Literal::from(address))
     }
 
     #[test]

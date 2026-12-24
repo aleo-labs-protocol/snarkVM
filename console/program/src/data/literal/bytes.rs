@@ -20,7 +20,7 @@ impl<N: Network> FromBytes for Literal<N> {
     fn read_le<R: Read>(mut reader: R) -> IoResult<Self> {
         let index = u16::read_le(&mut reader)?;
         let literal = match index {
-            0 => Self::Address(Address::read_le(&mut reader)?),
+            0 => Self::from(Address::read_le(&mut reader)?),
             1 => Self::Boolean(Boolean::read_le(&mut reader)?),
             2 => Self::Field(Field::read_le(&mut reader)?),
             3 => Self::Group(Group::read_le(&mut reader)?),
@@ -38,7 +38,7 @@ impl<N: Network> FromBytes for Literal<N> {
             15 => Self::Signature(Box::new(Signature::read_le(&mut reader)?)),
             16 => Self::String(StringType::read_le(&mut reader)?),
             17 => Self::Identifier(Box::new(IdentifierLiteral::read_le(&mut reader)?)),
-            18 => Self::Transparent(TAddress::read_le(&mut reader)?),
+            18 => Self::Address(crate::Identity::New(ShortIdentity::read_le(&mut reader)?)),
             19.. => return Err(error(format!("Failed to decode literal variant {index}"))),
         };
         Ok(literal)
@@ -50,11 +50,11 @@ impl<N: Network> ToBytes for Literal<N> {
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
         type Size = u16;
         match self {
-            Self::Transparent(primitive) => {
+            Self::Address(crate::Identity::New(primitive)) => {
                 (18 as Size).write_le(&mut writer)?;
                 primitive.write_le(writer)
             }
-            Self::Address(primitive) => {
+            Self::Address(crate::Identity::Old(primitive)) => {
                 (0 as Size).write_le(&mut writer)?;
                 primitive.write_le(&mut writer)
             }
@@ -154,7 +154,7 @@ mod tests {
             let private_key = snarkvm_console_account::PrivateKey::<CurrentNetwork>::new(rng)?;
 
             // Address
-            check_bytes(Literal::<CurrentNetwork>::Address(Address::try_from(private_key)?))?;
+            check_bytes(Literal::<CurrentNetwork>::from(Address::try_from(private_key)?))?;
             // Boolean
             check_bytes(Literal::<CurrentNetwork>::Boolean(Boolean::new(Uniform::rand(rng))))?;
             // Field

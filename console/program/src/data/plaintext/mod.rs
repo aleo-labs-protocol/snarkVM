@@ -118,6 +118,12 @@ impl<N: Network> Plaintext<N> {
     }
 }
 
+impl<N: Network> From<crate::Identity<N>> for Plaintext<N> {
+    fn from(value: crate::Identity<N>) -> Self {
+        Self::from(Literal::Address(value))
+    }
+}
+
 impl<N: Network> From<Literal<N>> for Plaintext<N> {
     /// Returns a new `Plaintext` from a `Literal`.
     fn from(literal: Literal<N>) -> Self {

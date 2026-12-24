@@ -91,7 +91,7 @@ impl<N: Network, A: circuit::Aleo<Network = N>> RegistersCircuit<N, A> for Regis
             // If the operand is the program ID, load the program address.
             Operand::ProgramID(program_id) => {
                 return Ok(circuit::Value::Plaintext(circuit::Plaintext::from(circuit::Literal::constant(
-                    Literal::Address(program_id.to_address()?),
+                    Literal::from(program_id.to_address()?),
                 ))));
             }
             // If the operand is the signer, load the value of the signer.

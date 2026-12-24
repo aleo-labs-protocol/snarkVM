@@ -33,7 +33,7 @@ impl<N: Network> Deref for Owner<N, Plaintext<N>> {
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Public(public) => public,
-            Self::Private(Plaintext::Literal(Literal::Address(address), ..)) => address,
+            Self::Private(Plaintext::Literal(Literal::Address(crate::Identity::Old(address)), ..)) => address,
             _ => N::halt("Internal error: plaintext deref corrupted in record owner"),
         }
     }
@@ -55,7 +55,7 @@ impl<N: Network> Owner<N, Plaintext<N>> {
     /// Returns the owner as an `Entry`.
     pub fn to_entry(&self) -> Entry<N, Plaintext<N>> {
         match self {
-            Self::Public(owner) => Entry::Public(Plaintext::from(Literal::Address(*owner))),
+            Self::Public(owner) => Entry::Public(Plaintext::from(Literal::from(*owner))),
             Self::Private(plaintext) => Entry::Private(plaintext.clone()),
         }
     }
@@ -102,7 +102,7 @@ impl<N: Network> Owner<N, Plaintext<N>> {
                 // Return the owner.
                 Ok(Owner::Public(*public))
             }
-            Self::Private(Plaintext::Literal(Literal::Address(address), ..)) => {
+            Self::Private(Plaintext::Literal(Literal::Address(crate::Identity::Old(address)), ..)) => {
                 // Ensure there is exactly one randomizer.
                 ensure!(randomizer.len() == 1, "Expected 1 randomizer, found {}", randomizer.len());
                 // Encrypt the owner.
@@ -133,7 +133,7 @@ impl<N: Network> Owner<N, Ciphertext<N>> {
                 // Decrypt the owner.
                 let owner = Address::from_field(&(ciphertext[0] - randomizer[0]))?;
                 // Return the owner.
-                Ok(Owner::Private(Plaintext::from(Literal::Address(owner))))
+                Ok(Owner::Private(Plaintext::from(Literal::from(owner))))
             }
         }
     }
@@ -151,7 +151,9 @@ impl<N: Network> Display for Owner<N, Plaintext<N>> {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match self {
             Self::Public(owner) => write!(f, "{owner}.public"),
-            Self::Private(Plaintext::Literal(Literal::Address(owner), ..)) => write!(f, "{owner}.private"),
+            Self::Private(Plaintext::Literal(Literal::Address(crate::Identity::Old(owner)), ..)) => {
+                write!(f, "{owner}.private")
+            }
             _ => N::halt("Internal error: plaintext fmt corrupted in record owner"),
         }
     }

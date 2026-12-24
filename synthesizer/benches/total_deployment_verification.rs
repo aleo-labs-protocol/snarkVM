@@ -72,6 +72,7 @@ fn sample_next_block<R: Rng + CryptoRng>(
         ratifications.to_ratifications_root().unwrap(),
         Field::zero(),
         Field::zero(),
+        None,
         metadata,
     )?;
 

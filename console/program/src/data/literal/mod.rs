@@ -30,7 +30,7 @@ mod to_bits;
 mod to_type;
 mod variant;
 
-use crate::{LiteralType, ProgramID, TAddress};
+use crate::{LiteralType, ProgramID, ShortIdentity};
 use snarkvm_console_account::{ComputeKey, PrivateKey, Signature};
 use snarkvm_console_network::Network;
 use snarkvm_console_types::{Boolean, prelude::*};
@@ -42,10 +42,8 @@ use snarkvm_console_types::{Boolean, prelude::*};
 /// explicitly.
 #[derive(Clone)]
 pub enum Literal<N: Network> {
-    /// The Aleo address type.
-    Address(Address<N>),
-    /// A public signing identity with the same program type as a legacy address.
-    Transparent(TAddress),
+    /// An old address or the short form of a new identity.
+    Address(crate::Identity<N>),
     /// The boolean type.
     Boolean(Boolean<N>),
     /// The field type.
@@ -95,10 +93,22 @@ macro_rules! impl_from {
 }
 
 impl_from! {
-    Address Boolean Field Group
+    Boolean Field Group
     I8 I16 I32 I64 I128
     U8 U16 U32 U64 U128
     Scalar
+}
+
+impl<N: Network> From<Address<N>> for Literal<N> {
+    fn from(value: Address<N>) -> Self {
+        Self::from(crate::Identity::Old(value))
+    }
+}
+
+impl<N: Network> From<crate::Identity<N>> for Literal<N> {
+    fn from(value: crate::Identity<N>) -> Self {
+        Self::Address(value)
+    }
 }
 
 impl<N: Network> From<Signature<N>> for Literal<N> {
@@ -109,6 +119,6 @@ impl<N: Network> From<Signature<N>> for Literal<N> {
 
 impl<N: Network> Literal<N> {
     pub fn is_identity_literal(&self) -> bool {
-        matches!(self, Self::Transparent(_))
+        matches!(self, Self::Address(crate::Identity::New(_)))
     }
 }

@@ -80,9 +80,7 @@ impl<N: Network> FinalizeRegisters<N> {
             Operand::Register(register) => register,
             // If the operand is the program ID, load the program address.
             Operand::ProgramID(program_id) => {
-                return Ok(Loaded::Owned(Value::Plaintext(Plaintext::from(Literal::Address(
-                    program_id.to_address()?,
-                )))));
+                return Ok(Loaded::Owned(Value::Plaintext(Plaintext::from(Literal::from(program_id.to_address()?)))));
             }
             Operand::Signer | Operand::Caller => bail!("Caller and signer are unavailable in finalize"),
             // If the operand is the block height, load the block height.
@@ -152,7 +150,7 @@ impl<N: Network> FinalizeRegisters<N> {
                     Some(address) => address,
                     None => bail!("The program owner does not exist for the program '{}'.", stack.program_id()),
                 };
-                return Ok(Loaded::Owned(Value::Plaintext(Plaintext::from(Literal::Address(address)))));
+                return Ok(Loaded::Owned(Value::Plaintext(Plaintext::from(Literal::from(address)))));
             }
             // If the operand is a component checksum, load the checksum of the named component.
             Operand::ComponentChecksum(program_id, name) => {
@@ -463,7 +461,7 @@ mod tests {
 
     #[test]
     fn test_nested_identity_activation_in_finalize() -> Result<()> {
-        use console::account::TAddress;
+        use console::account::ShortIdentity;
         let program = Program::<CurrentNetwork>::from_str(
             "program test_members.aleo;
 struct pair:
@@ -478,7 +476,7 @@ finalize run:
         )?;
         let stack = Stack::new(&Process::load()?, &program)?;
         let legacy = program.id().to_address()?;
-        let short = TAddress::try_from([1; 65])?;
+        let short = ShortIdentity::try_from([1; 65])?;
         let start = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
         for height in [start - 1, start] {
             for (other, expected) in
@@ -534,7 +532,7 @@ finalize run:
         check_loads(&registers, &stack, "9u8", Ok(value("9u8")), Borrows::Neither);
         check_loads(&registers, &stack, "block.height", Ok(value("1u32")), Borrows::Neither);
         let address =
-            Literal::Address(ProgramID::<CurrentNetwork>::from_str("testing.aleo").unwrap().to_address().unwrap());
+            Literal::from(ProgramID::<CurrentNetwork>::from_str("testing.aleo").unwrap().to_address().unwrap());
         check_loads(
             &registers,
             &stack,
@@ -717,6 +715,12 @@ finalize run:
         let v25 = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap();
         let mut registers = registers_at(v25, 0);
         registers.store(&stack, &Register::Locator(0), array.clone()).unwrap();
+        if v25 == u32::MAX {
+            // An unscheduled upgrade stays inactive even at the maximum height.
+            assert!(CurrentNetwork::CONSENSUS_VERSION(v25).unwrap() < ConsensusVersion::V25);
+            assert_eq!(registers.stored_bits().get(), 0);
+            return;
+        }
         assert_eq!(registers.stored_bits().get(), array_bits);
         registers.store(&stack, &Register::Locator(1), boolean.clone()).unwrap();
         assert_eq!(registers.stored_bits().get(), array_bits + boolean_bits);

@@ -166,7 +166,9 @@ mod tests {
     fn test_identity_cannot_be_a_private_record_owner() -> Result<()> {
         let mut bytes = [0; 65];
         bytes[0] = 1;
-        let owner = Plaintext::from(Literal::Transparent(snarkvm_console_account::TAddress::try_from(bytes)?));
+        let owner = Plaintext::from(Literal::Address(crate::Identity::New(
+            snarkvm_console_account::ShortIdentity::try_from(bytes)?,
+        )));
         let record = Record::<CurrentNetwork, Plaintext<CurrentNetwork>> {
             owner: Owner::Private(owner),
             data: IndexMap::new(),

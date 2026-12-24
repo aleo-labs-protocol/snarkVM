@@ -59,7 +59,7 @@ impl<N: Network> Parser for Record<N, Plaintext<N>> {
         let (string, owner) = alt((
             map(pair(Address::parse, tag(".public")), |(owner, _)| Owner::Public(owner)),
             map(pair(Address::parse, tag(".private")), |(owner, _)| {
-                Owner::Private(Plaintext::from(Literal::Address(owner)))
+                Owner::Private(Plaintext::from(Literal::from(owner)))
             }),
         ))(string)?;
         // Parse the "," from the string.

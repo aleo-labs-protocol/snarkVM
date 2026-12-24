@@ -150,7 +150,7 @@ mod tests {
             check_encrypt_and_decrypt::<CurrentNetwork>(view_key, owner, &mut rng)?;
 
             // Private owner.
-            let owner = Owner::Private(Plaintext::from(Literal::Address(address)));
+            let owner = Owner::Private(Plaintext::from(Literal::from(address)));
             check_encrypt_and_decrypt::<CurrentNetwork>(view_key, owner, &mut rng)?;
         }
         Ok(())

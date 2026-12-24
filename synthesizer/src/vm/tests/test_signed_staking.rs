@@ -13,14 +13,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The proof-less staking calls through the VM: `bond_validator`, `bond_public`,
+//! The signed staking calls through the VM: `bond_validator`, `bond_public`,
 //! `unbond_public`, `claim_unbond_public` and `set_validator_state`. Each runs the finalize scope of
 //! the `credits.aleo` function of the same name, so the tests compare it with an execution of that
 //! function, and check the three finalize outcomes and the checks at inclusion.
 
 use super::{
     test_deployment_freeze::{Env, outcome},
-    test_proofless_execution::{
+    test_signed_execution::{
         CreditsCall,
         PRIORITY_FEE,
         TRANSFER_PUBLIC_SPEND,
@@ -35,7 +35,7 @@ use super::{
     *,
 };
 
-use crate::vm::PROOFLESS_EXECUTION_CONSENSUS_VERSION;
+use crate::vm::SIGNED_EXECUTION_CONSENSUS_VERSION;
 
 use snarkvm_ledger_committee::{MIN_DELEGATOR_STAKE, MIN_VALIDATOR_STAKE};
 
@@ -55,7 +55,7 @@ const COMMITTEE_SIZE_KEY: &str = "aleo1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq
 /// The key of `credits.aleo/metadata` that holds the number of delegators.
 const DELEGATORS_KEY: &str = "aleo1qgqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqanmpl0";
 
-/// The compute spend of each proof-less staking call at the proof-less execution version.
+/// The compute spend of each signed staking call at the signed execution version.
 const BOND_VALIDATOR_SPEND: u64 = 4_702;
 const BOND_PUBLIC_SPEND: u64 = 4_102;
 const UNBOND_PUBLIC_SPEND: u64 = 9_397;
@@ -69,8 +69,8 @@ fn account(rng: &mut TestRng) -> (CurrentKey, CurrentAddress) {
     (key, address)
 }
 
-/// Returns a signed proof-less execution of `call` from `key`, valid for ten blocks from the env's next block.
-pub(super) fn proofless_execution(
+/// Returns a signed execution of `call` from `key`, valid for ten blocks from the env's next block.
+pub(super) fn signed_execution(
     env: &Env,
     key: &CurrentKey,
     call: &CurrentCall,
@@ -85,14 +85,14 @@ fn inputs(call: &CurrentCall) -> Vec<String> {
     call.inputs().iter().map(ToString::to_string).collect()
 }
 
-/// Adds a block in which validator 0 transfers each amount to its address, with proof-less executions.
+/// Adds a block in which validator 0 transfers each amount to its address, with signed executions.
 fn fund(env: &Env, amounts: &[(CurrentAddress, u64)], rng: &mut TestRng) {
     let transfers: Vec<_> = amounts
         .iter()
         .enumerate()
         .map(|(salt, (recipient, amount))| {
             let call = CreditsCall::TransferPublic { recipient: *recipient, amount: *amount };
-            proofless_execution(env, &env.keys[0], &call, u8::try_from(salt).unwrap(), rng)
+            signed_execution(env, &env.keys[0], &call, u8::try_from(salt).unwrap(), rng)
         })
         .collect();
     let block = env.add_block(&transfers, rng);
@@ -108,7 +108,7 @@ fn entries(env: &Env, name: &str) -> Vec<(Plaintext<CurrentNetwork>, Value<Curre
 
 /// Returns the committed value of `credits.aleo/{name}[{address}]`.
 pub(super) fn entry(env: &Env, name: &str, address: CurrentAddress) -> Option<Value<CurrentNetwork>> {
-    env.mapping("credits.aleo", name, Plaintext::from(Literal::Address(address)))
+    env.mapping("credits.aleo", name, Plaintext::from(Literal::from(address)))
 }
 
 /// Returns the value that `literal` spells.
@@ -161,7 +161,7 @@ fn state_without_fees(env: &Env, fees: &HashMap<CurrentAddress, u64>) -> Vec<Vec
         let mut mapping: Vec<_> = entries(env, name)
             .into_iter()
             .map(|(key, value)| match (name, &key) {
-                ("account", Plaintext::Literal(Literal::Address(address), _)) => {
+                ("account", Plaintext::Literal(Literal::Address(console::account::Identity::Old(address)), _)) => {
                     let balance = microcredits(&value) + fees.get(address).copied().unwrap_or(0);
                     (key.to_string(), balance.to_string())
                 }
@@ -185,26 +185,26 @@ fn spend(env: &Env, transaction: &Transaction<CurrentNetwork>) -> u64 {
     transaction_compute_spend_in_microcredits(env.vm.process(), transaction, consensus_version).unwrap()
 }
 
-/// Adds a block with a proof-less execution of `call` from `key`, and asserts that it is accepted with the given
+/// Adds a block with a signed execution of `call` from `key`, and asserts that it is accepted with the given
 /// number of finalize operations, the fee debit included. Returns the fee.
 fn accept(env: &Env, key: &CurrentKey, call: &CurrentCall, operations: usize, rng: &mut TestRng) -> u64 {
-    let transaction = proofless_execution(env, key, call, 0, rng);
+    let transaction = signed_execution(env, key, call, 0, rng);
     env.vm.check_transaction(&transaction, None, rng).unwrap();
     let block = env.add_block(std::slice::from_ref(&transaction), rng);
     assert_eq!(outcome(&block, &transaction), "accepted", "{}", call.function_name());
     let confirmed = block.transactions().get(&transaction.id()).unwrap();
-    assert!(matches!(confirmed, ConfirmedTransaction::AcceptedProoflessExecution(0, _, _)));
+    assert!(matches!(confirmed, ConfirmedTransaction::AcceptedSignedExecution(0, _, _)));
     assert_eq!(confirmed.num_finalize(), operations, "{}", call.function_name());
     assert!(env.vm.finalize_store().get_rejected_reason(&transaction.id()).unwrap().is_none());
     total_fee(&transaction)
 }
 
-/// Adds a block with a proof-less execution of `call` from `key`, and asserts that inclusion accepts it and
+/// Adds a block with a signed execution of `call` from `key`, and asserts that inclusion accepts it and
 /// finalize rejects it: only the fee debit persists, and the reason names the `credits.aleo`
 /// function. Returns the fee.
 fn reject(env: &Env, key: &CurrentKey, call: &CurrentCall, rng: &mut TestRng) -> u64 {
     let function = call.function_name();
-    let transaction = proofless_execution(env, key, call, 0, rng);
+    let transaction = signed_execution(env, key, call, 0, rng);
     let fee = total_fee(&transaction);
     env.vm.check_transaction(&transaction, None, rng).unwrap();
     let state_before = state(env);
@@ -212,7 +212,7 @@ fn reject(env: &Env, key: &CurrentKey, call: &CurrentCall, rng: &mut TestRng) ->
     let block = env.add_block(std::slice::from_ref(&transaction), rng);
     assert_eq!(outcome(&block, &transaction), "rejected", "{function}");
     let confirmed = block.transactions().get(&transaction.id()).unwrap();
-    assert!(matches!(confirmed, ConfirmedTransaction::RejectedProoflessExecution(0, _, _)));
+    assert!(matches!(confirmed, ConfirmedTransaction::RejectedSignedExecution(0, _, _)));
     assert_eq!(confirmed.num_finalize(), 1);
     assert_eq!(confirmed.to_unconfirmed_transaction_id().unwrap(), transaction.id());
     // The state is the one before the block, but for the fee.
@@ -242,7 +242,7 @@ fn sample_calls(env: &Env, rng: &mut TestRng) -> [CurrentCall; 5] {
 }
 
 #[test]
-fn test_proofless_staking_compute_spend() {
+fn test_signed_staking_compute_spend() {
     let rng = &mut TestRng::default();
     let (_, address) = account(rng);
     let calls = [
@@ -262,27 +262,24 @@ fn test_proofless_staking_compute_spend() {
     ];
     assert_eq!(spends, expected);
     // Each spend is within the transaction spend limit, so the checks at inclusion accept the call.
-    let limit = consensus_config_value_by_version!(
-        CurrentNetwork,
-        TRANSACTION_SPEND_LIMIT,
-        PROOFLESS_EXECUTION_CONSENSUS_VERSION
-    );
+    let limit =
+        consensus_config_value_by_version!(CurrentNetwork, TRANSACTION_SPEND_LIMIT, SIGNED_EXECUTION_CONSENSUS_VERSION);
     assert!(spends.iter().all(|spend| *spend <= limit.unwrap()));
 }
 
 #[test]
 #[ignore = "slow"]
-fn test_proofless_staking_refused_before_activation() {
+fn test_signed_staking_refused_before_activation() {
     let rng = &mut TestRng::default();
     let env = Env::new(rng);
     env.advance_to(activation_height() - 2, rng);
     let state_before = state(&env);
 
-    // The block builder refuses each proof-less staking call for the block before the activation.
+    // The block builder refuses each signed staking call for the block before the activation.
     let transactions: Vec<_> = sample_calls(&env, rng)
         .into_iter()
         .enumerate()
-        .map(|(salt, call)| proofless_execution(&env, &env.keys[1], &call, u8::try_from(salt).unwrap(), rng))
+        .map(|(salt, call)| signed_execution(&env, &env.keys[1], &call, u8::try_from(salt).unwrap(), rng))
         .collect();
     for transaction in &transactions {
         let error = env.vm.check_transaction(transaction, None, rng).unwrap_err().to_string();
@@ -298,14 +295,14 @@ fn test_proofless_staking_refused_before_activation() {
 
     // The same calls, signed for the activation block, pass the checks at inclusion there.
     for (salt, call) in sample_calls(&env, rng).into_iter().enumerate() {
-        let transaction = proofless_execution(&env, &env.keys[1], &call, u8::try_from(salt).unwrap(), rng);
+        let transaction = signed_execution(&env, &env.keys[1], &call, u8::try_from(salt).unwrap(), rng);
         env.vm.check_transaction(&transaction, None, rng).unwrap();
     }
 }
 
 #[test]
 #[ignore = "slow"]
-fn test_proofless_staking_body_assertions_refused() {
+fn test_signed_staking_body_assertions_refused() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let signer = env.address(1);
@@ -313,7 +310,7 @@ fn test_proofless_staking_body_assertions_refused() {
     let state_before = state(&env);
 
     // One call for each assertion in the bodies of `bond_validator` and `bond_public`. No proof shows that the
-    // body accepts a proof-less execution, so the VM evaluates the body: inclusion refuses the call for the
+    // body accepts a signed execution, so the VM evaluates the body: inclusion refuses the call for the
     // instruction that fails, and a block aborts it.
     let refused = [
         (
@@ -339,7 +336,7 @@ fn test_proofless_staking_body_assertions_refused() {
     ];
     for (call, expected) in refused {
         // The stateless checks do not evaluate the body, so the signer signs the call.
-        let transaction = proofless_execution(&env, &env.keys[1], &call, 0, rng);
+        let transaction = signed_execution(&env, &env.keys[1], &call, 0, rng);
 
         // The checks at inclusion refuse it for the assertion.
         let error = env.vm.check_transaction(&transaction, None, rng).unwrap_err().to_string();
@@ -356,7 +353,7 @@ fn test_proofless_staking_body_assertions_refused() {
 }
 
 /// Two networks with the same staking state. One takes each `credits.aleo` function as an execution
-/// with a proof, the other as a proof-less execution.
+/// with a proof, the other as a signed execution.
 struct Pair {
     executed: Env,
     direct: Env,
@@ -367,27 +364,27 @@ struct Pair {
 
 impl Pair {
     /// Runs the `credits.aleo` function of `call` from `key` in the next block of each network: as an
-    /// execution on one, as a proof-less execution on the other. Asserts that both are accepted with the same
+    /// execution on one, as a signed execution on the other. Asserts that both are accepted with the same
     /// compute spend and the same finalize operations for the call, and leave the same state.
     fn step(&mut self, key: &CurrentKey, call: &CurrentCall, expected_spend: u64, rng: &mut TestRng) {
         let function = call.function_name();
         let payer = Address::try_from(key).unwrap();
         assert_eq!(self.executed.height(), self.direct.height());
         let execution = self.executed.credits(key, function, &inputs(call), rng);
-        let proofless_execution = proofless_execution(&self.direct, key, call, 0, rng);
+        let signed_execution = signed_execution(&self.direct, key, call, 0, rng);
 
-        // The compute spend of the proof-less execution is the one of the execution.
-        assert_eq!(spend(&self.direct, &proofless_execution), spend(&self.executed, &execution), "{function}");
-        assert_eq!(spend(&self.direct, &proofless_execution), expected_spend, "{function}");
+        // The compute spend of the signed execution is the one of the execution.
+        assert_eq!(spend(&self.direct, &signed_execution), spend(&self.executed, &execution), "{function}");
+        assert_eq!(spend(&self.direct, &signed_execution), expected_spend, "{function}");
 
         let executed_block = self.executed.add_block(std::slice::from_ref(&execution), rng);
-        let direct_block = self.direct.add_block(std::slice::from_ref(&proofless_execution), rng);
+        let direct_block = self.direct.add_block(std::slice::from_ref(&signed_execution), rng);
         assert_eq!(outcome(&executed_block, &execution), "accepted", "{function}");
-        assert_eq!(outcome(&direct_block, &proofless_execution), "accepted", "{function}");
+        assert_eq!(outcome(&direct_block, &signed_execution), "accepted", "{function}");
 
-        // An execution debits the fee after the function, and a proof-less execution before the call.
+        // An execution debits the fee after the function, and a signed execution before the call.
         let executed_operations = confirmed_operations(&executed_block, &execution);
-        let direct_operations = confirmed_operations(&direct_block, &proofless_execution);
+        let direct_operations = confirmed_operations(&direct_block, &signed_execution);
         let (executed_fee, executed_action) = executed_operations.split_last().unwrap();
         let (direct_fee, direct_action) = direct_operations.split_first().unwrap();
         // Both fee debits update the public balance of the payer.
@@ -420,7 +417,7 @@ impl Pair {
 
         // The states are the same, once each payer gets its fees back.
         *self.executed_fees.entry(payer).or_default() += *execution.fee_amount().unwrap();
-        *self.direct_fees.entry(payer).or_default() += total_fee(&proofless_execution);
+        *self.direct_fees.entry(payer).or_default() += total_fee(&signed_execution);
         assert_eq!(
             state_without_fees(&self.executed, &self.executed_fees),
             state_without_fees(&self.direct, &self.direct_fees),
@@ -431,14 +428,14 @@ impl Pair {
 
 #[test]
 #[ignore = "slow"]
-fn test_proofless_staking_matches_execution() {
+fn test_signed_staking_matches_execution() {
     let rng = &mut TestRng::default();
     let (validator_key, validator) = account(rng);
     let (_, validator_withdrawal) = account(rng);
     let (delegator_key, delegator) = account(rng);
     let (delegator_withdrawal_key, delegator_withdrawal) = account(rng);
 
-    // Fund the new accounts on both networks, with the same proof-less executions.
+    // Fund the new accounts on both networks, with the same signed executions.
     let funding = [
         (validator, MIN_VALIDATOR_STAKE + 100 * CREDIT),
         (delegator, MIN_DELEGATOR_STAKE + 100 * CREDIT),
@@ -490,7 +487,7 @@ fn test_proofless_staking_matches_execution() {
 
 #[test]
 #[ignore = "slow"]
-fn test_proofless_staking_cycle() {
+fn test_signed_staking_cycle() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let (validator_key, validator) = account(rng);
@@ -504,7 +501,7 @@ fn test_proofless_staking_cycle() {
 
     // Fund the new accounts. The withdrawal address of the delegator gets the fee of one unbond.
     let unbond = CreditsCall::UnbondPublic { staker: delegator, amount: MIN_DELEGATOR_STAKE };
-    let unbond_fee = total_fee(&proofless_execution(&env, &delegator_withdrawal_key, &unbond, 0, rng));
+    let unbond_fee = total_fee(&signed_execution(&env, &delegator_withdrawal_key, &unbond, 0, rng));
     assert_eq!(unbond_fee, 1_000 + 423 + UNBOND_PUBLIC_SPEND + PRIORITY_FEE);
     let funding = [
         (validator, MIN_VALIDATOR_STAKE + CREDIT),
@@ -587,10 +584,10 @@ fn test_proofless_staking_cycle() {
     // At the unbonding height, the withdrawal address cannot pay the fee out of the claim: the checks at
     // inclusion read its balance before the block, so its claim is aborted. The claim of another account
     // is accepted.
-    let unpayable = proofless_execution(&env, &delegator_withdrawal_key, &claim, 0, rng);
+    let unpayable = signed_execution(&env, &delegator_withdrawal_key, &claim, 0, rng);
     let error = env.vm.check_transaction(&unpayable, None, rng).unwrap_err().to_string();
     assert!(error.contains("insufficient public balance"), "{error}");
-    let payable = proofless_execution(&env, &any_key, &claim, 0, rng);
+    let payable = signed_execution(&env, &any_key, &claim, 0, rng);
     let block = env.add_block(&[unpayable.clone(), payable.clone()], rng);
     assert_eq!(block.height(), claim_height);
     assert_eq!(outcome(&block, &unpayable), "aborted");
@@ -617,7 +614,7 @@ fn test_proofless_staking_cycle() {
 
 #[test]
 #[ignore = "slow"]
-fn test_proofless_staking_rejected_and_aborted() {
+fn test_signed_staking_rejected_and_aborted() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let (delegator_key, delegator) = account(rng);
@@ -649,7 +646,7 @@ fn test_proofless_staking_rejected_and_aborted() {
     // The finalize scope reads the balance after the fee debit. A bond of the balance less the fee, plus one
     // microcredit, is rejected. A bond of the balance less the fee is accepted, and leaves a balance of zero.
     let bond = |amount: u64| CreditsCall::BondPublic { validator: env.address(1), withdrawal, amount };
-    let fee = total_fee(&proofless_execution(&env, &delegator_key, &bond(MIN_DELEGATOR_STAKE), 0, rng));
+    let fee = total_fee(&signed_execution(&env, &delegator_key, &bond(MIN_DELEGATOR_STAKE), 0, rng));
     let amount = balance(&env, delegator) - fee + 1;
     assert!(amount > MIN_DELEGATOR_STAKE);
     reject(&env, &delegator_key, &bond(amount), rng);
@@ -661,14 +658,14 @@ fn test_proofless_staking_rejected_and_aborted() {
         value(&format!("{{ validator: {}, microcredits: {amount}u64 }}", env.address(1)))
     );
 
-    // An account that cannot pay the fee: the checks at inclusion refuse the proof-less execution, and the block aborts
+    // An account that cannot pay the fee: the checks at inclusion refuse the signed execution, and the block aborts
     // it, with no write.
     let state_before = state(&env);
     let (poor_key, _) = account(rng);
     let refused = [
-        (proofless_execution(&env, &poor_key, &bond(MIN_DELEGATOR_STAKE), 0, rng), "has no public balance"),
+        (signed_execution(&env, &poor_key, &bond(MIN_DELEGATOR_STAKE), 0, rng), "has no public balance"),
         (
-            proofless_execution(&env, &delegator_key, &CreditsCall::SetValidatorState { is_open: true }, 0, rng),
+            signed_execution(&env, &delegator_key, &CreditsCall::SetValidatorState { is_open: true }, 0, rng),
             "insufficient public balance",
         ),
     ];
@@ -687,7 +684,7 @@ fn test_proofless_staking_rejected_and_aborted() {
 
 #[test]
 #[ignore = "slow"]
-fn test_proofless_execution_bond_validator_within_committee_size() {
+fn test_signed_execution_bond_validator_within_committee_size() {
     let rng = &mut TestRng::default();
     let env = env_before_activation(rng);
     let max_committee_size =
@@ -695,36 +692,47 @@ fn test_proofless_execution_bond_validator_within_committee_size() {
     let bond = |withdrawal, amount| CreditsCall::BondValidator { withdrawal, amount, commission: 0 };
 
     // The genesis validators fund new validators in turn. Each new validator has a withdrawal address.
-    let num_new_validators = max_committee_size + 1 - entries(&env, "committee").len();
+    let num_new_validators = max_committee_size + 2 - entries(&env, "committee").len();
     let validators: Vec<_> = (0..num_new_validators).map(|_| (account(rng), account(rng).1)).collect();
     let transfers: Vec<_> = validators
         .iter()
         .enumerate()
         .map(|(index, ((_, address), _))| {
             let call = CreditsCall::TransferPublic { recipient: *address, amount: MIN_VALIDATOR_STAKE + 2 * CREDIT };
-            proofless_execution(&env, &env.keys[index % env.keys.len()], &call, u8::try_from(index).unwrap(), rng)
+            signed_execution(&env, &env.keys[index % env.keys.len()], &call, u8::try_from(index).unwrap(), rng)
         })
         .collect();
     let block = env.add_block(&transfers, rng);
     assert!(transfers.iter().all(|transfer| outcome(&block, transfer) == "accepted"));
 
-    // All but two of the new validators bond. The committee is then one member short of the maximum size.
-    let bonds: Vec<_> = validators[2..]
+    // All but three of the new validators bond. The committee is then one member short of the maximum size.
+    let bonds: Vec<_> = validators[3..]
         .iter()
-        .map(|((key, _), withdrawal)| proofless_execution(&env, key, &bond(*withdrawal, MIN_VALIDATOR_STAKE), 0, rng))
+        .map(|((key, _), withdrawal)| signed_execution(&env, key, &bond(*withdrawal, MIN_VALIDATOR_STAKE), 0, rng))
         .collect();
     let block = env.add_block(&bonds, rng);
     assert!(bonds.iter().all(|transaction| outcome(&block, transaction) == "accepted"));
     assert_eq!(entries(&env, "committee").len(), max_committee_size - 1);
 
-    // A new validator fills the committee.
+    // Two new validators bond in one block. The first one fills the committee. The second one is rejected with
+    // its fee charged, because the committee that it is compared with holds the first one.
     let ((member_key, member), member_withdrawal) = &validators[0];
-    accept(&env, member_key, &bond(*member_withdrawal, MIN_VALIDATOR_STAKE), 7, rng);
+    let ((late_key, late), late_withdrawal) = &validators[1];
+    let member_bond = signed_execution(&env, member_key, &bond(*member_withdrawal, MIN_VALIDATOR_STAKE), 0, rng);
+    let late_bond = signed_execution(&env, late_key, &bond(*late_withdrawal, MIN_VALIDATOR_STAKE), 0, rng);
+    let late_balance = balance(&env, *late);
+    let block = env.add_block(&[member_bond.clone(), late_bond.clone()], rng);
+    assert_eq!(outcome(&block, &member_bond), "accepted");
+    assert_eq!(outcome(&block, &late_bond), "rejected");
     let committee = entries(&env, "committee");
     assert_eq!(committee.len(), max_committee_size);
+    assert!(entry(&env, "committee", *member).is_some());
+    assert_eq!(entry(&env, "committee", *late), None);
+    assert_eq!(entry(&env, "bonded", *late), None);
+    assert_eq!(balance(&env, *late), late_balance - total_fee(&late_bond));
 
-    // Another new validator is rejected with its fee charged, and the committee is unchanged.
-    let ((outsider_key, outsider), outsider_withdrawal) = &validators[1];
+    // In a later block, another new validator is rejected with its fee charged, and the committee is unchanged.
+    let ((outsider_key, outsider), outsider_withdrawal) = &validators[2];
     reject(&env, outsider_key, &bond(*outsider_withdrawal, MIN_VALIDATOR_STAKE), rng);
     assert_eq!(entries(&env, "committee"), committee);
     assert_eq!(entry(&env, "committee", *outsider), None);

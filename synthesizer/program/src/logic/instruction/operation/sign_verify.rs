@@ -102,8 +102,10 @@ pub fn evaluate_sign_verify<N: Network>(
     message: &Value<N>,
 ) -> Result<bool> {
     match (signature, address) {
-        (Literal::Signature(sig), Literal::Address(owner)) => evaluate_schnorr_verification(sig, owner, message),
-        (Literal::Signature(_), Literal::Transparent(_)) => Ok(false),
+        (Literal::Signature(sig), Literal::Address(console::account::Identity::Old(owner))) => {
+            evaluate_schnorr_verification(sig, owner, message)
+        }
+        (Literal::Signature(_), Literal::Address(console::account::Identity::New(_))) => Ok(false),
         _ => bail!("Expected a signature and an address for sign.verify"),
     }
 }

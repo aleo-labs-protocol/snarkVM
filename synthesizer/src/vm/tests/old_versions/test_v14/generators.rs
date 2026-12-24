@@ -116,7 +116,7 @@ fn test_aleo_generators_migration() {
     // Construct the input with the valid view key derivation.
     let inputs = [
         Value::<CurrentNetwork>::Plaintext(Plaintext::from(Literal::Scalar(*view_key))),
-        Value::<CurrentNetwork>::Plaintext(Plaintext::from(Literal::Address(address))),
+        Value::<CurrentNetwork>::Plaintext(Plaintext::from(Literal::from(address))),
     ];
     // Create the execution transaction.
     let valid_transaction =
@@ -128,7 +128,7 @@ fn test_aleo_generators_migration() {
     let new_address = Address::try_from(&new_private_key).unwrap();
     let inputs = [
         Value::<CurrentNetwork>::Plaintext(Plaintext::from(Literal::Scalar(*view_key))),
-        Value::<CurrentNetwork>::Plaintext(Plaintext::from(Literal::Address(new_address))),
+        Value::<CurrentNetwork>::Plaintext(Plaintext::from(Literal::from(new_address))),
     ];
     assert!(
         vm.execute(&private_key, (&program_id.to_string(), "foo"), inputs.into_iter(), None, 0, None, rng).is_err()
@@ -137,7 +137,7 @@ fn test_aleo_generators_migration() {
     // Create the execution transaction that will fail in finalize.
     let inputs = [
         Value::<CurrentNetwork>::Plaintext(Plaintext::from(Literal::Scalar(*view_key))),
-        Value::<CurrentNetwork>::Plaintext(Plaintext::from(Literal::Address(new_address))),
+        Value::<CurrentNetwork>::Plaintext(Plaintext::from(Literal::from(new_address))),
     ];
     let invalid_transaction =
         vm.execute(&private_key, (&program_id.to_string(), "foo_2"), inputs.into_iter(), None, 0, None, rng).unwrap();

@@ -18,7 +18,7 @@
 use crate::helpers::sample::{byte_array, has_cached_bits, sample_finalize_registers, shared_process};
 
 use console::{
-    account::{P521SigningKey, p521_builtin_public_key, sign_p521_builtin_call},
+    account::{IdentitySignature, IdentitySigningKey, P521SigningKey, ReceiveHash, p521_builtin_public_key},
     network::MainnetV0,
     prelude::*,
     program::{Argument, Future, Identifier, Literal, Plaintext, ProgramID, Register, Value},
@@ -107,21 +107,22 @@ fn test_ecdsa_p521_sha512_hashes_raw_bits_of_any_plaintext() -> Result<()> {
 }
 
 #[test]
-fn test_ecdsa_p521_sha512_verifies_t_address_transcript() -> Result<()> {
+fn test_ecdsa_p521_sha512_verifies_short_identity_transcript() -> Result<()> {
     let mut scalar = [0u8; 66];
     scalar[65] = 1;
     let key = P521SigningKey::from_slice(&scalar)?;
     let public_key = p521_builtin_public_key(&key);
     let body = b"123400";
-    let signature = sign_p521_builtin_call(&key, body)?;
+    let envelope = IdentitySignature::sign_builtin(IdentitySigningKey::P521(&key), ReceiveHash::ZERO_TAG, body)?;
+    let (_, _, signature) = envelope.parts();
     // BLAKE2b-512 with Aleo_Sig_BuiltIn personalization over the public-only identity and body.
     let transcript = hex::decode(
         "eb50a735b3c65217a44276315509620804016875617445e98136689158e4a1a489588b32884f0d65225ca605707522d8699f30dcd46516842b7ef2372caf8ba0",
     )?;
     let message_type = format!("[u8; {}u32]", transcript.len());
 
-    assert!(finalize(&message_type, &signature, &public_key, byte_array(&transcript))?);
-    assert!(!finalize("[u8; 6u32]", &signature, &public_key, byte_array(body))?);
+    assert!(finalize(&message_type, signature, &public_key, byte_array(&transcript))?);
+    assert!(!finalize("[u8; 6u32]", signature, &public_key, byte_array(body))?);
     Ok(())
 }
 
