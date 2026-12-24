@@ -164,14 +164,13 @@ mod tests {
         let mut members = legacy.members().clone();
         members.insert(Identity::New(t), (MIN_VALIDATOR_STAKE, false, 0));
         members.insert(Identity::New(p521), (MIN_VALIDATOR_STAKE, true, 1));
-        let typed = Committee::new_typed(2, members);
+        let typed = Committee::new_typed(2, members)?;
         assert_eq!(legacy.to_bytes_le()?[0], 1);
-        let typed = typed?;
         assert_ne!(typed.id(), legacy.id());
         assert_eq!(typed.to_id()?, typed.id());
-        assert!(typed.contains_validator_identity(&Identity::New(t))?);
-        assert!(typed.contains_validator_identity(&Identity::New(p521))?);
-        assert!(!legacy.contains_validator_identity(&Identity::New(p521))?);
+        assert!(typed.is_committee_member(Identity::New(t)));
+        assert!(typed.is_committee_member(Identity::New(p521)));
+        assert!(!legacy.is_committee_member(Identity::New(p521)));
         let bytes = typed.to_bytes_le()?;
         let mut expected = vec![2];
         typed.id().write_le(&mut expected)?;
