@@ -21,7 +21,7 @@ default = [ "indexmap/rayon" ]
 # Stores `Field::one()` as the state root at height 0; enabled through `snarkvm-ledger`'s `dev-network`.
 dev_genesis_state_root = [ ]
 metrics = [ "dep:snarkvm-metrics" ]
-rocks = [ "dep:rocksdb", "dep:smallvec" ]
+rocks = [ "dep:blake2b_simd", "dep:rocksdb", "dep:smallvec" ]
 
 [dependencies.snarkvm-metrics]
 workspace = true
@@ -63,6 +63,10 @@ workspace = true
 
 [dependencies.bincode]
 workspace = true
+
+[dependencies.blake2b_simd]
+workspace = true
+optional = true
 
 [dependencies.indexmap]
 workspace = true

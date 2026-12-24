@@ -824,8 +824,11 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         };
         timing_event!("Initialize genesis");
 
-        // The ledger is built only after the checks below, so a failed check does not write the block tree
-        // back to its cache file. Opening the store tries to remove that file, so the next start rebuilds the tree.
+        // The ledger is built only after the checks below, in this function, so one of them that fails does
+        // not write the block tree back to its cache file. Opening the store tries to remove that file, so
+        // the next start rebuilds the tree. The checks of the callers come after the ledger is built: a load
+        // that fails one of them drops the ledger, and that drop caches the block tree again, and the record
+        // commitments tree if it is ready.
 
         // Ensure that the greatest stored height matches that of the block tree.
         let tree_derived_block_height = vm.block_store().current_block_height();
@@ -1047,6 +1050,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         self.vm.block_store().backup_database(path).map_err(|err| anyhow!(err))
     }
 
+    /// Caches the block tree and, if it is ready, the record commitments tree, each in its own file in the
+    /// ledger directory, from which the next load takes them.
     #[cfg(feature = "rocks")]
     pub fn cache_block_tree(&self) -> Result<()> {
         self.vm.block_store().cache_block_tree()
@@ -1333,14 +1338,14 @@ impl<N: Network, C: ConsensusStorage<N>> Drop for InnerLedger<N, C> {
         // The thread holds a clone of the block store, so it ends before the store is used below.
         self.commitments_build.stop_and_join();
 
-        // Cache the block tree in order to speed up the next startup; this operation
-        // is guaranteed to conclude as long as the destructors are allowed to run
-        // (a clean shutdown, panic = "unwind", an explicit call to `drop`, etc.).
+        // Cache the block tree and the record commitments tree in order to speed up the next
+        // startup; this operation is guaranteed to conclude as long as the destructors are
+        // allowed to run (a clean shutdown, panic = "unwind", an explicit call to `drop`, etc.).
         // At the moment this code is executed, the Ledger is guaranteed to be owned
         // exclusively by this method, so no other activity may interrupt it.
         #[cfg(feature = "rocks")]
         if let Err(e) = self.vm.block_store().cache_block_tree() {
-            error!("Couldn't cache the block tree: {e}");
+            error!("Couldn't cache the block tree or the record commitments tree: {e}");
         }
     }
 }
