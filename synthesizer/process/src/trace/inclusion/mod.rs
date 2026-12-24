@@ -572,6 +572,12 @@ mod tests {
     /// variable indexes and coefficients, but no values.
     const INCLUSION_V2_R1CS_DIGEST: &str = "b1e8ae4b62c2721e67efa46ddcaf10c48d14112e89b39d24032f3a166d87fc32";
 
+    /// Returns the hex of the structural digest of the constraint system of `sample`.
+    fn r1cs_digest(sample: &InclusionV2Assignment<CurrentNetwork>) -> Result<String> {
+        let digest = sample.to_circuit_r1cs::<AleoV0>()?.structural_digest(0, 0, 0);
+        Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
     /// Locks the size and the structure of the inclusion V2 circuit. The circuit must fit Varuna's 2^16 constraint
     /// and variable domains.
     ///
@@ -585,9 +591,7 @@ mod tests {
         let rng = &mut TestRng::default();
         for (num_leaves, leaf_index, is_global) in [(1, 0, true), (5, 3, true), (6, 5, false)] {
             let sample = sample_v2_assignment(num_leaves, leaf_index, is_global, rng)?;
-            let digest = sample.to_circuit_r1cs::<AleoV0>()?.structural_digest(0, 0, 0);
-            let digest = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-            assert_eq!(digest, INCLUSION_V2_R1CS_DIGEST, "R1CS digest");
+            assert_eq!(r1cs_digest(&sample)?, INCLUSION_V2_R1CS_DIGEST, "R1CS digest");
             let assignment = sample.to_circuit_assignment::<AleoV0>()?;
             assert!(is_satisfied(&assignment));
             let num_public = assignment.num_public();
@@ -630,7 +634,8 @@ mod tests {
     /// The keys are indexed from one sample: a global record in a tree of one leaf, with the upgrade check passed at
     /// an upgrade leaf index of zero. A proof of any other witness verifies against them only if its constraint
     /// system is the same. It is for a local spend with the check failed at the largest upgrade leaf index, a global
-    /// spend at a leaf index above 2^31, and the testnet circuit.
+    /// spend at a leaf index above 2^31, and the testnet circuit. The two spends also have the structural digest of
+    /// the key sample.
     #[test]
     fn test_inclusion_v2_r1cs_is_witness_independent() -> Result<()> {
         let rng = &mut TestRng::default();
@@ -651,8 +656,9 @@ mod tests {
             *local_tree.root(),
             false,
             u32::MAX,
-        )?
-        .to_circuit_assignment::<AleoV0>()?;
+        )?;
+        assert_eq!(r1cs_digest(&local)?, INCLUSION_V2_R1CS_DIGEST, "R1CS digest");
+        let local = local.to_circuit_assignment::<AleoV0>()?;
         assert!(is_satisfied(&local));
         compare_constraints(&key_sample, &local)?;
 
@@ -661,8 +667,9 @@ mod tests {
         let (path, root) = sample_commitments_path(commitment, 0x8000_0005, rng)?;
         let (gamma, serial_number) = sample_serial_number(commitment, rng)?;
         let high =
-            InclusionV2Assignment::new_global(path, commitment, gamma, serial_number, root, Field::rand(rng), true, 7)
-                .to_circuit_assignment::<AleoV0>()?;
+            InclusionV2Assignment::new_global(path, commitment, gamma, serial_number, root, Field::rand(rng), true, 7);
+        assert_eq!(r1cs_digest(&high)?, INCLUSION_V2_R1CS_DIGEST, "R1CS digest");
+        let high = high.to_circuit_assignment::<AleoV0>()?;
         assert!(is_satisfied(&high));
         compare_constraints(&key_sample, &high)?;
 
@@ -922,13 +929,21 @@ mod tests {
         assert!(!accepts(local_path, (root, local_root), true)?);
 
         // Another commitment with the path of commitment 3 is in neither tree.
-        let outsider = |path: CommitmentsPath<CurrentNetwork>, is_global: bool| {
-            let commitment = Field::rand(&mut TestRng::default());
-            let (gamma, serial_number) = sample_serial_number(commitment, &mut TestRng::default())?;
-            let assignment =
-                InclusionV2Assignment::new_global(path, commitment, gamma, serial_number, root, local_root, true, 0);
+        let outsider = |is_global: bool, rng: &mut TestRng| {
+            let commitment = Field::rand(rng);
+            ensure!(!commitments.contains(&commitment), "The sampled commitment is in a tree");
+            let (gamma, serial_number) = sample_serial_number(commitment, rng)?;
             let assignment = match is_global {
-                true => assignment,
+                true => InclusionV2Assignment::new_global(
+                    global.prove(3, &leaves[3])?,
+                    commitment,
+                    gamma,
+                    serial_number,
+                    root,
+                    local_root,
+                    true,
+                    0,
+                ),
                 false => InclusionV2Assignment::new_local(
                     &local.prove(2, &leaves[3])?,
                     commitment,
@@ -942,8 +957,8 @@ mod tests {
             };
             Ok::<_, Error>(synthesize(&assignment)?.1)
         };
-        assert!(!outsider(global.prove(3, &leaves[3])?, true)?);
-        assert!(!outsider(global.prove(3, &leaves[3])?, false)?);
+        assert!(!outsider(true, rng)?);
+        assert!(!outsider(false, rng)?);
         Ok(())
     }
 
@@ -1032,7 +1047,9 @@ mod tests {
         let local = CurrentNetwork::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&leaves)?;
         let commitments_root = Field::rand(rng);
 
-        // Flags that the upgrade check of a global record at any leaf index would reject.
+        // The upgrade check of a global record rejects `(true, u32::MAX)` at every leaf index below `u32::MAX`, and
+        // `(false, 0)` at every leaf index. It accepts `(true, 0)`, the pair of a transition outside `credits.aleo`, at
+        // every leaf index.
         for (is_record_leaf_index_reached, upgrade_leaf_index) in [(true, u32::MAX), (false, 0), (true, 0)] {
             for index in 0..commitments.len() {
                 let (gamma, serial_number) = sample_serial_number(commitments[index], rng)?;
@@ -1137,9 +1154,9 @@ mod tests {
         Ok(())
     }
 
-    /// Returns the variables of `assignment`, other than the constant one, whose value plus one leaves satisfied every
-    /// constraint that mentions them. Every variable must be in a constraint. A free private variable must be the
-    /// inverse witness of the check that the walk reaches `root`.
+    /// Returns the variables of `assignment`, other than the constant one, whose value plus one or minus one leaves
+    /// satisfied every constraint that mentions them. Every variable must be in a constraint. A free private variable
+    /// must be the inverse witness of the check that the walk reaches `root`.
     fn free_variables(
         assignment: &circuit::Assignment<<CurrentNetwork as Environment>::Field>,
         root: Field<CurrentNetwork>,
@@ -1182,15 +1199,18 @@ mod tests {
                 Index::Public(i) => public[i] += delta,
                 Index::Private(i) => private[i] += delta,
             };
-            bump(&mut public, &mut private, F::one());
-            let evaluate = |row: &[(F, Index)]| {
-                row.iter().fold(F::zero(), |sum, (coefficient, index)| match index {
-                    Index::Public(i) => sum + *coefficient * public[*i],
-                    Index::Private(i) => sum + *coefficient * private[*i],
-                })
-            };
-            let is_free = uses(&index).iter().all(|&i| evaluate(&cs.a[i]) * evaluate(&cs.b[i]) == evaluate(&cs.c[i]));
-            bump(&mut public, &mut private, -F::one());
+            let mut is_free = false;
+            for delta in [F::one(), -F::one()] {
+                bump(&mut public, &mut private, delta);
+                let evaluate = |row: &[(F, Index)]| {
+                    row.iter().fold(F::zero(), |sum, (coefficient, index)| match index {
+                        Index::Public(i) => sum + *coefficient * public[*i],
+                        Index::Private(i) => sum + *coefficient * private[*i],
+                    })
+                };
+                is_free |= uses(&index).iter().all(|&i| evaluate(&cs.a[i]) * evaluate(&cs.b[i]) == evaluate(&cs.c[i]));
+                bump(&mut public, &mut private, -delta);
+            }
             if !is_free {
                 continue;
             }
@@ -1226,6 +1246,11 @@ mod tests {
     ///   root of a local spend. `Field::ternary` enforces `is_global * (commitments_root - local_commitments_root) =
     ///   root - local_commitments_root`, in which the unselected root cancels. The verifier fixes both roots.
     ///
+    /// The test moves each variable up by one and down by one, and a variable is bound if both moves leave a constraint
+    /// unsatisfied. Every `Boolean` carries `(1 - b) * b = 0`, so a set bit that moves up fails that constraint
+    /// whatever else reads it. The move down flips a set bit, and the move up flips a clear bit. The samples have odd
+    /// and even leaf indexes.
+    ///
     /// The test changes one variable at a time, so it shows only that each variable is bound by its own constraints.
     /// It does not show soundness: a prover who changes several variables together, for example a sibling of a local
     /// spend above `LOCAL_COMMITMENTS_DEPTH` and the nodes it reaches, may still satisfy the circuit, as
@@ -1245,7 +1270,7 @@ mod tests {
         let local = sample_v2_assignment(6, 5, false, rng)?.to_circuit_assignment::<AleoV0>()?;
         let local_root = Field::new(local.public_inputs()[2].value());
         for (name, (assignment, root, is_global)) in [
-            ("credits.aleo/transfer_private", global("credits.aleo", "transfer_private", upgrade_leaf_index + 5, rng)?),
+            ("credits.aleo/transfer_private", global("credits.aleo", "transfer_private", upgrade_leaf_index + 6, rng)?),
             ("credits.aleo/upgrade", global("credits.aleo", "upgrade", upgrade_leaf_index - 5, rng)?),
             ("token.aleo/transfer", global("token.aleo", "transfer", 3, rng)?),
             ("local", (local, local_root, false)),
@@ -1295,8 +1320,6 @@ mod tests {
         Ok(())
     }
 
-    /// Every record output of the earlier transitions of an execution can be spent, from every position of the local
-    /// commitments tree, against the local commitments root the verifier computes for the spending transition.
     /// A local spend cannot prove a record at a padding position of a partly filled local tree. The path of the last
     /// record is moved to the position after it, with that record's leaf hash as its sibling at level 0.
     #[test]
@@ -1329,6 +1352,8 @@ mod tests {
         Ok(())
     }
 
+    /// Every record output of the earlier transitions of an execution can be spent, from every position of the local
+    /// commitments tree, against the local commitments root the verifier computes for the spending transition.
     #[test]
     fn test_local_spends() -> Result<()> {
         let rng = &mut TestRng::default();
