@@ -414,11 +414,8 @@ mod tests {
 
     type CurrentNetwork = console::network::MainnetV0;
 
-    /// Checks that each validator with more than 0.5% of the stake leads a number of rounds close to its stake share.
+    /// Checks that each validator leads a number of rounds close to its stake share.
     fn check_leader_distribution(committee: Committee<CurrentNetwork>, num_rounds: u64) {
-        // Set the maximum error of a leader count from its target, in standard deviations.
-        const MAX_STANDARD_DEVIATIONS: f64 = 6.0;
-
         // Initialize a tracker for the leaders.
         let leaders = Arc::new(RwLock::new(IndexMap::<Address<CurrentNetwork>, i64>::new()));
         // Iterate through the rounds.
@@ -429,7 +426,9 @@ mod tests {
             leaders.write().entry(leader).or_default().add_assign(1);
         });
         let leaders = leaders.read();
-        // Ensure the leader distribution is uniform.
+        // Set the maximum error of a leader count from its target, in standard deviations.
+        const MAX_STANDARD_DEVIATIONS: f64 = 6.0;
+        // Ensure each leader count is close to its target.
         for (i, (address, (stake, _, _))) in committee.members.iter().enumerate() {
             // Get the leader count for the validator.
             let leader_count = leaders.get(address).copied().unwrap_or_default();
@@ -439,20 +438,22 @@ mod tests {
             let leader_percent = (leader_count as f64 / num_rounds as f64) * 100f64;
             // Compute the error percentage from the target.
             let error_percent = (leader_percent - target_percent) / target_percent * 100f64;
-            // Compute the standard deviation of a binomial leader count, as a percentage of the target.
-            let deviation_percent = ((100f64 - target_percent) / (target_percent * num_rounds as f64)).sqrt() * 100f64;
+            // Compute the target leader count.
+            let target_count = target_percent / 100f64 * num_rounds as f64;
+            // Compute the standard deviation of a binomial leader count.
+            let standard_deviation = (target_count * (1f64 - target_percent / 100f64)).sqrt();
             // Compute the error from the target in standard deviations.
-            let error_deviations = error_percent / deviation_percent;
+            let error_deviations = (leader_count as f64 - target_count) / standard_deviation;
 
             // Print the results.
             let stake = stake / 1_000_000; // credits
-            println!("{i}: {stake}, {leader_count}, {target_percent:.3}%, {leader_percent:.3}%, {error_percent:.2}%");
-            if target_percent > 0.5 {
-                assert!(
-                    error_deviations.abs() < MAX_STANDARD_DEVIATIONS,
-                    "Validator {i} is {error_deviations:.2} standard deviations from its target"
-                );
-            }
+            println!(
+                "{i}: {stake}, {leader_count}, {target_percent:.3}%, {leader_percent:.3}%, {error_percent:.2}%, {error_deviations:.2}"
+            );
+            assert!(
+                error_deviations.abs() < MAX_STANDARD_DEVIATIONS,
+                "Validator {i} is {error_deviations:.2} standard deviations from its target"
+            );
         }
     }
 
