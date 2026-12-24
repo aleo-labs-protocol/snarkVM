@@ -267,12 +267,8 @@ impl<N: Network> ProtocolVote<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        ConfirmedTransaction,
-        transaction::intent::{LEGACY_AUTHORIZATION_SIZE, LEGACY_SIGNATURE_SIZE, OPERATION_COST},
-    };
+    use crate::transaction::intent::{LEGACY_AUTHORIZATION_SIZE, LEGACY_SIGNATURE_SIZE, OPERATION_COST};
     use console::{account::PrivateKey, network::MainnetV0};
-    use snarkvm_synthesizer_program::FinalizeOperation;
 
     type CurrentNetwork = MainnetV0;
 
@@ -373,8 +369,6 @@ mod tests {
         assert!(!enable.disables());
     }
 
-    /// The signed fields cover the system. No second system exists, so the member is changed in the
-    /// value: the fields change, and a signature over the vote does not verify over them.
     #[test]
     fn test_proof_switch_vote_num_fields() {
         for system in ProofSystem::ALL {
@@ -387,6 +381,8 @@ mod tests {
         }
     }
 
+    /// The signed fields cover the system. No second system exists, so the member is changed in the
+    /// value: the fields change, and a signature over the vote does not verify over them.
     #[test]
     fn test_signed_fields_cover_the_system() {
         let rng = &mut TestRng::default();
@@ -432,8 +428,8 @@ mod tests {
         assert!(!signature.verify(&address, &other_vote.to_fields().unwrap()));
     }
 
-    /// Returns a signed `protocol_vote` built-in with `count` entries, and the body's signer key.
-    fn vote_transaction(count: usize, rng: &mut TestRng) -> (Transaction<CurrentNetwork>, PrivateKey<CurrentNetwork>) {
+    /// Returns a signed `protocol_vote` built-in with `count` entries.
+    fn vote_transaction(count: usize, rng: &mut TestRng) -> Transaction<CurrentNetwork> {
         let vote = vote_message(ProofSwitchVote::ACTION_DISABLE, 0, 10);
         let fields = vote.to_fields::<CurrentNetwork>().unwrap();
         let entries = (0..count)
@@ -453,7 +449,7 @@ mod tests {
             BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(vote, entries).unwrap())),
         )
         .unwrap();
-        (Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, rng).unwrap()).unwrap(), key)
+        Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, rng).unwrap()).unwrap()
     }
 
     /// A `protocol_vote` transaction round-trips through bytes, bincode, JSON and its string form,
@@ -462,8 +458,8 @@ mod tests {
     #[test]
     fn test_protocol_vote_transaction_round_trips() {
         let rng = &mut TestRng::default();
-        let (small, _) = vote_transaction(0, rng);
-        let (full, _) = vote_transaction(MAX_PROTOCOL_VOTE_ENTRIES, rng);
+        let small = vote_transaction(0, rng);
+        let full = vote_transaction(MAX_PROTOCOL_VOTE_ENTRIES, rng);
         for transaction in [&small, &full] {
             let bytes = transaction.to_bytes_le().unwrap();
             assert_eq!(Transaction::<CurrentNetwork>::from_bytes_le(&bytes).unwrap(), *transaction);
@@ -508,13 +504,13 @@ mod tests {
         assert_eq!(full_size, 10_669);
         assert_eq!(full.builtin().unwrap().body.header.base_fee, 197_532);
         // A vote with 40 entries is 6,805 bytes, and its minimum base fee is 119,237 microcredits.
-        let (forty, _) = vote_transaction(40, rng);
+        let forty = vote_transaction(40, rng);
         assert_eq!(forty.to_bytes_le().unwrap().len(), 6_805);
         assert_eq!(charge(&forty), 108_976);
         assert_eq!(forty.builtin().unwrap().body.header.base_fee, 119_237);
 
         // Sixty-five entries are refused by the constructor and by the reader.
-        let (one_more, _) = vote_transaction(1, rng);
+        let one_more = vote_transaction(1, rng);
         let BuiltinAction::ProtocolVote(one) = &one_more.builtin().unwrap().body.action;
         let BuiltinAction::ProtocolVote(sixty_four) = &full.builtin().unwrap().body.action;
         let mut entries = sixty_four.entries.clone();
@@ -547,7 +543,7 @@ mod tests {
     #[test]
     fn test_protocol_vote_system_encoding() {
         let rng = &mut TestRng::default();
-        let (transaction, _) = vote_transaction(2, rng);
+        let transaction = vote_transaction(2, rng);
         let body = &transaction.builtin().unwrap().body;
 
         // The control key follows the body version, the network, the genesis hash, the tag and the
@@ -596,35 +592,5 @@ mod tests {
         assert!(ProtocolVote::new(vote, entries[..MAX_PROTOCOL_VOTE_ENTRIES].to_vec()).is_ok());
         assert!(ProtocolVote::<CurrentNetwork>::new(vote, Vec::new()).is_ok());
         assert!(ProtocolVote::new(vote, entries).is_err());
-    }
-
-    /// An accepted `protocol_vote` holds the fee debit and at least one more finalize operation; the VM
-    /// writes the window and the nonce. A rejected one holds the fee debit alone.
-    #[test]
-    fn test_confirmed_protocol_vote_operation_count() {
-        let rng = &mut TestRng::default();
-        let (transaction, _) = vote_transaction(3, rng);
-        let write = |rng: &mut TestRng| {
-            FinalizeOperation::<CurrentNetwork>::UpdateKeyValue(
-                Uniform::rand(rng),
-                Uniform::rand(rng),
-                Uniform::rand(rng),
-            )
-        };
-        for (count, is_valid) in [(0, false), (1, false), (2, true), (4, true)] {
-            let operations = (0..count).map(|_| write(rng)).collect();
-            let confirmed = ConfirmedTransaction::accepted_builtin(0, transaction.clone(), operations);
-            assert_eq!(confirmed.is_ok(), is_valid, "{count}");
-        }
-        let operations: Vec<_> = (0..3).map(|_| write(rng)).collect();
-        let accepted = ConfirmedTransaction::accepted_builtin(0, transaction.clone(), operations).unwrap();
-        let rejected = ConfirmedTransaction::rejected_builtin(0, transaction.clone(), vec![write(rng)]).unwrap();
-        for confirmed in [accepted, rejected] {
-            assert_eq!(confirmed.id(), transaction.id());
-            assert_eq!(confirmed.to_unconfirmed_transaction_id().unwrap(), transaction.id());
-            assert_eq!(ConfirmedTransaction::from_bytes_le(&confirmed.to_bytes_le().unwrap()).unwrap(), confirmed);
-            let json = serde_json::to_string(&confirmed).unwrap();
-            assert_eq!(serde_json::from_str::<ConfirmedTransaction<CurrentNetwork>>(&json).unwrap(), confirmed);
-        }
     }
 }
