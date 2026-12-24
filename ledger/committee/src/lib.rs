@@ -132,14 +132,6 @@ impl<N: Network> Committee<N> {
         self.members.keys().any(|id| matches!(id, Identity::New(_)))
     }
 
-    pub fn is_legacy_signer(&self, address: Address<N>) -> bool {
-        self.is_committee_member(address)
-    }
-
-    pub fn contains_validator_identity(&self, identity: &Identity<N>) -> Result<bool> {
-        Ok(self.members.contains_key(identity))
-    }
-
     pub fn num_members(&self) -> usize {
         self.members.len()
     }
