@@ -110,46 +110,29 @@ fn switch_nonce(env: &Env) -> u64 {
     }
 }
 
-/// Writes `freeze[1u8]` directly into committed state, bypassing the vote.
-fn write_switch(env: &Env, start: u32, end: u32) {
-    env.vm
-        .finalize_store()
-        .insert_key_value(
-            protocol_controls_program_id::<CurrentNetwork>(),
-            Identifier::from_str(FREEZE_MAPPING).unwrap(),
-            key_1u8(),
-            FreezeWindow { start, end }.to_value().unwrap(),
-        )
-        .unwrap();
-}
-
-/// Writes `freeze[0u8]` directly into committed state, over a value that is already there.
-fn overwrite_freeze(env: &Env, start: u32, end: u32) {
+/// Writes `freeze[key]` directly into committed state, bypassing every vote. It sets the key, or
+/// replaces the value that is already there.
+fn write_window(env: &Env, key: u8, window: FreezeWindow) {
     env.vm
         .finalize_store()
         .update_key_value(
             protocol_controls_program_id::<CurrentNetwork>(),
             Identifier::from_str(FREEZE_MAPPING).unwrap(),
-            control_key(DEPLOYMENT_FREEZE_KEY),
-            FreezeWindow { start, end }.to_value().unwrap(),
+            control_key(key),
+            window.to_value().unwrap(),
         )
         .unwrap();
 }
 
 /// Writes `freeze[key]` and `nonce[key]` directly into committed state, bypassing every vote.
 fn write_control(env: &Env, key: u8, window: FreezeWindow, nonce: u64) {
-    let store = env.vm.finalize_store();
+    write_window(env, key, window);
     let program_id = protocol_controls_program_id::<CurrentNetwork>();
     let nonce = Value::from(Plaintext::from(Literal::U64(U64::new(nonce))));
-    store
-        .update_key_value(
-            program_id,
-            Identifier::from_str(FREEZE_MAPPING).unwrap(),
-            control_key(key),
-            window.to_value().unwrap(),
-        )
+    env.vm
+        .finalize_store()
+        .update_key_value(program_id, Identifier::from_str(NONCE_MAPPING).unwrap(), control_key(key), nonce)
         .unwrap();
-    store.update_key_value(program_id, Identifier::from_str(NONCE_MAPPING).unwrap(), control_key(key), nonce).unwrap();
 }
 
 /// Reads the committed `freeze[key]` and `nonce[key]`.
@@ -265,6 +248,21 @@ fn unproven_transfer(env: &Env, index: usize, rng: &mut TestRng) -> Transaction<
 fn proven_transfer(env: &Env, index: usize, rng: &mut TestRng) -> Transaction<CurrentNetwork> {
     let address = env.address(index).to_string();
     env.credits(&env.keys[index], "transfer_public", &[address, "1u64".to_string()], rng)
+}
+
+/// Returns a `fee_public` of `amount` microcredits from validator `index`, with a proof, for the
+/// deployment or execution with the ID `id`.
+fn proved_fee(
+    env: &Env,
+    index: usize,
+    amount: u64,
+    id: Field<CurrentNetwork>,
+    rng: &mut TestRng,
+) -> Fee<CurrentNetwork> {
+    let fee = env.vm.authorize_fee_public(&env.keys[index], amount, 0, id, rng).unwrap();
+    let fee = crate::vm::test_helpers::prove_fee_authorization(&env.vm, fee, rng).unwrap();
+    assert!(fee.proof().is_some() && !fee.is_fee_private());
+    fee
 }
 
 /// Returns a signed `transfer_public` of 1 microcredit from validator `index` to itself.
@@ -531,10 +529,7 @@ fn test_proof_switch_consensus_rule() {
     // too: its fee proof is never checked, so its payer is not charged.
     let proof_fee_execution = {
         let execution = proven_transfer(&env, 1, rng).execution().unwrap().clone();
-        let fee =
-            env.vm.authorize_fee_public(&env.keys[1], 10_000, 0, execution.to_execution_id().unwrap(), rng).unwrap();
-        let fee = crate::vm::test_helpers::prove_fee_authorization(&env.vm, fee, rng).unwrap();
-        assert!(fee.proof().is_some() && !fee.is_fee_private());
+        let fee = proved_fee(&env, 1, 10_000, execution.to_execution_id().unwrap(), rng);
         Transaction::from_execution(execution, Some(fee)).unwrap()
     };
     let error = env.vm.check_disabled_execution_cheap(&proof_fee_execution, consensus_version).unwrap_err().to_string();
@@ -575,12 +570,7 @@ fn test_proof_switch_consensus_rule() {
         assert!(error.contains("accepts execution") && error.contains("while proofs are disabled"), "{error}");
     }
     // A block that rejects an execution with a proof fee is refused before the fee proof would be checked.
-    let proof_fee = env
-        .vm
-        .authorize_fee_public(&env.keys[3], 10_000, 0, unproven.execution().unwrap().to_execution_id().unwrap(), rng)
-        .unwrap();
-    let proof_fee = crate::vm::test_helpers::prove_fee_authorization(&env.vm, proof_fee, rng).unwrap();
-    assert!(proof_fee.proof().is_some());
+    let proof_fee = proved_fee(&env, 3, 10_000, unproven.execution().unwrap().to_execution_id().unwrap(), rng);
     let forged = ConfirmedTransaction::rejected_execute(
         0,
         Transaction::from_fee(proof_fee).unwrap(),
@@ -687,7 +677,7 @@ fn test_proof_switch_and_deployment_freeze_coexist() {
     assert_eq!(block.height(), start + 4);
     assert_eq!(outcome(&block, &deployment), "accepted");
     assert_eq!(switch_nonce(&env), 3);
-    overwrite_freeze(&env, start + 5, start + 7);
+    write_window(&env, DEPLOYMENT_FREEZE_KEY, FreezeWindow { start: start + 5, end: start + 7 });
     for _ in 0..3 {
         let execution = proven_transfer(&env, 3, rng);
         let deployment = env.deploy(0, &format!("proof_switch_coexist_{}", env.height()), rng);
@@ -726,7 +716,7 @@ fn test_proof_switch_activation() {
     assert_eq!(switch_nonce(&env), 0);
 
     // A switch written into the mappings before the version is ignored until the version starts.
-    write_switch(&env, 0, u32::MAX);
+    write_window(&env, ProofSystem::Varuna.control_key(), FreezeWindow { start: 0, end: u32::MAX });
     assert!(!env.vm.are_proofs_disabled_at(activation_height() - 1).unwrap());
     assert!(env.vm.are_proofs_disabled_at(activation_height()).unwrap());
     assert_eq!(env.vm.proof_switch(ProofSystem::Varuna, activation_height() - 1).unwrap(), None);
@@ -825,10 +815,7 @@ fn test_protocol_vote_starts_with_the_signed_execution_version() {
     let signed = unproven_transfer(&env, 3, rng);
     let proved = {
         let execution = proven_transfer(&env, 0, rng).execution().unwrap().clone();
-        let fee =
-            env.vm.authorize_fee_public(&env.keys[0], 10_000, 0, execution.to_execution_id().unwrap(), rng).unwrap();
-        let fee = crate::vm::test_helpers::prove_fee_authorization(&env.vm, fee, rng).unwrap();
-        assert!(fee.proof().is_some());
+        let fee = proved_fee(&env, 0, 10_000, execution.to_execution_id().unwrap(), rng);
         Transaction::from_execution(execution, Some(fee)).unwrap()
     };
     let (signed_payer_before, proved_payer_before) =
@@ -902,7 +889,6 @@ fn test_proof_switch_vote_touches_its_system_key_only() {
     // The window under key `2u8` is not the switch of `varuna`.
     assert_eq!(env.vm.proof_switch(varuna, height + 1).unwrap(), None);
     assert!(!env.vm.are_proofs_disabled_at(height + 1).unwrap());
-    assert!(!env.vm.are_proofs_disabled_at(height + 1).unwrap());
 
     // A disable of `varuna` on nonce 0 passes: the tally reads `nonce[1u8]`, which is absent. A vote
     // on the nonce of key `0u8` or of key `2u8` is on a stale nonce.
@@ -925,7 +911,6 @@ fn test_proof_switch_vote_touches_its_system_key_only() {
     assert_eq!(switch_value(&env), Some(window));
     assert_eq!(switch_nonce(&env), 1);
     assert_eq!(env.vm.proof_switch(varuna, block.height() + 1).unwrap(), Some(window));
-    assert!(env.vm.are_proofs_disabled_at(block.height() + 1).unwrap());
     assert!(env.vm.are_proofs_disabled_at(block.height() + 1).unwrap());
     assert_eq!([read_control(&env, DEPLOYMENT_FREEZE_KEY), read_control(&env, 2)], others);
     assert_eq!((count(FREEZE_MAPPING), count(NONCE_MAPPING)), (3, 3));
@@ -1571,18 +1556,7 @@ fn test_proof_switch_refuses_forged_deployment() {
 
     // A block that rejects the deployment with a proof fee is refused.
     let (owner, inner) = (deployment.owner().unwrap(), deployment.deployment().unwrap());
-    let proof_fee = env
-        .vm
-        .authorize_fee_public(
-            &env.keys[0],
-            *deployment.base_fee_amount().unwrap(),
-            0,
-            inner.to_deployment_id().unwrap(),
-            rng,
-        )
-        .unwrap();
-    let proof_fee = crate::vm::test_helpers::prove_fee_authorization(&env.vm, proof_fee, rng).unwrap();
-    assert!(proof_fee.proof().is_some());
+    let proof_fee = proved_fee(&env, 0, *deployment.base_fee_amount().unwrap(), inner.to_deployment_id().unwrap(), rng);
     let forged = ConfirmedTransaction::rejected_deploy(
         0,
         Transaction::from_fee(proof_fee).unwrap(),
