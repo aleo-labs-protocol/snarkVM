@@ -449,6 +449,7 @@ mod tests {
                     let verifier_inputs = (verifying_key, vec![inputs]);
                     Trace::verify_fee_proof(VarunaVersion::V1, InclusionVersion::V0, verifier_inputs, &fee).unwrap();
                 }
+                Transaction::SignedExecution(id, _) => panic!("Signed execution '{id}' has no fee transition"),
             }
         }
     }
