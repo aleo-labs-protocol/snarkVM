@@ -226,6 +226,7 @@ pub enum TransitionOutputMap {
 #[non_exhaustive]
 pub enum TransactionMap {
     ID = DataID::TransactionIDMap as u16,
+    SignedExecution = DataID::TransactionSignedExecutionMap as u16,
 }
 
 /// The RocksDB map prefix for transition-related entries.
@@ -415,6 +416,8 @@ enum DataID {
     ProgramKeyHistoryMap,
     ProgramHistoryRangeMap,
 
+    // Signed executions, keyed by transaction ID.
+    TransactionSignedExecutionMap,
     // The record commitments tree.
     BlockCommitmentLeafMap,
     BlockCommitmentCountMap,
@@ -442,7 +445,7 @@ mod tests {
     /// Ensures the commitments tree's maps take the IDs after every map that existing stores may hold.
     #[test]
     fn test_commitments_tree_map_ids_are_appended() {
-        let first = DataID::ProgramHistoryRangeMap as u16 + 1;
+        let first = DataID::TransactionSignedExecutionMap as u16 + 1;
         assert_eq!(BlockMap::CommitmentLeaf as u16, first);
         assert_eq!(BlockMap::CommitmentCount as u16, first + 1);
         assert_eq!(BlockMap::CommitmentsRoot as u16, first + 2);

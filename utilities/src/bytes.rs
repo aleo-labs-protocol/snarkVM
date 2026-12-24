@@ -118,6 +118,10 @@ pub trait FromBytes {
     }
 
     /// Helper function that deserializes either unchecked or checked based on the given boolean flag.
+    ///
+    /// Hazard: a length-delimited deserialization calls `from_bytes_le` or `from_bytes_le_unchecked`, which
+    /// call `read_le` or `read_le_unchecked`, and not this method. A type that overrides this method must
+    /// define `read_le` and `read_le_unchecked` with it.
     fn read_le_with_unchecked<R: Read>(reader: R, unchecked: bool) -> IoResult<Self>
     where
         Self: Sized,
@@ -227,8 +231,14 @@ impl<T: FromBytes> FromBytesValueVisitor<T> {
         Self(SmolStr::new(name), unchecked, PhantomData)
     }
 
+    /// Decodes `bytes`, the whole payload of the declared length, as one value. A type that overrides
+    /// `from_bytes_le` and `from_bytes_le_unchecked` decides about bytes that follow the value.
     fn read<E: de::Error>(&self, bytes: &[u8]) -> Result<T, E> {
-        FromBytes::read_le_with_unchecked(bytes, self.1).map_err(de::Error::custom)
+        match self.1 {
+            true => T::from_bytes_le_unchecked(bytes),
+            false => T::from_bytes_le(bytes),
+        }
+        .map_err(de::Error::custom)
     }
 }
 
@@ -678,6 +688,61 @@ mod test {
             unchecked_deserialize::<UncheckedDeserializedBytes>(&bincode)?,
             UncheckedDeserializedBytes(UncheckedBytes(expected))
         );
+
+        Ok(())
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct WholeBytes([u8; 4]);
+
+    impl FromBytes for WholeBytes {
+        fn read_le<R: Read>(reader: R) -> IoResult<Self> {
+            Ok(Self(FromBytes::read_le(reader)?))
+        }
+
+        fn from_bytes_le(mut bytes: &[u8]) -> anyhow::Result<Self> {
+            let value = Self::read_le(&mut bytes)?;
+            anyhow::ensure!(bytes.is_empty(), "trailing bytes");
+            Ok(value)
+        }
+
+        fn from_bytes_le_unchecked(bytes: &[u8]) -> anyhow::Result<Self> {
+            Self::from_bytes_le(bytes)
+        }
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct DeserializedWholeBytes(#[serde(deserialize_with = "deserialize_whole_bytes")] WholeBytes);
+
+    fn deserialize_whole_bytes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<WholeBytes, D::Error> {
+        FromBytesUncheckedDeserializer::deserialize_with_size_encoding(deserializer, "bytes")
+    }
+
+    #[test]
+    fn test_deserialize_with_size_encoding_and_trailing_bytes() -> anyhow::Result<()> {
+        let expected = [1, 2, 3, 4];
+        let exact = bincode::serialize(&SerializedBytes(&expected))?;
+        let trailing = bincode::serialize(&SerializedBytes(&[1, 2, 3, 4, 5]))?;
+
+        // A type with the default `from_bytes_le` ignores a byte after the value, inside the declared length.
+        assert_eq!(bincode::deserialize::<DeserializedBytes>(&trailing)?, DeserializedBytes(expected));
+        assert_eq!(
+            unchecked_deserialize::<UncheckedDeserializedBytes>(&trailing)?,
+            UncheckedDeserializedBytes(UncheckedBytes(expected))
+        );
+        assert!(bincode::deserialize::<UncheckedDeserializedBytes>(&trailing).is_err());
+
+        // A type whose `from_bytes_le` refuses such a byte refuses it here, checked or not.
+        assert_eq!(
+            bincode::deserialize::<DeserializedWholeBytes>(&exact)?,
+            DeserializedWholeBytes(WholeBytes(expected))
+        );
+        assert_eq!(
+            unchecked_deserialize::<DeserializedWholeBytes>(&exact)?,
+            DeserializedWholeBytes(WholeBytes(expected))
+        );
+        assert!(bincode::deserialize::<DeserializedWholeBytes>(&trailing).is_err());
+        assert!(unchecked_deserialize::<DeserializedWholeBytes>(&trailing).is_err());
 
         Ok(())
     }

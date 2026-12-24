@@ -43,9 +43,10 @@ pub enum StorageVersion {
     /// Program history ranges use a separate prefix from block metadata. Older builds must not
     /// write history ranges into the block metadata map.
     V2 = 2,
-    /// The fee map may hold a fee that a signature authorizes. A database is stamped `V3` before it
-    /// stores the first such fee. Older builds read the authorization of a fee as an optional proof,
-    /// and would fail on a signature.
+    /// The fee map may hold a fee that a signature authorizes, and the transaction maps may hold a
+    /// signed execution. A database is stamped `V3` before it stores the first of either. Older
+    /// builds read the authorization of a fee as an optional proof, and would fail on a signature.
+    /// They do not know the type of a signed execution.
     V3 = 3,
 }
 
@@ -297,6 +298,39 @@ mod tests {
         assert_eq!(version(), 3u32.to_le_bytes());
         assert_eq!(fee_store.get_fee(&proof_id).unwrap(), Some(proof_fee));
         assert_eq!(fee_store.get_fee(&signed_id).unwrap(), Some(signed_fee));
+    }
+
+    /// Ensures a transaction store is stamped `V3` when it first stores a signed execution.
+    #[test]
+    fn test_a_signed_execution_stamps_v3() {
+        use crate::{
+            TransactionStore,
+            TransitionStore,
+            helpers::rocksdb::{TransactionDB, TransitionDB},
+        };
+        type CurrentNetwork = console::network::MainnetV0;
+        const ID: u16 = <CurrentNetwork as console::network::Network>::ID;
+
+        let rng = &mut console::prelude::TestRng::default();
+        let storage = StorageMode::new_test(Some(std::sync::Arc::new(tempfile::tempdir().unwrap())));
+        let open = || {
+            let transition_store = TransitionStore::<CurrentNetwork, TransitionDB<_>>::open(storage.clone()).unwrap();
+            TransactionStore::<_, TransactionDB<_>>::open(transition_store).unwrap()
+        };
+        let version = || raw_version(&RocksDB::open(ID, storage.clone()).unwrap(), ID);
+
+        let transaction_store = open();
+        assert_eq!(version(), 0u32.to_le_bytes());
+
+        let signed_execution = snarkvm_ledger_test_helpers::sample_signed_execution_transaction(rng);
+        transaction_store.insert(&signed_execution).unwrap();
+        assert_eq!(version(), 3u32.to_le_bytes());
+        drop(transaction_store);
+
+        // The stamped store opens again, and holds the signed execution.
+        let transaction_store = open();
+        assert_eq!(version(), 3u32.to_le_bytes());
+        assert_eq!(transaction_store.get_transaction(&signed_execution.id()).unwrap(), Some(signed_execution));
     }
 
     /// A build that predates `V1` takes this path on a `V1` store: the version is newer than it knows.
