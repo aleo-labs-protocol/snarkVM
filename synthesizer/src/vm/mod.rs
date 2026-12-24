@@ -561,7 +561,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 
         // While proofs are disabled, refuse a block that confirms a transaction on the strength of a proof.
         if self.are_proofs_disabled_at(block.height())? {
-            Self::ensure_no_proof_is_confirmed(block.height(), block.transactions())?;
+            BlockControls::ensure_no_proof_is_confirmed(block.height(), block.transactions())?;
         }
 
         // Pause the atomic writes, so that both the insertion and finalization belong to a single batch.

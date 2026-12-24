@@ -62,30 +62,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         Ok(self.proof_switch(system, next_height)?.filter(|window| window.is_policy_active_at(next_height)))
     }
 
-    /// Checks the confirmed transactions of a block at `block_height` in which proofs are disabled:
-    /// none is an accepted deployment or execution, and every rejected deployment or execution
-    /// carries a signed fee. So no transaction of the block rests on a proof.
-    pub(super) fn ensure_no_proof_is_confirmed(block_height: u32, transactions: &Transactions<N>) -> Result<()> {
-        for transaction in transactions.iter() {
-            match transaction {
-                ConfirmedTransaction::AcceptedDeploy(..) => {
-                    bail!("Block {block_height} accepts deployment '{}' while proofs are disabled", transaction.id())
-                }
-                ConfirmedTransaction::AcceptedExecute(..) => {
-                    bail!("Block {block_height} accepts execution '{}' while proofs are disabled", transaction.id())
-                }
-                ConfirmedTransaction::RejectedDeploy(_, Transaction::Fee(_, fee), ..)
-                | ConfirmedTransaction::RejectedExecute(_, Transaction::Fee(_, fee), ..) => ensure!(
-                    fee.signature().is_some(),
-                    "Block {block_height} rejects '{}' with a fee that is not a signature while proofs are disabled",
-                    transaction.id()
-                ),
-                _ => (),
-            }
-        }
-        Ok(())
-    }
-
     /// Performs the cheap checks on an execution while proofs are disabled, none of which touch a
     /// proof. On failure, the execution is aborted; on success, it is rejected with its fee charged.
     ///

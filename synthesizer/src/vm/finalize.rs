@@ -151,6 +151,53 @@ impl BlockControls {
     fn rejects_unverified<N: Network>(&self, transaction: &Transaction<N>) -> bool {
         (self.deployments_frozen && transaction.is_deploy()) || (self.proofs_disabled && transaction.is_execute())
     }
+
+    /// Checks what the block at `block_height` may confirm under these controls. While deployments are
+    /// frozen, it may not accept a deployment. While proofs are disabled, it may not accept an
+    /// execution either, and every rejected deployment or execution must carry a signed fee.
+    fn check_confirmed_transactions<N: Network>(
+        &self,
+        block_height: u32,
+        transactions: &Transactions<N>,
+    ) -> Result<()> {
+        if self.deployments_frozen
+            && let Some(transaction) =
+                transactions.iter().find(|transaction| matches!(transaction, ConfirmedTransaction::AcceptedDeploy(..)))
+        {
+            bail!("Block {block_height} accepts deployment '{}' while deployments are frozen", transaction.id());
+        }
+        if self.proofs_disabled {
+            Self::ensure_no_proof_is_confirmed(block_height, transactions)?;
+        }
+        Ok(())
+    }
+
+    /// Checks the confirmed transactions of a block at `block_height` in which proofs are disabled:
+    /// none is an accepted deployment or execution, and every rejected deployment or execution
+    /// carries a signed fee. So no transaction of the block rests on a proof.
+    pub(super) fn ensure_no_proof_is_confirmed<N: Network>(
+        block_height: u32,
+        transactions: &Transactions<N>,
+    ) -> Result<()> {
+        for transaction in transactions.iter() {
+            match transaction {
+                ConfirmedTransaction::AcceptedDeploy(..) => {
+                    bail!("Block {block_height} accepts deployment '{}' while proofs are disabled", transaction.id())
+                }
+                ConfirmedTransaction::AcceptedExecute(..) => {
+                    bail!("Block {block_height} accepts execution '{}' while proofs are disabled", transaction.id())
+                }
+                ConfirmedTransaction::RejectedDeploy(_, Transaction::Fee(_, fee), ..)
+                | ConfirmedTransaction::RejectedExecute(_, Transaction::Fee(_, fee), ..) => ensure!(
+                    fee.signature().is_some(),
+                    "Block {block_height} rejects '{}' with a fee that is not a signature while proofs are disabled",
+                    transaction.id()
+                ),
+                _ => (),
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
@@ -283,27 +330,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 
         // Read the controls once for this block, and pass them to every check.
         let controls = self.block_controls_at(state.block_height())?;
-        // While deployments are frozen, a block may not accept a deployment. This is checked before
-        // `check_transactions`, so that a frozen deployment is never verified.
-        // A frozen deployment that is rejected needs no new check here: `check_transactions` verifies only
+        // Check what the block may confirm under the controls. This runs before `check_transactions`,
+        // so that no frozen deployment, no execution proof and no fee proof is verified.
+        // A rejection under the controls needs no new check here: `check_transactions` verifies only
         // its fee and rejected ID, and `atomic_speculate` below must reproduce the rejection.
-        if controls.deployments_frozen
-            && let Some(transaction) =
-                transactions.iter().find(|transaction| matches!(transaction, ConfirmedTransaction::AcceptedDeploy(..)))
-        {
-            bail!(
-                "Block {} accepts deployment '{}' while deployments are frozen",
-                state.block_height(),
-                transaction.id()
-            );
-        }
-        // While proofs are disabled, a block may not accept an execution, and every rejected deployment
-        // or execution must carry a signed fee. Both are checked before `check_transactions`, so that no
-        // execution proof and no fee proof is verified. The rejections themselves are reproduced by
-        // `atomic_speculate` below.
-        if controls.proofs_disabled {
-            Self::ensure_no_proof_is_confirmed(state.block_height(), transactions)?;
-        }
+        controls.check_confirmed_transactions(state.block_height(), transactions)?;
 
         // Retrieve the transactions and their rejected IDs.
         let transactions_and_rejected_ids = cfg_iter!(transactions)
