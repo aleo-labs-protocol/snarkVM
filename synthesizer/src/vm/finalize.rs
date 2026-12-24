@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
+use super::{signed_execution::IntentOutcome, *};
 
 use snarkvm_ledger_committee::{MAX_DELEGATORS, MIN_DELEGATOR_STAKE, MIN_VALIDATOR_SELF_STAKE};
 use snarkvm_ledger_puzzle::SolutionID;
@@ -55,6 +55,9 @@ struct CandidateTransactionDetails<N: Network> {
     /// The combined density (variables and constraints) of the deployments in this block, excluding
     /// frozen deployments.
     block_combined_density: u64,
+    /// The IDs of the signed transactions in this block. A signed transaction keeps its ID when it is
+    /// confirmed.
+    intent_ids: IndexSet<N::TransactionID>,
 }
 
 impl<N: Network> Default for CandidateTransactionDetails<N> {
@@ -72,6 +75,7 @@ impl<N: Network> Default for CandidateTransactionDetails<N> {
             deployment_payers: IndexSet::new(),
             deployments: IndexSet::new(),
             block_combined_density: 0,
+            intent_ids: IndexSet::new(),
         }
     }
 }
@@ -111,6 +115,9 @@ impl<N: Network> CandidateTransactionDetails<N> {
         self.nonces.extend(transaction.nonces().copied());
         self.tpks.extend(transaction.transition_public_keys());
         self.tcms.extend(transaction.transition_commitments().copied());
+        if transaction.intent_header().is_some() {
+            self.intent_ids.insert(transaction.id());
+        }
     }
 }
 
@@ -191,11 +198,28 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let speculation_aborted_transaction_ids = speculation_aborted_transactions.iter().map(|(tx, e)| (tx.id(), e));
         let unordered_aborted_transaction_ids: IndexMap<N::TransactionID, &String> =
             verification_aborted_transaction_ids.chain(speculation_aborted_transaction_ids).collect();
+        let aborted_intent_ids: HashSet<_> = verification_aborted_transactions
+            .iter()
+            .map(|(tx, _)| *tx)
+            .chain(speculation_aborted_transactions.iter().map(|(tx, _)| tx))
+            .filter(|tx| tx.intent_header().is_some())
+            .map(Transaction::id)
+            .collect();
 
+        // A signed transaction keeps its ID when it is confirmed, so a duplicate candidate of a
+        // confirmed signed transaction is dropped rather than listed as aborted: a block may not list an ID twice.
+        let mut listed_intent_ids: HashSet<_> = confirmed_transactions
+            .iter()
+            .filter(|tx| tx.transaction().intent_header().is_some())
+            .map(|tx| tx.id())
+            .collect();
         // Filter and order the aborted transaction ids according to candidate_transactions
         let aborted_transaction_ids: Vec<_> = candidate_transaction_ids
             .into_iter()
             .filter_map(|tx_id| {
+                if aborted_intent_ids.contains(&tx_id) && !listed_intent_ids.insert(tx_id) {
+                    return None;
+                }
                 unordered_aborted_transaction_ids.get(&tx_id).map(|error| {
                     warn!("Speculation safely aborted a transaction - {error} ({tx_id})");
                     tx_id
@@ -601,6 +625,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     continue 'outer;
                 }
 
+                // The speculative balance of the signer of a signed execution after its fee.
+                let mut signed_execution_balance_after_fee = None;
                 // Determine whether to skip this transaction.
                 let is_frozen_deployment = match self.should_abort_transaction(
                     &transaction,
@@ -620,6 +646,24 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         continue 'outer;
                     }
                     ShouldAbortResult::Finalize(compute_spend) => {
+                        // Abort a signed execution whose signer cannot pay the fee from the speculative
+                        // balance, before its compute spend is counted. `finalize_signed_execution` debits the
+                        // fee from this balance.
+                        //
+                        // Hazard: a write to the finalize store between this read and that call would make the
+                        // balance stale.
+                        if let Transaction::SignedExecution(_, signed) = &transaction {
+                            signed_execution_balance_after_fee =
+                                self.signed_execution_balance_after_fee(signed).map_err(|e| e.to_string())?;
+                            if signed_execution_balance_after_fee.is_none() {
+                                aborted.push((
+                                    transaction.clone(),
+                                    "Insufficient public balance for the signed execution fee".to_string(),
+                                ));
+                                // Continue to the next transaction.
+                                continue 'outer;
+                            }
+                        }
                         // If the consensus version is >= V16, ensure that the
                         // transaction is not exceeding block spend limits.
                         //
@@ -805,6 +849,25 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                                 }
                             }
                         }
+                    }
+                    Transaction::SignedExecution(_, signed) => {
+                        // Finalize the signed execution in a nested checkpoint.
+                        let confirmed = match self
+                            .finalize_signed_execution(&process, signed, state, signed_execution_balance_after_fee)
+                            .map_err(|e| e.to_string())?
+                        {
+                            IntentOutcome::Accepted(operations) => ConfirmedTransaction::accepted_signed_execution(
+                                counter,
+                                transaction.clone(),
+                                operations,
+                            ),
+                            IntentOutcome::Rejected(fee_operation) => {
+                                ConfirmedTransaction::rejected_signed_execution(counter, transaction.clone(), vec![
+                                    fee_operation,
+                                ])
+                            }
+                        };
+                        confirmed.map_err(|e| e.to_string())
                     }
                     // There are no finalize operations here.
                     // Note: This will abort the entire atomic batch.
@@ -1129,6 +1192,44 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         }
                         Ok(())
                     }
+                    ConfirmedTransaction::AcceptedSignedExecution(
+                        _,
+                        Transaction::SignedExecution(_, signed),
+                        finalize,
+                    ) => {
+                        match self
+                            .finalize_signed_execution(&process, signed, state, None)
+                            .map_err(|e| e.to_string())?
+                        {
+                            // Ensure the finalize operations match the expected.
+                            IntentOutcome::Accepted(operations) if &operations == finalize => Ok(()),
+                            // Note: This will abort the entire atomic batch.
+                            _ => Err("Mismatch in outcome or finalize operations for an accepted signed execution"
+                                .to_string()),
+                        }
+                    }
+                    ConfirmedTransaction::RejectedSignedExecution(
+                        _,
+                        Transaction::SignedExecution(id, signed),
+                        finalize,
+                    ) => {
+                        match self
+                            .finalize_signed_execution(&process, signed, state, None)
+                            .map_err(|e| e.to_string())?
+                        {
+                            // Ensure the finalize operations match the expected.
+                            IntentOutcome::Rejected(operation) if std::slice::from_ref(&operation) == finalize => {
+                                let reason = self.signed_execution_rejection_reason(signed);
+                                store.insert_rejected_reason(**id, reason).map_err(|_| {
+                                    "Couldn't store the reason behind a rejected signed execution".to_string()
+                                })?;
+                                Ok(())
+                            }
+                            // Note: This will abort the entire atomic batch.
+                            _ => Err("Mismatch in outcome or finalize operations for a rejected signed execution"
+                                .to_string()),
+                        }
+                    }
                     // Note: This will abort the entire atomic batch.
                     _ => return Err("Invalid confirmed transaction type".to_string()),
                 };
@@ -1194,6 +1295,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// - The transaction is producing a duplicate transition commitment
     /// - The transaction is another deployment in the block from the same public fee payer.
     /// - The transaction contains a transition that has been deployed or upgraded in this block.
+    /// - The transaction is a signed execution before the signed execution version.
+    /// - The transaction is a signed execution of a function that a signed execution may not call, of
+    ///   another edition of its program, or with inputs that the function refuses.
+    /// - The transaction is a signed execution whose ID is already in this block or in the ledger.
     /// - The transaction surpasses the spend limits.
     ///
     /// - Note: If a transaction is a deployment for a program following its deployment or redeployment in this block,
@@ -1213,6 +1318,41 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // Ensure that the transaction is not a fee transaction.
         if let Transaction::Fee(..) = transaction {
             return ShouldAbortResult::Abort("Fee transactions are not allowed in speculate".to_string());
+        }
+
+        if let Transaction::SignedExecution(id, signed) = transaction {
+            let body = &signed.body;
+            // Abort a signed execution of a function that a signed execution may not call, and one before
+            // the version of its function. It adds no compute spend.
+            let function = match body.call.function() {
+                Ok(function) => function,
+                Err(error) => return ShouldAbortResult::Abort(format!("Invalid signed execution - {error}")),
+            };
+            if consensus_version < function.consensus_version() {
+                return ShouldAbortResult::Abort("Signed executions are inactive".to_string());
+            }
+            // Abort a signed execution whose program was deployed or upgraded in this block, as for the
+            // transitions of an execution.
+            if candidate_transaction_details.deployments.contains(&body.call.program_id) {
+                return ShouldAbortResult::Abort(format!(
+                    "Signed execution calls '{}', which was deployed or upgraded in this block",
+                    body.call.program_id
+                ));
+            }
+            // Abort a signed execution whose body fails the checks that need no ledger state, whose call is
+            // not for the edition of the program, or whose function refuses the call: the inputs do not match
+            // the inputs of the function, or an instruction in the body of the function fails.
+            if let Err(error) = body.validate().and_then(|()| self.evaluate_signed_call(body)) {
+                return ShouldAbortResult::Abort(format!("Invalid signed execution - {error}"));
+            }
+            // Abort a signed execution whose ID is already in this block or in the ledger. It adds no compute
+            // spend. The ID of a signed execution does not cover its signature, so one body may have many signed
+            // variants.
+            if candidate_transaction_details.intent_ids.contains(id)
+                || self.block_store().contains_transaction_id(id).unwrap_or(true)
+            {
+                return ShouldAbortResult::Abort("Duplicate signed execution ID".to_string());
+            }
         }
 
         // Abort a transaction that uses a program, syntax or array size that its consensus version does not allow,
@@ -1536,13 +1676,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         store: &FinalizeStore<N, C::FinalizeStorage>,
         execution: &Execution<N>,
     ) -> Result<(), IndexedFinalizeError<N, Command<N>>> {
-        // Construct the program ID.
-        let program_id = ProgramID::from_str("credits.aleo")?;
-        // Construct the committee mapping name.
-        let committee_mapping = Identifier::from_str("committee")?;
-        // Construct the bond_validator resource name.
-        let bond_validator = Identifier::from_str("bond_validator")?;
-
         // Check if the execution has any `bond_validator` transitions, and collect
         // the unique validator addresses if so.
         // Note: This does not dedup for existing and new validator addresses.
@@ -1561,7 +1694,26 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             })
             .collect();
 
-        // Check if we need to reject the execution if the number of new validators exceeds the maximum committee size.
+        self.ensure_committee_size_after_bonds(state, store, bond_validator_addresses)
+    }
+
+    /// Ensures that the `credits.aleo/bond_validator` calls of the given validators do not grow the
+    /// committee in the speculative state past the maximum committee size at the block height.
+    /// A validator that is already in the committee does not grow it.
+    pub(super) fn ensure_committee_size_after_bonds(
+        &self,
+        state: FinalizeGlobalState,
+        store: &FinalizeStore<N, C::FinalizeStorage>,
+        bond_validator_addresses: HashSet<Address<N>>,
+    ) -> Result<(), IndexedFinalizeError<N, Command<N>>> {
+        // Construct the program ID.
+        let program_id = ProgramID::from_str("credits.aleo")?;
+        // Construct the committee mapping name.
+        let committee_mapping = Identifier::from_str("committee")?;
+        // Construct the bond_validator resource name.
+        let bond_validator = Identifier::from_str("bond_validator")?;
+
+        // Refuse the calls if the number of new validators exceeds the maximum committee size.
         match bond_validator_addresses.is_empty() {
             false => {
                 // Retrieve the committee members from storage.

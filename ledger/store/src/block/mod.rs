@@ -99,6 +99,14 @@ fn to_confirmed_tuple<N: Network>(
             // Return the confirmed tuple.
             Ok((ConfirmedTxType::RejectedExecute(index, rejected), tx, finalize_operations))
         }
+        ConfirmedTransaction::AcceptedSignedExecution(index, tx, finalize_operations) => {
+            // Return the confirmed tuple.
+            Ok((ConfirmedTxType::AcceptedSignedExecution(index), tx, finalize_operations))
+        }
+        ConfirmedTransaction::RejectedSignedExecution(index, tx, finalize_operations) => {
+            // Return the confirmed tuple.
+            Ok((ConfirmedTxType::RejectedSignedExecution(index), tx, finalize_operations))
+        }
     }
 }
 
@@ -123,6 +131,14 @@ fn to_confirmed_transaction<N: Network>(
         ConfirmedTxType::RejectedExecute(index, rejected) => {
             // Return the confirmed transaction.
             ConfirmedTransaction::rejected_execute(index, transaction, rejected, finalize_operations)
+        }
+        ConfirmedTxType::AcceptedSignedExecution(index) => {
+            // Return the confirmed transaction.
+            ConfirmedTransaction::accepted_signed_execution(index, transaction, finalize_operations)
+        }
+        ConfirmedTxType::RejectedSignedExecution(index) => {
+            // Return the confirmed transaction.
+            ConfirmedTransaction::rejected_signed_execution(index, transaction, finalize_operations)
         }
     }
 }
@@ -881,10 +897,12 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         };
 
         // Prepare the rejected transaction IDs and their corresponding unconfirmed transaction IDs.
+        // A rejected signed execution has no rejected object: it keeps its ID, which the confirmed transactions
+        // map indexes.
         let rejected_transaction_ids: Vec<_> = block
             .transactions()
             .iter()
-            .filter(|tx| tx.is_rejected())
+            .filter(|tx| tx.to_rejected().is_some())
             .map(|tx| tx.to_unconfirmed_transaction_id())
             .collect::<Result<Vec<_>>>()?;
 
@@ -947,13 +965,13 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
 
             // Store the aborted transaction IDs.
             self.aborted_transaction_ids_map().insert(block.hash(), block.aborted_transaction_ids().clone())?;
-            for aborted_transaction_id in block.aborted_transaction_ids() {
-                self.rejected_or_aborted_transaction_id_map().insert(*aborted_transaction_id, block.hash())?;
-            }
 
-            // Store the rejected transactions IDs.
-            for rejected_transaction_id in rejected_transaction_ids {
-                self.rejected_or_aborted_transaction_id_map().insert(rejected_transaction_id, block.hash())?;
+            // Index the aborted and the rejected transaction IDs. An ID that a stored block already rejects or
+            // aborts keeps the entry of that block, so the removal of this block leaves it.
+            for transaction_id in block.aborted_transaction_ids().iter().chain(&rejected_transaction_ids) {
+                if !self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)? {
+                    self.rejected_or_aborted_transaction_id_map().insert(*transaction_id, block.hash())?;
+                }
             }
 
             // Store the confirmed transactions.
@@ -1006,13 +1024,22 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         let aborted_transaction_ids = self.get_block_aborted_transaction_ids(block_hash)?.unwrap_or_default();
 
         // Retrieve the rejected transaction IDs, and the deployment or execution ID.
+        // A rejected signed execution has no rejected object: it keeps its ID, which the confirmed transactions
+        // map indexes.
         let rejected_transaction_ids_and_deployment_or_execution_id = match self.get_block_transactions(block_hash)? {
             Some(transactions) => transactions
                 .iter()
-                .filter(|tx| tx.is_rejected())
+                .filter(|tx| tx.to_rejected().is_some())
                 .map(|tx| Ok((tx.to_unconfirmed_transaction_id()?, tx.to_rejected_id()?)))
                 .collect::<Result<Vec<_>>>()?,
             None => Vec::new(),
+        };
+
+        // Returns `true` if the index of rejected and aborted transaction IDs names this block for the ID. It
+        // names the first stored block that rejects or aborts the ID, which may be an earlier block.
+        let is_indexed_to_this_block = |transaction_id: &N::TransactionID| -> Result<bool> {
+            let indexed = self.rejected_or_aborted_transaction_id_map().get_confirmed(transaction_id)?;
+            Ok(indexed.is_some_and(|indexed_hash| *indexed_hash == *block_hash))
         };
 
         // Determine the certificate IDs to remove.
@@ -1072,13 +1099,17 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
             // Remove the aborted transaction IDs.
             self.aborted_transaction_ids_map().remove(block_hash)?;
             for aborted_transaction_id in aborted_transaction_ids {
-                self.rejected_or_aborted_transaction_id_map().remove(&aborted_transaction_id)?;
+                if is_indexed_to_this_block(&aborted_transaction_id)? {
+                    self.rejected_or_aborted_transaction_id_map().remove(&aborted_transaction_id)?;
+                }
             }
 
             // Remove the rejected state.
             for (rejected_transaction_id, rejected_id) in rejected_transaction_ids_and_deployment_or_execution_id {
                 // Remove the rejected transaction ID.
-                self.rejected_or_aborted_transaction_id_map().remove(&rejected_transaction_id)?;
+                if is_indexed_to_this_block(&rejected_transaction_id)? {
+                    self.rejected_or_aborted_transaction_id_map().remove(&rejected_transaction_id)?;
+                }
                 // Remove the rejected deployment or execution.
                 if let Some(rejected_id) = rejected_id {
                     self.rejected_deployment_or_execution_map().remove(&rejected_id)?;
@@ -1102,13 +1133,22 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
 
     /// Returns `true` if the given transaction ID exists.
     fn contains_transaction_id(&self, transaction_id: &N::TransactionID) -> Result<bool> {
+        // The transaction store holds every confirmed transaction, a rejected signed execution included,
+        // so the index of rejected and aborted IDs answers for the other IDs.
         Ok(self.transaction_store().contains_transaction_id(transaction_id)?
-            || self.contains_rejected_or_aborted_transaction_id(transaction_id)?)
+            || self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)?)
     }
 
     /// Returns `true` if the given rejected transaction ID or aborted transaction ID exists.
     fn contains_rejected_or_aborted_transaction_id(&self, transaction_id: &N::TransactionID) -> Result<bool> {
-        self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)
+        if self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)? {
+            return Ok(true);
+        }
+        // A rejected signed execution keeps its ID, so the index does not hold it: its confirmed type tells.
+        Ok(matches!(
+            self.confirmed_transactions_map().get_confirmed(transaction_id)?.as_deref(),
+            Some((_, ConfirmedTxType::RejectedSignedExecution(_), _))
+        ))
     }
 
     /// Returns `true` if the given rejected deployment or execution ID.
@@ -1419,10 +1459,16 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
 
     /// Returns the transaction for the given `TransactionID`, or `None` if no transaction of this ID exists.
     fn get_transaction(&self, transaction_id: &N::TransactionID) -> Result<Option<Transaction<N>>> {
+        // Retrieve the transaction that a block confirms under this ID. The transaction store answers before
+        // the index of rejected and aborted IDs: a later block may abort the ID of a confirmed transaction, and
+        // the index then names that block.
+        if let Some(transaction) = self.transaction_store().get_transaction(transaction_id)? {
+            return Ok(Some(transaction));
+        }
         // Check if the transaction was rejected or aborted.
         // Note: We can only retrieve accepted or rejected transactions. We cannot retrieve aborted transactions.
         let Some(block_hash) = self.rejected_or_aborted_transaction_id_map().get_confirmed(transaction_id)? else {
-            return self.transaction_store().get_transaction(transaction_id);
+            return Ok(None);
         };
         let Some(transactions) = self.get_block_transactions(&block_hash)? else {
             bail!("Missing transactions for block '{block_hash}' in block storage")
@@ -1470,44 +1516,42 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
     /// - `Ok(None)` if no such unconfirmed transaction exist
     /// - `Err(_)` if any other error occured (most likely a storage corruption)
     fn get_unconfirmed_transaction(&self, transaction_id: &N::TransactionID) -> Result<Option<Transaction<N>>> {
+        // Retrieve the transaction that a block confirms under this ID. The transaction store answers before
+        // the index of rejected and aborted IDs, as in `get_transaction`.
+        if let Some(txn) = self.transaction_store().get_transaction(transaction_id)? {
+            // If the transaction is a fee transaction, return the original execution/deployment instead.
+            let Transaction::Fee(_, fee) = txn else {
+                return Ok(Some(txn));
+            };
+            // Look up the original transaction in its block.
+            let Some(block_hash) = self.find_block_hash(transaction_id)? else {
+                // This is an error, because a fee transaction must always have an original transaction associated with it.
+                bail!("Transaction {transaction_id} is a fee transaction with no associated block");
+            };
+            return match self.get_block_transactions(&block_hash)? {
+                Some(transactions) => transactions.find_unconfirmed_transaction_for_transition_id(fee.id()),
+                None => bail!(
+                    "Transaction {transaction_id} is associated with block '{block_hash}' but no transacitons entry exists for it"
+                ),
+            };
+        }
+
         // Check if the transaction was rejected or aborted.
         // Note: We can only retrieve accepted or rejected transactions. We cannot retrieve aborted transactions.
-        match self.rejected_or_aborted_transaction_id_map().get_confirmed(transaction_id)? {
-            Some(block_hash) => match self.get_block_transactions(&block_hash)? {
-                Some(transactions) => {
-                    match transactions.find_confirmed_transaction_for_unconfirmed_transaction_id(transaction_id) {
-                        Some(confirmed) => Ok(Some(confirmed.to_unconfirmed_transaction()?)),
-                        None => Ok(None),
-                    }
-                }
-                // This is an error, because there must always be a transactions entry for a known block hash.
-                None => bail!(
-                    "Transaction '{transaction_id}' is associated with a block '{block_hash}', but no transactions entry exists for it"
-                ),
-            },
-            None => {
-                let Some(txn) = self.transaction_store().get_transaction(transaction_id)? else {
-                    return Ok(None);
-                };
-
-                // If the transaction is a fee transaction, return the original execution/deployment instead.
-                if let Transaction::Fee(_, fee) = txn {
-                    // Look up the original transaction in its block.
-                    let Some(block_hash) = self.find_block_hash(transaction_id)? else {
-                        // This is an error, because a fee transaction must always have an original transaction associated with it.
-                        bail!("Transaction {transaction_id} is a fee transaction with no associated block");
-                    };
-
-                    match self.get_block_transactions(&block_hash)? {
-                        Some(transactions) => transactions.find_unconfirmed_transaction_for_transition_id(fee.id()),
-                        None => bail!(
-                            "Transaction {transaction_id} is associated with block '{block_hash}' but no transacitons entry exists for it"
-                        ),
-                    }
-                } else {
-                    Ok(Some(txn))
+        let Some(block_hash) = self.rejected_or_aborted_transaction_id_map().get_confirmed(transaction_id)? else {
+            return Ok(None);
+        };
+        match self.get_block_transactions(&block_hash)? {
+            Some(transactions) => {
+                match transactions.find_confirmed_transaction_for_unconfirmed_transaction_id(transaction_id) {
+                    Some(confirmed) => Ok(Some(confirmed.to_unconfirmed_transaction()?)),
+                    None => Ok(None),
                 }
             }
+            // This is an error, because there must always be a transactions entry for a known block hash.
+            None => bail!(
+                "Transaction '{transaction_id}' is associated with a block '{block_hash}', but no transactions entry exists for it"
+            ),
         }
     }
 
@@ -3726,6 +3770,96 @@ mod tests {
         assert!(matches!(txn3, Transaction::Fee(..)));
         assert_ne!(txn1, txn3);
         assert_eq!(txn3, txn4);
+    }
+
+    #[test]
+    fn test_rejected_or_aborted_id_keeps_its_first_block() {
+        check_rejected_or_aborted_id_keeps_its_first_block(
+            BlockStore::<CurrentNetwork, BlockMemory<_>>::open(StorageMode::new_test(None)).unwrap(),
+        );
+    }
+
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_rejected_or_aborted_id_keeps_its_first_block_rocksdb() {
+        let temp_dir = Arc::new(tempfile::tempdir().unwrap());
+        check_rejected_or_aborted_id_keeps_its_first_block(
+            BlockStore::<CurrentNetwork, BlockDB<_>>::open(StorageMode::new_test(Some(temp_dir))).unwrap(),
+        );
+    }
+
+    /// One block rejects an execution and aborts another ID, and two later blocks abort both IDs. Each ID
+    /// stays with the first block until that block is removed.
+    fn check_rejected_or_aborted_id_keeps_its_first_block<B: BlockStorage<CurrentNetwork>>(
+        block_store: BlockStore<CurrentNetwork, B>,
+    ) {
+        use snarkvm_console::prelude::Rng;
+
+        let rng = &mut TestRng::default();
+        let genesis = snarkvm_ledger_test_helpers::sample_genesis_block(rng);
+        block_store.insert(&genesis).unwrap();
+
+        let fee = snarkvm_ledger_test_helpers::sample_fee_public_transaction(rng);
+        let rejected = snarkvm_ledger_test_helpers::sample_rejected_execution(rng);
+        let confirmed = ConfirmedTransaction::rejected_execute(0, fee.clone(), rejected, vec![]).unwrap();
+        let unconfirmed = confirmed.to_unconfirmed_transaction().unwrap();
+        let rejected_id = confirmed.to_unconfirmed_transaction_id().unwrap();
+        assert_ne!(rejected_id, fee.id());
+        let aborted_id: Field<CurrentNetwork> = rng.random();
+        let aborted_id: <CurrentNetwork as Network>::TransactionID = aborted_id.into();
+
+        let first =
+            sample_successor_block_with_transactions(&genesis, Transactions::from(&[confirmed]), vec![aborted_id], rng);
+        let both = vec![rejected_id, aborted_id];
+        let second = sample_successor_block_with_transactions(&first, Transactions::from(&[]), both.clone(), rng);
+        let third = sample_successor_block_with_transactions(&second, Transactions::from(&[]), both.clone(), rng);
+
+        // Asserts that both IDs are known, and that the readers answer from the first block.
+        let assert_first_block = || {
+            for id in &both {
+                assert!(block_store.contains_transaction_id(id).unwrap());
+                assert!(block_store.contains_rejected_or_aborted_transaction_id(id).unwrap());
+                assert_eq!(block_store.find_block_hash(id).unwrap(), Some(first.hash()));
+            }
+            assert_eq!(block_store.get_transaction(&rejected_id).unwrap().as_ref(), Some(&fee));
+            assert_eq!(block_store.get_unconfirmed_transaction(&rejected_id).unwrap().as_ref(), Some(&unconfirmed));
+            let error = block_store.get_transaction(&aborted_id).unwrap_err().to_string();
+            assert!(error.contains(&format!("was aborted in block '{}'", first.hash())), "{error}");
+        };
+        // Asserts that no reader knows either ID.
+        let assert_absent = || {
+            for id in &both {
+                assert!(!block_store.contains_transaction_id(id).unwrap());
+                assert!(!block_store.contains_rejected_or_aborted_transaction_id(id).unwrap());
+                assert_eq!(block_store.find_block_hash(id).unwrap(), None);
+                assert_eq!(block_store.get_transaction(id).unwrap(), None);
+                assert_eq!(block_store.get_unconfirmed_transaction(id).unwrap(), None);
+            }
+        };
+
+        // Later blocks that abort the IDs do not take them from the first block.
+        block_store.insert(&first).unwrap();
+        assert_first_block();
+        block_store.insert(&second).unwrap();
+        assert_first_block();
+        block_store.insert(&third).unwrap();
+        assert_first_block();
+
+        // Neither does the removal of those blocks, one at a time.
+        block_store.remove_last_n(1).unwrap();
+        assert_first_block();
+        block_store.remove_last_n(1).unwrap();
+        assert_first_block();
+        block_store.remove_last_n(1).unwrap();
+        assert_absent();
+
+        // The removal of all three blocks in one batch removes both IDs.
+        for block in [&first, &second, &third] {
+            block_store.insert(block).unwrap();
+        }
+        assert_first_block();
+        block_store.remove_last_n(3).unwrap();
+        assert_absent();
     }
 
     /// The stored genesis state root is the fixed value when `dev_genesis_state_root` is enabled.

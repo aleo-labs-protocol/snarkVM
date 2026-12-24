@@ -107,6 +107,7 @@ pub enum ConsensusVersion {
     ///      Puts the root of the record commitments tree in the block header.
     ///      Accepts a `credits.aleo/fee_public` transition authorized by the payer's account signature in
     ///      place of a Varuna proof; a proof-authorized one stays valid.
+    ///      Activates signed executions.
     V25 = 25,
 }
 
