@@ -235,6 +235,10 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             return Err(CheckBlockError::SolutionsAfterPuzzleRetirement { height: block.height() });
         }
 
+        // Reject a header with a commitments root below V25, or without one from V25 on, before speculating on the
+        // block. `Header::verify` repeats this check for callers that do not go through the ledger.
+        Self::check_commitments_root_presence(block)?;
+
         // Ensure the solutions do not already exist.
         for solution_id in block.solutions().solution_ids() {
             if self.contains_solution_id(solution_id)? {
@@ -256,8 +260,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
                 .ok_or(anyhow!("Failed to fetch committee lookback for round {penultimate_round}"))?
         };
 
-        // Determine the commitments root that the block header must contain. No header contains one.
-        let expected_commitments_root = None;
+        // Determine the commitments root that the block header must contain.
+        let expected_commitments_root = self.next_commitments_root(block.height(), block.transactions())?;
 
         let (expected_existing_solution_ids, expected_existing_transaction_ids) =
             match self.vm.check_block_content_inner(

@@ -54,15 +54,20 @@
 //!   changes nothing in the maps.
 //! - *Ready* (`Some`): the maps reach the latest block and are checked, and the tree in memory matches
 //!   them. An insert appends the block to the tree and writes its entries and the watermark in the
-//!   block's batch; a removal removes them in the same way.
+//!   block's batch; a removal removes them in the same way. An insert fails, and changes nothing, if the
+//!   block's header has a commitments root other than the tree's root after the block.
 //!
-//! The open reads the watermark and the ends of the maps, but no block. It enters *ready* if the
-//! watermark is at the latest block, matches it and the anchor height, and is checked, and the tree
-//! rebuilt from the leaf map matches its stored root; a store without blocks or entries is *ready* too.
-//! Otherwise it enters *behind*. If the watermark does not match, or the tree fails to rebuild, the open
-//! first removes the watermark, so that the steps clear the maps and build them again. A secondary
-//! instance writes nothing, and its steps fail: it is *ready* only if it opens over checked maps that
-//! reach the latest block.
+//! A header without a commitments root is not checked, in either state: the store does not decide which
+//! heights have one. While the tree is *behind*, a header's commitments root is not checked either.
+//!
+//! The open reads the watermark, the ends of the maps and the latest header, but no block. It enters
+//! *ready* if the watermark is at the latest block, matches it and the anchor height, and is checked, and
+//! the tree rebuilt from the leaf map matches its stored root and the commitments root in the latest
+//! header, if that header has one; a store without blocks or entries is *ready* too. Otherwise it enters
+//! *behind*. If the watermark does not match, or the tree fails to rebuild or to match, the open first
+//! removes the watermark, so that the steps clear the maps and build them again. A secondary instance
+//! writes nothing, and its steps fail: it is *ready* only if it opens over checked maps that reach the
+//! latest block.
 //!
 //! A stored watermark that does not parse, of another length, as one without the byte of the mark, or
 //! with a mark that is neither 0 nor 1, says nothing about the maps. It is no error of the open: the open removes it as a watermark that
@@ -85,7 +90,10 @@
 //! their entries and the new watermark. When the step's tree first reaches the latest block, the step
 //! checks its leaf count against the record commitments in the store, and marks its tree checked, in
 //! memory. A checked tree stays checked while later chunks extend it, and loses the mark when it is
-//! rebuilt or rolled back. A step installs a checked tree that is at the latest block.
+//! rebuilt or rolled back. A step installs a checked tree that is at the latest block, unless that
+//! block's header has a commitments root other than the tree's root: the step then fails as after a
+//! failed size check. The headers of the blocks below, stored while the tree was *behind*, are not
+//! compared.
 //!
 //! # The checked mark
 //!
@@ -100,8 +108,9 @@
 //!   watermark;
 //! - the open of a store that can write removes the mark of a checked watermark below the latest block:
 //!   the blocks above it were stored without their entries;
-//! - a failed size check, a watermark that does not match or does not parse, and a tree that fails to
-//!   rebuild remove the watermark, and a clear writes none.
+//! - a failed size check, a watermark that does not match or does not parse, a tree that fails to
+//!   rebuild, and a latest header with another commitments root remove the watermark, and a clear writes
+//!   none.
 //!
 //! So, in a store that can write, the watermark of a *ready* tree is checked, and the watermark of a
 //! tree that is *behind* is not: a removal leaves a checked watermark only on a *ready* tree. A store
@@ -157,10 +166,22 @@ pub(super) const COMMITMENTS_TREE_BEHIND: &str =
 
 /// Returns the first height whose record commitments root is an anchor, or `None` if no root is an anchor.
 ///
-/// No consensus version selects inclusion V2, so no root is an anchor and this returns `None`. The tree,
-/// the leaf map and the count map are kept regardless; only the root maps stay empty.
+/// It is the height below `ConsensusVersion::V25`, whose blocks are the first with the root in their
+/// header: a transaction of the first such block proves against the root after the block below. Without
+/// an anchor height, the tree, the leaf map and the count map are kept regardless; only the root maps stay
+/// empty.
 pub fn commitments_anchor_height<N: Network>() -> Result<Option<u32>> {
-    Ok(None)
+    Ok(anchor_height_below(N::CONSENSUS_HEIGHT(ConsensusVersion::V25)?))
+}
+
+/// Returns the anchor height for a consensus version that starts at `height`: the height below it, `None`
+/// if the version is unscheduled, at `u32::MAX`, and genesis if it starts at genesis, which has no block
+/// below.
+fn anchor_height_below(height: u32) -> Option<u32> {
+    match height {
+        u32::MAX => None,
+        height => Some(height.saturating_sub(1)),
+    }
 }
 
 /// How storing a block changes the maps of the record commitments tree, besides adding the block's
@@ -308,9 +329,35 @@ fn mark_commitments_watermark<N: Network, B: BlockStorage<N>>(
     })
 }
 
-/// Returns the leaves `block` adds to the record commitments tree.
-pub(super) fn commitment_leaves<N: Network>(block: &Block<N>) -> Vec<Vec<bool>> {
-    block.commitments().map(|commitment| commitment.to_bits_le()).collect()
+/// Returns the leaves a block with `transactions` adds to the record commitments tree.
+pub(super) fn commitment_leaves<N: Network>(transactions: &Transactions<N>) -> Vec<Vec<bool>> {
+    transactions.commitments().map(|commitment| commitment.to_bits_le()).collect()
+}
+
+/// Fails if `header` has a commitments root other than `root`, the root of the record commitments tree
+/// after the header's block. A header without a commitments root passes: the store does not decide which
+/// heights have one.
+pub(super) fn check_header_commitments_root<N: Network>(header: &Header<N>, root: Field<N>) -> Result<()> {
+    if let Some(header_root) = header.commitments_root() {
+        ensure!(
+            header_root == root,
+            "The commitments root in the header of block {} is not the root of the record commitments tree \
+             after the block (found '{header_root}', expected '{root}')",
+            header.height()
+        );
+    }
+    Ok(())
+}
+
+/// Returns the header of the stored block at `height`.
+fn get_header_at<N: Network, B: BlockStorage<N>>(storage: &B, height: u32) -> Result<Header<N>> {
+    let Some(block_hash) = storage.get_block_hash(height)? else {
+        bail!("Missing block hash for block {height}");
+    };
+    let Some(header) = storage.get_block_header(&block_hash)? else {
+        bail!("Missing header for block {height} ('{block_hash}')");
+    };
+    Ok(header)
 }
 
 /// Returns the leaf map key of the leaf at `index`.
@@ -457,12 +504,12 @@ pub(super) fn find_commitment_leaf_index<N: Network, B: BlockStorage<N>>(
 
 /// Returns the record commitments tree of a store whose latest block is at `latest_height`, or `None` if
 /// the tree is behind: if the maps end below the latest block, or their watermark is not checked. Reads
-/// no block, only the watermark, the ends of the maps and the leaf map.
+/// no block, only the watermark, the ends of the maps, the leaf map and the latest header.
 ///
 /// If the watermark does not match the blocks or the anchor height, or the tree rebuilt from the leaf map
-/// does not match its stored root, a `writable` store removes the watermark, so that the steps clear the
-/// maps and build them again. If the watermark is checked and below the latest block, a `writable` store
-/// removes its mark.
+/// does not match its stored root or the commitments root in the latest header, a `writable` store removes
+/// the watermark, so that the steps clear the maps and build them again. If the watermark is checked and
+/// below the latest block, a `writable` store removes its mark.
 ///
 /// `latest_height` is the tip of the block tree. If the watermark is above it, and storage holds the
 /// watermark's block, the block tree is not the tree of the stored blocks, and the open writes nothing.
@@ -528,7 +575,11 @@ pub(super) fn open_commitments_tree<N: Network, B: BlockStorage<N>>(
         }
         return Ok(None);
     }
-    match load_commitments_tree(storage, &watermark, COMMITMENTS_OPEN_LOAD_CHUNK_LEAVES) {
+    let tree = load_commitments_tree(storage, &watermark, COMMITMENTS_OPEN_LOAD_CHUNK_LEAVES).and_then(|tree| {
+        check_header_commitments_root(&get_header_at(storage, watermark.height)?, *tree.root())?;
+        Ok(tree)
+    });
+    match tree {
         Ok(tree) => Ok(Some(tree)),
         Err(error) if writable => {
             warn!("Failed to load the record commitments tree ({error}); rebuilding its maps");
@@ -720,7 +771,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     ///
     /// A failed size check is not transient: the stored blocks and records disagree. The step removes the
     /// watermark and returns the error. A caller that calls the step again clears the maps, builds them
-    /// again from every block, and gets the same error.
+    /// again from every block, and gets the same error. A step fails in the same way if the header of the
+    /// latest block has a commitments root other than the root of the tree it is about to make ready.
     pub fn advance_commitments_tree(&self, max_heights: u32) -> Result<CommitmentsTreeProgress> {
         let mut building = self.commitments_step.lock();
         match self.read_commitments_chunk(&mut building, max_heights)? {
@@ -1002,6 +1054,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     /// Makes the step's tree the store's, if the tree is at the latest block, its size is checked, no removal
     /// ran since the step began at `removal_epoch`, no block waits to be committed, and the stored watermark
     /// is the tree's. It first marks that watermark checked, in the same hold of the trees' write lock.
+    /// Fails, and removes the watermark, if the header of the latest block has a commitments root other than
+    /// the tree's root.
     ///
     /// The size check runs when the tree first reaches the latest block, and not again while chunks extend
     /// the tree. Under `prepared_roots` and the trees' lock, the stored blocks are exactly the blocks of the
@@ -1052,11 +1106,25 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
                 drop(prepared);
                 return self.commitments_progress();
             }
-            // The mark goes first, so that the watermark of a ready tree is always checked.
+            // `building` holds a tree here.
+            let Some(root) = building.as_ref().map(|built| *built.tree.root()) else {
+                bail!("The record commitments tree's step has no tree")
+            };
+            if let Some(height) = height
+                && let Err(error) = check_header_commitments_root(&get_header_at(&self.storage, height)?, root)
+            {
+                *building = None;
+                // The trees' write lock, which this step holds, keeps removals, which write the watermark, out.
+                remove_commitments_watermark(&self.storage)?;
+                bail!(
+                    "{error}. The watermark was removed, so the next steps clear the maps, and build and check \
+                     them again. Resync the store."
+                );
+            }
+            // The mark goes before the install, so that the watermark of a ready tree is always checked.
             if let Some(watermark) = watermark {
                 mark_commitments_watermark(&self.storage, watermark, true)?;
             }
-            // `building` holds a tree here.
             let Some(built) = building.take() else { bail!("The record commitments tree's step has no tree") };
             info!(
                 "The record commitments tree is ready: {} leaves up to block {}",
@@ -1302,6 +1370,50 @@ mod tests {
         blocks.iter().flat_map(|block| block.commitments().copied()).collect()
     }
 
+    /// Returns `block` with `commitments_root` in its header. The block keeps its hash.
+    fn with_commitments_root(
+        block: &Block<CurrentNetwork>,
+        commitments_root: Option<Field<CurrentNetwork>>,
+    ) -> Block<CurrentNetwork> {
+        let header = Header::from(
+            block.header().previous_state_root(),
+            block.header().transactions_root(),
+            block.header().finalize_root(),
+            block.header().ratifications_root(),
+            block.header().solutions_root(),
+            block.header().subdag_root(),
+            commitments_root,
+            *block.header().metadata(),
+        )
+        .unwrap();
+        Block::from_unchecked(
+            block.hash(),
+            block.previous_hash(),
+            header,
+            block.authority().clone(),
+            block.ratifications().clone(),
+            block.solutions().clone(),
+            block.aborted_solution_ids().clone(),
+            block.transactions().clone(),
+            block.aborted_transaction_ids().clone(),
+        )
+        .unwrap()
+    }
+
+    /// Returns the chain of `sample_chain`, in which the header of each block above `ANCHOR_HEIGHT` has the
+    /// root of the record commitments tree after the block.
+    fn sample_chain_with_roots(rng: &mut TestRng) -> Vec<Block<CurrentNetwork>> {
+        let mut tree: Tree = CurrentNetwork::merkle_tree_bhp(&[]).unwrap();
+        let mut blocks = sample_chain(rng);
+        for block in &mut blocks {
+            tree.append(&commitment_leaves(block.transactions())).unwrap();
+            if block.height() > ANCHOR_HEIGHT {
+                *block = with_commitments_root(block, Some(*tree.root()));
+            }
+        }
+        blocks
+    }
+
     /// Opens a memory store whose anchors start at `anchor_height`.
     fn open_memory(anchor_height: Option<u32>) -> BlockStore<CurrentNetwork, BlockMemory<CurrentNetwork>> {
         let storage = BlockMemory::open(StorageMode::new_test(None)).unwrap();
@@ -1406,7 +1518,7 @@ mod tests {
         let mut root_map = Vec::new();
         let mut reverse_root_map = Vec::<(Field<CurrentNetwork>, u32)>::new();
         for (height, block) in (0..).zip(blocks) {
-            tree.append(&commitment_leaves(block)).unwrap();
+            tree.append(&commitment_leaves(block.transactions())).unwrap();
             let leaves = u64::try_from(tree.number_of_leaves()).unwrap();
             count_map.push((height, leaves));
             if anchor_height.is_some_and(|anchor_height| height >= anchor_height) {
@@ -1511,9 +1623,24 @@ mod tests {
         assert!(!store.contains_commitments_root(&state.root).unwrap());
         let error = store.get_commitment_paths(&leaves_of(&blocks)[..1]).unwrap_err().to_string();
         assert!(error.contains("not an anchor"), "{error}");
+    }
 
-        // No consensus version selects inclusion V2, so no height is an anchor height.
-        assert_eq!(commitments_anchor_height::<CurrentNetwork>().unwrap(), None);
+    /// Ensures the anchor height is the height below `ConsensusVersion::V25`, and that there is none while
+    /// that version is unscheduled.
+    #[test]
+    fn test_commitments_anchor_height() {
+        assert_eq!(anchor_height_below(u32::MAX), None);
+        assert_eq!(anchor_height_below(u32::MAX - 1), Some(u32::MAX - 2));
+        assert_eq!(anchor_height_below(28), Some(27));
+        assert_eq!(anchor_height_below(1), Some(0));
+        // Genesis has no block below.
+        assert_eq!(anchor_height_below(0), Some(0));
+
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap();
+        assert_eq!(commitments_anchor_height::<CurrentNetwork>().unwrap(), anchor_height_below(v25_height));
+        let (version, height) = TEST_CONSENSUS_VERSION_HEIGHTS[ConsensusVersion::V25 as usize - 1];
+        assert_eq!(version, ConsensusVersion::V25);
+        assert_eq!(anchor_height_below(height), Some(height - 1));
     }
 
     /// Ensures the watermark reads back what was written, checked or not, that a watermark stored without
@@ -1624,6 +1751,85 @@ mod tests {
     fn test_failed_insert_leaves_the_commitments_tree_rocksdb() {
         let temp_dir = Arc::new(tempfile::tempdir().unwrap());
         check_failed_insert(open_rocks(&StorageMode::new_test(Some(temp_dir)), Some(ANCHOR_HEIGHT)).unwrap());
+    }
+
+    /// The error of an insert of a block whose header has a commitments root other than the tree's.
+    const WRONG_HEADER_ROOT: &str = "is not the root of the record commitments tree after the block";
+
+    /// Checks that a ready store inserts a block whose header has the tree's root after the block, or no
+    /// root, and that it rejects a block whose header has another root, directly or deferred as the VM
+    /// does, and leaves the trees, the maps and the stored blocks unchanged.
+    fn check_insert_checks_the_header_root<B: BlockStorage<CurrentNetwork>>(
+        store: BlockStore<CurrentNetwork, B>,
+        paused: bool,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain_with_roots(rng);
+        for block in &blocks[..18] {
+            insert(&store, block, paused);
+        }
+        // Block 18 adds 16 leaves, block 19 one, and block 20 none.
+        for height in 18..=20 {
+            let block = &blocks[height as usize];
+            let root = block.header().commitments_root().unwrap();
+            let root_before = store.current_commitments_root().unwrap();
+            assert_eq!(root == root_before, block.commitments().next().is_none());
+            assert_eq!(store.commitments_root_after(height, block.transactions()).unwrap(), root);
+            let before = snapshot(&store);
+            let block_tree = store.trees.read().block.clone();
+
+            // A root of no tree, the root before the block, and the root of the block's leaves alone.
+            let leaves_alone: Tree = CurrentNetwork::merkle_tree_bhp(&commitment_leaves(block.transactions())).unwrap();
+            for wrong_root in [Field::rand(rng), root_before, *leaves_alone.root()] {
+                if wrong_root == root {
+                    continue;
+                }
+                let wrong = with_commitments_root(block, Some(wrong_root));
+                let error = match paused {
+                    true => {
+                        store.pause_atomic_writes().unwrap();
+                        let error = store.insert_deferring_block_tree(&wrong).unwrap_err();
+                        store.abort_atomic();
+                        store.discard_prepared_block_tree();
+                        store.unpause_atomic_writes::<true>().unwrap();
+                        error
+                    }
+                    false => store.insert(&wrong).unwrap_err(),
+                };
+                assert!(error.to_string().contains(WRONG_HEADER_ROOT), "{error}");
+                assert_eq!(snapshot(&store), before);
+                assert_eq!(store.trees.read().block.tree(), block_tree.tree());
+                assert_eq!(store.storage.get_block_hash(height).unwrap(), None);
+                assert_eq!(store.storage.get_block_height(&wrong.hash()).unwrap(), None);
+                assert!(store.prepared_roots.lock().is_none());
+            }
+
+            insert(&store, block, paused);
+            assert_eq!(store.current_commitments_root().unwrap(), root);
+            assert_eq!(store.get_block_header(&block.hash()).unwrap().unwrap().commitments_root(), Some(root));
+        }
+        // A header without a root is not checked.
+        insert(&store, &with_commitments_root(&blocks[21], None), paused);
+        assert_tree_holds(&store, &blocks[..=21], Some(ANCHOR_HEIGHT));
+    }
+
+    /// Ensures a ready store checks the commitments root in the header of a block it inserts, with in-memory
+    /// storage.
+    #[test]
+    fn test_insert_checks_the_header_root() {
+        for paused in [false, true] {
+            check_insert_checks_the_header_root(open_memory(Some(ANCHOR_HEIGHT)), paused);
+        }
+    }
+
+    /// Ensures a ready store checks the commitments root in the header of a block it inserts, with RocksDB
+    /// storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_insert_checks_the_header_root_rocksdb() {
+        for paused in [false, true] {
+            check_insert_checks_the_header_root(open_fresh_rocks(), paused);
+        }
     }
 
     /// A retention window small enough to prune in a short chain.
@@ -2284,12 +2490,14 @@ mod tests {
 
     /// Inserts `blocks` and checks, for each, that `Block::commitments` yields exactly the record outputs
     /// of its confirmed transactions' transitions in order, that the startup pass reads the same from the
-    /// maps of IDs, and that it adds `expected[i]` leaves. Then checks that the leaves are the keys of the
-    /// record map.
+    /// maps of IDs, that it adds `expected[i]` leaves, and that `commitments_root_after` gave the root that
+    /// the insert leaves. Then checks that the leaves are the keys of the record map.
     fn check_leaves_of_blocks(blocks: &[Block<CurrentNetwork>], expected: &[usize]) {
         let store = open_memory(Some(0));
         for (block, expected) in blocks.iter().zip_eq(expected) {
+            let root_after = store.commitments_root_after(block.height(), block.transactions()).unwrap();
             store.insert(block).unwrap();
+            assert_eq!(store.current_commitments_root().unwrap(), root_after, "block {}", block.height());
             let commitments = block.commitments().copied().collect::<Vec<_>>();
             assert_eq!(commitments, record_outputs(block), "block {}", block.height());
             assert_eq!(commitments.len(), *expected, "block {}", block.height());
@@ -3035,6 +3243,79 @@ mod tests {
     #[test]
     fn test_ready_and_deferred_blocks_rocksdb() {
         check_ready_and_deferred_blocks(open_fresh_rocks, reopen_rocks);
+    }
+
+    /// Checks that the steps make a tree ready over blocks whose headers have the tree's roots. Then
+    /// checks that a step fails and removes the watermark if the latest header, stored while the tree was
+    /// behind, has another root, that the next steps fail again, and that the steps make the tree ready
+    /// once the block is removed. Then checks that a header below the latest block is not compared, and
+    /// that a store whose latest header has another root than its tree opens behind.
+    fn check_ready_checks_the_header_root<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain_with_roots(rng);
+        let tip = blocks.len() - 1;
+        let expected = inserted_snapshot(&blocks, Some(ANCHOR_HEIGHT));
+        let expected_below = inserted_snapshot(&blocks[..tip], Some(ANCHOR_HEIGHT));
+
+        let store = reopen_behind(open(), &blocks, &reopen);
+        build_with_steps(&store, STEP_HEIGHTS);
+        assert_eq!(snapshot(&store), expected);
+
+        // A behind store does not check the header it stores.
+        let wrong = with_commitments_root(&blocks[tip], Some(Field::rand(rng)));
+        let store = reopen_behind(open(), &blocks[..tip], &reopen);
+        store.insert(&wrong).unwrap();
+        for _ in 0..2 {
+            let error = catch_up(&store, STEP_HEIGHTS).unwrap_err().to_string();
+            assert!(error.contains(WRONG_HEADER_ROOT), "{error}");
+            assert!(error.contains("The watermark was removed"), "{error}");
+            assert!(!is_ready(&store));
+            assert_eq!(watermark_height(&store), None);
+            assert!(store.current_commitments_root().is_err());
+        }
+        store.remove_last_n(1).unwrap();
+        catch_up(&store, STEP_HEIGHTS).unwrap();
+        assert_eq!(snapshot(&store), expected_below);
+        // The store is ready, and checks the header it stores.
+        assert!(store.insert(&wrong).unwrap_err().to_string().contains(WRONG_HEADER_ROOT));
+        store.insert(&blocks[tip]).unwrap();
+        assert_eq!(snapshot(&store), expected);
+
+        // Only the latest header is compared.
+        let below = with_commitments_root(&blocks[tip - 1], Some(Field::rand(rng)));
+        let store = reopen_behind(open(), &blocks[..tip - 1], &reopen);
+        store.insert(&below).unwrap();
+        store.insert(&blocks[tip]).unwrap();
+        catch_up(&store, STEP_HEIGHTS).unwrap();
+        assert_eq!(snapshot(&store), expected);
+
+        // The open compares the latest header with the tree it loads.
+        let store = reopen(store).unwrap();
+        assert!(is_ready(&store));
+        store.storage.header_map().insert(wrong.hash(), *wrong.header()).unwrap();
+        let store = reopen(store).unwrap();
+        assert!(!is_ready(&store));
+        assert_eq!(watermark_height(&store), None);
+        let error = catch_up(&store, STEP_HEIGHTS).unwrap_err().to_string();
+        assert!(error.contains(WRONG_HEADER_ROOT), "{error}");
+    }
+
+    /// Ensures a tree becomes ready only if its root is the commitments root in the latest header, with
+    /// in-memory storage.
+    #[test]
+    fn test_ready_checks_the_header_root() {
+        check_ready_checks_the_header_root(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
+    }
+
+    /// Ensures a tree becomes ready only if its root is the commitments root in the latest header, with
+    /// RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_ready_checks_the_header_root_rocksdb() {
+        check_ready_checks_the_header_root(open_fresh_rocks, reopen_rocks);
     }
 
     /// Checks that a block deferred during the count of the size check keeps the step from making its tree
