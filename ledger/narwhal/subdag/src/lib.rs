@@ -23,7 +23,7 @@ mod serialize;
 mod string;
 
 use console::{
-    account::{Address, ComputeKeyCache},
+    account::{ComputeKeyCache, Identity},
     prelude::*,
     program::SUBDAG_CERTIFICATES_DEPTH,
     types::Field,
@@ -34,7 +34,7 @@ use snarkvm_ledger_narwhal_batch_header::BatchHeader;
 use snarkvm_ledger_narwhal_transmission_id::TransmissionID;
 
 use indexmap::IndexSet;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use rayon::prelude::*;
 
@@ -54,8 +54,6 @@ fn is_sequential<T>(map: &BTreeMap<u64, T>) -> bool {
 fn order_subdag_with_dfs<N: Network>(
     subdag: &BTreeMap<u64, IndexSet<BatchCertificate<N>>>,
 ) -> BTreeMap<u64, IndexSet<BatchCertificate<N>>> {
-    use std::collections::HashSet;
-
     // Initialize a map for the certificates to commit.
     let mut commit = BTreeMap::<u64, IndexSet<_>>::new();
     // Initialize a set for the already ordered certificates.
@@ -156,23 +154,56 @@ impl<N: Network> Eq for Subdag<N> {}
 impl<N: Network> Subdag<N> {
     /// Initializes a new subdag.
     pub fn from(subdag: BTreeMap<u64, IndexSet<BatchCertificate<N>>>) -> Result<Self> {
+        let subdag = Self { subdag };
+        subdag.check_structure()?;
+        if subdag.has_typed_certificate() {
+            subdag.check_typed_rounds()?;
+        }
+        Ok(subdag)
+    }
+
+    fn check_structure(&self) -> Result<()> {
+        let subdag = &self.subdag;
         // Ensure the subdag is not empty.
         ensure!(!subdag.is_empty(), "Subdag cannot be empty");
-        // Ensure the subdag does not exceed the maximum number of rounds.
         ensure!(
             subdag.len() <= usize::try_from(Self::MAX_ROUNDS)?,
             "Subdag cannot exceed the maximum number of rounds"
         );
-        // Ensure the anchor round is even.
-        ensure!(subdag.iter().next_back().map_or(0, |(r, _)| *r).is_multiple_of(2), "Anchor round must be even");
-        // Ensure there is only one leader certificate.
-        ensure!(subdag.iter().next_back().map_or(0, |(_, c)| c.len()) == 1, "Subdag cannot have multiple leaders");
-        // Ensure the rounds are sequential.
-        ensure!(is_sequential(&subdag), "Subdag rounds must be sequential");
-        // Ensure the subdag structure matches the commit.
-        ensure!(sanity_check_subdag_with_dfs(&subdag), "Subdag structure does not match commit");
-        // Ensure the leader certificate is an even round.
-        Ok(Self { subdag })
+        ensure!(self.anchor_round().is_multiple_of(2), "Anchor round must be even");
+        ensure!(subdag.iter().next_back().map_or(0, |(_, c)| c.len()) == 1, "Subdag must have a single leader");
+        ensure!(is_sequential(subdag), "Subdag rounds must be sequential");
+        ensure!(sanity_check_subdag_with_dfs(subdag), "Subdag structure does not match commit");
+        Ok(())
+    }
+
+    /// Returns whether this subdag requires version-2 consensus support.
+    pub fn has_typed_certificate(&self) -> bool {
+        self.certificates().any(|certificate| certificate.genesis_hash().is_some())
+    }
+
+    fn check_typed_rounds(&self) -> Result<()> {
+        for (round, certificates) in &self.subdag {
+            ensure!(
+                certificates.len() <= N::LATEST_MAX_CERTIFICATES() as usize,
+                "Too many certificates in subdag round {round}",
+            );
+            let mut authors = HashSet::with_capacity(certificates.len());
+            for certificate in certificates {
+                ensure!(certificate.round() == *round, "Certificate is in the wrong subdag round");
+                ensure!(authors.insert(certificate.author()), "Duplicate batch author in subdag round {round}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the structure and unique round authors of a subdag with certificates signed by short identities.
+    pub fn check_typed_certificate_structure(&self) -> Result<()> {
+        if self.has_typed_certificate() {
+            self.check_typed_rounds()?;
+            self.check_structure()?;
+        }
+        Ok(())
     }
 
     /// Initializes a new subdag.
@@ -319,7 +350,7 @@ impl<N: Network> Subdag<N> {
     }
 
     /// Returns the address of the leader.
-    pub fn leader_address(&self) -> Address<N> {
+    pub fn leader_address(&self) -> Identity<N> {
         // Retrieve the leader address from the leader certificate.
         self.leader_certificate().author()
     }

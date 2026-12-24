@@ -375,48 +375,95 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         })
     }
 
-    /// Check that the certificates in the block subdag have met quorum requirements.
-    ///
-    /// Called by [`Self::check_block_subdag`]
-    fn check_block_subdag_quorum(&self, block: &Block<N>) -> Result<()> {
-        // Check if the block has a subdag.
-        let subdag = match block.authority() {
-            Authority::Quorum(subdag) => subdag,
-            _ => return Ok(()),
-        };
+    /// Verifies a certificate against the local genesis and its historical committee.
+    pub fn verify_batch_certificate(&self, certificate: &BatchCertificate<N>) -> Result<()> {
+        let round = certificate.round();
+        let committee_lookback = self
+            .get_committee_lookback_for_round(round)?
+            .ok_or_else(|| anyhow!("No committee lookback for round {round}"))?;
+        Self::check_certificate_committee(certificate, &committee_lookback, self.genesis_block.hash())
+    }
 
-        // Check that all certificates on each round have met quorum requirements.
+    fn check_certificate_committee(
+        certificate: &BatchCertificate<N>,
+        committee: &Committee<N>,
+        genesis: N::BlockHash,
+    ) -> Result<()> {
+        let round = certificate.round();
+        ensure!(
+            certificate.committee_id() == committee.id(),
+            "Certificate '{}' does not name the historical committee for round {round}",
+            certificate.id(),
+        );
+        let mut participants = HashSet::with_capacity(certificate.signers().len() + 1);
+        for identity in std::iter::once(certificate.author_identity()).chain(certificate.signer_identities()) {
+            ensure!(
+                committee.contains_validator_identity(&identity)?,
+                "Certificate '{}' includes an ineligible validator in round {round}",
+                certificate.id(),
+            );
+            ensure!(
+                participants.insert(identity),
+                "Certificate '{}' includes a duplicate validator in round {round}",
+                certificate.id(),
+            );
+        }
+        Self::check_certificate_quorum(certificate, committee, &participants)?;
+        certificate.verify_signatures(genesis)
+    }
+
+    fn check_certificate_quorum(
+        certificate: &BatchCertificate<N>,
+        committee: &Committee<N>,
+        participants: &HashSet<console::account::Identity<N>>,
+    ) -> Result<()> {
+        ensure!(
+            committee.is_quorum_threshold_reached(participants),
+            "Certificate '{}' for round {} does not meet quorum requirements",
+            certificate.id(),
+            certificate.round(),
+        );
+        Ok(())
+    }
+
+    /// Check that the certificates in the block subdag have met quorum requirements.
+    fn check_block_subdag_quorum(&self, block: &Block<N>) -> Result<()> {
+        let Authority::Quorum(subdag) = block.authority() else {
+            return Ok(());
+        };
+        subdag.check_typed_certificate_structure()?;
+
+        let genesis = self.genesis_block.hash();
         cfg_iter!(subdag).try_for_each(|(round, certificates)| {
-            // Retrieve the committee lookback for the round.
             let committee_lookback = self
                 .get_committee_lookback_for_round(*round)
                 .with_context(|| format!("Failed to get committee lookback for round {round}"))?
                 .ok_or_else(|| anyhow!("No committee lookback for round {round}"))?;
+            let uses_typed_committee = committee_lookback.has_short_identity_members();
+            if uses_typed_committee {
+                let mut authors = HashSet::with_capacity(certificates.len());
+                for certificate in certificates {
+                    ensure!(
+                        certificate.round() == *round,
+                        "Certificate '{}' has an incorrect round (expected {round})",
+                        certificate.id(),
+                    );
+                    ensure!(authors.insert(certificate.author()), "Duplicate batch author in subdag round {round}");
+                }
+            }
 
-            // Check that each certificate for this round has met quorum requirements.
-            // Note that we do not need to check the quorum requirement for the previous certificates
-            // because that is done during construction in `BatchCertificate::new`.
             cfg_iter!(certificates).try_for_each(|certificate| {
-                // Collect the certificate signers. Note that `signers` is cached on the
-                // certificate, so this does not re-derive an address per signature.
-                let mut signers: HashSet<_> = certificate.signers().iter().copied().collect();
-                // Append the certificate author.
-                signers.insert(certificate.author());
-
-                // Ensure that the signers of the certificate reach the quorum threshold.
-                ensure!(
-                    committee_lookback.is_quorum_threshold_reached(&signers),
-                    "Certificate '{}' for round {round} does not meet quorum requirements",
-                    certificate.id()
-                );
-
-                Ok::<_, Error>(())
-            })?;
-
-            Ok::<_, Error>(())
-        })?;
-
-        Ok(())
+                if uses_typed_committee || certificate.genesis_hash().is_some() {
+                    ensure!(N::identities_active(block.height()), "Typed certificates require V25");
+                    Self::check_certificate_committee(certificate, &committee_lookback, genesis)
+                } else {
+                    // The legacy check uses only the signers' combined stake.
+                    let mut signers: HashSet<_> = certificate.signers().iter().copied().collect();
+                    signers.insert(certificate.author());
+                    Self::check_certificate_quorum(certificate, &committee_lookback, &signers)
+                }
+            })
+        })
     }
 
     /// Checks that the block subdag can not be split into multiple valid subdags.
@@ -481,6 +528,81 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             }
         }
 
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use console::{
+        account::{MlDsa65SigningKey, P521SigningKey, ValidatorSigningKey},
+        network::TestnetV0,
+    };
+    use indexmap::IndexSet;
+    use snarkvm_ledger_committee::MIN_VALIDATOR_STAKE;
+    use snarkvm_ledger_store::helpers::memory::ConsensusMemory;
+
+    type N = TestnetV0;
+    type TestLedger = Ledger<N, ConsensusMemory<N>>;
+
+    #[test]
+    fn test_typed_certificate_requires_historical_roster_origin_and_quorum() -> Result<()> {
+        let rng = &mut TestRng::fixed(36);
+        let mut scalar = [0u8; 66];
+        scalar[65] = 99;
+        let keys = [
+            ValidatorSigningKey::<N>::P521(
+                Box::new(P521SigningKey::from_slice(&scalar)?),
+                console::account::ReceiveHash::from_digest([13; 64]),
+            ),
+            ValidatorSigningKey::MlDsa65(
+                Box::new(MlDsa65SigningKey::from_seed(&[100; 32])),
+                console::account::ReceiveHash::from_digest([13; 64]),
+            ),
+            ValidatorSigningKey::Legacy(PrivateKey::try_from(Field::from_u64(101))?),
+            ValidatorSigningKey::Legacy(PrivateKey::try_from(Field::from_u64(102))?),
+        ];
+        let mut members = IndexMap::new();
+        for key in &keys {
+            members.insert(key.identity()?, (MIN_VALIDATOR_STAKE, true, 0));
+        }
+        let historical = Committee::new_typed(200, members.clone())?;
+        let later = Committee::new_typed(302, members)?;
+        let legacy = Committee::new(
+            200,
+            (0..4).map(|_| (Address::<N>::new(rng.random()), (MIN_VALIDATOR_STAKE, true, 0))).collect(),
+        )?;
+        let genesis = Field::<N>::from_u64(103).into();
+        let round = historical.starting_round() + Committee::<N>::COMMITTEE_LOOKBACK_RANGE + 2;
+        let mut make_certificate = |committee: &Committee<N>, voters: &[ValidatorSigningKey<N>]| {
+            let header = BatchHeader::new_with_signer(
+                &keys[0],
+                genesis,
+                round,
+                1,
+                committee.id(),
+                IndexSet::new(),
+                [Field::from_u64(104)].into_iter().collect(),
+                rng,
+            )?;
+            let endorsements =
+                voters.iter().map(|key| header.sign_endorsement(key, genesis, rng)).collect::<Result<Vec<_>>>()?;
+            BatchCertificate::from_with_signatures(header, genesis, endorsements)
+        };
+
+        let certificate = make_certificate(&historical, &keys[1..3])?;
+        assert!(TestLedger::check_certificate_committee(&certificate, &historical, genesis).is_ok());
+        assert!(TestLedger::check_certificate_committee(&certificate, &later, genesis).is_err());
+        assert!(
+            TestLedger::check_certificate_committee(&certificate, &historical, Field::<N>::from_u64(105).into())
+                .is_err()
+        );
+
+        let wrong_origin = make_certificate(&legacy, &keys[1..3])?;
+        assert!(TestLedger::check_certificate_committee(&wrong_origin, &legacy, genesis).is_err());
+        let below_quorum = make_certificate(&historical, &keys[1..2])?;
+        assert!(TestLedger::check_certificate_committee(&below_quorum, &historical, genesis).is_err());
         Ok(())
     }
 }

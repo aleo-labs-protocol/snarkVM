@@ -27,7 +27,7 @@ use crate::{
     puzzle::Solution,
 };
 use console::{
-    account::{Address, PrivateKey, ViewKey},
+    account::{Address, PrivateKey, ValidatorSigningKey, ViewKey},
     network::{ConsensusVersion, MainnetV0},
     prelude::*,
     program::Value,
@@ -144,7 +144,20 @@ pub fn prepare_quorum_block<N: Network, C: ConsensusStorage<N>>(
     transactions: Vec<Transaction<N>>,
     rng: &mut (impl Rng + CryptoRng),
 ) -> Result<Block<N>> {
-    let keys = validators.iter().map(|key| Ok((Address::try_from(key)?, key))).collect::<Result<IndexMap<_, _>>>()?;
+    let keys = validators.iter().copied().map(ValidatorSigningKey::Legacy).collect::<Vec<_>>();
+    prepare_typed_quorum_block(ledger, &keys, solutions, transactions, rng)
+}
+
+/// Builds a quorum block using the historical committee for each round.
+pub fn prepare_typed_quorum_block<N: Network, C: ConsensusStorage<N>>(
+    ledger: &Ledger<N, C>,
+    validators: &[ValidatorSigningKey<N>],
+    solutions: Vec<Solution<N>>,
+    transactions: Vec<Transaction<N>>,
+    rng: &mut (impl Rng + CryptoRng),
+) -> Result<Block<N>> {
+    let keys = validators.iter().map(|key| Ok((key.identity()?, key))).collect::<Result<IndexMap<_, _>>>()?;
+    let genesis = ledger.genesis_block.hash();
     let checksum = |transmission: &Transmission<N>| {
         transmission.to_checksum()?.ok_or_else(|| anyhow!("A transmission object has no checksum"))
     };
@@ -200,14 +213,22 @@ pub fn prepare_quorum_block<N: Network, C: ConsensusStorage<N>>(
                 true => transmissions.keys().copied().collect(),
                 false => IndexSet::new(),
             };
-            let header =
-                BatchHeader::new(key, round, timestamp, committee.id(), transmission_ids, previous_ids.clone(), rng)?;
+            let header = BatchHeader::new_with_signer(
+                key,
+                genesis,
+                round,
+                timestamp,
+                committee.id(),
+                transmission_ids,
+                previous_ids.clone(),
+                rng,
+            )?;
             let signatures = keys
                 .iter()
                 .filter(|(address, _)| **address != author && committee.is_committee_member(**address))
-                .map(|(_, key)| key.sign(&[header.batch_id()], rng))
-                .collect::<Result<_>>()?;
-            certificates.insert(BatchCertificate::from(header, signatures)?);
+                .map(|(_, key)| header.sign_endorsement(key, genesis, rng))
+                .collect::<Result<Vec<_>>>()?;
+            certificates.insert(BatchCertificate::from_with_signatures(header, genesis, signatures)?);
         }
         previous_ids = certificates.iter().map(BatchCertificate::id).collect();
         if round == first_round {
@@ -304,6 +325,9 @@ mod tests {
             .iter()
             .map(|private_key| Address::try_from(private_key).expect("Failed to derive an address"))
             .collect::<Vec<_>>();
-        assert_eq!(addresses, committee.members().keys().copied().collect::<Vec<_>>());
+        assert_eq!(
+            addresses,
+            committee.members().keys().map(|key| key.legacy().expect("Legacy committee")).collect::<Vec<_>>()
+        );
     }
 }
