@@ -652,7 +652,7 @@ fn test_proof_switch_and_deployment_freeze_coexist() {
     assert_eq!(switch_value(&env), Some(FreezeWindow { start: start + 1, end: u32::MAX }));
 
     // Block 30: both in force. Block 31: an enable passes; the deployment freeze still rejects deployments.
-    let execution = proven_transfer(&env, 3, rng);
+    let execution = unproven_transfer(&env, 3, rng);
     let deployment = env.deploy(1, "proof_switch_coexist_b", rng);
     let block = env.add_block(&[execution.clone(), deployment.clone()], rng);
     assert_eq!(outcome(&block, &execution), "rejected");
@@ -679,7 +679,7 @@ fn test_proof_switch_and_deployment_freeze_coexist() {
     assert_eq!(switch_nonce(&env), 3);
     write_window(&env, DEPLOYMENT_FREEZE_KEY, FreezeWindow { start: start + 5, end: start + 7 });
     for _ in 0..3 {
-        let execution = proven_transfer(&env, 3, rng);
+        let execution = unproven_transfer(&env, 3, rng);
         let deployment = env.deploy(0, &format!("proof_switch_coexist_{}", env.height()), rng);
         let block = env.add_block(&[execution.clone(), deployment.clone()], rng);
         assert_eq!(outcome(&block, &execution), "rejected", "block {}", block.height());
