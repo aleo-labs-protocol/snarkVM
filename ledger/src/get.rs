@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use super::*;
+use console::account::Identity;
 
 /// Returns the block at `height` from the stores of `vm`, or `None` if the stores never had it.
 pub(crate) fn block_at<N: Network, C: ConsensusStorage<N>>(
@@ -385,51 +386,32 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         self.vm.block_store().get_batch_certificate(certificate_id)
     }
 
-    /// Returns the delegators for the given validator.
-    pub fn get_delegators_for_validator(&self, validator: &Address<N>) -> Result<Vec<Address<N>>> {
-        // Construct the credits.aleo program ID.
-        let credits_program_id = ProgramID::from_str("credits.aleo")?;
-        // Construct the bonded mapping name.
-        let bonded_mapping = Identifier::from_str("bonded")?;
-        // Construct the bonded mapping key name.
-        let bonded_mapping_key = Identifier::from_str("validator")?;
-        // Get the credits.aleo bonded mapping.
-        let bonded = self.vm.finalize_store().get_mapping_confirmed(credits_program_id, bonded_mapping)?;
-        // Select the delegators for the given validator.
-        cfg_into_iter!(bonded)
-            .filter_map(|(bonded_address, bond_state)| {
-                let Plaintext::Literal(Literal::Address(console::account::Identity::Old(bonded_address)), _) =
-                    bonded_address
-                else {
-                    return Some(Err(anyhow!("Invalid delegator in finalize storage.")));
-                };
-                let Value::Plaintext(Plaintext::Struct(bond_state, _)) = bond_state else {
-                    return Some(Err(anyhow!("Invalid bond_state in finalize storage.")));
-                };
-                let Some(mapping_validator) = bond_state.get(&bonded_mapping_key) else {
-                    return Some(Err(anyhow!("Invalid bond_state validator in finalize storage.")));
-                };
-                let Plaintext::Literal(Literal::Address(console::account::Identity::Old(mapping_validator)), _) =
-                    mapping_validator
-                else {
-                    return Some(Err(anyhow!("Invalid validator in finalize storage.")));
-                };
-                // Select bonded addresses which:
-                // 1. are bonded to the right validator.
-                // 2. are not themselves the validator.
-                (mapping_validator == validator && bonded_address != *validator).then_some(Ok(bonded_address))
-            })
-            .collect::<Result<_>>()
+    /// Returns all delegators for the given validator.
+    pub fn get_delegators_for_validator(
+        &self,
+        validator: &(impl Copy + Into<Identity<N>>),
+    ) -> Result<Vec<Identity<N>>> {
+        self.get_delegators_for_identity((*validator).into())
+    }
+
+    /// Returns both kinds of delegator, excluding the validator's own bond.
+    pub fn get_delegators_for_identity(&self, validator: Identity<N>) -> Result<Vec<Identity<N>>> {
+        let bonds = self.vm.finalize_store().get_mapping_confirmed(ProgramID::credits(), "bonded".parse()?)?;
+        Ok(snarkvm_synthesizer::vm::bonded_map_into_stakers(bonds)?
+            .into_iter()
+            .filter_map(|(owner, (target, _))| (target == validator && owner != validator).then_some(owner))
+            .collect())
     }
 
     /// Returns the amount of microcredits that the given address has bonded.
-    pub fn get_bonded_amount(&self, address: &Address<N>) -> Result<u64> {
+    pub fn get_bonded_amount(&self, address: &(impl Copy + Into<Identity<N>>)) -> Result<u64> {
         // Construct the credits.aleo program ID.
         let credits_program_id = ProgramID::from_str("credits.aleo")?;
         // Construct the bonded mapping name.
         let bonded_mapping = Identifier::from_str("bonded")?;
         // Construct the bonded mapping key name.
-        let bonded_mapping_key = Plaintext::from(Literal::from(*address));
+        let bonded_mapping_key = Plaintext::from(Into::<Identity<N>>::into(*address));
+
         // Construct the bond_state microcredits key.
         let microcredits_key = Identifier::from_str("microcredits")?;
         // Get the bond state for the given staker.

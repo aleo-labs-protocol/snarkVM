@@ -25,6 +25,7 @@ impl<N: Network> Serialize for Committee<N> {
                 certificate.serialize_field("starting_round", &self.starting_round)?;
                 certificate.serialize_field("members", &self.members)?;
                 certificate.serialize_field("total_stake", &self.total_stake)?;
+
                 certificate.end()
             }
             false => ToBytesSerializer::serialize_with_size_encoding(self, serializer),
@@ -40,7 +41,10 @@ impl<'de, N: Network> Deserialize<'de> for Committee<N> {
                 let mut value = serde_json::Value::deserialize(deserializer)?;
                 let id: Field<N> = DeserializeExt::take_from_value::<D>(&mut value, "id")?;
                 let total_stake: u64 = DeserializeExt::take_from_value::<D>(&mut value, "total_stake")?;
-                let committee = Self::new(
+                if value.get("t_members").is_some() {
+                    return Err(de::Error::custom("Unexpected committee origins"));
+                }
+                let committee = Self::new_typed(
                     DeserializeExt::take_from_value::<D>(&mut value, "starting_round")?,
                     DeserializeExt::take_from_value::<D>(&mut value, "members")?,
                 )

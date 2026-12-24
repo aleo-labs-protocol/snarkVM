@@ -28,6 +28,7 @@ mod to_id;
 pub mod prop_tests;
 
 use console::{
+    account::{Identity, ShortIdentity},
     prelude::*,
     program::{Literal, LiteralType},
     types::{Address, Field},
@@ -55,7 +56,7 @@ pub struct Committee<N: Network> {
     /// The round number (of the block) at which this committee was created (always even).
     starting_round: u64,
     /// A map of `address` to `(stake, is_open, commission)` state.
-    members: IndexMap<Address<N>, (u64, bool, u8)>,
+    members: IndexMap<Identity<N>, (u64, bool, u8)>,
     /// The total stake of all `members`.
     total_stake: u64,
 }
@@ -77,7 +78,10 @@ impl<N: Network> Committee<N> {
 
     /// Initializes a new `Committee` instance.
     pub fn new(starting_round: u64, members: IndexMap<Address<N>, (u64, bool, u8)>) -> Result<Self> {
-        // Ensure there are at least 3 members.
+        Self::new_typed(starting_round, members.into_iter().map(|(key, value)| (key.into(), value)).collect())
+    }
+
+    pub fn new_typed(starting_round: u64, members: IndexMap<Identity<N>, (u64, bool, u8)>) -> Result<Self> {
         ensure!(members.len() >= 3, "Committee must have at least 3 members");
         // Ensure there are no more than the maximum number of members.
         ensure!(
@@ -95,10 +99,12 @@ impl<N: Network> Committee<N> {
             members.values().all(|(_, _, commission)| *commission <= 100),
             "All members must have a commission percentage less than or equal to 100"
         );
-        // Compute the total stake of the committee for this round.
+        if members.keys().any(|id| matches!(id, Identity::New(_))) {
+            ensure!(starting_round > 0, "Mixed committee is not enabled");
+        }
         let total_stake = Self::compute_total_stake(&members)?;
         // Compute the committee ID.
-        let id = Self::compute_committee_id(starting_round, &members, total_stake)?;
+        let id = Self::compute_typed_committee_id(starting_round, &members, total_stake)?;
         #[cfg(feature = "metrics")]
         snarkvm_metrics::gauge(snarkvm_metrics::committee::TOTAL_STAKE, total_stake as f64);
         // Return the new committee.
@@ -118,33 +124,36 @@ impl<N: Network> Committee<N> {
     }
 
     /// Returns the committee members alongside their stake.
-    pub const fn members(&self) -> &IndexMap<Address<N>, (u64, bool, u8)> {
+    pub const fn members(&self) -> &IndexMap<Identity<N>, (u64, bool, u8)> {
         &self.members
     }
 
-    /// Returns the number of validators in the committee.
+    pub fn has_short_identity_members(&self) -> bool {
+        self.members.keys().any(|id| matches!(id, Identity::New(_)))
+    }
+
     pub fn num_members(&self) -> usize {
         self.members.len()
     }
 
     /// Returns `true` if the given address is in the committee.
-    pub fn is_committee_member(&self, address: Address<N>) -> bool {
-        self.members.contains_key(&address)
+    pub fn is_committee_member(&self, address: impl Into<Identity<N>>) -> bool {
+        self.members.contains_key(&address.into())
     }
 
     /// Returns `true` if the given address is in the committee and is open.
-    pub fn is_committee_member_open(&self, address: Address<N>) -> bool {
-        self.members.get(&address).copied().unwrap_or_default().1
+    pub fn is_committee_member_open(&self, address: impl Into<Identity<N>>) -> bool {
+        self.members.get(&address.into()).copied().unwrap_or_default().1
     }
 
     /// Returns the amount of stake for the given address.
-    pub fn get_stake(&self, address: Address<N>) -> u64 {
-        self.members.get(&address).copied().unwrap_or_default().0
+    pub fn get_stake(&self, address: impl Into<Identity<N>>) -> u64 {
+        self.members.get(&address.into()).copied().unwrap_or_default().0
     }
 
     /// Returns `true` if the combined stake for the given addresses reaches the availability threshold.
     /// This method takes in a `HashSet` to guarantee that the given addresses are unique.
-    pub fn is_availability_threshold_reached(&self, addresses: &HashSet<Address<N>>) -> bool {
+    pub fn is_availability_threshold_reached(&self, addresses: &HashSet<impl Copy + Into<Identity<N>>>) -> bool {
         let mut stake = 0u64;
         // Compute the combined stake for the given addresses.
         for address in addresses {
@@ -157,7 +166,7 @@ impl<N: Network> Committee<N> {
 
     /// Returns `true` if the combined stake for the given addresses reaches the quorum threshold.
     /// This method takes in a `HashSet` to guarantee that the given addresses are unique.
-    pub fn is_quorum_threshold_reached(&self, addresses: &HashSet<Address<N>>) -> bool {
+    pub fn is_quorum_threshold_reached(&self, addresses: &HashSet<impl Copy + Into<Identity<N>>>) -> bool {
         let mut stake = 0u64;
         // Compute the combined stake for the given addresses.
         for address in addresses {
@@ -192,7 +201,7 @@ impl<N: Network> Committee<N> {
 impl<N: Network> Committee<N> {
     /// Returns the leader address for the current round.
     /// Note: This method returns a deterministic result that is SNARK-friendly.
-    pub fn get_leader(&self, current_round: u64) -> Result<Address<N>> {
+    pub fn get_leader(&self, current_round: u64) -> Result<Identity<N>> {
         // Ensure the current round is at least the starting round.
         ensure!(current_round >= self.starting_round, "Current round must be at least the starting round");
         // Retrieve the total stake of the committee.
@@ -224,24 +233,25 @@ impl<N: Network> Committee<N> {
                 break;
             }
         }
-        // Note: This is guaranteed to be safe.
-        Ok(leader.unwrap())
+        leader.ok_or_else(|| anyhow!("No eligible leader"))
     }
 
-    /// Returns the committee members sorted by their address' x-coordinate in decreasing order.
-    /// Note: This ensures the method returns a deterministic result that is SNARK-friendly.
-    fn sorted_members(&self) -> indexmap::map::IntoIter<Address<N>, (u64, bool, u8)> {
+    /// Leader selection visits short identities by descending bytes, then legacy members by descending x-coordinate.
+    fn sorted_members(&self) -> indexmap::map::IntoIter<Identity<N>, (u64, bool, u8)> {
         let members = self.members.clone();
         // Note: The use of 'sorted_unstable_by' is safe here because the addresses are guaranteed to be unique.
-        members.sorted_unstable_by(|address1, (_, _, _), address2, (_, _, _)| {
-            address2.to_x_coordinate().cmp(&address1.to_x_coordinate())
+        members.sorted_unstable_by(|address1, (_, _, _), address2, (_, _, _)| match (address2, address1) {
+            (Identity::Old(a), Identity::Old(b)) => a.to_x_coordinate().cmp(&b.to_x_coordinate()),
+            (Identity::New(a), Identity::New(b)) => a.as_bytes().cmp(b.as_bytes()),
+            (Identity::Old(_), _) => std::cmp::Ordering::Less,
+            _ => std::cmp::Ordering::Greater,
         })
     }
 }
 
 impl<N: Network> Committee<N> {
     /// Compute the total stake of the given members.
-    fn compute_total_stake(members: &IndexMap<Address<N>, (u64, bool, u8)>) -> Result<u64> {
+    fn compute_total_stake(members: &IndexMap<Identity<N>, (u64, bool, u8)>) -> Result<u64> {
         let mut power = 0u64;
         for (stake, _, _) in members.values() {
             // Accumulate the stake, checking for overflow.
@@ -417,7 +427,7 @@ mod tests {
     /// Checks the leader distribution.
     fn check_leader_distribution(committee: Committee<CurrentNetwork>, num_rounds: u64, tolerance_percent: f64) {
         // Initialize a tracker for the leaders.
-        let leaders = Arc::new(RwLock::new(IndexMap::<Address<CurrentNetwork>, i64>::new()));
+        let leaders = Arc::new(RwLock::new(IndexMap::<Identity<CurrentNetwork>, i64>::new()));
         // Iterate through the rounds.
         cfg_into_iter!(1..=num_rounds).for_each(|round| {
             // Compute the leader.
@@ -492,7 +502,10 @@ mod tests {
         for i in 0..sorted_members.len() - 1 {
             let (address1, (_, _, _)) = sorted_members[i];
             let (address2, (_, _, _)) = sorted_members[i + 1];
-            assert!(address1.to_x_coordinate() > address2.to_x_coordinate());
+            assert!(
+                address1.legacy().expect("Legacy fixture").to_x_coordinate()
+                    > address2.legacy().expect("Legacy fixture").to_x_coordinate()
+            );
         }
     }
 }

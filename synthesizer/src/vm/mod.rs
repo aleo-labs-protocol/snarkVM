@@ -414,8 +414,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let bonded_balances = committee
             .members()
             .iter()
-            .map(|(address, (amount, _, _))| (*address, (*address, *address, *amount)))
-            .collect();
+            .map(|(address, (amount, _, _))| {
+                let address = address.legacy()?;
+                Ok((address, (address, address, *amount)))
+            })
+            .collect::<Result<_>>()?;
 
         // Return the genesis block.
         self.genesis_quorum(private_key, committee, public_balances, bonded_balances, rng)

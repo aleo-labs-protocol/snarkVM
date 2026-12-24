@@ -178,10 +178,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// `Stack::evaluate_function_without_request` refuses.
     pub(super) fn evaluate_signed_call(&self, body: &SignedExecutionBody<N>) -> Result<Vec<Value<N>>> {
         let call = &body.call;
-        if call.function()? != SignedFunction::TransferPublic {
-            body.header.signer.legacy()?;
-            ensure!(!call.inputs.iter().any(Plaintext::contains_identity), "Staking requires legacy addresses");
-        }
+        call.function()?;
 
         macro_rules! logic {
             ($process:expr, $network:path, $aleo:path) => {{
@@ -368,7 +365,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             && let Err(error) = self.ensure_committee_size_after_bonds(
                 state,
                 self.finalize_store(),
-                HashSet::from([body.header.signer.legacy()?]),
+                HashSet::from([body.header.signer]),
             )
         {
             trace!("Failed to finalize the signed execution of '{program_id}/{function_name}' - {error}");
