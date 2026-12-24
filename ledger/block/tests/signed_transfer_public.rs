@@ -102,7 +102,7 @@ fn vector_body() -> Result<(SignedExecutionBody<CurrentNetwork>, PrivateKey<Curr
         base_fee: BASE_FEE,
         priority_fee: 7,
         salt: std::array::from_fn(|index| u8::try_from(index).expect("Salt has 32 bytes")),
-        signer: Address::try_from(&key)?,
+        signer: Address::try_from(&key)?.into(),
     };
     let body = SignedExecutionBody { header, call: call("credits.aleo", 0, "transfer_public", inputs) };
     Ok((body, key))
@@ -125,7 +125,7 @@ fn sign_unchecked(
 ) -> Result<Vec<u8>> {
     let unsigned = body.to_bytes_le()?;
     let signature = Signature::sign_intent(key, domain, &unsigned, &mut TestRng::from_seed(SIGNATURE_RNG_SEED))?;
-    Ok([&unsigned[..], &[0], &body.header.signer.to_bytes_le()?, &signature.to_bytes_le()?].concat())
+    Ok([&unsigned[..], &[0], &body.header.signer.legacy()?.to_bytes_le()?, &signature.to_bytes_le()?].concat())
 }
 
 /// Returns the bytes of a transaction for the signed execution `signed`, whose body bytes are `unsigned`.
@@ -140,7 +140,7 @@ fn frame(unsigned: &[u8], signed: &[u8]) -> Result<Vec<u8>> {
 #[test]
 fn vector_transfer_public() -> Result<()> {
     let (body, key) = vector_body()?;
-    let signer = body.header.signer;
+    let signer = body.header.signer.legacy()?;
     let recipient =
         Address::try_from(PrivateKey::<CurrentNetwork>::try_from(CurrentField::from_u64(RECIPIENT_KEY_SEED))?)?;
     let signer_bytes = signer.to_bytes_le()?;
@@ -327,7 +327,8 @@ fn byte_signatures_are_not_authorizations() -> Result<()> {
     let unsigned = body.to_bytes_le()?;
     for message in [[b"aleo/signed_execution/v1".as_slice(), &unsigned].concat(), unsigned.clone()] {
         let signature = key.sign_bytes(&message, &mut TestRng::from_seed(SIGNATURE_RNG_SEED))?;
-        let signed = [&unsigned[..], &[0], &body.header.signer.to_bytes_le()?, &signature.to_bytes_le()?].concat();
+        let signed =
+            [&unsigned[..], &[0], &body.header.signer.legacy()?.to_bytes_le()?, &signature.to_bytes_le()?].concat();
         let error = SignedExecution::<CurrentNetwork>::from_bytes_le(&signed).unwrap_err();
         assert!(error.to_string().contains("Invalid legacy signed transaction signature"), "{error}");
     }
@@ -355,8 +356,7 @@ fn builtin_domain_signatures_are_not_authorizations() -> Result<()> {
 #[test]
 fn calls_outside_the_allowed_set_have_an_encoding() -> Result<()> {
     let (vector, key) = vector_body()?;
-    let (recipient, amount) =
-        (Literal::Address(snarkvm_console::account::Identity::Old(vector.header.signer)), Literal::U64(U64::new(1)));
+    let (recipient, amount) = (Literal::from(vector.header.signer), Literal::U64(U64::new(1)));
     for (program, edition, function) in [
         // Another function of `credits.aleo`, another program, and a program with a longer name.
         ("credits.aleo", 0, "transfer_public_as_signer"),
@@ -408,8 +408,7 @@ fn calls_outside_the_allowed_set_have_an_encoding() -> Result<()> {
 #[test]
 fn wrong_inputs_have_an_encoding() -> Result<()> {
     let (vector, key) = vector_body()?;
-    let (recipient, amount) =
-        (Literal::Address(snarkvm_console::account::Identity::Old(vector.header.signer)), Literal::U64(U64::new(1)));
+    let (recipient, amount) = (Literal::from(vector.header.signer), Literal::U64(U64::new(1)));
     let struct_input = Plaintext::<CurrentNetwork>::from_str("{ amount: 1u64 }")?;
     let array_input = Plaintext::<CurrentNetwork>::from_str("[1u64, 2u64]")?;
     for inputs in [
@@ -496,7 +495,7 @@ fn confirmed_signed_execution_round_trips() -> Result<()> {
     assert_eq!(ConfirmedTransaction::from_str(&accepted.to_string())?, accepted);
     assert_eq!(accepted.to_unconfirmed_transaction_id()?, transaction.id());
     assert_eq!(accepted.to_unconfirmed_transaction()?, transaction);
-    for count in [0, 1] {
+    for count in [0, 1, 2, 4] {
         assert!(
             ConfirmedTransaction::accepted_signed_execution(2, transaction.clone(), vec![write; count]).is_err(),
             "{count}"
@@ -550,12 +549,11 @@ fn confirmed_signed_execution_round_trips() -> Result<()> {
     // An accepted frame that holds the one operation of a rejected one is refused.
     let mut accepted_with_one = bytes.clone();
     accepted_with_one[0] = 6;
-    refuse(&accepted_with_one, "finalize operations (found '1')");
-    // The confirmed tags of a built-in transaction, `4` and `5`, refuse a signed execution.
-    for tag in [4, 5] {
-        let mut bad = bytes.clone();
-        bad[0] = tag;
-        refuse(&bad, "is not a built-in transaction");
+    refuse(&accepted_with_one, "Invalid number of built-in finalize operations");
+    // A built-in receipt must carry a built-in transaction, even with a valid operation count.
+    for (tag, mut frame) in [(4, accepted.to_bytes_le()?), (5, bytes.clone())] {
+        frame[0] = tag;
+        refuse(&frame, "is not a built-in transaction");
     }
     // The tags after `7` have no encoding.
     for tag in [8, 255] {
@@ -617,7 +615,7 @@ fn bad_frames_are_rejected() -> Result<()> {
     reject(&mutate(OFFSET_INPUT_COUNT, 17), "a count of seventeen inputs");
     // An input that is no plaintext: the variants of a plaintext are `0`, `1` and `2`.
     reject(&mutate(OFFSET_INPUTS, 3), "plaintext variant 3");
-    // The reserved signer kinds and authorization tags.
+    // A short identity cannot use a legacy frame. Higher kinds are reserved.
     for kind in [1, 2, 255] {
         reject(&mutate(OFFSET_SIGNER_KIND, kind), &format!("signer kind {kind}"));
         reject(&mutate(OFFSET_AUTHORIZATION_TAG, kind), &format!("authorization tag {kind}"));

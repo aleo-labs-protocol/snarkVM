@@ -18,7 +18,10 @@
 //! deployment freeze and the switch of each proof system.
 
 use super::*;
-use console::program::{Identifier, Literal, Plaintext, Value};
+use console::{
+    account::{AccountSignature, Identity},
+    program::{Identifier, Literal, Plaintext, Value},
+};
 
 /// The consensus version from which the proof switch is enforced and `protocol_vote` built-in
 /// transactions are accepted.
@@ -54,9 +57,8 @@ pub const ACTION_THAW: u8 = 2;
 /// The `freeze_vote` payload a validator signs: a vote for one action on the current nonce, valid
 /// in blocks with `height < expires`.
 ///
-/// Validators sign [`FreezeVote::literal`] with `snarkos account sign --message '<literal>'`, which
-/// signs the literal's fields. Those fields include the member names and their order, so a payload
-/// counts only in exactly the program's form, which [`FreezeVote::parse`] enforces.
+/// Legacy validators sign the fields of [`FreezeVote::literal`]. Short identities sign the tagged
+/// bytes from [`ProtocolVoteMessage::signing_bytes`], including the duration even for a thaw.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FreezeVote {
     /// The network ID.
@@ -131,7 +133,7 @@ impl FreezeVote {
         }
     }
 
-    /// Returns the fields a validator signs: the fields of the literal parsed as a value.
+    /// Returns the fields a legacy validator signs: the fields of the literal parsed as a value.
     pub fn to_fields<N: Network>(&self) -> Result<Vec<Field<N>>> {
         // The literal is built from typed members, so it parses.
         Value::<N>::from_str(&self.literal())?.to_fields()
@@ -217,12 +219,9 @@ impl Display for ProofSystem {
 /// the system's current `aleo_protocol_controls.aleo/nonce[k]`, valid in blocks with
 /// `height < expires`. `k` is the system's control key.
 ///
-/// Validators sign [`ProofSwitchVote::literal`] with `snarkos account sign --message "<literal>"`,
-/// which signs the fields of the literal parsed as a value. Those fields include the member names
-/// and their order, so a signature counts only over exactly this form, which
-/// [`ProofSwitchVote::parse`] enforces. The first member is a tag that is always `true`; it differs
-/// from the tag of the deployment freeze vote, so no signature serves both controls. The fields
-/// include the name of the system, so no signature serves two systems.
+/// Legacy validators sign the fields of [`ProofSwitchVote::literal`]. The first member and the
+/// system name distinguish this payload from other controls. Short identities sign the tagged
+/// bytes from [`ProtocolVoteMessage::signing_bytes`], which include the system's control key.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ProofSwitchVote {
     /// The network ID.
@@ -299,7 +298,7 @@ impl ProofSwitchVote {
         }
     }
 
-    /// Returns the fields a validator signs: the fields of the literal parsed as a value.
+    /// Returns the fields a legacy validator signs: the fields of the literal parsed as a value.
     pub fn to_fields<N: Network>(&self) -> Result<Vec<Field<N>>> {
         // The literal is built from typed members, so it parses.
         Value::<N>::from_str(&self.literal())?.to_fields()
@@ -347,7 +346,7 @@ impl ProtocolVoteMessage {
         }
     }
 
-    /// Returns the message as the one-line literal validators sign.
+    /// Returns the one-line payload for the validator signing command.
     pub fn literal(&self) -> String {
         match self {
             Self::DeploymentFreeze(vote) => vote.literal(),
@@ -355,7 +354,7 @@ impl ProtocolVoteMessage {
         }
     }
 
-    /// Returns the fields a validator signs: the fields of the literal parsed as a value.
+    /// Returns the fields a legacy validator signs: the fields of the literal parsed as a value.
     pub fn to_fields<N: Network>(&self) -> Result<Vec<Field<N>>> {
         match self {
             Self::DeploymentFreeze(vote) => vote.to_fields(),
@@ -376,40 +375,37 @@ impl From<ProofSwitchVote> for ProtocolVoteMessage {
     }
 }
 
-/// The arguments of the `protocol_vote` built-in action: a vote message and the validators'
-/// signatures over it. Only account signatures exist today; every entry is written with the
-/// account signer kind.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProtocolVote<N: Network> {
-    /// The vote message the entries sign.
-    pub vote: ProtocolVoteMessage,
-    /// The validators' addresses and their signatures over the vote message.
-    pub entries: Vec<(Address<N>, Signature<N>)>,
+impl ProofSwitchVote {
+    pub fn signing_bytes(&self) -> Result<Vec<u8>> {
+        ProtocolVoteMessage::from(*self).signing_bytes()
+    }
 }
 
-impl<N: Network> ProtocolVote<N> {
-    /// Returns a protocol vote with at most [`MAX_PROTOCOL_VOTE_ENTRIES`] entries.
-    pub fn new(vote: impl Into<ProtocolVoteMessage>, entries: Vec<(Address<N>, Signature<N>)>) -> Result<Self> {
-        let vote = Self { vote: vote.into(), entries };
-        vote.check_entries()?;
-        Ok(vote)
+impl ProtocolVoteMessage {
+    pub const fn nonce(&self) -> u64 {
+        match self {
+            Self::ProofSwitch(v) => v.nonce,
+            Self::DeploymentFreeze(v) => v.nonce,
+        }
     }
 
-    /// Checks that the vote carries at most [`MAX_PROTOCOL_VOTE_ENTRIES`] entries, which is what its
-    /// encoding can hold.
-    pub(super) fn check_entries(&self) -> Result<()> {
-        ensure!(
-            self.entries.len() <= MAX_PROTOCOL_VOTE_ENTRIES,
-            "A protocol vote carries at most {MAX_PROTOCOL_VOTE_ENTRIES} entries, found {}",
-            self.entries.len()
-        );
-        Ok(())
+    pub const fn expires(&self) -> u32 {
+        match self {
+            Self::ProofSwitch(v) => v.expires,
+            Self::DeploymentFreeze(v) => v.expires,
+        }
     }
 
-    /// Writes the vote message and the entries. The message is the network ID, the control key,
-    /// and the other members of the message of that control, in the order of the message.
-    pub(super) fn write_arguments<W: Write>(&self, mut writer: W) -> IoResult<()> {
-        match self.vote {
+    /// The identity transcript includes the action tag and the exact vote bytes, excluding the entries.
+    pub fn signing_bytes(&self) -> Result<Vec<u8>> {
+        let mut bytes = Vec::with_capacity(21);
+        bytes.push(PROTOCOL_VOTE_TAG);
+        self.write_vote(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn write_vote<W: Write>(&self, mut writer: W) -> IoResult<()> {
+        match *self {
             ProtocolVoteMessage::DeploymentFreeze(FreezeVote { network_id, action, duration, nonce, expires }) => {
                 network_id.write_le(&mut writer)?;
                 DEPLOYMENT_FREEZE_KEY.write_le(&mut writer)?;
@@ -426,18 +422,75 @@ impl<N: Network> ProtocolVote<N> {
                 expires.write_le(&mut writer)?;
             }
         }
-        // The count fits a byte: `new` and `read_arguments` cap it at `MAX_PROTOCOL_VOTE_ENTRIES`.
-        u8::try_from(self.entries.len()).map_err(error)?.write_le(&mut writer)?;
+
+        Ok(())
+    }
+}
+
+/// A vote contains legacy Schnorr signatures and self-contained identity signatures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProtocolVote<N: Network> {
+    /// The vote message the entries sign.
+    pub vote: ProtocolVoteMessage,
+    /// The validators' addresses and their signatures over the vote message.
+    pub entries: Vec<(Identity<N>, AccountSignature<N>)>,
+}
+
+impl<N: Network> ProtocolVote<N> {
+    /// Builds a vote from validators using legacy account keys.
+    pub fn new_legacy(vote: impl Into<ProtocolVoteMessage>, entries: Vec<(Address<N>, Signature<N>)>) -> Result<Self> {
+        Self::new(vote, entries.into_iter().map(|(id, sig)| (id.into(), AccountSignature::Old(sig))).collect())
+    }
+
+    /// Returns a protocol vote with at most [`MAX_PROTOCOL_VOTE_ENTRIES`] entries.
+    pub fn new(vote: impl Into<ProtocolVoteMessage>, entries: Vec<(Identity<N>, AccountSignature<N>)>) -> Result<Self> {
+        let vote = Self { vote: vote.into(), entries };
+        vote.check_entries()?;
+        Ok(vote)
+    }
+
+    /// Checks that the vote carries at most [`MAX_PROTOCOL_VOTE_ENTRIES`] entries, which is what its
+    /// encoding can hold.
+    pub(in crate::transaction) fn check_entries(&self) -> Result<()> {
+        ensure!(
+            self.entries.len() <= MAX_PROTOCOL_VOTE_ENTRIES,
+            "A protocol vote carries at most {MAX_PROTOCOL_VOTE_ENTRIES} entries, found {}",
+            self.entries.len()
+        );
         for (address, signature) in &self.entries {
-            LEGACY_SIGNER_KIND.write_le(&mut writer)?;
-            address.write_le(&mut writer)?;
-            signature.write_le(&mut writer)?;
+            match (address, signature) {
+                (Identity::Old(_), AccountSignature::Old(_)) => {}
+                (Identity::New(a), AccountSignature::New(s)) if *a == s.identity() => {}
+                _ => bail!("Invalid vote signature kind or identity"),
+            }
         }
         Ok(())
     }
 
-    /// Reads the vote message and the entries. The control key selects the members that follow it.
-    /// A control key of no control is an error.
+    /// The vote struct member names separate the signed fields from other messages.
+    pub fn verify_signatures(&self) -> Result<bool> {
+        let fields = self.vote.to_fields::<N>()?;
+        let bytes = self.vote.signing_bytes()?;
+        Ok(self.entries.iter().all(|(address, sig)| match (address, sig) {
+            (Identity::Old(a), AccountSignature::Old(s)) => s.verify(a, &fields),
+            (Identity::New(a), AccountSignature::New(s)) => s.verify_vote(*a, &bytes),
+            _ => false,
+        }))
+    }
+
+    /// Writes the vote message and the entries. The system is written as its control key.
+    pub(super) fn write_arguments<W: Write>(&self, mut writer: W) -> IoResult<()> {
+        self.check_entries().map_err(error)?;
+        self.vote.write_vote(&mut writer)?;
+        // The count fits a byte: `new` and `read_arguments` cap it at `MAX_PROTOCOL_VOTE_ENTRIES`.
+        u8::try_from(self.entries.len()).map_err(error)?.write_le(&mut writer)?;
+        for (address, signature) in &self.entries {
+            IntentAuthorization::write_entry(address, signature, &mut writer)?;
+        }
+        Ok(())
+    }
+
+    /// Reads the vote message and the entries. A control key of no proof system is an error.
     pub(super) fn read_arguments<R: Read>(mut reader: R) -> IoResult<Self> {
         let network_id = u16::read_le(&mut reader)?;
         let vote = match u8::read_le(&mut reader)? {
@@ -465,12 +518,11 @@ impl<N: Network> ProtocolVote<N> {
         }
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
-            if u8::read_le(&mut reader)? != LEGACY_SIGNER_KIND {
-                return Err(error("Invalid protocol vote signer kind"));
-            }
-            entries.push((Address::read_le(&mut reader)?, Signature::read_le(&mut reader)?));
+            let signer = Identity::read_le(&mut reader)?;
+            let signature = IntentAuthorization::read_signature(&signer, &mut reader)?;
+            entries.push((signer, signature));
         }
-        Ok(Self { vote, entries })
+        Self::new(vote, entries).map_err(error)
     }
 }
 
@@ -570,8 +622,7 @@ mod tests {
             assert!(ProofSwitchVote::parse::<CurrentNetwork>(message).is_err(), "{message}");
         }
 
-        // Only the disable and enable actions are valid; 0, 3 and 4 are refused.
-        for action in [0, 3, 4, u8::MAX] {
+        for action in [0, 3, 4, 5, u8::MAX] {
             assert!(ProofSwitchVote { action, ..vote }.validate().is_err(), "action {action}");
         }
         let enable = ProofSwitchVote { action: ProofSwitchVote::ACTION_ENABLE, ..vote };
@@ -616,8 +667,26 @@ mod tests {
         assert!(!signature.verify(&address, &other_fields));
     }
 
-    /// A signature made the way `snarkos account sign --message '<literal>'` makes it verifies over
-    /// `to_fields`, and not under another address or over another message.
+    /// A legacy vote uses the same packed fields as the zero-padded raw payload.
+    #[test]
+    fn test_legacy_vote_byte_packing() -> Result<()> {
+        let rng = &mut TestRng::fixed(31);
+        let key = PrivateKey::<CurrentNetwork>::new(rng)?;
+        let vote = vote_message(ProofSwitchVote::ACTION_DISABLE, 5, 25_000_000);
+        let fields = vote.to_fields::<CurrentNetwork>()?;
+        let mut bits = Vec::new();
+        for field in &fields {
+            bits.extend_from_slice(&field.to_bits_le()[..Field::<CurrentNetwork>::size_in_data_bits()]);
+        }
+        assert!(bits[136 * 8..].iter().all(|b| !b));
+        let packed = snarkvm_utilities::bytes_from_bits_le(&bits[..136 * 8]);
+        let signature = key.sign_bytes(&packed, rng)?;
+        let address = Address::try_from(&key)?;
+        assert!(signature.verify(&address, &fields));
+        assert!(!signature.verify_bytes(&address, &vote.signing_bytes()?));
+        Ok(())
+    }
+
     #[test]
     fn test_account_sign_literal_verifies_over_fields() {
         let rng = &mut TestRng::default();
@@ -711,17 +780,24 @@ mod tests {
         let too_many = ProtocolVote { vote: sixty_four.vote, entries };
         let mut body = full.builtin().unwrap().body.clone();
         body.action = BuiltinAction::ProtocolVote(Box::new(too_many));
-        let bytes = body.to_bytes_le().unwrap();
-        assert!(BuiltinBody::<CurrentNetwork>::from_bytes_le(&bytes).is_err());
+        assert!(body.to_bytes_le().is_err());
         assert!(body.validate().is_err());
+        let mut bytes = full.builtin().unwrap().body.to_bytes_le().unwrap();
+        let count_offset = 1 + 2 + 32 + 1 + 16;
+        assert_eq!(bytes[count_offset] as usize, MAX_PROTOCOL_VOTE_ENTRIES);
+        bytes[count_offset] += 1;
+        let first = count_offset + 1;
+        let entry = bytes[first..first + 1 + 32 + LEGACY_SIGNATURE_SIZE].to_vec();
+        bytes.splice(first..first, entry);
+        assert!(BuiltinBody::<CurrentNetwork>::from_bytes_le(&bytes).is_err());
 
         // A reserved signer kind on an entry is refused in bytes and in JSON.
         let mut bytes = full.to_bytes_le().unwrap();
         // The first entry's kind byte follows the header (34), the body version, the network, the
         // genesis hash, the tag, the five vote fields (16) and the count.
         let kind_offset = 34 + 1 + 2 + 32 + 1 + 16 + 1;
-        assert_eq!(bytes[kind_offset], LEGACY_SIGNER_KIND);
-        bytes[kind_offset] = 1;
+        assert_eq!(bytes[kind_offset], 0);
+        bytes[kind_offset] = 2;
         assert!(Transaction::<CurrentNetwork>::from_bytes_le(&bytes).is_err());
         let mut json = serde_json::to_value(&full).unwrap();
         json["builtin"]["body"]["signatures"][0]["kind"] = serde_json::json!(2);
@@ -786,9 +862,9 @@ mod tests {
             (Address::try_from(&key).unwrap(), key.sign(&fields, rng).unwrap())
         };
         let entries: Vec<_> = (0..=MAX_PROTOCOL_VOTE_ENTRIES).map(|_| entry(rng)).collect();
-        assert!(ProtocolVote::new(vote, entries[..MAX_PROTOCOL_VOTE_ENTRIES].to_vec()).is_ok());
+        assert!(ProtocolVote::new_legacy(vote, entries[..MAX_PROTOCOL_VOTE_ENTRIES].to_vec()).is_ok());
         assert!(ProtocolVote::<CurrentNetwork>::new(vote, Vec::new()).is_ok());
-        assert!(ProtocolVote::new(vote, entries).is_err());
+        assert!(ProtocolVote::new_legacy(vote, entries).is_err());
     }
 
     /// A deployment freeze vote on `nonce` that expires at `expires`.
@@ -818,7 +894,7 @@ mod tests {
             0,
             [7; 32],
             Address::try_from(&key).unwrap(),
-            BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(vote, entries).unwrap())),
+            BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new_legacy(vote, entries).unwrap())),
         )
         .unwrap();
         Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, rng).unwrap()).unwrap()

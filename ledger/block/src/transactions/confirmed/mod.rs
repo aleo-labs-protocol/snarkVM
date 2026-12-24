@@ -17,7 +17,7 @@ mod bytes;
 mod serialize;
 mod string;
 
-use crate::{Transaction, rejected::Rejected};
+use crate::{SignedFunction, Transaction, rejected::Rejected};
 use console::{network::prelude::*, program::FINALIZE_ID_DEPTH, types::Field};
 use snarkvm_synthesizer_program::FinalizeOperation;
 
@@ -178,6 +178,23 @@ impl<N: Network> ConfirmedTransaction<N> {
         Ok(Self::AcceptedSignedExecution(index, transaction, finalize_operations))
     }
 
+    fn check_intent_operation_count(transaction: &Transaction<N>, count: usize) -> Result<()> {
+        let valid = match transaction {
+            Transaction::Builtin(..) => count == 3,
+            Transaction::SignedExecution(_, signed) => match signed.body.call.function()? {
+                SignedFunction::TransferPublic => count == 3,
+                SignedFunction::BondValidator => matches!(count, 5 | 7),
+                SignedFunction::BondPublic => matches!(count, 4 | 6),
+                SignedFunction::UnbondPublic => (4..=10).contains(&count),
+                SignedFunction::ClaimUnbondPublic => matches!(count, 3 | 4),
+                SignedFunction::SetValidatorState => count == 2,
+            },
+            _ => false,
+        };
+        ensure!(valid, "Invalid number of built-in finalize operations");
+        Ok(())
+    }
+
     /// Ensures that `finalize_operations` are those of an accepted signed transaction: the fee debit,
     /// then at least one write of its payload. `kind` names the transaction variant in an error.
     ///
@@ -191,6 +208,7 @@ impl<N: Network> ConfirmedTransaction<N> {
         kind: &str,
         finalize_operations: &[FinalizeOperation<N>],
     ) -> Result<()> {
+        Self::check_intent_operation_count(transaction, finalize_operations.len())?;
         let count = Self::MIN_ACCEPTED_INTENT_OPERATIONS..=N::MAX_COMMANDS;
         ensure!(
             count.contains(&finalize_operations.len()),
@@ -215,7 +233,7 @@ impl<N: Network> ConfirmedTransaction<N> {
         finalize_operations: &[FinalizeOperation<N>],
     ) -> Result<()> {
         ensure!(
-            finalize_operations.len() == 1 && Self::is_key_value_operation(&finalize_operations[0]),
+            matches!(finalize_operations, [FinalizeOperation::UpdateKeyValue(..)]),
             "Transaction '{}' (rejected {kind}) must contain one fee debit",
             transaction.id()
         );
@@ -716,7 +734,7 @@ mod test {
             }
         };
 
-        // An accepted signed execution has the fee debit and at least one more key-value write.
+        // An accepted transfer writes the fee debit, the transfer debit and the recipient credit.
         let operations: Vec<_> = (0..3).map(|_| write()).collect();
         let confirmed = ConfirmedTransaction::accepted_signed_execution(index, tx.clone(), operations.clone()).unwrap();
         assert!(confirmed.is_accepted());
@@ -726,13 +744,16 @@ mod test {
         assert_eq!(confirmed.to_unconfirmed_transaction_id().unwrap(), tx.id());
         assert_eq!(confirmed.to_unconfirmed_transaction().unwrap(), tx);
         assert_eq!(confirmed.to_rejected_id().unwrap(), None);
-        for (count, is_valid) in [(0, false), (1, false), (2, true), (4, true)] {
+        for (count, is_valid) in [(0, false), (1, false), (2, false), (3, true), (4, false)] {
             let operations = (0..count).map(|_| write()).collect();
             let confirmed = ConfirmedTransaction::accepted_signed_execution(index, tx.clone(), operations);
             assert_eq!(confirmed.is_ok(), is_valid, "{count}");
         }
         let initialize = FinalizeOperation::InitializeMapping(Uniform::rand(rng));
-        assert!(ConfirmedTransaction::accepted_signed_execution(index, tx.clone(), vec![write(), initialize]).is_err());
+        assert!(
+            ConfirmedTransaction::accepted_signed_execution(index, tx.clone(), vec![write(), write(), initialize])
+                .is_err()
+        );
 
         // A rejected signed execution has exactly one key-value write, the fee debit.
         let confirmed = ConfirmedTransaction::rejected_signed_execution(index, tx.clone(), vec![write()]).unwrap();
@@ -746,7 +767,8 @@ mod test {
         // Neither constructor accepts another transaction kind.
         let execute = crate::transaction::test_helpers::sample_execution_transaction_with_fee(true, rng, 0);
         assert!(
-            ConfirmedTransaction::accepted_signed_execution(index, execute.clone(), vec![write(), write()]).is_err()
+            ConfirmedTransaction::accepted_signed_execution(index, execute.clone(), vec![write(), write(), write()])
+                .is_err()
         );
         assert!(ConfirmedTransaction::rejected_signed_execution(index, execute, vec![write()]).is_err());
         assert!(ConfirmedTransaction::accepted_execute(index, tx.clone(), vec![]).is_err());
@@ -770,7 +792,7 @@ mod test {
             }
         };
 
-        // An accepted built-in transaction has the fee debit and at least one more key-value write.
+        // An accepted vote writes the fee debit, the control state and the nonce.
         let operations: Vec<_> = (0..3).map(|_| write()).collect();
         let confirmed = ConfirmedTransaction::accepted_builtin(index, tx.clone(), operations.clone()).unwrap();
         assert!(confirmed.is_accepted());
@@ -782,13 +804,13 @@ mod test {
         assert_eq!(confirmed.to_unconfirmed_transaction().unwrap(), tx);
         assert_eq!(confirmed.to_rejected_id().unwrap(), None);
         assert_eq!(confirmed.to_bytes_le().unwrap()[0], 4);
-        for (count, is_valid) in [(0, false), (1, false), (2, true), (4, true)] {
+        for (count, is_valid) in [(0, false), (1, false), (2, false), (3, true), (4, false)] {
             let operations = (0..count).map(|_| write()).collect();
             let confirmed = ConfirmedTransaction::accepted_builtin(index, tx.clone(), operations);
             assert_eq!(confirmed.is_ok(), is_valid, "{count}");
         }
         let initialize = FinalizeOperation::InitializeMapping(Uniform::rand(rng));
-        assert!(ConfirmedTransaction::accepted_builtin(index, tx.clone(), vec![write(), initialize]).is_err());
+        assert!(ConfirmedTransaction::accepted_builtin(index, tx.clone(), vec![write(), write(), initialize]).is_err());
 
         // A rejected built-in transaction has exactly one key-value write, the fee debit.
         let confirmed = ConfirmedTransaction::rejected_builtin(index, tx.clone(), vec![write()]).unwrap();
@@ -804,12 +826,17 @@ mod test {
         // Neither constructor accepts another transaction kind, and no other constructor accepts a built-in
         // transaction.
         let execute = crate::transaction::test_helpers::sample_execution_transaction_with_fee(true, rng, 0);
-        let signed_execution = crate::transaction::test_helpers::sample_signed_execution_transaction(rng);
-        for other in [execute, signed_execution] {
-            assert!(ConfirmedTransaction::accepted_builtin(index, other.clone(), vec![write(), write()]).is_err());
+        let signed = crate::transaction::test_helpers::sample_signed_execution_transaction(rng);
+        for other in [execute, signed] {
+            assert!(
+                ConfirmedTransaction::accepted_builtin(index, other.clone(), vec![write(), write(), write()]).is_err()
+            );
             assert!(ConfirmedTransaction::rejected_builtin(index, other, vec![write()]).is_err());
         }
-        assert!(ConfirmedTransaction::accepted_signed_execution(index, tx.clone(), vec![write(), write()]).is_err());
+        assert!(
+            ConfirmedTransaction::accepted_signed_execution(index, tx.clone(), vec![write(), write(), write()])
+                .is_err()
+        );
         assert!(ConfirmedTransaction::rejected_signed_execution(index, tx.clone(), vec![write()]).is_err());
         assert!(ConfirmedTransaction::accepted_execute(index, tx.clone(), vec![]).is_err());
         assert!(ConfirmedTransaction::accepted_deploy(index, tx, vec![]).is_err());

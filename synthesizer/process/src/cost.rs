@@ -266,12 +266,8 @@ pub fn signed_execution_compute_spend_in_microcredits(function: SignedFunction) 
 /// and a block. This does NOT represent the fee of a built-in transaction, which is `BuiltinBody::minimum_base_fee`.
 /// The spend is `BuiltinAction::compute_charge`, the part of that fee that pays for it.
 ///
-/// A `protocol_vote` action has no finalize scope. Its charge is the cost that `cost_per_command` assigns to the
-/// commands of an equivalent scope, divided by `N::ARC_0005_COMPUTE_DISCOUNT` like an execution's: each entry is
-/// priced as one signature verification and the reads of its `credits.aleo/committee` and `delegated` values, and
-/// the fixed part is the reads of the nonce and the window of the control, and the writes of both. The signature
-/// verification is priced for the message of a proof switch vote, which has no fewer fields than that of a
-/// deployment freeze vote.
+/// A protocol vote pays a fixed charge for reading and updating the control state. Each entry
+/// pays for its signature scheme and stake reads. The compute discount applies to the total.
 pub fn builtin_compute_spend_in_microcredits<N: Network>(action: &BuiltinAction<N>) -> u64 {
     action.compute_charge()
 }
@@ -1995,6 +1991,98 @@ finalize verify:
     }
 
     #[test]
+    fn test_builtin_costs_match_credits_and_opcodes() -> Result<()> {
+        use console::account::{MlDsa65SigningKey, P521SigningKey, PrivateKey, ShortIdentity, p521_builtin_public_key};
+        use snarkvm_ledger_block::{
+            Identity::{self, New, Old},
+            IntentAction,
+            IntentBody,
+            SignedIntent,
+        };
+
+        type N = MainnetV0;
+        let rng = &mut TestRng::default();
+        let legacy_key = PrivateKey::<N>::new(rng)?;
+        let legacy = Address::try_from(&legacy_key)?;
+        let ml_dsa_key = MlDsa65SigningKey::from_seed(&[7; 32]);
+        let ml_dsa = ShortIdentity::from_ml_dsa_65_public_key(&ml_dsa_key.public_key())?;
+        let mut scalar = [0; 66];
+        scalar[65] = 1;
+        let p521_key = P521SigningKey::from_slice(&scalar)?;
+        let p521 = ShortIdentity::from_p521_public_key(&p521_builtin_public_key(&p521_key))?;
+
+        let mut cases: Vec<(Identity<N>, IntentAction<N>, &str)> = vec![
+            (Old(legacy), IntentAction::transfer_public(Old(legacy), 1), "transfer_public"),
+            (Old(legacy), IntentAction::transfer_public(New(ml_dsa), 1), "transfer_public"),
+            (New(ml_dsa), IntentAction::transfer_public(New(p521), 1), "transfer_public"),
+            (New(p521), IntentAction::transfer_public(Old(legacy), 1), "transfer_public"),
+            (New(ml_dsa), IntentAction::bond_validator(New(p521), 1, 0), "bond_validator"),
+            (New(p521), IntentAction::bond_public(New(ml_dsa), New(p521), 1), "bond_public"),
+            (New(p521), IntentAction::unbond_public(New(p521), 1), "unbond_public"),
+            (New(p521), IntentAction::claim_unbond_public(New(p521)), "claim_unbond_public"),
+            (New(ml_dsa), IntentAction::set_validator_state(false), "set_validator_state"),
+        ];
+        cases.extend([
+            (Old(legacy), IntentAction::bond_public(New(ml_dsa), Old(legacy), 1), "bond_public"),
+            (New(p521), IntentAction::unbond_public(Old(legacy), 1), "unbond_public"),
+            (Old(legacy), IntentAction::claim_unbond_public(Old(legacy)), "claim_unbond_public"),
+        ]);
+
+        let process = Process::<N>::load()?;
+        let credits = process.get_stack(ProgramID::<N>::from_str("credits.aleo")?)?;
+        let version = ConsensusVersion::latest();
+        let mut mismatches = Vec::new();
+        for (signer, action, function) in cases {
+            let mut body = IntentBody {
+                network: N::ID,
+                genesis: Default::default(),
+                state_root: Default::default(),
+                expires_at: 1,
+                base_fee: 0,
+                priority_fee: 0,
+                salt: [0; 32],
+                signer,
+                action,
+            };
+            let scheme = match signer {
+                Old(_) => snarkvm_ledger_block::BuiltinScheme::Legacy,
+                New(address) if address == ml_dsa => snarkvm_ledger_block::BuiltinScheme::MlDsa65,
+                New(_) => snarkvm_ledger_block::BuiltinScheme::P521,
+            };
+            body.base_fee = body.minimum_base_fee_for(scheme)?;
+            let name = body.function_name()?;
+
+            let key_pricing = ConsensusVersion::V25;
+            let credits_cost =
+                minimum_cost_in_microcredits_v3(&credits, &Identifier::from_str(function)?, Some(key_pricing))?;
+            if body.finalize_cost()? != credits_cost {
+                mismatches.push(format!("{name}: finalize {} != {function} {credits_cost}", body.finalize_cost()?));
+            }
+
+            let signed = match signer {
+                Old(_) => SignedIntent::sign_legacy(body.clone(), &legacy_key, rng)?,
+                New(address) if address == ml_dsa => SignedIntent::sign_ml_dsa_65(body.clone(), &ml_dsa_key)?,
+                New(_) => SignedIntent::sign_p521(body.clone(), &p521_key)?,
+            };
+            let transaction = Transaction::from_intent(signed)?;
+            let n = transaction.to_bytes_le()?.len() as u64;
+            assert_eq!(body.storage_cost(scheme)?, if n > 5000 { n * n / 5000 } else { n }, "{name}");
+            assert_eq!(
+                body.minimum_base_fee_for(scheme)?,
+                body.storage_cost(scheme)? + body.finalize_cost()? + 1_000,
+                "{name}"
+            );
+            assert_eq!(
+                transaction_compute_spend_in_microcredits(&process, &transaction, version)?,
+                body.finalize_cost()?,
+                "{name}"
+            );
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+        Ok(())
+    }
+
+    #[test]
     fn test_storage_cost_bounds_for_all_networks() {
         test_storage_cost_bounds::<MainnetV0>();
         test_storage_cost_bounds::<TestnetV0>();
@@ -2085,7 +2173,7 @@ finalize verify:
             nonce: 0,
             expires: 10,
         };
-        BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(vote, vec![entry; entries]).unwrap()))
+        BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new_legacy(vote, vec![entry; entries]).unwrap()))
     }
 
     /// The minimum base fee of a signed execution is `1_000` microcredits, plus the execution storage cost of
