@@ -30,6 +30,9 @@ impl<'a, T> ExecutionPool<'a, T> {
         self.jobs.push(Box::new(f));
     }
 
+    /// Runs the jobs in `rayon`, and panics first in a build that counts lock guards if this
+    /// thread holds one; see [`crate::locks`].
+    #[track_caller]
     pub fn execute_all(self) -> Vec<T>
     where
         T: Send + Sync,
@@ -54,22 +57,28 @@ pub fn max_available_threads() -> usize {
 /// Runs `f` in the caller's rayon pool, or in a new pool of `max_available_threads()` threads
 /// when the caller is not in one.
 ///
+/// In a build that counts lock guards, panics if this thread holds one; see [`crate::locks`].
+///
 /// To run single-threaded, call snarkVM inside a 1-thread pool:
 /// `ThreadPoolBuilder::new().num_threads(1).use_current_thread().build()?.install(..)`.
 /// With `use_current_thread()`, the work runs on the calling thread and its stack. Without it, the
 /// work runs on a new thread with the default stack size (2 MiB unless `RUST_MIN_STACK` is set),
 /// so a caller with deep recursion, such as circuit synthesis, should also set `stack_size`.
 #[inline(always)]
+#[track_caller]
 #[cfg(not(target_family = "wasm"))]
 pub fn execute_with_max_available_threads<T: Sync + Send>(f: impl FnOnce() -> T + Send) -> T {
+    crate::locks::assert_no_lock_held();
     execute_with_threads(f, max_available_threads())
 }
 
 /// Runs `f` on the calling thread. On wasm, `ThreadPoolBuilder::build` fails because no thread can be
 /// spawned; only rayon's global pool falls back to the calling thread.
 #[inline(always)]
+#[track_caller]
 #[cfg(target_family = "wasm")]
 pub fn execute_with_max_available_threads<T>(f: impl FnOnce() -> T + Send) -> T {
+    crate::locks::assert_no_lock_held();
     f()
 }
 
@@ -84,26 +93,43 @@ fn execute_with_threads<T: Sync + Send>(f: impl FnOnce() -> T + Send, num_thread
     }
 }
 
+// Each macro below calls `$crate::locks::assert_no_lock_held` first; see `crate::locks`.
+
 /// Creates a parallel iterator over refs.
 #[macro_export]
 macro_rules! cfg_iter {
-    ($e: expr) => {{ $e.par_iter() }};
+    ($e: expr) => {{
+        $crate::locks::assert_no_lock_held();
+        $e.par_iter()
+    }};
 
-    ($e: expr, $min: expr) => {{ $e.par_iter().with_min_len($min) }};
+    ($e: expr, $min: expr) => {{
+        $crate::locks::assert_no_lock_held();
+        $e.par_iter().with_min_len($min)
+    }};
 }
 
 /// Creates a parallel iterator over mut refs.
 #[macro_export]
 macro_rules! cfg_iter_mut {
-    ($e: expr) => {{ $e.par_iter_mut() }};
+    ($e: expr) => {{
+        $crate::locks::assert_no_lock_held();
+        $e.par_iter_mut()
+    }};
 
-    ($e: expr, $min: expr) => {{ $e.par_iter_mut().with_min_len($min) }};
+    ($e: expr, $min: expr) => {{
+        $crate::locks::assert_no_lock_held();
+        $e.par_iter_mut().with_min_len($min)
+    }};
 }
 
 /// Creates a parallel iterator.
 #[macro_export]
 macro_rules! cfg_into_iter {
-    ($e: expr) => {{ $e.into_par_iter() }};
+    ($e: expr) => {{
+        $crate::locks::assert_no_lock_held();
+        $e.into_par_iter()
+    }};
 }
 
 /// Returns an iterator over `chunk_size` elements of the slice at a
@@ -111,6 +137,7 @@ macro_rules! cfg_into_iter {
 #[macro_export]
 macro_rules! cfg_chunks {
     ($e: expr, $size: expr) => {{
+        $crate::locks::assert_no_lock_held();
         $e.par_chunks($size)
     }};
 }
@@ -119,6 +146,7 @@ macro_rules! cfg_chunks {
 #[macro_export]
 macro_rules! cfg_chunks_mut {
     ($e: expr, $size: expr) => {{
+        $crate::locks::assert_no_lock_held();
         $e.par_chunks_mut($size)
     }};
 }
@@ -126,31 +154,46 @@ macro_rules! cfg_chunks_mut {
 /// Creates a parallel iterator from an iterator.
 #[macro_export]
 macro_rules! cfg_par_bridge {
-    ($e: expr) => {{ $e.par_bridge() }};
+    ($e: expr) => {{
+        $crate::locks::assert_no_lock_held();
+        $e.par_bridge()
+    }};
 }
 
 /// Applies the reduce operation over an iterator.
 #[macro_export]
 macro_rules! cfg_reduce {
-    ($e: expr, $default: expr, $op: expr) => {{ $e.reduce($default, $op) }};
+    ($e: expr, $default: expr, $op: expr) => {{
+        $crate::locks::assert_no_lock_held();
+        $e.reduce($default, $op)
+    }};
 }
 
 /// Applies `reduce_with` over a parallel iterator.
 #[macro_export]
 macro_rules! cfg_reduce_with {
-    ($e: expr, $op: expr) => {{ $e.reduce_with($op) }};
+    ($e: expr, $op: expr) => {{
+        $crate::locks::assert_no_lock_held();
+        $e.reduce_with($op)
+    }};
 }
 
 /// Turns a collection into an iterator.
 #[macro_export]
 macro_rules! cfg_keys {
-    ($e: expr) => {{ $e.par_keys() }};
+    ($e: expr) => {{
+        $crate::locks::assert_no_lock_held();
+        $e.par_keys()
+    }};
 }
 
 /// Turns a collection into an iterator.
 #[macro_export]
 macro_rules! cfg_values {
-    ($e: expr) => {{ $e.par_values() }};
+    ($e: expr) => {{
+        $crate::locks::assert_no_lock_held();
+        $e.par_values()
+    }};
 }
 
 /// Find an element `e` where `lambda(e)` evalutes to true (if any).
@@ -160,7 +203,10 @@ macro_rules! cfg_values {
 /// - `closure` must be a lambda function returning a boolean, e.g., `|e| e > 0`.
 #[macro_export]
 macro_rules! cfg_find {
-    ($object:expr, $closure:expr) => {{ $object.par_values().find_any($closure) }};
+    ($object:expr, $closure:expr) => {{
+        $crate::locks::assert_no_lock_held();
+        $object.par_values().find_any($closure)
+    }};
 }
 
 /// Applies a function and returns an entry where `lambda(e)` is not None.
@@ -170,19 +216,26 @@ macro_rules! cfg_find {
 /// - `closure` must be a lambda function returning Option, e.g., `|e| Some(e)`.
 #[macro_export]
 macro_rules! cfg_find_map {
-    ($object:expr, $closure:expr) => {{ $object.par_values().filter_map($closure).find_any(|_| true) }};
+    ($object:expr, $closure:expr) => {{
+        $crate::locks::assert_no_lock_held();
+        $object.par_values().filter_map($closure).find_any(|_| true)
+    }};
 }
 
 /// Applies fold to the iterator
 #[macro_export]
 macro_rules! cfg_zip_fold {
-    ($self: expr, $other: expr, $init: expr, $op: expr, $type: ty) => {{ $self.zip_eq($other).fold($init, $op).sum::<$type>() }};
+    ($self: expr, $other: expr, $init: expr, $op: expr, $type: ty) => {{
+        $crate::locks::assert_no_lock_held();
+        $self.zip_eq($other).fold($init, $op).sum::<$type>()
+    }};
 }
 
 /// Performs an unstable sort
 #[macro_export]
 macro_rules! cfg_sort_unstable_by {
     ($self: expr, $closure: expr) => {{
+        $crate::locks::assert_no_lock_held();
         $self.par_sort_unstable_by($closure);
     }};
 }
@@ -191,6 +244,7 @@ macro_rules! cfg_sort_unstable_by {
 #[macro_export]
 macro_rules! cfg_sort_by_cached_key {
     ($self: expr, $closure: expr) => {{
+        $crate::locks::assert_no_lock_held();
         $self.par_sort_by_cached_key($closure);
     }};
 }
@@ -198,7 +252,10 @@ macro_rules! cfg_sort_by_cached_key {
 /// Returns a sorted, by-value iterator for the given IndexMap/IndexSet
 #[macro_export]
 macro_rules! cfg_sorted_by {
-    ($self: expr, $closure: expr) => {{ $self.par_sorted_by($closure) }};
+    ($self: expr, $closure: expr) => {{
+        $crate::locks::assert_no_lock_held();
+        $self.par_sorted_by($closure)
+    }};
 }
 
 #[cfg(test)]
