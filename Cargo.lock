@@ -3067,6 +3067,7 @@ dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-boolean",
  "snarkvm-console-types-field",
+ "snarkvm-utilities",
 ]
 
 [[package]]

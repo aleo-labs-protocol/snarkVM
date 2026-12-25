@@ -249,11 +249,25 @@ mod tests {
         LocalCommitmentsPath as ConsoleLocalCommitmentsPath,
         Network,
     };
-    use snarkvm_utilities::rand::{TestRng, Uniform};
+    use snarkvm_utilities::{
+        BigInteger,
+        rand::{TestRng, Uniform},
+    };
 
     type CurrentNetwork = <Circuit as Environment>::Network;
 
     const ITERATIONS: usize = 10;
+
+    /// The last level of the local tree, and the last level of the record commitments tree.
+    const LOCAL_TOP: usize = LOCAL_COMMITMENTS_DEPTH as usize - 1;
+    const TOP: usize = COMMITMENTS_DEPTH as usize - 1;
+    /// The first and the last level of the local tree, the first level above it, the levels on each side of the
+    /// `u32` boundary, and the last level of the tree.
+    const LEVELS: [usize; 6] = [0, LOCAL_TOP, LOCAL_TOP + 1, 31, 32, TOP];
+    /// A leaf index with the bits of `LEVELS` set, but for the first level above the local tree, and
+    /// `OTHER_CORNERS` with them unset and every other bit of the tree set.
+    const CORNERS: u64 = 1 | 1 << LOCAL_TOP | 1 << 31 | 1 << 32 | 1 << TOP;
+    const OTHER_CORNERS: u64 = CORNERS ^ ((1 << COMMITMENTS_DEPTH) - 1);
 
     /// Returns `num_leaves` random record commitments, and their leaves.
     fn sample_commitments(
@@ -438,13 +452,34 @@ mod tests {
         rng: &mut TestRng,
     ) -> Result<(ConsoleCommitmentsPath<CurrentNetwork>, Vec<console::Field<CurrentNetwork>>)> {
         let siblings = (0..COMMITMENTS_DEPTH).map(|_| console::Field::rand(rng)).collect::<Vec<_>>();
-        let mut nodes = vec![CurrentNetwork::hash_bhp1024(&[&[false], &commitment.to_bits_le()[..]].concat())?];
-        for (level, sibling) in siblings.iter().enumerate() {
-            let node = nodes[level];
-            let (left, right) = if (leaf_index >> level) & 1 == 0 { (node, *sibling) } else { (*sibling, node) };
-            nodes.push(CurrentNetwork::hash_bhp512(&[vec![true], left.to_bits_le(), right.to_bits_le()].concat())?);
-        }
+        let leaf_hash = CurrentNetwork::hash_bhp1024(&[&[false], &commitment.to_bits_le()[..]].concat())?;
+        let nodes = walk_from(leaf_hash, 0, leaf_index, &siblings)?;
         Ok((ConsoleCommitmentsPath::try_from((console::U64::new(leaf_index), siblings))?, nodes))
+    }
+
+    /// Returns `node` and `sibling` as the left and the right child at `level` of a walk at `leaf_index`.
+    fn children(
+        leaf_index: u64,
+        level: usize,
+        node: console::Field<CurrentNetwork>,
+        sibling: console::Field<CurrentNetwork>,
+    ) -> (console::Field<CurrentNetwork>, console::Field<CurrentNetwork>) {
+        if (leaf_index >> level) & 1 == 0 { (node, sibling) } else { (sibling, node) }
+    }
+
+    /// Returns `node`, which is at `level` of a walk at `leaf_index`, and the nodes of the walk above it.
+    fn walk_from(
+        node: console::Field<CurrentNetwork>,
+        level: usize,
+        leaf_index: u64,
+        siblings: &[console::Field<CurrentNetwork>],
+    ) -> Result<Vec<console::Field<CurrentNetwork>>> {
+        let mut nodes = vec![node];
+        for (level, sibling) in siblings.iter().enumerate().skip(level) {
+            let (left, right) = children(leaf_index, level, nodes[nodes.len() - 1], *sibling);
+            nodes.push(hash_children(left, right)?);
+        }
+        Ok(nodes)
     }
 
     /// Returns `verify_commitments_path` of the private `path`, `commitment` and roots.
@@ -472,8 +507,7 @@ mod tests {
     #[test]
     fn test_crafted_paths() -> Result<()> {
         let rng = &mut TestRng::default();
-        // Leaf indexes with bits 0, 9, 31, 32 and 41 set, and with them unset.
-        for leaf_index in [0x0201_8000_0201u64, 0x01fe_7fff_fdfe] {
+        for leaf_index in [CORNERS, OTHER_CORNERS] {
             let commitment = console::Field::rand(rng);
             let (path, nodes) = sample_walk(commitment, leaf_index, rng)?;
             let roots = (nodes[COMMITMENTS_DEPTH as usize], nodes[LOCAL_COMMITMENTS_DEPTH as usize]);
@@ -481,7 +515,7 @@ mod tests {
             assert!(verify(&path, commitment, roots, false));
 
             // A wrong sibling.
-            for level in [0, 9, 10, 31, 32, 41] {
+            for level in LEVELS {
                 let mut siblings = path.siblings().to_vec();
                 siblings[level] = console::Field::rand(rng);
                 let crafted = ConsoleCommitmentsPath::try_from((path.leaf_index(), siblings))?;
@@ -490,13 +524,13 @@ mod tests {
                 assert_eq!(verify(&crafted, commitment, roots, false), !is_local_level, "level {level}");
             }
             // A flipped bit, which swaps the node and the sibling at its level.
-            for bit in [0, 9, 10, 20, 31, 32, 41] {
+            for bit in LEVELS.into_iter().chain([20]) {
                 let crafted = ConsoleCommitmentsPath::try_from((
                     console::U64::new(*path.leaf_index() ^ (1 << bit)),
                     path.siblings().to_vec(),
                 ))?;
                 assert!(!verify(&crafted, commitment, roots, true), "bit {bit}");
-                assert_eq!(verify(&crafted, commitment, roots, false), bit >= LOCAL_COMMITMENTS_DEPTH, "bit {bit}");
+                assert_eq!(verify(&crafted, commitment, roots, false), bit > LOCAL_TOP, "bit {bit}");
             }
         }
         Ok(())
@@ -645,7 +679,7 @@ mod tests {
         let mut paths =
             leaves.iter().enumerate().map(|(index, leaf)| tree.prove(index, leaf)).collect::<Result<Vec<_>>>()?;
         // Leaf indexes above `2^32`, up to the last leaf of the tree.
-        for leaf_index in [1 << 32, 0x0201_8000_0201, (1 << COMMITMENTS_DEPTH) - 1, sample_leaf_index(rng)] {
+        for leaf_index in [1 << 32, CORNERS, (1 << COMMITMENTS_DEPTH) - 1, sample_leaf_index(rng)] {
             paths.push(sample_walk(console::Field::rand(rng), leaf_index, rng)?.0);
         }
         for path in paths {
@@ -701,20 +735,15 @@ mod tests {
     /// second string of 253 bits whose weighted sum is `value` in the field.
     fn second_bits(value: console::Field<CurrentNetwork>) -> Option<Vec<bool>> {
         let size_in_bits = console::Field::<CurrentNetwork>::size_in_bits();
-        let modulus = <Circuit as Environment>::BaseField::modulus().to_bits_le();
-        assert!(modulus.iter().skip(size_in_bits).all(|bit| !bit));
-        let mut carry = false;
-        let mut sum = Vec::with_capacity(size_in_bits);
-        for (a, b) in value.to_bits_le().into_iter().zip_eq(modulus.into_iter().take(size_in_bits)) {
-            sum.push(a ^ b ^ carry);
-            carry = (a & b) | (carry & (a ^ b));
-        }
-        (!carry).then_some(sum)
+        let mut sum = value.to_bigint();
+        assert!(!sum.add_nocarry(&<Circuit as Environment>::BaseField::modulus()));
+        let bits = sum.to_bits_le();
+        bits[size_in_bits..].iter().all(|bit| !bit).then(|| bits[..size_in_bits].to_vec())
     }
 
     /// The walk does not check that the bits of a child are below the field modulus `p`, so a prover can give the
-    /// node hash the bits of `child + p` for an honest child. That string satisfies what the circuit enforces of it,
-    /// and it hashes to another node, from which the honest walk reaches neither root.
+    /// node hash the bits of `child + p` for an honest child. That string hashes to another node, and the walk
+    /// above it reaches no node of the honest walk, up to the root.
     ///
     /// `test_non_unique_bits_le_have_two_representations` of `snarkvm-circuit-types-field` shows that the constraint
     /// of `Field::to_non_unique_bits_le` accepts the second string.
@@ -722,51 +751,21 @@ mod tests {
     fn test_second_node_bits_do_not_reach_the_root() -> Result<()> {
         let rng = &mut TestRng::default();
         let mut num_cases = 0;
-        for leaf_index in [0x0201_8000_0201u64, 0x01fe_7fff_fdfe, sample_leaf_index(rng)] {
-            let commitment = console::Field::rand(rng);
-            let (path, nodes) = sample_walk(commitment, leaf_index, rng)?;
-            let siblings = path.siblings();
-            // The children at `level`, in the order of the leaf index bit.
-            let order = |level: usize, node: console::Field<CurrentNetwork>| match (leaf_index >> level) & 1 == 0 {
-                true => (node, siblings[level]),
-                false => (siblings[level], node),
-            };
-
-            for level in [0, 1, 9, 10, 31, 32, 41] {
-                let (left, right) = order(level, nodes[level]);
+        for leaf_index in [CORNERS, OTHER_CORNERS, sample_leaf_index(rng)] {
+            let (path, nodes) = sample_walk(console::Field::rand(rng), leaf_index, rng)?;
+            for level in LEVELS.into_iter().chain([1]) {
+                let (left, right) = children(leaf_index, level, nodes[level], path.siblings()[level]);
                 for (is_left_second, is_right_second) in [(true, false), (false, true), (true, true)] {
                     // The strings of the prover: the second string where chosen, if the child has one.
                     let left_bits = if is_left_second { second_bits(left) } else { Some(left.to_bits_le()) };
                     let right_bits = if is_right_second { second_bits(right) } else { Some(right.to_bits_le()) };
                     let (Some(left_bits), Some(right_bits)) = (left_bits, right_bits) else { continue };
-                    assert!(left_bits != left.to_bits_le() || right_bits != right.to_bits_le());
 
-                    // In the circuit, each string is Booleans whose weighted sum is the child, and the node hash
-                    // of the two strings is the console hash of the same bits.
-                    let input = [vec![true], left_bits, right_bits].concat();
-                    let node = CurrentNetwork::hash_bhp512(&input)?;
-                    let circuit_input: Vec<Boolean<Circuit>> = Inject::new(Mode::Private, input[1..].to_vec());
-                    for (child, bits) in [left, right].iter().zip_eq(circuit_input.chunks(input.len() / 2)) {
-                        let mut sum = Field::<Circuit>::zero();
-                        let mut coefficient = Field::<Circuit>::one();
-                        for bit in bits {
-                            sum += Field::from_boolean(bit) * &coefficient;
-                            coefficient = coefficient.double();
-                        }
-                        assert_eq!(sum.eject_value(), *child);
-                    }
-                    let circuit_node = Circuit::hash_bhp512(&[&[Boolean::constant(true)], &circuit_input[..]].concat());
-                    assert_eq!(circuit_node.eject_value(), node);
-                    assert!(Circuit::is_satisfied());
-                    Circuit::reset();
-
-                    // The node is not the node of the unique bits, and neither is any node above it.
-                    assert_ne!(node, nodes[level + 1], "level {level}");
-                    let mut node = node;
-                    for upper in level + 1..COMMITMENTS_DEPTH as usize {
-                        let (left, right) = order(upper, node);
-                        node = hash_children(left, right)?;
-                        assert_ne!(node, nodes[upper + 1], "level {level}, node {}", upper + 1);
+                    // The node of the two strings, and the walk above it.
+                    let node = CurrentNetwork::hash_bhp512(&[vec![true], left_bits, right_bits].concat())?;
+                    let crafted = walk_from(node, level + 1, leaf_index, path.siblings())?;
+                    for (upper, (crafted, honest)) in crafted.iter().zip_eq(&nodes[level + 1..]).enumerate() {
+                        assert_ne!(crafted, honest, "level {level}, node {}", level + 1 + upper);
                     }
                     num_cases += 1;
                 }

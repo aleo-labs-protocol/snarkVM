@@ -86,6 +86,7 @@ impl<E: Environment> Field<E> {
     ///
     /// This method does not read and does not fill the cache of `to_bits_le`, so the non-unique bits never
     /// stand in for the unique ones. Each call adds the variables and the constraints of a decomposition.
+    #[doc(hidden)]
     pub fn to_non_unique_bits_le(&self) -> Vec<Boolean<E>> {
         // Construct a vector of `Boolean`s comprising the bits of the field value.
         let bits_le: Vec<Boolean<E>> = witness!(|self| self.to_bits_le());
@@ -115,6 +116,7 @@ impl<E: Environment> Field<E> {
 mod tests {
     use super::*;
     use snarkvm_circuit_environment::Circuit;
+    use snarkvm_utilities::BigInteger;
 
     const ITERATIONS: u64 = 10;
 
@@ -205,16 +207,10 @@ mod tests {
     /// The modulus plus `value`, as an integer in little-endian bits of the field's size, if it fits.
     fn add_modulus(value: &console::Field<<Circuit as Environment>::Network>) -> Option<Vec<bool>> {
         let size_in_bits = console::Field::<<Circuit as Environment>::Network>::size_in_bits();
-        let modulus = <Circuit as Environment>::BaseField::modulus().to_bits_le();
-        let mut carry = false;
-        let mut sum = Vec::with_capacity(size_in_bits);
-        for (a, b) in value.to_bits_le().into_iter().zip_eq(modulus.iter().take(size_in_bits)) {
-            sum.push(a ^ b ^ carry);
-            carry = (a & b) | (carry & (a ^ b));
-        }
-        // The bits of the modulus above the field's size are zero.
-        assert!(modulus.iter().skip(size_in_bits).all(|bit| !bit));
-        (!carry).then_some(sum)
+        let mut sum = value.to_bigint();
+        assert!(!sum.add_nocarry(&<Circuit as Environment>::BaseField::modulus()));
+        let bits = sum.to_bits_le();
+        bits[size_in_bits..].iter().all(|bit| !bit).then(|| bits[..size_in_bits].to_vec())
     }
 
     fn check_to_non_unique_bits_le(mode: Mode, num_constants: u64, num_private: u64, num_constraints: u64) {

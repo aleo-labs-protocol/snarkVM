@@ -379,8 +379,10 @@ jobs:
       # TEMPORARY HACK: the parameters server does not host the inclusion V2
       # proving key yet, so the tests that load it cannot download it. The
       # loader reads ~/.aleo/resources before it downloads, so this step
-      # generates the key there. Mainnet and testnet share the key. Remove this
-      # step when the key is hosted.
+      # generates the key there. Mainnet and testnet share the key. When the key
+      # is hosted, remove this step, and load the inclusion V2 prover and verifier
+      # again in test_load_bytes and test_load_bytes_mini of snarkvm-parameters:
+      # revert the commits that added the step.
       - name: Generate the inclusion V2 proving key
         if: matrix.name == 'crates' || matrix.name == 'console' || matrix.name == 'parameters' || matrix.name == 'synthesizer-process' || matrix.name == 'synthesizer-prerelease'
         run: |
