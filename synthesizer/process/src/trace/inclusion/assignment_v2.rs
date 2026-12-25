@@ -102,7 +102,7 @@ impl<N: Network> InclusionV2Assignment<N> {
     /// The `[[ ]]` notation is used to denote public inputs.
     /// ```ignore
     ///  [[ commitments_root ]] || [[ local_commitments_root ]]       [[ is_record_leaf_index_reached ]]
-    ///      (level 32)                  (level 10)                                  |
+    ///      (level 42)                  (level 10)                                  |
     ///             --------- is_global ---------                                    |
     ///                           |                                                  |
     ///                    commitments_path ------------ leaf_index ------------- compare ------ [[ upgrade_leaf_index ]]
@@ -182,8 +182,11 @@ impl<N: Network> InclusionV2Assignment<N> {
         // Enforce that the candidate serial number is equal to the serial number.
         A::assert_eq(candidate_serial_number, serial_number)?;
 
-        // Fetch the record leaf index from the commitments path, as its lower 32 bits.
+        // Fetch the record leaf index from the commitments path.
+        // This enforces that the bits of the leaf index above the depth of the tree are zero.
         let record_leaf_index = circuit::commitments_leaf_index(&commitments_path);
+        // Extend the upgrade leaf index to 64 bits. The upper bits are constant zeros, so this adds no constraint.
+        let upgrade_leaf_index = circuit::U64::<A>::from_bits_le(&upgrade_leaf_index.to_bits_le());
         // Determine if the record leaf index is at or past the upgrade leaf index.
         let is_record_leaf_index_past_upgrade_leaf_index =
             record_leaf_index.is_greater_than_or_equal(&upgrade_leaf_index);
