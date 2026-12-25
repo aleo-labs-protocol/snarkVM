@@ -162,10 +162,12 @@ impl<A: Aleo> DynamicRecord<A> {
         let tree = Self::merkleize_data(data)?;
         let root = tree.root().clone();
 
-        let console_data =
-            data.iter().map(|(identifier, entry)| (identifier, entry).eject_value()).collect::<IndexMap<_, _>>();
+        // Without values, an entry can hold a placeholder that does not eject, such as an identifier of zero bytes.
+        let console_data = (!A::without_values()).then(|| {
+            data.iter().map(|(identifier, entry)| (identifier, entry).eject_value()).collect::<IndexMap<_, _>>()
+        });
 
-        Ok(Self { owner, root, nonce, version, data: Some(console_data) })
+        Ok(Self { owner, root, nonce, version, data: console_data })
     }
 
     /// Serializes the given (ordered) entries to field elements, prepends an identifier tag

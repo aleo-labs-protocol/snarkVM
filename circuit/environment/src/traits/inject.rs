@@ -35,6 +35,20 @@ pub trait Inject {
     }
 }
 
+/// A circuit that `witness!` can inject for a non-constant witness when synthesis is without values.
+pub trait InjectPlaceholder: Inject {
+    /// Returns the primitive value to inject in place of a computed one.
+    fn placeholder() -> Self::Primitive;
+
+    /// Initializes a circuit of the given mode that holds the placeholder value.
+    fn new_placeholder(mode: Mode) -> Self
+    where
+        Self: Sized,
+    {
+        Self::new(mode, Self::placeholder())
+    }
+}
+
 /********************/
 /***** IndexMap *****/
 /********************/
@@ -67,7 +81,7 @@ impl<C: Inject<Primitive = P>, P> Inject for Vec<C> {
 /****** Tuples ******/
 /********************/
 
-/// A helper macro to implement `Inject` for a tuple of `Inject` circuits.
+/// A helper macro to implement `Inject` and `InjectPlaceholder` for a tuple of circuits.
 macro_rules! inject_tuple {
     (($t0:ident, 0), $(($ty:ident, $idx:tt)),*) => {
         impl<$t0: Inject, $($ty: Inject),*> Inject for ($t0, $($ty),*) {
@@ -76,6 +90,13 @@ macro_rules! inject_tuple {
             #[inline]
             fn new(mode: Mode, value: Self::Primitive) -> Self {
                 ($t0::new(mode, value.0), $($ty::new(mode, value.$idx)),*)
+            }
+        }
+
+        impl<$t0: InjectPlaceholder, $($ty: InjectPlaceholder),*> InjectPlaceholder for ($t0, $($ty),*) {
+            #[inline]
+            fn placeholder() -> Self::Primitive {
+                ($t0::placeholder(), $($ty::placeholder()),*)
             }
         }
     }

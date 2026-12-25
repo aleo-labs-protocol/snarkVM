@@ -82,6 +82,12 @@ impl<E: Environment> Inject for Boolean<E> {
     }
 }
 
+impl<E: Environment> InjectPlaceholder for Boolean<E> {
+    fn placeholder() -> Self::Primitive {
+        false
+    }
+}
+
 impl<E: Environment> Eject for Boolean<E> {
     type Primitive = bool;
 

@@ -113,6 +113,12 @@ impl<E: Environment, I: IntegerType> Inject for Integer<E, I> {
     }
 }
 
+impl<E: Environment, I: IntegerType> InjectPlaceholder for Integer<E, I> {
+    fn placeholder() -> Self::Primitive {
+        console::Integer::zero()
+    }
+}
+
 impl<E: Environment, I: IntegerType> Eject for Integer<E, I> {
     type Primitive = console::Integer<E::Network, I>;
 
