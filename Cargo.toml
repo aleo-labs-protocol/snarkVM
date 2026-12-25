@@ -473,7 +473,7 @@ default-features = false
 version = "0.2"
 
 [workspace.dependencies.nom]
-version = "7.1"
+version = "8.0"
 
 [workspace.dependencies.p521]
 version = "=0.14.1"
