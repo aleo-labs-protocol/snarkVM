@@ -65,29 +65,49 @@ impl<E: Environment> Field<E> {
         })
     }
 
-    /// Outputs a non-unique little-endian bit representation of `self`, padded to the field's size in bits.
+    /// Returns a little-endian bit representation of `self` that is **not unique**, padded to the field's size in bits.
     ///
-    /// The bits are only constrained to reconstruct `self` modulo the modulus, so a
-    /// prover may assign the bits of `self + modulus` when they fit in `n` bits.
-    /// This is safe in the only caller, `to_bits_le`, which immediately asserts
-    /// that the bits are at most `modulus - 1`, restoring uniqueness.
-    #[doc(hidden)]
-    fn to_non_unique_bits_le(&self) -> Vec<Boolean<E>> {
+    /// The bits are constrained only to be Booleans whose weighted sum equals `self` in the field, that is, modulo
+    /// the field modulus `p`. The field's size in bits is `n`, and `p < 2^n < 2p`. So a prover can assign the bits of
+    /// the integer `self` below `p`, as an honest prover does, or the bits of `self + p` when that is below `2^n`.
+    /// Most field elements have this second representation. `to_bits_le` returns the first one only: it also
+    /// enforces that the bits are below `p`, with one more constraint for each bit.
+    ///
+    /// The bits are safe to use only where the second representation gains the prover nothing. Examples:
+    /// - The caller enforces the bound itself, as `to_bits_le` does.
+    /// - The bits are the input of a hash that is collision resistant on bit strings, such as BHP, and the circuit
+    ///   compares the hash with a value that is computed outside the circuit from the unique bits. The other bit
+    ///   string then gives another hash. `verify_commitments_path` of `snarkvm-circuit-program` shows this argument
+    ///   for a Merkle path.
+    ///
+    /// The bits are not safe where the circuit needs one answer for each field element. Do not compare, order or
+    /// truncate them. Do not derive from them a value that must be unique for the field element, such as a serial
+    /// number or another output of the circuit: the prover would have two values to choose from.
+    ///
+    /// This method does not read and does not fill the cache of `to_bits_le`, so the non-unique bits never
+    /// stand in for the unique ones. Each call adds the variables and the constraints of a decomposition.
+    pub fn to_non_unique_bits_le(&self) -> Vec<Boolean<E>> {
         // Construct a vector of `Boolean`s comprising the bits of the field value.
-        let bits_le = witness!(|self| self.to_bits_le());
+        let bits_le: Vec<Boolean<E>> = witness!(|self| self.to_bits_le());
+        // Ensure the bits reconstruct the field value.
+        self.assert_is_sum_of_bits_le(&bits_le);
+        bits_le
+    }
 
+    /// Enforces that `self` is the weighted sum of `bits_le` in the field: `self == 2^0 * b_0 + ... + 2^i * b_i`.
+    ///
+    /// This does not make `bits_le` the unique bits of `self`, as `to_non_unique_bits_le` explains.
+    fn assert_is_sum_of_bits_le(&self, bits_le: &[Boolean<E>]) {
         // Reconstruct the bits as a linear combination representing the original field value.
         let mut accumulator = Field::zero();
         let mut coefficient = Field::one();
-        for bit in &bits_le {
+        for bit in bits_le {
             accumulator += Field::from_boolean(bit) * &coefficient;
             coefficient = coefficient.double();
         }
 
         // Ensure value * 1 == (2^i * b_i + ... + 2^0 * b_0)
         E::assert_eq(self, accumulator).expect("Field to_bits constraint unsatisfied");
-
-        bits_le
     }
 }
 
@@ -180,6 +200,123 @@ mod tests {
     #[test]
     fn test_to_bits_be_private() {
         check_to_bits_be(Mode::Private);
+    }
+
+    /// The modulus plus `value`, as an integer in little-endian bits of the field's size, if it fits.
+    fn add_modulus(value: &console::Field<<Circuit as Environment>::Network>) -> Option<Vec<bool>> {
+        let size_in_bits = console::Field::<<Circuit as Environment>::Network>::size_in_bits();
+        let modulus = <Circuit as Environment>::BaseField::modulus().to_bits_le();
+        let mut carry = false;
+        let mut sum = Vec::with_capacity(size_in_bits);
+        for (a, b) in value.to_bits_le().into_iter().zip_eq(modulus.iter().take(size_in_bits)) {
+            sum.push(a ^ b ^ carry);
+            carry = (a & b) | (carry & (a ^ b));
+        }
+        // The bits of the modulus above the field's size are zero.
+        assert!(modulus.iter().skip(size_in_bits).all(|bit| !bit));
+        (!carry).then_some(sum)
+    }
+
+    fn check_to_non_unique_bits_le(mode: Mode, num_constants: u64, num_private: u64, num_constraints: u64) {
+        let expected_number_of_bits = console::Field::<<Circuit as Environment>::Network>::size_in_bits();
+
+        let mut rng = TestRng::default();
+
+        for i in 0..ITERATIONS {
+            // Sample a random element.
+            let expected = Uniform::rand(&mut rng);
+            let candidate = Field::<Circuit>::new(mode, expected);
+
+            Circuit::scope(format!("{mode} {i}"), || {
+                // An honest prover assigns the unique bits.
+                let candidate_bits = candidate.to_non_unique_bits_le();
+                assert_eq!(expected_number_of_bits, candidate_bits.len());
+                for (expected_bit, candidate_bit) in expected.to_bits_le().iter().zip_eq(&candidate_bits) {
+                    assert_eq!(*expected_bit, candidate_bit.eject_value());
+                }
+                assert_scope!(num_constants, 0, num_private, num_constraints);
+                // The bits are not cached.
+                assert!(candidate.bits_le.get().is_none());
+
+                // A second call makes a second decomposition.
+                let _ = candidate.to_non_unique_bits_le();
+                assert_scope!(2 * num_constants, 0, 2 * num_private, 2 * num_constraints);
+                assert!(candidate.bits_le.get().is_none());
+            });
+
+            // A later call to `to_bits_le` makes its own decomposition, with the check against the modulus.
+            let counts = Circuit::count();
+            let unique_bits = candidate.to_bits_le();
+            assert!(candidate.bits_le.get().is_some());
+            if !mode.is_constant() {
+                assert!(Circuit::num_constraints() > counts.3 + num_constraints);
+            }
+            for (expected_bit, candidate_bit) in expected.to_bits_le().iter().zip_eq(&unique_bits) {
+                assert_eq!(*expected_bit, candidate_bit.eject_value());
+            }
+            assert!(Circuit::is_satisfied());
+            Circuit::reset();
+        }
+    }
+
+    #[test]
+    fn test_to_non_unique_bits_le_constant() {
+        check_to_non_unique_bits_le(Mode::Constant, 253, 0, 0);
+    }
+
+    #[test]
+    fn test_to_non_unique_bits_le_public() {
+        check_to_non_unique_bits_le(Mode::Public, 0, 253, 254);
+    }
+
+    #[test]
+    fn test_to_non_unique_bits_le_private() {
+        check_to_non_unique_bits_le(Mode::Private, 0, 253, 254);
+    }
+
+    /// The constraint of `to_non_unique_bits_le` accepts the bits of `value + modulus` when they fit, and the check
+    /// of `to_bits_le` against the modulus rejects them. So the name is accurate, and a caller of
+    /// `to_non_unique_bits_le` must not need uniqueness.
+    #[test]
+    fn test_non_unique_bits_le_have_two_representations() {
+        let mut rng = TestRng::default();
+        let modulus_minus_one = (-<Circuit as Environment>::BaseField::one()).to_bits_le();
+
+        // Whether `bits` satisfy the sum constraint for `value`, and then also the check against the modulus.
+        let check = |value: console::Field<<Circuit as Environment>::Network>, bits: &[bool]| {
+            let candidate = Field::<Circuit>::new(Mode::Private, value);
+            let bits = bits.iter().map(|bit| Boolean::<Circuit>::new(Mode::Private, *bit)).collect::<Vec<_>>();
+            candidate.assert_is_sum_of_bits_le(&bits);
+            let is_sum = Circuit::is_satisfied();
+            Boolean::assert_less_than_or_equal_constant(&bits, &modulus_minus_one);
+            let is_unique = Circuit::is_satisfied();
+            Circuit::reset();
+            (is_sum, is_unique)
+        };
+
+        let mut num_with_two = 0;
+        // Zero and one have a second representation, and minus one has none.
+        let fixed: [console::Field<<Circuit as Environment>::Network>; 3] =
+            [console::Field::zero(), console::Field::one(), -console::Field::one()];
+        for value in fixed.into_iter().chain((0..10 * ITERATIONS).map(|_| Uniform::rand(&mut rng))) {
+            let unique_bits = value.to_bits_le();
+            // The unique bits satisfy both.
+            assert_eq!(check(value, &unique_bits), (true, true));
+            // The bits of `value + modulus` satisfy the sum constraint only.
+            if let Some(other_bits) = add_modulus(&value) {
+                assert_ne!(unique_bits, other_bits);
+                assert_eq!(check(value, &other_bits), (true, false));
+                num_with_two += 1;
+            }
+            // Another bit string does not satisfy the sum constraint.
+            let mut wrong_bits = unique_bits.clone();
+            wrong_bits[0] = !wrong_bits[0];
+            assert!(!check(value, &wrong_bits).0);
+        }
+        // About 71% of the field elements have a second representation.
+        assert!(num_with_two > 5 * ITERATIONS, "{num_with_two}");
+        assert!(add_modulus(&console::Field::zero()).is_some() && add_modulus(&console::Field::one()).is_some());
+        assert!(add_modulus(&-console::Field::one()).is_none());
     }
 
     #[test]
