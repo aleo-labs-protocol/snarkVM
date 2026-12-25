@@ -20,7 +20,7 @@ use snarkvm_console_network::BHPMerkleTree;
 pub const BLOCKS_DEPTH: u8 = 32;
 /// The depth of the Merkle tree for the record commitments.
 /// The ledger can hold at most `2^COMMITMENTS_DEPTH` record commitments.
-pub const COMMITMENTS_DEPTH: u8 = 32;
+pub const COMMITMENTS_DEPTH: u8 = 42;
 /// The depth of the Merkle tree for the record commitments output by the transitions of one execution.
 /// It holds the record outputs of every transition of an execution but the last, which is
 /// `(MAX_FUNCTIONS - 1) * MAX_OUTPUTS` commitments at most.

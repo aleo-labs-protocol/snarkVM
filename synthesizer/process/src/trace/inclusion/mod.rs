@@ -570,7 +570,7 @@ mod tests {
     /// The SHA-256 digest of the structure of the inclusion V2 constraint system, as
     /// `R1CS::structural_digest` computes it: each constraint's linear combinations, with their constants,
     /// variable indexes and coefficients, but no values.
-    const INCLUSION_V2_R1CS_DIGEST: &str = "b1e8ae4b62c2721e67efa46ddcaf10c48d14112e89b39d24032f3a166d87fc32";
+    const INCLUSION_V2_R1CS_DIGEST: &str = "525f4eed5b095aca5a5cd8f8b0505d4cc11a27cf04bbeb3dfec84d5435458f4b";
 
     /// Returns the hex of the structural digest of the constraint system of `sample`.
     fn r1cs_digest(sample: &InclusionV2Assignment<CurrentNetwork>) -> Result<String> {
@@ -598,14 +598,14 @@ mod tests {
             let num_private = assignment.num_private();
             let num_constraints = assignment.num_constraints();
             assert_eq!(num_public, 6, "public, with the constant one");
-            assert_eq!(num_private, 64038, "private");
-            assert_eq!(num_constraints, 64143, "constraints");
-            assert_eq!(assignment.num_nonzeros(), (137639, 83735, 114635), "non-zeros");
+            assert_eq!(num_private, 61722, "private");
+            assert_eq!(num_constraints, 61773, "constraints");
+            assert_eq!(assignment.num_nonzeros(), (143289, 72705, 113495), "non-zeros");
             // Varuna adds one constraint and three private variables for zero knowledge,
             // and pads the public variables to a power of two.
             let (varuna_constraints, varuna_variables) =
                 (num_constraints + 1, num_public.next_power_of_two() + num_private + 3);
-            assert_eq!((varuna_constraints, varuna_variables), (64144, 64049));
+            assert_eq!((varuna_constraints, varuna_variables), (61774, 61733));
             assert!(varuna_constraints <= 1 << 16 && varuna_variables <= 1 << 16);
 
             // The shipped verifying keys have the sizes of this circuit. The zero-knowledge constraint adds a non-zero
@@ -634,7 +634,7 @@ mod tests {
     /// The keys are indexed from one sample: a global record in a tree of one leaf, with the upgrade check passed at
     /// an upgrade leaf index of zero. A proof of any other witness verifies against them only if its constraint
     /// system is the same. It is for a local spend with the check failed at the largest upgrade leaf index, a global
-    /// spend at a leaf index above 2^31, and the testnet circuit. The two spends also have the structural digest of
+    /// spend at a leaf index above 2^41, and the testnet circuit. The two spends also have the structural digest of
     /// the key sample.
     #[test]
     fn test_inclusion_v2_r1cs_is_witness_independent() -> Result<()> {
@@ -662,9 +662,9 @@ mod tests {
         assert!(is_satisfied(&local));
         compare_constraints(&key_sample, &local)?;
 
-        // A global spend at a leaf index above 2^31, with the upgrade leaf index below it.
+        // A global spend at a leaf index above 2^41, with the upgrade leaf index below it.
         let commitment = Field::rand(rng);
-        let (path, root) = sample_commitments_path(commitment, 0x8000_0005, rng)?;
+        let (path, root) = sample_commitments_path(commitment, 0x0201_8000_0005, rng)?;
         let (gamma, serial_number) = sample_serial_number(commitment, rng)?;
         let high =
             InclusionV2Assignment::new_global(path, commitment, gamma, serial_number, root, Field::rand(rng), true, 7);
@@ -720,7 +720,7 @@ mod tests {
     /// build, so the root is hashed up from random siblings, as `MerklePath::verify` does.
     fn sample_commitments_path(
         commitment: Field<CurrentNetwork>,
-        leaf_index: u32,
+        leaf_index: u64,
         rng: &mut TestRng,
     ) -> Result<(CommitmentsPath<CurrentNetwork>, Field<CurrentNetwork>)> {
         let leaf = commitment.to_bits_le();
@@ -730,7 +730,7 @@ mod tests {
             let (left, right) = if (leaf_index >> level) & 1 == 0 { (root, *sibling) } else { (*sibling, root) };
             root = CurrentNetwork::hash_bhp512(&[vec![true], left.to_bits_le(), right.to_bits_le()].concat())?;
         }
-        let path = CommitmentsPath::<CurrentNetwork>::try_from((U64::new(leaf_index as u64), siblings))?;
+        let path = CommitmentsPath::<CurrentNetwork>::try_from((U64::new(leaf_index), siblings))?;
         ensure!(CurrentNetwork::verify_merkle_path_bhp(&path, &root, &leaf), "Invalid commitments path");
         Ok((path, root))
     }
@@ -741,7 +741,7 @@ mod tests {
     fn sample_global_v2(
         program: &str,
         function: &str,
-        leaf_index: u32,
+        leaf_index: u64,
         upgrade_leaf_index: u32,
         rng: &mut TestRng,
     ) -> Result<(
@@ -802,11 +802,8 @@ mod tests {
         let rng = &mut TestRng::default();
         // A `credits.aleo` record below the upgrade leaf index can only be spent by `upgrade`.
         for upgrade_leaf_index in [1, 5, 0x8000_0005, u32::MAX] {
-            for (leaf_index, needs_upgrade) in [
-                (upgrade_leaf_index - 1, true),
-                (upgrade_leaf_index, false),
-                (upgrade_leaf_index.saturating_add(1), false),
-            ] {
+            let boundary = u64::from(upgrade_leaf_index);
+            for (leaf_index, needs_upgrade) in [(boundary - 1, true), (boundary, false), (boundary + 1, false)] {
                 let accepts = |program, function, rng: &mut TestRng| -> Result<bool> {
                     Ok(is_satisfied(&sample_global_v2(program, function, leaf_index, upgrade_leaf_index, rng)?.0))
                 };
@@ -823,13 +820,14 @@ mod tests {
         Ok(())
     }
 
-    /// The upgrade check reads only the 32 path bits of the leaf index. A prover that sets any of bits 32..64, for
-    /// example to make an old `credits.aleo` record look new, leaves the circuit unsatisfied.
+    /// The walk reads only the lower `COMMITMENTS_DEPTH` bits of the leaf index, and the upgrade check compares all
+    /// 64. A prover that sets any of the bits `COMMITMENTS_DEPTH..64`, to make an old `credits.aleo` record look new,
+    /// leaves the circuit unsatisfied.
     #[test]
     fn test_leaf_index_high_bits_are_zero() -> Result<()> {
         let rng = &mut TestRng::default();
         let upgrade_leaf_index = 1000;
-        let leaf_index = upgrade_leaf_index - 1;
+        let leaf_index = u64::from(upgrade_leaf_index) - 1;
         // An old record, spent by `upgrade`, is accepted.
         let (assignment, _) = sample_global_v2("credits.aleo", "upgrade", leaf_index, upgrade_leaf_index, rng)?;
         let mut cs = TestConstraintSystem::<<CurrentNetwork as Environment>::Field>::new();
@@ -838,11 +836,11 @@ mod tests {
 
         // The first 64 private variables are the bits of the leaf index.
         for bit in 0..64 {
-            let expected = if bit < 32 && (leaf_index >> bit) & 1 == 1 { 1u64 } else { 0 };
+            let expected = (leaf_index >> bit) & 1;
             assert_eq!(cs.get(&format!("Private {bit}")), <CurrentNetwork as Environment>::Field::from(expected));
         }
         // Setting a high bit leaves the circuit unsatisfied.
-        for bit in 32..64 {
+        for bit in COMMITMENTS_DEPTH..64 {
             let variable = format!("Private {bit}");
             cs.set(&variable, <CurrentNetwork as Environment>::Field::one());
             assert!(!cs.is_satisfied(), "bit {bit}");
@@ -1038,7 +1036,7 @@ mod tests {
 
     /// The circuit reads only the first `LOCAL_COMMITMENTS_DEPTH` levels of the path of a local record. Any siblings
     /// and leaf index bits above them prove the same statement, whatever the upgrade check would say of the leaf
-    /// index. Bits `32..64` of the leaf index stay zero.
+    /// index. Bits `COMMITMENTS_DEPTH..64` of the leaf index stay zero.
     #[test]
     fn test_local_spend_upper_levels_are_free() -> Result<()> {
         let rng = &mut TestRng::default();
@@ -1069,7 +1067,9 @@ mod tests {
 
                 for _ in 0..3 {
                     // Random siblings and leaf index bits above the local levels.
-                    let upper_bits = u64::from(u32::rand(rng)) >> LOCAL_COMMITMENTS_DEPTH << LOCAL_COMMITMENTS_DEPTH;
+                    let upper_bits =
+                        u64::rand(rng) >> (u64::BITS - COMMITMENTS_DEPTH as u32) >> LOCAL_COMMITMENTS_DEPTH
+                            << LOCAL_COMMITMENTS_DEPTH;
                     let mut siblings = local_path.siblings().to_vec();
                     siblings.extend((LOCAL_COMMITMENTS_DEPTH..COMMITMENTS_DEPTH).map(|_| Field::rand(rng)));
                     let path = CommitmentsPath::<CurrentNetwork>::try_from((
@@ -1098,7 +1098,7 @@ mod tests {
         let mut cs = TestConstraintSystem::<<CurrentNetwork as Environment>::Field>::new();
         assignment.generate_constraints(&mut cs)?;
         assert!(cs.is_satisfied());
-        for bit in 32..64 {
+        for bit in COMMITMENTS_DEPTH..64 {
             let variable = format!("Private {bit}");
             cs.set(&variable, <CurrentNetwork as Environment>::Field::one());
             assert!(!cs.is_satisfied(), "bit {bit}");
@@ -1261,9 +1261,9 @@ mod tests {
 
         let rng = &mut TestRng::default();
         let upgrade_leaf_index = 1000;
-        let global = |program, function, leaf_index, rng: &mut TestRng| -> Result<_> {
+        let global = |program, function, leaf_index: u32, rng: &mut TestRng| -> Result<_> {
             let (assignment, verifier_inputs) =
-                sample_global_v2(program, function, leaf_index, upgrade_leaf_index, rng)?;
+                sample_global_v2(program, function, leaf_index.into(), upgrade_leaf_index, rng)?;
             ensure!(is_satisfied(&assignment));
             Ok((assignment, Field::new(verifier_inputs[1]), true))
         };
@@ -1510,7 +1510,7 @@ mod tests {
         let rng = &mut TestRng::default();
         let upgrade_leaf_index = 7;
         let global_commitment = Field::rand(rng);
-        let (global_path, root) = sample_commitments_path(global_commitment, upgrade_leaf_index + 2, rng)?;
+        let (global_path, root) = sample_commitments_path(global_commitment, u64::from(upgrade_leaf_index) + 2, rng)?;
         let (global_gamma, global_serial_number) = sample_serial_number(global_commitment, rng)?;
         let local_commitment = Field::rand(rng);
         let (local_gamma, local_serial_number) = sample_serial_number(local_commitment, rng)?;
