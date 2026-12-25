@@ -660,4 +660,120 @@ mod tests {
         }
         Ok(())
     }
+
+    /// The zero check of `commitments_leaf_index` accepts a leaf index below `2^COMMITMENTS_DEPTH`, and rejects a
+    /// leaf index with any of the bits `COMMITMENTS_DEPTH..64` set. A console path cannot hold such an index, so the
+    /// test gives the check a `U64` directly, as a prover could.
+    #[test]
+    fn test_leaf_index_upper_bits_are_zero() {
+        let rng = &mut TestRng::default();
+        let is_accepted = |leaf_index: u64| {
+            let circuit_leaf_index = U64::<Circuit>::new(Mode::Private, console::U64::new(leaf_index));
+            let is_accepted = Circuit::scope(format!("leaf index {leaf_index}"), || {
+                assert_upper_bits_are_zero(&circuit_leaf_index);
+                assert_eq!(Circuit::num_constraints_in_scope(), 1);
+                Circuit::is_satisfied_in_scope()
+            });
+            Circuit::reset();
+            is_accepted
+        };
+
+        let capacity = 1u64 << COMMITMENTS_DEPTH;
+        // Every bit of the tree, alone and with the bits below it, and random leaf indexes.
+        assert!(is_accepted(0));
+        for bit in 0..COMMITMENTS_DEPTH {
+            assert!(is_accepted(1 << bit), "bit {bit}");
+            assert!(is_accepted((2 << bit) - 1), "bit {bit}");
+            assert!(is_accepted(sample_leaf_index(rng)));
+        }
+        // Every bit above the tree: alone, on a random leaf index, and with every bit above it.
+        for bit in COMMITMENTS_DEPTH as u32..u64::BITS {
+            assert!(!is_accepted(1 << bit), "bit {bit}");
+            assert!(!is_accepted(sample_leaf_index(rng) | (1 << bit)), "bit {bit}");
+            assert!(!is_accepted(u64::MAX << bit), "bit {bit}");
+        }
+        assert!(is_accepted(capacity - 1));
+        assert!(!is_accepted(capacity));
+        assert!(!is_accepted(u64::MAX));
+    }
+
+    /// Returns the bits of the integer `value + p`, for the field modulus `p`, if it is below `2^253`. They are the
+    /// second string of 253 bits whose weighted sum is `value` in the field.
+    fn second_bits(value: console::Field<CurrentNetwork>) -> Option<Vec<bool>> {
+        let size_in_bits = console::Field::<CurrentNetwork>::size_in_bits();
+        let modulus = <Circuit as Environment>::BaseField::modulus().to_bits_le();
+        assert!(modulus.iter().skip(size_in_bits).all(|bit| !bit));
+        let mut carry = false;
+        let mut sum = Vec::with_capacity(size_in_bits);
+        for (a, b) in value.to_bits_le().into_iter().zip_eq(modulus.into_iter().take(size_in_bits)) {
+            sum.push(a ^ b ^ carry);
+            carry = (a & b) | (carry & (a ^ b));
+        }
+        (!carry).then_some(sum)
+    }
+
+    /// The walk does not check that the bits of a child are below the field modulus `p`, so a prover can give the
+    /// node hash the bits of `child + p` for an honest child. That string satisfies what the circuit enforces of it,
+    /// and it hashes to another node, from which the honest walk reaches neither root.
+    ///
+    /// `test_non_unique_bits_le_have_two_representations` of `snarkvm-circuit-types-field` shows that the constraint
+    /// of `Field::to_non_unique_bits_le` accepts the second string.
+    #[test]
+    fn test_second_node_bits_do_not_reach_the_root() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let mut num_cases = 0;
+        for leaf_index in [0x0201_8000_0201u64, 0x01fe_7fff_fdfe, sample_leaf_index(rng)] {
+            let commitment = console::Field::rand(rng);
+            let (path, nodes) = sample_walk(commitment, leaf_index, rng)?;
+            let siblings = path.siblings();
+            // The children at `level`, in the order of the leaf index bit.
+            let order = |level: usize, node: console::Field<CurrentNetwork>| match (leaf_index >> level) & 1 == 0 {
+                true => (node, siblings[level]),
+                false => (siblings[level], node),
+            };
+
+            for level in [0, 1, 9, 10, 31, 32, 41] {
+                let (left, right) = order(level, nodes[level]);
+                for (is_left_second, is_right_second) in [(true, false), (false, true), (true, true)] {
+                    // The strings of the prover: the second string where chosen, if the child has one.
+                    let left_bits = if is_left_second { second_bits(left) } else { Some(left.to_bits_le()) };
+                    let right_bits = if is_right_second { second_bits(right) } else { Some(right.to_bits_le()) };
+                    let (Some(left_bits), Some(right_bits)) = (left_bits, right_bits) else { continue };
+                    assert!(left_bits != left.to_bits_le() || right_bits != right.to_bits_le());
+
+                    // In the circuit, each string is Booleans whose weighted sum is the child, and the node hash
+                    // of the two strings is the console hash of the same bits.
+                    let input = [vec![true], left_bits, right_bits].concat();
+                    let node = CurrentNetwork::hash_bhp512(&input)?;
+                    let circuit_input: Vec<Boolean<Circuit>> = Inject::new(Mode::Private, input[1..].to_vec());
+                    for (child, bits) in [left, right].iter().zip_eq(circuit_input.chunks(input.len() / 2)) {
+                        let mut sum = Field::<Circuit>::zero();
+                        let mut coefficient = Field::<Circuit>::one();
+                        for bit in bits {
+                            sum += Field::from_boolean(bit) * &coefficient;
+                            coefficient = coefficient.double();
+                        }
+                        assert_eq!(sum.eject_value(), *child);
+                    }
+                    let circuit_node = Circuit::hash_bhp512(&[&[Boolean::constant(true)], &circuit_input[..]].concat());
+                    assert_eq!(circuit_node.eject_value(), node);
+                    assert!(Circuit::is_satisfied());
+                    Circuit::reset();
+
+                    // The node is not the node of the unique bits, and neither is any node above it.
+                    assert_ne!(node, nodes[level + 1], "level {level}");
+                    let mut node = node;
+                    for upper in level + 1..COMMITMENTS_DEPTH as usize {
+                        let (left, right) = order(upper, node);
+                        node = hash_children(left, right)?;
+                        assert_ne!(node, nodes[upper + 1], "level {level}, node {}", upper + 1);
+                    }
+                    num_cases += 1;
+                }
+            }
+        }
+        // About 71% of the field elements have a second string.
+        assert!(num_cases > 20, "{num_cases}");
+        Ok(())
+    }
 }

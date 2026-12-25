@@ -626,6 +626,17 @@ mod tests {
                     ),
                     (a + 1, b + 1, c + 1)
                 );
+                // Varuna rounds each size up to a power of two for its domain: the constraints, the variables, and
+                // the non-zeros of each matrix.
+                let domains = [
+                    circuit_info.num_constraints,
+                    circuit_info.num_public_and_private_variables,
+                    circuit_info.num_non_zero_a,
+                    circuit_info.num_non_zero_b,
+                    circuit_info.num_non_zero_c,
+                ]
+                .map(|size| size.next_power_of_two().trailing_zeros());
+                assert_eq!(domains, [16, 16, 18, 17, 17], "domains");
             }
         }
         Ok(())
@@ -803,7 +814,17 @@ mod tests {
         // A `credits.aleo` record below the upgrade leaf index can only be spent by `upgrade`.
         for upgrade_leaf_index in [1, 5, 0x8000_0005, u32::MAX] {
             let boundary = u64::from(upgrade_leaf_index);
-            for (leaf_index, needs_upgrade) in [(boundary - 1, true), (boundary, false), (boundary + 1, false)] {
+            for (leaf_index, needs_upgrade) in [
+                (boundary - 1, true),
+                (boundary, false),
+                (boundary + 1, false),
+                // A leaf index from `2^32` on is past every upgrade leaf index, also when its lower 32 bits are
+                // below the upgrade leaf index.
+                (1 << 32, false),
+                ((1 << 32) | (boundary - 1), false),
+                ((1 << 41) | (boundary - 1), false),
+                ((1 << COMMITMENTS_DEPTH) - 1, false),
+            ] {
                 let accepts = |program, function, rng: &mut TestRng| -> Result<bool> {
                     Ok(is_satisfied(&sample_global_v2(program, function, leaf_index, upgrade_leaf_index, rng)?.0))
                 };
@@ -820,9 +841,69 @@ mod tests {
         Ok(())
     }
 
+    /// Returns the constraints that `assignment` leaves unsatisfied when a prover sets bit `bit` of the leaf index and
+    /// assigns the upgrade check again from the new leaf index. Each constraint is given as the private variables it
+    /// mentions.
+    ///
+    /// The upgrade check is the end of the circuit. Its private variables are the 65 bits of
+    /// `2^64 + leaf_index - upgrade_leaf_index`, whose last bit says that the leaf index is reached, then that bit XOR
+    /// `is_record_leaf_index_reached`, then the OR that the circuit asserts. Setting only the bit of the leaf index
+    /// would leave the 65 bits wrong, and the circuit unsatisfied whether or not it checks the leaf index bits.
+    fn unsatisfied_with_leaf_index_bit(
+        assignment: &circuit::Assignment<<CurrentNetwork as Environment>::Field>,
+        (leaf_index, bit): (u64, u32),
+        (is_record_leaf_index_reached, upgrade_leaf_index): (bool, u32),
+        is_global: bool,
+    ) -> Result<Vec<Vec<usize>>> {
+        use snarkvm_algorithms::{r1cs::Index, snark::varuna::ahp::indexer::ConstraintSystem};
+        type F = <CurrentNetwork as Environment>::Field;
+
+        let mut cs = ConstraintSystem::<F>::new();
+        assignment.generate_constraints(&mut cs)?;
+        let public = assignment.public_inputs().iter().map(|variable| variable.value()).collect::<Vec<_>>();
+        let mut private = assignment.private_inputs().iter().map(|variable| variable.value()).collect::<Vec<_>>();
+
+        // The private variables of the upgrade check, for a leaf index.
+        let upgrade_check = |leaf_index: u64| {
+            let difference = (1u128 << 64) + u128::from(leaf_index) - u128::from(upgrade_leaf_index);
+            let is_past = (difference >> 64) & 1 == 1;
+            let is_not_equal = is_record_leaf_index_reached != is_past;
+            let bits = (0..65).map(|i| (difference >> i) & 1 == 1);
+            bits.chain([is_not_equal, !is_global || !is_not_equal]).map(|bit| F::from(bit as u64)).collect::<Vec<_>>()
+        };
+        // The first 64 private variables are the bits of the leaf index, and the last 67 are the upgrade check.
+        let leaf_index_bits = (0..64).map(|i| F::from((leaf_index >> i) & 1)).collect::<Vec<_>>();
+        ensure!(private[..64] == leaf_index_bits[..], "The leaf index bits are not the first private variables");
+        let start = private.len() - 67;
+        ensure!(private[start..] == upgrade_check(leaf_index)[..], "The upgrade check is not the end of the circuit");
+
+        // Set the bit, and assign the upgrade check again.
+        ensure!((leaf_index >> bit) & 1 == 0, "Bit {bit} of the leaf index is set");
+        private[bit as usize] = F::one();
+        private[start..].copy_from_slice(&upgrade_check(leaf_index | (1 << bit)));
+
+        let evaluate = |row: &[(F, Index)]| {
+            row.iter().fold(F::zero(), |sum, (coefficient, index)| match index {
+                Index::Public(i) => sum + *coefficient * public[*i],
+                Index::Private(i) => sum + *coefficient * private[*i],
+            })
+        };
+        let mut unsatisfied = vec![];
+        for ((a, b), c) in cs.a.iter().zip_eq(&cs.b).zip_eq(&cs.c) {
+            if evaluate(a) * evaluate(b) != evaluate(c) {
+                let variables = a.iter().chain(b).chain(c).filter_map(|(_, index)| match index {
+                    Index::Private(i) => Some(*i),
+                    Index::Public(_) => None,
+                });
+                unsatisfied.push(variables.sorted().dedup().collect());
+            }
+        }
+        Ok(unsatisfied)
+    }
+
     /// The walk reads only the lower `COMMITMENTS_DEPTH` bits of the leaf index, and the upgrade check compares all
     /// 64. A prover that sets any of the bits `COMMITMENTS_DEPTH..64`, to make an old `credits.aleo` record look new,
-    /// leaves the circuit unsatisfied.
+    /// leaves the circuit unsatisfied. The one unsatisfied constraint is the check that those bits are zero.
     #[test]
     fn test_leaf_index_high_bits_are_zero() -> Result<()> {
         let rng = &mut TestRng::default();
@@ -852,6 +933,24 @@ mod tests {
         let (assignment, _) =
             sample_global_v2("credits.aleo", "transfer_private", leaf_index, upgrade_leaf_index, rng)?;
         assert!(!is_satisfied(&assignment));
+
+        // The prover sets a high bit of the leaf index, and assigns the upgrade check as the circuit computes it from
+        // that leaf index. The walk does not read the bit, and the leaf index is now past the upgrade leaf index, so
+        // the upgrade check passes. Only the zero check on the high bits is unsatisfied.
+        let zero_check = (COMMITMENTS_DEPTH as usize..64).collect::<Vec<_>>();
+        for bit in COMMITMENTS_DEPTH as u32..64 {
+            let unsatisfied =
+                unsatisfied_with_leaf_index_bit(&assignment, (leaf_index, bit), (true, upgrade_leaf_index), true)?;
+            assert_eq!(unsatisfied, vec![zero_check.clone()], "bit {bit}");
+        }
+        // A bit of the tree changes the walk, so more than one constraint is unsatisfied.
+        let unsatisfied = unsatisfied_with_leaf_index_bit(
+            &assignment,
+            (leaf_index, COMMITMENTS_DEPTH as u32 - 1),
+            (true, upgrade_leaf_index),
+            true,
+        )?;
+        assert!(unsatisfied.len() > 1 && !unsatisfied.contains(&zero_check));
         Ok(())
     }
 
@@ -1103,6 +1202,12 @@ mod tests {
             cs.set(&variable, <CurrentNetwork as Environment>::Field::one());
             assert!(!cs.is_satisfied(), "bit {bit}");
             cs.set(&variable, <CurrentNetwork as Environment>::Field::zero());
+        }
+        // With the upgrade check assigned again from the new leaf index, only the zero check is unsatisfied.
+        let zero_check = (COMMITMENTS_DEPTH as usize..64).collect::<Vec<_>>();
+        for bit in COMMITMENTS_DEPTH as u32..64 {
+            let unsatisfied = unsatisfied_with_leaf_index_bit(&assignment, (0, bit), (true, 0), false)?;
+            assert_eq!(unsatisfied, vec![zero_check.clone()], "bit {bit}");
         }
         Ok(())
     }
