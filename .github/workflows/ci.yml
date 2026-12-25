@@ -382,7 +382,7 @@ jobs:
       # generates the key there. Mainnet and testnet share the key. Remove this
       # step when the key is hosted.
       - name: Generate the inclusion V2 proving key
-        if: matrix.name == 'crates' || matrix.name == 'parameters' || matrix.name == 'synthesizer-process' || matrix.name == 'synthesizer-prerelease'
+        if: matrix.name == 'crates' || matrix.name == 'console' || matrix.name == 'parameters' || matrix.name == 'synthesizer-process' || matrix.name == 'synthesizer-prerelease'
         run: |
           metadata=parameters/src/mainnet/resources/credits/inclusion_v2.metadata
           checksum=$(sed -n 's/.*"prover_checksum": "\([0-9a-f]*\)".*/\1/p' "$metadata")
