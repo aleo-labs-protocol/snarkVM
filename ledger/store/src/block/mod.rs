@@ -488,7 +488,7 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
     /// hold other types than the watermark's `u32`.
     type BlockMetadataMap: for<'a> Map<'a, BlockMetadataKey, Vec<u8>>;
     /// The mapping of `leaf index` to `record commitment`, for the leaves of the record commitments tree.
-    type CommitmentLeafMap: for<'a> Map<'a, u32, Field<N>>;
+    type CommitmentLeafMap: for<'a> Map<'a, u64, Field<N>>;
     /// The mapping of `block height` to the number of leaves of the record commitments tree after that block.
     type CommitmentCountMap: for<'a> Map<'a, u32, u64>;
     /// The mapping of `block height` to the record commitments root after that block, for the heights whose
@@ -497,7 +497,7 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
     /// The mapping of an anchor `record commitments root` to the first block height after which it is the root.
     type ReverseCommitmentsRootMap: for<'a> Map<'a, Field<N>, u32>;
     /// The mapping of `record commitment` to its `leaf index` in the record commitments tree.
-    type ReverseCommitmentLeafMap: for<'a> Map<'a, Field<N>, u32>;
+    type ReverseCommitmentLeafMap: for<'a> Map<'a, Field<N>, u64>;
     /// The transaction storage.
     type TransactionStorage: TransactionStorage<N, TransitionStorage = Self::TransitionStorage>;
     /// The transition storage.
