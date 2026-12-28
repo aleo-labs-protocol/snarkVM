@@ -283,15 +283,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             .filter(|tx| tx.transaction().intent_header().is_some())
             .map(|tx| tx.id())
             .collect();
-        // A later abort can coexist with a confirmation. An ID that has only been aborted has
-        // a single reverse index, which must keep pointing to its first block across rollback.
-        for id in &aborted_intent_ids {
-            if self.block_store().contains_rejected_or_aborted_transaction_id(id)?
-                && !self.transaction_store().contains_transaction_id(id)?
-            {
-                listed_intent_ids.insert(*id);
-            }
-        }
         // Filter and order the aborted transaction ids according to candidate_transactions
         let aborted_transaction_ids: Vec<_> = candidate_transaction_ids
             .into_iter()
