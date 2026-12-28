@@ -1519,13 +1519,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             }
         }
 
-        // Abort a transaction that uses a program, syntax, array size or kind of root that its consensus version
-        // does not allow, as a node without them would. `check_transaction` rejects such a transaction too, but
-        // `check_speculate` reconstructs a rejected execution or deployment without calling it, and a frozen
-        // deployment never reaches it. Like `check_transaction`, this uses the version at the current tip, and for
-        // the kind of root the version of the block after the tip.
+        // Abort a transaction that uses a program, syntax, array size, kind of root or short identity that its
+        // consensus version does not allow, as a node without them would. `check_transaction` rejects such a
+        // transaction too, but `check_speculate` reconstructs a rejected execution or deployment without calling it,
+        // and a frozen deployment never reaches it. Like `check_transaction`, this uses the version at the current
+        // tip, and for the kind of root and short identities the block after the tip.
         let tip_height = self.block_store().current_block_height();
         if let Err(error) = N::CONSENSUS_VERSION(tip_height).and_then(|tip_version| {
+            Self::ensure_identities_are_active(transaction, tip_height.saturating_add(1))?;
             Self::ensure_protocol_controls_program_is_active(transaction, tip_version)?;
             Self::ensure_deployment_syntax_is_active(transaction, tip_version)?;
             Self::ensure_transition_arrays_are_active(transaction, tip_version)?;
