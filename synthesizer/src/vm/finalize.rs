@@ -724,7 +724,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                                 "Insufficient public balance for the built-in fee",
                             )),
                             Transaction::SignedExecution(_, signed) => Some((
-                                self.signed_execution_balance_after_fee(signed),
+                                self.signed_execution_balance_after_fee(signed, consensus_version),
                                 "Insufficient public balance for the signed execution fee",
                             )),
                             Transaction::Deploy(..) | Transaction::Execute(..) | Transaction::Fee(..) => None,

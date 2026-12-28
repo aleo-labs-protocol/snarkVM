@@ -30,18 +30,6 @@ pub const SIGNED_EXECUTION_CONSENSUS_VERSION: ConsensusVersion = ConsensusVersio
 
 /// The domain that prefixes the body bytes in the transaction leaf.
 const INTENT_DOMAIN: &[u8] = b"aleo/signed_execution/intent/v1";
-/// The compute charge of `bond_validator`, in microcredits. See `SignedFunction::compute_charge`.
-const BOND_VALIDATOR_COMPUTE_CHARGE: u64 = 5_943;
-/// The compute charge of `bond_public`, in microcredits.
-const BOND_PUBLIC_COMPUTE_CHARGE: u64 = 5_211;
-/// The compute charge of `unbond_public`, in microcredits.
-const UNBOND_PUBLIC_COMPUTE_CHARGE: u64 = 11_245;
-/// The compute charge of `claim_unbond_public`, in microcredits.
-const CLAIM_UNBOND_PUBLIC_COMPUTE_CHARGE: u64 = 1_920;
-/// The compute charge of `set_validator_state`, in microcredits.
-const SET_VALIDATOR_STATE_COMPUTE_CHARGE: u64 = 859;
-/// The compute charge of `transfer_public`, in microcredits.
-const TRANSFER_PUBLIC_COMPUTE_CHARGE: u64 = 1_596;
 /// A program function that a signed execution may call. Each is a function of `credits.aleo`.
 ///
 /// The encoding of a signed execution names any program function. This is the set that a block
@@ -111,19 +99,26 @@ impl SignedFunction {
     /// pays in its base fee for the function's finalize scope. That is the finalize cost of the scope,
     /// divided by `N::ARC_0005_COMPUTE_DISCOUNT`, and it equals the compute spend of the call.
     ///
-    /// The charges are those of every consensus version from `SIGNED_EXECUTION_CONSENSUS_VERSION` to
-    /// the latest. A consensus version that changes the finalize cost of one of these scopes must make
-    /// the charge depend on the consensus version, or the charge will differ from what an execution
-    /// pays.
-    pub const fn compute_charge(&self) -> u64 {
-        match self {
-            Self::BondValidator => BOND_VALIDATOR_COMPUTE_CHARGE,
-            Self::BondPublic => BOND_PUBLIC_COMPUTE_CHARGE,
-            Self::UnbondPublic => UNBOND_PUBLIC_COMPUTE_CHARGE,
-            Self::ClaimUnbondPublic => CLAIM_UNBOND_PUBLIC_COMPUTE_CHARGE,
-            Self::SetValidatorState => SET_VALIDATOR_STATE_COMPUTE_CHARGE,
-            Self::TransferPublic => TRANSFER_PUBLIC_COMPUTE_CHARGE,
-        }
+    /// A consensus version prices an address either at 32 bytes or, once it prices identities (see
+    /// `ConsensusVersion::prices_identities`), at 65 bytes. Both schedules stay in force for the blocks of
+    /// their versions: a node that replays a block must accept the fees that the block was built with.
+    /// A consensus version that changes the finalize cost of one of these scopes must add its charges, or
+    /// the charge will differ from what an execution pays.
+    pub fn compute_charge_at(&self, consensus_version: ConsensusVersion) -> u64 {
+        let (charge, charge_with_identities) = match self {
+            Self::BondValidator => (4_702, 5_943),
+            Self::BondPublic => (4_102, 5_211),
+            Self::UnbondPublic => (9_397, 11_245),
+            Self::ClaimUnbondPublic => (1_735, 1_920),
+            Self::SetValidatorState => (714, 859),
+            Self::TransferPublic => (1_305, 1_596),
+        };
+        if consensus_version.prices_identities() { charge_with_identities } else { charge }
+    }
+
+    /// Returns the compute charge at the latest consensus version (see `compute_charge_at`).
+    pub fn compute_charge(&self) -> u64 {
+        self.compute_charge_at(ConsensusVersion::latest())
     }
 }
 
@@ -185,22 +180,25 @@ impl<N: Network> SignedExecutionBody<N> {
     }
 
     /// Returns the minimum base fee for the complete transaction (see `intent_minimum_base_fee`), with
-    /// the compute charge of the function (see [`SignedFunction::compute_charge`]). A call that a
-    /// signed execution may not make has no minimum base fee.
+    /// the compute charge of the function at the latest consensus version (see
+    /// [`SignedFunction::compute_charge_at`]). A call that a signed execution may not make has no minimum
+    /// base fee.
     pub fn minimum_base_fee(&self) -> Result<u64> {
         let scheme = match self.header.signer {
             Identity::Old(_) => BuiltinScheme::Legacy,
             Identity::New(_) => BuiltinScheme::MlDsa65,
         };
-        self.minimum_base_fee_for(scheme)
+        self.minimum_base_fee_at(scheme, ConsensusVersion::latest())
     }
 
-    pub fn minimum_base_fee_for(&self, scheme: BuiltinScheme) -> Result<u64> {
+    /// Returns the minimum base fee in a block at `consensus_version`, for an authorization of `scheme`.
+    pub fn minimum_base_fee_at(&self, scheme: BuiltinScheme, consensus_version: ConsensusVersion) -> Result<u64> {
         ensure!(
             matches!(self.header.signer, Identity::Old(_)) == (scheme == BuiltinScheme::Legacy),
             "Signer and signature scheme disagree"
         );
-        intent_minimum_base_fee::<N>(self.to_bytes_le()?.len(), self.call.function()?.compute_charge(), scheme)
+        let compute_charge = self.call.function()?.compute_charge_at(consensus_version);
+        intent_minimum_base_fee::<N>(self.to_bytes_le()?.len(), compute_charge, scheme)
     }
 
     /// Returns the checked sum of the base and priority fees in microcredits.
@@ -235,8 +233,14 @@ pub struct SignedExecution<N: Network> {
 }
 
 impl<N: Network> SignedExecution<N> {
+    /// Returns the minimum base fee at the latest consensus version.
     pub fn minimum_base_fee(&self) -> Result<u64> {
-        self.body.minimum_base_fee_for(self.authorization.scheme())
+        self.minimum_base_fee_at(ConsensusVersion::latest())
+    }
+
+    /// Returns the minimum base fee in a block at `consensus_version`.
+    pub fn minimum_base_fee_at(&self, consensus_version: ConsensusVersion) -> Result<u64> {
+        self.body.minimum_base_fee_at(self.authorization.scheme(), consensus_version)
     }
 
     /// Signs a signed execution with the Aleo account key of the body's signer, under
