@@ -2055,9 +2055,8 @@ finalize verify:
             body.base_fee = body.minimum_base_fee_for(scheme)?;
             let name = body.function_name()?;
 
-            let key_pricing = ConsensusVersion::V25;
             let credits_cost =
-                minimum_cost_in_microcredits_v3(&credits, &Identifier::from_str(function)?, Some(key_pricing))?;
+                minimum_cost_in_microcredits_v3(&credits, &Identifier::from_str(function)?, Some(version))?;
             if body.finalize_cost()? != credits_cost {
                 mismatches.push(format!("{name}: finalize {} != {function} {credits_cost}", body.finalize_cost()?));
             }
