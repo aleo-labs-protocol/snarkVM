@@ -108,7 +108,7 @@ impl CreditsCall {
 
     /// Returns the compute spend of a signed execution of the function.
     pub(super) fn compute_spend(&self) -> u64 {
-        signed_execution_compute_spend_in_microcredits(self.to_call().function().unwrap())
+        signed_execution_compute_spend_in_microcredits(self.to_call().function().unwrap(), ConsensusVersion::latest())
     }
 }
 

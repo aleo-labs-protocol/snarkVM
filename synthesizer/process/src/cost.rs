@@ -243,22 +243,25 @@ pub fn transaction_compute_spend_in_microcredits<N: Network>(
         }
         Transaction::Builtin(_, signed) => Ok(builtin_compute_spend_in_microcredits(&signed.body.action)),
         Transaction::SignedExecution(_, signed) => {
-            Ok(signed_execution_compute_spend_in_microcredits(signed.body.call.function()?))
+            Ok(signed_execution_compute_spend_in_microcredits(signed.body.call.function()?, consensus_version))
         }
         Transaction::Fee(id, _) => bail!("Fee transaction '{id}' does not have deployment or execution spend"),
     }
 }
 
-/// Returns the compute spend for a signed execution of `function` in microcredits.
+/// Returns the compute spend for a signed execution of `function` in microcredits, at `consensus_version`.
 /// Like the compute spend of an execution, this limits the single-threaded compute of a transaction, a batch
 /// and a block. This does NOT represent the fee of a signed execution, which is
-/// `SignedExecutionBody::minimum_base_fee`. The spend is `SignedFunction::compute_charge`, the part of that fee
+/// `SignedExecutionBody::minimum_base_fee_at`. The spend is `SignedFunction::compute_charge_at`, the part of that fee
 /// that pays for it.
 ///
 /// A signed execution runs the finalize scope of the function that it calls. The charge is the finalize cost
 /// of that scope, so the spend equals the compute spend of an execution of one transition of that function.
-pub fn signed_execution_compute_spend_in_microcredits(function: SignedFunction) -> u64 {
-    function.compute_charge()
+pub fn signed_execution_compute_spend_in_microcredits(
+    function: SignedFunction,
+    consensus_version: ConsensusVersion,
+) -> u64 {
+    function.compute_charge_at(consensus_version)
 }
 
 /// Returns the compute spend for a built-in transaction of `action` in microcredits.
@@ -2200,15 +2203,20 @@ finalize verify:
             assert_eq!(body.call.function_name.to_string(), function_name);
             for consensus_version in signed_execution_consensus_versions() {
                 let finalize_cost = credits_execution_finalize_cost(&process, function_name, consensus_version, rng);
-                assert_eq!(function.compute_charge(), finalize_cost, "{function_name} at {consensus_version}");
-                let spend = signed_execution_compute_spend_in_microcredits(function);
+                let spend = signed_execution_compute_spend_in_microcredits(function, consensus_version);
                 assert_eq!(spend, finalize_cost, "{function_name} at {consensus_version}");
                 assert_eq!(
-                    body.minimum_base_fee().unwrap(),
+                    body.minimum_base_fee_at(snarkvm_ledger_block::BuiltinScheme::Legacy, consensus_version).unwrap(),
                     1_000 + execution_storage_cost::<MainnetV0>(size) + spend,
                     "{function_name} at {consensus_version}"
                 );
             }
+            // The schedule without identity pricing matches the cost of a version that prices no identities.
+            let version = ConsensusVersion::V24;
+            assert!(!version.prices_identities());
+            let finalize_cost = credits_execution_finalize_cost(&process, function_name, version, rng);
+            assert_eq!(function.compute_charge_at(version), finalize_cost, "{function_name} at {version}");
+            assert!(function.compute_charge_at(version) < function.compute_charge(), "{function_name}");
         }
     }
 
