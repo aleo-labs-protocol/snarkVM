@@ -14,7 +14,7 @@
 // limitations under the License.
 
 use console::{
-    network::varuna_version_from_consensus,
+    network::{CommitmentsRoot, varuna_version_from_consensus},
     program::{Ciphertext, Entry},
 };
 use snarkvm_algorithms::{crypto_hash::Sha256Writer, snark::varuna::VarunaVersion};
@@ -62,6 +62,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         transaction: &Transaction<N>,
         execution_stacks: &IndexMap<ProgramID<N>, Arc<Stack<N>>>,
         consensus_version: ConsensusVersion,
+        is_inclusion_v2: bool,
     ) -> Result<TransactionCacheKey<N>> {
         // Get the program checksums.
         let program_checksums = transaction
@@ -76,7 +77,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             })
             .collect::<Result<Vec<_>>>()?;
         // Return the cache key.
-        Ok((transaction.id(), program_checksums))
+        Ok((transaction.id(), program_checksums, is_inclusion_v2))
     }
 
     /// Creates the cache key for the proof of a fee, given the verifying key and the public inputs
@@ -401,7 +402,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let checksum = Data::<Transaction<N>>::Buffer(transaction.to_bytes_le()?.into()).to_checksum::<N>()?;
 
         // Prepare the cache key.
-        let cache_key = Self::create_cache_key_with_stacks(transaction, &execution_stacks, consensus_version)?;
+        let is_inclusion_v2 = InclusionVersion::is_v2_for_next_block::<N>(current_block_height)?;
+        let cache_key =
+            Self::create_cache_key_with_stacks(transaction, &execution_stacks, consensus_version, is_inclusion_v2)?;
 
         // Check if the transaction exists in the partially-verified cache.
         let is_partially_verified = self.partially_verified_transactions.read().peek(&cache_key) == Some(&checksum)
@@ -918,7 +921,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             .collect::<Result<IndexMap<_, _>>>()?;
         let current_block_height = self.block_store().current_block_height();
         let consensus_version = N::CONSENSUS_VERSION(current_block_height).unwrap();
-        let new_cache_key = Self::create_cache_key_with_stacks(transaction, &execution_stacks, consensus_version)?;
+        let is_inclusion_v2 = InclusionVersion::is_v2_for_next_block::<N>(current_block_height)?;
+        let new_cache_key =
+            Self::create_cache_key_with_stacks(transaction, &execution_stacks, consensus_version, is_inclusion_v2)?;
         let cache_key_unchanged = cache_key == new_cache_key;
 
         // If the above checks have passed, against the same cache key, and this
@@ -1083,13 +1088,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // Determine which Varuna version to use.
         let varuna_version = varuna_version_from_consensus(consensus_version);
         // Determine the inclusion version to use.
-        let is_network_behind_upgrade_height = block_height < N::INCLUSION_UPGRADE_HEIGHT()?;
-        let inclusion_version = match (ConsensusVersion::V1..=ConsensusVersion::V7).contains(&consensus_version)
-            || is_network_behind_upgrade_height
-        {
-            true => InclusionVersion::V0,
-            false => InclusionVersion::V1,
-        };
+        let inclusion_version = self.inclusion_version(block_height, consensus_version, execution.transitions())?;
 
         // Perform checks if the execution contains `credits.aleo/upgrade`.
         if execution.transitions().any(|t| t.is_upgrade()) {
@@ -1117,17 +1116,19 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         };
         timing_event!("Verify the execution");
 
-        // Ensure the global state root exists in the block store.
+        // Ensure the root of the execution exists in the block store.
         let result = match verification {
-            // Ensure the global state root exists in the block store.
-            Ok(()) => match self.block_store().contains_state_root(&execution.global_state_root()) {
+            // Ensure the root exists among the roots of the inclusion version.
+            Ok(()) => match self.contains_inclusion_root(inclusion_version, &execution.global_state_root()) {
                 Ok(true) => Ok(()),
-                Ok(false) => bail!("Execution verification failed - global state root does not exist (yet)"),
+                Ok(false) => {
+                    bail!("Execution verification failed - {} does not exist (yet)", root_name(inclusion_version))
+                }
                 Err(error) => bail!("Execution verification failed - {error}"),
             },
             Err(error) => bail!("Execution verification failed - {error}"),
         };
-        timing_event!("Check the global state root");
+        timing_event!("Check the root of the execution");
         drop(timer);
         result
     }
@@ -1156,13 +1157,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let consensus_version = N::CONSENSUS_VERSION(block_height)?;
         let varuna_version = varuna_version_from_consensus(consensus_version);
         // Determine the inclusion version to use.
-        let is_network_behind_upgrade_height = block_height < N::INCLUSION_UPGRADE_HEIGHT()?;
-        let inclusion_version = match (ConsensusVersion::V1..=ConsensusVersion::V7).contains(&consensus_version)
-            || is_network_behind_upgrade_height
-        {
-            true => InclusionVersion::V0,
-            false => InclusionVersion::V1,
-        };
+        let inclusion_version = self.inclusion_version(block_height, consensus_version, [fee.transition()])?;
 
         // Check the kind of the fee authorization for every fee, also for one that is not verified again: a
         // signature authorizes only a `fee_public` transition, and only from `ConsensusVersion::V25`.
@@ -1216,16 +1211,23 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             ensure!(balance >= fee_amount, "Fee verification failed: insufficient balance");
         }
 
-        // Ensure the global state root exists in the block store.
+        // Ensure the root of the fee exists in the block store, among the roots of the inclusion version.
         let result = match verification {
-            Ok(()) => match self.block_store().contains_state_root(&fee.global_state_root()) {
+            Ok(()) => match self.contains_inclusion_root(inclusion_version, &fee.global_state_root()) {
                 Ok(true) => Ok(()),
-                Ok(false) => bail!("Fee verification failed - State root {} not found", fee.global_state_root()),
+                Ok(false) => match inclusion_version {
+                    InclusionVersion::V0 | InclusionVersion::V1 => {
+                        bail!("Fee verification failed - State root {} not found", fee.global_state_root())
+                    }
+                    InclusionVersion::V2 { .. } => {
+                        bail!("Fee verification failed - Record commitments root {} not found", fee.global_state_root())
+                    }
+                },
                 Err(error) => bail!("Fee verification failed - Storage error - {error}"),
             },
             Err(error) => bail!("Fee verification failed - {error}"),
         };
-        timing_event!("Check the global state root");
+        timing_event!("Check the root of the fee");
 
         // Record the fee proof only after every check above has passed. The proof of a public fee does not
         // bind its global state root, so a record made before the root check lets one proof fill the cache.
@@ -1234,6 +1236,88 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         }
         drop(timer);
         result
+    }
+
+    /// Returns the inclusion version that verifies `transitions`, of a transaction for the block after the latest
+    /// block. `block_height` is the height of the latest block, and `consensus_version` is its consensus version.
+    ///
+    /// Reads the inclusion V2 upgrade leaf index from the block store only if a `credits.aleo` transition spends a
+    /// record. Fails if that read fails.
+    fn inclusion_version<'a>(
+        &self,
+        block_height: u32,
+        consensus_version: ConsensusVersion,
+        transitions: impl IntoIterator<Item = &'a Transition<N>>,
+    ) -> Result<InclusionVersion> {
+        Self::select_inclusion_version(block_height, consensus_version, transitions, || {
+            Query::<N, C::BlockStorage>::upgrade_leaf_index_from_block_store(self.block_store())
+        })
+    }
+
+    /// Returns the inclusion version that verifies `transitions`, of a transaction for the block after the block at
+    /// `block_height`. `consensus_version` is the consensus version of `block_height`.
+    ///
+    /// Calls `upgrade_leaf_index` only for inclusion V2, and only if a `credits.aleo` transition spends a record:
+    /// the upgrade leaf index is a public input of such a record alone.
+    fn select_inclusion_version<'a>(
+        block_height: u32,
+        consensus_version: ConsensusVersion,
+        transitions: impl IntoIterator<Item = &'a Transition<N>>,
+        upgrade_leaf_index: impl FnOnce() -> Result<u32>,
+    ) -> Result<InclusionVersion> {
+        if InclusionVersion::is_v2_for_next_block::<N>(block_height)? {
+            let spends_credits_record = transitions.into_iter().any(|transition| {
+                transition.is_credits() && transition.inputs().iter().any(|input| input.serial_number().is_some())
+            });
+            let upgrade_leaf_index = match spends_credits_record {
+                true => Some(upgrade_leaf_index().map_err(|error| {
+                    anyhow!("Cannot verify a record spent by 'credits.aleo' without the upgrade leaf index - {error}")
+                })?),
+                false => None,
+            };
+            return Ok(InclusionVersion::V2 { upgrade_leaf_index });
+        }
+        let is_network_behind_upgrade_height = block_height < N::INCLUSION_UPGRADE_HEIGHT()?;
+        match (ConsensusVersion::V1..=ConsensusVersion::V7).contains(&consensus_version)
+            || is_network_behind_upgrade_height
+        {
+            true => Ok(InclusionVersion::V0),
+            false => Ok(InclusionVersion::V1),
+        }
+    }
+
+    /// Returns `true` if the block store holds `root` as a root of `inclusion_version`: a record commitments root
+    /// that is an anchor for V2, and a global state root for V0 and V1.
+    ///
+    /// Each inclusion version accepts one kind of root only. An execution or a fee without record inputs has no
+    /// inclusion proof, so this lookup alone decides the kind of its root.
+    fn contains_inclusion_root(&self, inclusion_version: InclusionVersion, root: &N::StateRoot) -> Result<bool> {
+        match inclusion_version {
+            InclusionVersion::V0 | InclusionVersion::V1 => self.block_store().contains_state_root(root),
+            InclusionVersion::V2 { .. } => {
+                self.block_store().contains_commitments_root(&CommitmentsRoot::<N>::from(**root))
+            }
+        }
+    }
+
+    /// Returns `true` if `root` is a root that a transaction for the block after the latest block can carry in its
+    /// execution or its fee: a record commitments root that is an anchor if that block verifies inclusion V2, and
+    /// a global state root otherwise.
+    pub fn contains_transaction_root(&self, root: &N::StateRoot) -> Result<bool> {
+        let inclusion_version =
+            match InclusionVersion::is_v2_for_next_block::<N>(self.block_store().current_block_height())? {
+                true => InclusionVersion::V2 { upgrade_leaf_index: None },
+                false => InclusionVersion::V1,
+            };
+        self.contains_inclusion_root(inclusion_version, root)
+    }
+}
+
+/// Returns the name of the kind of root that `inclusion_version` proves against.
+fn root_name(inclusion_version: InclusionVersion) -> &'static str {
+    match inclusion_version {
+        InclusionVersion::V0 | InclusionVersion::V1 => "global state root",
+        InclusionVersion::V2 { .. } => "record commitments root",
     }
 }
 
@@ -1640,7 +1724,9 @@ finalize verify:
         }
         let current_block_height = vm.block_store().current_block_height();
         let consensus_version = N::CONSENSUS_VERSION(current_block_height).unwrap();
-        VM::<N, C>::create_cache_key_with_stacks(transaction, &execution_stacks, consensus_version).unwrap()
+        let is_inclusion_v2 = InclusionVersion::is_v2_for_next_block::<N>(current_block_height).unwrap();
+        VM::<N, C>::create_cache_key_with_stacks(transaction, &execution_stacks, consensus_version, is_inclusion_v2)
+            .unwrap()
     }
 
     #[test]
@@ -1778,17 +1864,14 @@ finalize verify:
         }
     }
 
-    /// Returns the consensus version and the inclusion version that the VM checks a fee with.
+    /// Returns the consensus version and the inclusion version that the VM checks `fee` with.
     fn fee_versions_for_test<N: Network, C: ConsensusStorage<N>>(
         vm: &VM<N, C>,
+        fee: &Fee<N>,
     ) -> (ConsensusVersion, InclusionVersion) {
         let block_height = vm.block_store().current_block_height();
         let consensus_version = N::CONSENSUS_VERSION(block_height).unwrap();
-        let inclusion_version =
-            match consensus_version <= ConsensusVersion::V7 || block_height < N::INCLUSION_UPGRADE_HEIGHT().unwrap() {
-                true => InclusionVersion::V0,
-                false => InclusionVersion::V1,
-            };
+        let inclusion_version = vm.inclusion_version(block_height, consensus_version, [fee.transition()]).unwrap();
         (consensus_version, inclusion_version)
     }
 
@@ -1797,7 +1880,7 @@ finalize verify:
         fee: &Fee<N>,
         deployment_or_execution_id: Field<N>,
     ) -> FeeCacheKey {
-        let (consensus_version, inclusion_version) = fee_versions_for_test(vm);
+        let (consensus_version, inclusion_version) = fee_versions_for_test(vm, fee);
         let (verifying_key, inputs) =
             vm.process().verify_fee_transition(consensus_version, fee, deployment_or_execution_id).unwrap().unwrap();
         VM::<N, C>::create_fee_cache_key(fee, &verifying_key, &inputs, consensus_version, inclusion_version)
@@ -2116,7 +2199,7 @@ finalize verify:
         assert_eq!(mutated_fee.to_bytes_le().unwrap(), fee.to_bytes_le().unwrap());
 
         // The mutated fee has the cache key of the record.
-        let (consensus_version, inclusion_version) = fee_versions_for_test(&vm);
+        let (consensus_version, inclusion_version) = fee_versions_for_test(&vm, &fee);
         let (verifying_key, public_inputs) =
             vm.process().verify_fee_transition(consensus_version, &fee, execution_id).unwrap().unwrap();
         type CurrentVM = VM<CurrentNetwork, crate::vm::test_helpers::LedgerType>;

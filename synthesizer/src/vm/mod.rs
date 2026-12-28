@@ -116,9 +116,11 @@ use std::{
 use rayon::prelude::*;
 
 // The key for the partially-verified transactions cache.
-// The key is a tuple of the transaction ID and a list of `(program checksum, edition, amendment count, consensus version)` for each transition.
-// This is because program upgrades, amendments and consensus version changes can change verification behavior.
-pub type TransactionCacheKey<N> = (<N as Network>::TransactionID, Vec<([U8<N>; 32], u16, u64, ConsensusVersion)>);
+// The key is a tuple of the transaction ID, a list of `(program checksum, edition, amendment count, consensus version)` for each transition,
+// and whether the transaction is verified with inclusion V2.
+// This is because program upgrades, amendments, consensus version changes and inclusion version changes can change verification behavior.
+// Inclusion V2 starts one block below `ConsensusVersion::V25`, so the consensus version does not cover it.
+pub type TransactionCacheKey<N> = (<N as Network>::TransactionID, Vec<([U8<N>; 32], u16, u64, ConsensusVersion)>, bool);
 
 // The key for the verified-fees cache.
 // The key is a tuple of the SHA-256 hash of the fee, of its verifying key and of the public inputs of its proof,
