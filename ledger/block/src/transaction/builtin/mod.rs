@@ -135,6 +135,13 @@ impl<N: Network> BuiltinBody<N> {
         intent_minimum_base_fee::<N>(self.to_bytes_le()?.len(), self.action.compute_charge(), scheme)
     }
 
+    /// Returns `true` if the signer or a voter is a short identity.
+    pub fn contains_identity(&self) -> bool {
+        let BuiltinAction::ProtocolVote(vote) = &self.action;
+        matches!(self.header.signer, Identity::New(_))
+            || vote.entries.iter().any(|(voter, _)| matches!(voter, Identity::New(_)))
+    }
+
     /// Returns the commitment to the unsigned intent stored in the transaction leaf.
     pub fn intent_field(&self) -> Result<Field<N>> {
         intent_field(INTENT_DOMAIN, &self.to_bytes_le()?)

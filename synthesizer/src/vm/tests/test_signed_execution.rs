@@ -23,9 +23,19 @@ use super::{
 };
 use crate::vm::SIGNED_EXECUTION_CONSENSUS_VERSION;
 
-use console::account::{IntentDomain, Signature};
-use snarkvm_ledger_block::{IntentHeader, SignedCall, SignedExecution, SignedExecutionBody, Transactions};
-use snarkvm_ledger_test_helpers::sample_credits_call;
+use console::account::{Identity, IntentDomain, MlDsa65SigningKey, ShortIdentity, Signature};
+use snarkvm_ledger_block::{
+    BuiltinAction,
+    BuiltinScheme,
+    IntentAction,
+    IntentBody,
+    IntentHeader,
+    SignedCall,
+    SignedExecution,
+    SignedExecutionBody,
+    Transactions,
+};
+use snarkvm_ledger_test_helpers::{sample_builtin_transaction, sample_credits_call};
 
 /// The priority fee of every signed execution in these tests.
 pub(super) const PRIORITY_FEE: u64 = 5;
@@ -401,6 +411,123 @@ pub(super) fn assert_block_refused(
 #[test]
 fn test_signed_execution_version_is_test_height_28() {
     assert_eq!(activation_height(), 28);
+}
+
+/// A signed transaction carries a short identity as its signer or as an input, and is refused only until short
+/// identities are active.
+#[test]
+fn test_short_identities_in_signed_transactions() -> Result<()> {
+    type VM = crate::VM<CurrentNetwork, LedgerType>;
+
+    let rng = &mut TestRng::default();
+    let legacy = Identity::Old(fresh_address(rng));
+    let short_key = MlDsa65SigningKey::from_seed(&[7; 32]);
+    let short = Identity::New(ShortIdentity::from_ml_dsa_65_public_key(&short_key.public_key())?);
+    let body = |signer, action| -> Result<IntentBody<CurrentNetwork>> {
+        let mut body = IntentBody {
+            network: CurrentNetwork::ID,
+            genesis: Default::default(),
+            state_root: Default::default(),
+            expires_at: 1,
+            base_fee: 0,
+            priority_fee: 0,
+            salt: [0; 32],
+            signer,
+            action,
+        };
+        body.base_fee = body.minimum_base_fee()?;
+        Ok(body)
+    };
+
+    let active = (0..100).find(|height| CurrentNetwork::identities_active(*height)).unwrap();
+    let legacy_transfer = body(legacy, IntentAction::transfer_public(legacy, 1))?;
+    let short_input = body(legacy, IntentAction::transfer_public(short, 1))?;
+    let short_signer = body(short, IntentAction::transfer_public(legacy, 1))?;
+    assert!(!legacy_transfer.contains_identity());
+    assert!(short_input.contains_identity());
+    assert!(short_signer.contains_identity());
+
+    let vote = |signer| -> Result<bool> {
+        let vote = sample_builtin_transaction(&mut TestRng::default());
+        let BuiltinAction::ProtocolVote(vote) = vote.builtin().unwrap().body.action.clone();
+        Ok(body(signer, IntentAction::ProtocolVote(vote))?.contains_identity())
+    };
+    assert!(!vote(legacy)?);
+    assert!(vote(short)?);
+
+    VM::ensure_signed_identities_are_active(false, active - 1)?;
+    let error = VM::ensure_signed_identities_are_active(true, active - 1).unwrap_err().to_string();
+    assert!(error.contains("Short identities are inactive"), "{error}");
+    VM::ensure_signed_identities_are_active(true, active)?;
+    Ok(())
+}
+
+/// A transfer to a short identity is refused and aborted in the last block before short identities are active, and
+/// accepted in the next one.
+#[test]
+#[ignore = "slow"]
+fn test_signed_transfer_to_short_identity_aborted_before_activation() {
+    let rng = &mut TestRng::default();
+    let env = Env::new(rng);
+    let active = (0..100).find(|height| CurrentNetwork::identities_active(*height)).unwrap();
+    env.advance_to(active - 2, rng);
+    let short_key = MlDsa65SigningKey::from_seed(&[7; 32]);
+    let recipient =
+        Literal::from(Identity::New(ShortIdentity::from_ml_dsa_65_public_key(&short_key.public_key()).unwrap()));
+    let transfer = |env: &Env, rng: &mut TestRng| {
+        let body = SignedExecutionBody::new(
+            env.vm.block_store().get_block_hash(0).unwrap().unwrap(),
+            env.vm.block_store().current_state_root(),
+            env.height() + 10,
+            PRIORITY_FEE,
+            [1; 32],
+            env.address(1),
+            sample_credits_call("transfer_public", vec![recipient.clone(), Literal::U64(U64::new(1_000_000))]),
+        );
+        sign(body.unwrap(), &env.keys[1], rng)
+    };
+
+    let transaction = transfer(&env, rng);
+    let error = env.vm.check_transaction(&transaction, None, rng).unwrap_err().to_string();
+    assert!(error.contains("inactive"), "{error}");
+    let block = env.add_block(std::slice::from_ref(&transaction), rng);
+    assert_eq!((block.height(), outcome(&block, &transaction)), (active - 1, "aborted"));
+
+    let transaction = transfer(&env, rng);
+    env.vm.check_transaction(&transaction, None, rng).unwrap();
+    let block = env.add_block(std::slice::from_ref(&transaction), rng);
+    assert_eq!((block.height(), outcome(&block, &transaction)), (active, "accepted"));
+    let balance = env.mapping("credits.aleo", "account", Plaintext::from(recipient));
+    assert_eq!(balance, Some(Value::from(Literal::U64(U64::new(1_000_000)))));
+}
+
+/// The least base fee that a block accepts is the one at the consensus version of that block, in the first block of
+/// the signed execution version and in the first block that prices identities.
+#[test]
+#[ignore = "slow"]
+fn test_signed_execution_base_fee_follows_the_block_version() {
+    let rng = &mut TestRng::default();
+    let env = Env::new(rng);
+    let priced =
+        (0..100).find(|height| CurrentNetwork::CONSENSUS_VERSION(*height).unwrap().prices_identities()).unwrap();
+    for height in [activation_height(), priced] {
+        if env.height() >= height {
+            continue;
+        }
+        env.advance_to(height - 1, rng);
+        let version = CurrentNetwork::CONSENSUS_VERSION(height).unwrap();
+        let mut body = body(&env, env.address(1), fresh_address(rng), 1_000_000, 10, 1);
+        body.header.base_fee = body.minimum_base_fee_at(BuiltinScheme::Legacy, version).unwrap();
+        let transaction = sign_unchecked(&body, &env.keys[1], rng);
+        body.header.base_fee -= 1;
+        let underpaid = sign_unchecked(&body, &env.keys[1], rng);
+
+        let error = env.vm.check_transaction(&underpaid, None, rng).unwrap_err().to_string();
+        assert!(error.contains("insufficient base fee"), "{error}");
+        env.vm.check_transaction(&transaction, None, rng).unwrap();
+        let block = env.add_block(std::slice::from_ref(&transaction), rng);
+        assert_eq!((block.height(), outcome(&block, &transaction)), (height, "accepted"));
+    }
 }
 
 #[test]

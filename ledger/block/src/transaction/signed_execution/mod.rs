@@ -201,6 +201,11 @@ impl<N: Network> SignedExecutionBody<N> {
         intent_minimum_base_fee::<N>(self.to_bytes_le()?.len(), compute_charge, scheme)
     }
 
+    /// Returns `true` if the signer or an input of the call is a short identity.
+    pub fn contains_identity(&self) -> bool {
+        matches!(self.header.signer, Identity::New(_)) || self.call.inputs.iter().any(Plaintext::contains_identity)
+    }
+
     /// Returns the checked sum of the base and priority fees in microcredits.
     pub fn total_fee(&self) -> Result<u64> {
         self.header.total_fee()

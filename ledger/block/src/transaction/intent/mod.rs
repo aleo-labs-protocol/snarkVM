@@ -358,6 +358,17 @@ impl<N: Network> IntentBody<N> {
         }
     }
 
+    /// Returns `true` if the signer, an input of the call or a voter is a short identity.
+    pub fn contains_identity(&self) -> bool {
+        matches!(self.signer, Identity::New(_))
+            || match &self.action {
+                IntentAction::Call(call) => call.inputs.iter().any(Plaintext::contains_identity),
+                IntentAction::ProtocolVote(vote) => {
+                    vote.entries.iter().any(|(voter, _)| matches!(voter, Identity::New(_)))
+                }
+            }
+    }
+
     pub fn total_fee(&self) -> Result<u64> {
         self.header().total_fee()
     }
