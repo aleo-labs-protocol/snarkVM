@@ -331,8 +331,6 @@ mod tests {
         FeePublicVerifier::load_bytes().expect("Failed to load fee_public verifier");
         InclusionProver::load_bytes().expect("Failed to load inclusion prover");
         InclusionVerifier::load_bytes().expect("Failed to load inclusion verifier");
-        InclusionV2Prover::load_bytes().expect("Failed to load inclusion_v2 prover");
-        InclusionV2Verifier::load_bytes().expect("Failed to load inclusion_v2 verifier");
     }
 
     #[allow(dead_code)]
@@ -361,7 +359,5 @@ mod tests {
         UpgradeVerifier::load_bytes().expect("Failed to load upgrade verifier");
         InclusionProver::load_bytes().expect("Failed to load inclusion prover");
         InclusionVerifier::load_bytes().expect("Failed to load inclusion verifier");
-        InclusionV2Prover::load_bytes().expect("Failed to load inclusion_v2 prover");
-        InclusionV2Verifier::load_bytes().expect("Failed to load inclusion_v2 verifier");
     }
 }
