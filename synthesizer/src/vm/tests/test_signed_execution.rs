@@ -1246,9 +1246,14 @@ fn assert_refused_and_aborted(
     let (block, _) = env.next_block(std::slice::from_ref(twin), rng);
     assert_eq!(outcome(&block, twin), "accepted");
     let operations = confirmed_operations(&block, twin);
-    let confirmed = ConfirmedTransaction::accepted_signed_execution(0, transaction.clone(), operations).unwrap();
-    for error in assert_block_refused(env, vec![confirmed], rng) {
-        assert!(!error.is_empty());
+    match ConfirmedTransaction::accepted_signed_execution(0, transaction.clone(), operations) {
+        Ok(confirmed) => {
+            for error in assert_block_refused(env, vec![confirmed], rng) {
+                assert!(!error.is_empty());
+            }
+        }
+        // No block holds the confirmed form of a call that a signed execution may not make.
+        Err(error) => assert!(error.to_string().contains(expected), "{expected}: {error}"),
     }
     // A block aborts it, and accepts the valid transaction beside it.
     let block = env.add_block(&[transaction.clone(), valid.clone()], rng);
