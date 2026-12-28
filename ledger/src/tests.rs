@@ -691,20 +691,20 @@ fn test_inclusion_v2_in_blocks_from_v25() -> Result<()> {
     let v1_transfer = transfer_private(&records[0], rng)?;
     let (execution_root, fee_root) = roots(&v1_transfer);
     assert!(store.contains_state_root(&execution_root)? && store.contains_state_root(&fee_root)?);
-    assert!(ledger.contains_transaction_root(&execution_root)?);
+    assert!(ledger.contains_transaction_roots(&v1_transfer)?);
     ledger.check_transaction_basic(&v1_transfer, None, rng)?;
 
     // For the first `V25` block, that transaction is invalid, and a transaction proves against the record
     // commitments root after the block below.
     crate::test_helpers::advance_to_height(&ledger, &validators, v25_height - 1, rng);
     assert!(ledger.check_transaction_basic(&v1_transfer, None, rng).is_err());
-    assert!(!ledger.contains_transaction_root(&execution_root)?);
+    assert!(!ledger.contains_transaction_roots(&v1_transfer)?);
     let root_below = store.current_commitments_root()?;
     let transfer = transfer_private(&records[1], rng)?;
     let (execution_root, fee_root) = roots(&transfer);
     assert_eq!((*execution_root, *fee_root), (*root_below, *root_below));
     assert!(!store.contains_state_root(&execution_root)?);
-    assert!(ledger.contains_transaction_root(&execution_root)?);
+    assert!(ledger.contains_transaction_roots(&transfer)?);
     ledger.check_transaction_basic(&transfer, None, rng)?;
 
     // The first `V25` block aborts the V1 transaction and accepts the V2 transaction.

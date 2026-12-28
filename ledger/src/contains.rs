@@ -21,10 +21,11 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         self.vm.block_store().contains_state_root(state_root)
     }
 
-    /// Returns `true` if `root` is a root that a transaction for the next block can carry in its execution or its
-    /// fee: a record commitments root if that block verifies inclusion V2, and a global state root otherwise.
-    pub fn contains_transaction_root(&self, root: &N::StateRoot) -> Result<bool> {
-        self.vm.contains_transaction_root(root)
+    /// Returns `true` if the ledger contains each root that the execution and the fee of `transaction` carry, as
+    /// a root that a transaction for the next block can carry: a record commitments root if that block verifies
+    /// inclusion V2, and a global state root otherwise.
+    pub fn contains_transaction_roots(&self, transaction: &Transaction<N>) -> Result<bool> {
+        self.vm.contains_transaction_roots(transaction)
     }
 
     /// Returns `true` if the given block height exists.

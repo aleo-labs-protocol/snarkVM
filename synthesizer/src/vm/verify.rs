@@ -1300,16 +1300,25 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         }
     }
 
-    /// Returns `true` if `root` is a root that a transaction for the block after the latest block can carry in its
-    /// execution or its fee: a record commitments root that is an anchor if that block verifies inclusion V2, and
-    /// a global state root otherwise.
-    pub fn contains_transaction_root(&self, root: &N::StateRoot) -> Result<bool> {
+    /// Returns `true` if the ledger contains each root that the execution and the fee of `transaction` carry, as
+    /// a root that a transaction for the block after the latest block can carry: a record commitments root that
+    /// is an anchor if that block verifies inclusion V2, and a global state root otherwise.
+    pub fn contains_transaction_roots(&self, transaction: &Transaction<N>) -> Result<bool> {
         let inclusion_version =
             match InclusionVersion::is_v2_for_next_block::<N>(self.block_store().current_block_height())? {
                 true => InclusionVersion::V2 { upgrade_leaf_index: None },
                 false => InclusionVersion::V1,
             };
-        self.contains_inclusion_root(inclusion_version, root)
+        let roots = [
+            transaction.execution().map(|execution| execution.global_state_root()),
+            transaction.fee_transition().map(|fee| fee.global_state_root()),
+        ];
+        for root in roots.iter().flatten() {
+            if !self.contains_inclusion_root(inclusion_version, root)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
