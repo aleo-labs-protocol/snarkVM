@@ -1395,7 +1395,7 @@ mod tests {
         assert!(vm.check_fee_internal(&signed, id, false).is_err());
         assert!(vm.check_fee_internal(&signed, id, true).is_err());
         vm.check_fee_internal(&proven, id, false)?;
-        assert!(CurrentNetwork::transaction_fee_version(height - 1)?.prices_identities());
+        assert_eq!(CurrentNetwork::transaction_fee_version(height - 1)?, ConsensusVersion::V24);
         test_helpers::advance_vm_to_height(&mut vm, payer, height, rng);
         for fee in [signed, proven] {
             let replay = Fee::from_bytes_le(&fee.to_bytes_le()?)?;

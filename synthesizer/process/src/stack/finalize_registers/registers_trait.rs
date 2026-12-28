@@ -477,7 +477,7 @@ finalize run:
         let stack = Stack::new(&Process::load()?, &program)?;
         let legacy = program.id().to_address()?;
         let short = ShortIdentity::try_from([1; 65])?;
-        let start = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        let start = CurrentNetwork::CONSENSUS_HEIGHT(IDENTITY_CONSENSUS_VERSION)?;
         for height in [start - 1, start] {
             for (other, expected) in
                 [(legacy.to_string(), true), (short.to_string(), CurrentNetwork::identities_active(height))]
