@@ -73,6 +73,8 @@ impl<N: Network> BuiltinAction<N> {
                 };
                 ensure_consumed::<D::Error>(&vote)?;
                 let signatures: Vec<Value> = take::<D, _>(fields, "signatures")?;
+                // The count is checked before an entry is parsed.
+                ProtocolVote::<N>::check_entry_count(signatures.len()).map_err(de::Error::custom)?;
                 let entries = signatures
                     .into_iter()
                     .map(|mut entry| {

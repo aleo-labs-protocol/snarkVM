@@ -89,7 +89,7 @@ impl<N: Network> BuiltinAction<N> {
     /// entries, which is what its encoding can hold.
     pub fn validate(&self) -> Result<()> {
         match self {
-            Self::ProtocolVote(vote) => vote.check_entries(),
+            Self::ProtocolVote(vote) => ProtocolVote::<N>::check_entry_count(vote.entries.len()),
         }
     }
 }
