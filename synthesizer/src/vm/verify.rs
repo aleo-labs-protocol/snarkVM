@@ -1327,7 +1327,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// a root that a transaction for the block after the latest block can carry: a record commitments root that
     /// is an anchor if that block verifies inclusion V2, and a global state root otherwise. If that block verifies
     /// inclusion V2, an execution or a fee that spends no record can also carry a global state root.
+    ///
+    /// The header of a signed transaction carries a global state root at every height.
     pub fn contains_transaction_roots(&self, transaction: &Transaction<N>) -> Result<bool> {
+        if let Some(header) = transaction.intent_header() {
+            return self.block_store().contains_state_root(&header.state_root);
+        }
         let inclusion_version =
             match InclusionVersion::is_v2_for_next_block::<N>(self.block_store().current_block_height())? {
                 true => InclusionVersion::V2 { upgrade_leaf_index: None },

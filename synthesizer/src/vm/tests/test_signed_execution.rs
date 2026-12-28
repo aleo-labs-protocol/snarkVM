@@ -660,6 +660,17 @@ fn test_signed_execution_expiry_and_state_root() {
         env.vm.check_transaction(transaction, None, rng).map_err(|error| error.to_string())
     };
 
+    // One block below `V25`, the lookup of the roots of a transaction looks for the root of the header among the
+    // state roots.
+    let knows_roots =
+        |transaction: &Transaction<CurrentNetwork>| env.vm.contains_transaction_roots(transaction).unwrap();
+    assert!(CurrentNetwork::CONSENSUS_VERSION(env.height()).unwrap() < ConsensusVersion::V25);
+    assert!(CurrentNetwork::CONSENSUS_VERSION(env.height() + 1).unwrap() >= ConsensusVersion::V25);
+    let mut early_unknown_root = body(&env, signer, recipient, 1, 10, 6);
+    early_unknown_root.header.state_root = Field::<CurrentNetwork>::rand(rng).into();
+    assert!(!knows_roots(&sign(early_unknown_root, &env.keys[3], rng)));
+    assert!(knows_roots(&sign(body(&env, signer, recipient, 1, 10, 7), &env.keys[3], rng)));
+
     // A signed execution expires at `expires_at`: the block at that height refuses it.
     let expired = sign(body(&env, signer, recipient, 1, 0, 1), &env.keys[3], rng);
     assert_eq!(expired.signed_execution().unwrap().body.header.expires_at, env.height() + 1);
@@ -678,6 +689,9 @@ fn test_signed_execution_expiry_and_state_root() {
     old_root.header.state_root = env.vm.block_store().get_state_root(0).unwrap().unwrap();
     let old_root = sign(old_root, &env.keys[3], rng);
     check(&old_root, rng).unwrap();
+    // From `V25` on, the lookup of the roots of a transaction looks for that root among the state roots.
+    assert!(CurrentNetwork::CONSENSUS_VERSION(env.height()).unwrap() >= ConsensusVersion::V25);
+    assert!(knows_roots(&old_root) && !knows_roots(&unknown_root));
 
     // Another genesis is refused.
     let mut other_genesis = body(&env, signer, recipient, 1, 10, 4);
