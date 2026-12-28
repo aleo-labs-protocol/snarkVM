@@ -83,7 +83,7 @@ pub struct BlockDB<N: Network> {
     /// The block metadata map.
     block_metadata_map: DataMap<BlockMetadataKey, Vec<u8>>,
     /// The commitment leaf map.
-    commitment_leaf_map: DataMap<u32, Field<N>>,
+    commitment_leaf_map: DataMap<u64, Field<N>>,
     /// The commitment count map.
     commitment_count_map: DataMap<u32, u64>,
     /// The commitments root map.
@@ -91,7 +91,7 @@ pub struct BlockDB<N: Network> {
     /// The reverse commitments root map.
     reverse_commitments_root_map: DataMap<Field<N>, u32>,
     /// The reverse commitment leaf map.
-    reverse_commitment_leaf_map: DataMap<Field<N>, u32>,
+    reverse_commitment_leaf_map: DataMap<Field<N>, u64>,
     /// The transaction store.
     transaction_store: TransactionStore<N, TransactionDB<N>>,
 }
@@ -118,11 +118,11 @@ impl<N: Network> BlockStorage<N> for BlockDB<N> {
     type ConfirmedTransactionsMap = DataMap<N::TransactionID, (N::BlockHash, ConfirmedTxType<N>, Vec<FinalizeOperation<N>>)>;
     type RejectedDeploymentOrExecutionMap = DataMap<Field<N>, Rejected<N>>;
     type BlockMetadataMap = DataMap<BlockMetadataKey, Vec<u8>>;
-    type CommitmentLeafMap = DataMap<u32, Field<N>>;
+    type CommitmentLeafMap = DataMap<u64, Field<N>>;
     type CommitmentCountMap = DataMap<u32, u64>;
     type CommitmentsRootMap = DataMap<u32, Field<N>>;
     type ReverseCommitmentsRootMap = DataMap<Field<N>, u32>;
-    type ReverseCommitmentLeafMap = DataMap<Field<N>, u32>;
+    type ReverseCommitmentLeafMap = DataMap<Field<N>, u64>;
     type TransactionStorage = TransactionDB<N>;
     type TransitionStorage = TransitionDB<N>;
 
