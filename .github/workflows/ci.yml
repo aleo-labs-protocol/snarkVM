@@ -538,7 +538,7 @@ jobs:
           # new version. Cargo drops a `--config` placed before `nextest`.
           - name: ledger-merge
             runs: |
-              nextest run -p snarkvm-ledger --features dev-network --config env.CONSENSUS_VERSION_HEIGHTS="0,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,725" --run-ignored all -E test(/^tests::valid_solutions::/)|test(test_load_dev_genesis_state_root)
+              nextest run -p snarkvm-ledger --features dev-network --config env.CONSENSUS_VERSION_HEIGHTS="0,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,725,726" --run-ignored all -E test(/^tests::valid_solutions::/)|test(test_load_dev_genesis_state_root)
               nextest run -p snarkvm-ledger-store -p snarkvm-ledger-block --run-ignored ignored-only -j 2 -E package(=snarkvm-ledger-store)
               nextest run -p snarkvm-ledger-store --lib --features dev_genesis_state_root -E test(test_genesis_commitment_checks_passed_block_tree_root)|test(test_dev_genesis_state_root)
               nextest run -p snarkvm-ledger-store -p snarkvm-ledger-block -j 12 -E package(=snarkvm-ledger-block)
