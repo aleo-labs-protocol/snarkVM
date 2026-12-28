@@ -74,6 +74,12 @@ impl<E: Environment> Inject for Field<E> {
     }
 }
 
+impl<E: Environment> InjectPlaceholder for Field<E> {
+    fn placeholder() -> Self::Primitive {
+        console::Field::zero()
+    }
+}
+
 impl<E: Environment> Eject for Field<E> {
     type Primitive = console::Field<E::Network>;
 

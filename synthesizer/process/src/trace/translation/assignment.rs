@@ -128,9 +128,9 @@ impl<N: Network> TranslationAssignment<N> {
     }
 
     // Internal auxiliary function which actually constructs the translation
-    // circuit in `A`. The publicly exposed function `to_circuit_assignment`
-    // ejects the resulting `Assignment` from the R1CS, but having direct access
-    // to `A` while the constraint system is still loaded facilitates testing.
+    // circuit in `A`. `to_circuit_assignment_with_mode` ejects the resulting
+    // `Assignment` from the R1CS, but having direct access to `A` while the
+    // constraint system is still loaded facilitates testing.
     // It resets the circuit of the current thread, so a caller that is part way
     // through its own synthesis calls `to_circuit_assignment` instead.
     pub(crate) fn to_circuit_assignment_internal<A: Aleo<Network = N>>(
@@ -139,6 +139,7 @@ impl<N: Network> TranslationAssignment<N> {
         variable_limit: Option<u64>,
         constraint_limit: Option<u64>,
         non_zero_limit: Option<(u64, u64, u64)>,
+        synthesis_mode: circuit::SynthesisMode,
     ) -> Result<()> {
         // Ensure (thread-local) global constants are initialised before we reset - otherwise the
         // use of Poseidon in the translation circuit will result in a different vk.num_constants()
@@ -147,10 +148,11 @@ impl<N: Network> TranslationAssignment<N> {
         A::reset();
 
         // Set limits for the number of variables, constraints, and non-zero entries in the circuit to be
-        // checked after each step of the synthesis.
+        // checked after each step of the synthesis, and the synthesis mode.
         A::set_variable_limit(variable_limit);
         A::set_constraint_limit(constraint_limit);
         A::set_non_zero_limit(non_zero_limit);
+        A::set_synthesis_mode(synthesis_mode);
 
         // ******** Constants
 
@@ -295,12 +297,31 @@ impl<N: Network> TranslationAssignment<N> {
         constraint_limit: Option<u64>,
         non_zero_limit: Option<(u64, u64, u64)>,
     ) -> Result<circuit::Assignment<N::Field>> {
+        self.to_circuit_assignment_with_mode::<A>(
+            translation_index,
+            variable_limit,
+            constraint_limit,
+            non_zero_limit,
+            circuit::SynthesisMode::Full,
+        )
+    }
+
+    /// Returns the translation circuit assignment, synthesized in `synthesis_mode`.
+    pub(crate) fn to_circuit_assignment_with_mode<A: circuit::Aleo<Network = N>>(
+        &self,
+        translation_index: u16,
+        variable_limit: Option<u64>,
+        constraint_limit: Option<u64>,
+        non_zero_limit: Option<(u64, u64, u64)>,
+        synthesis_mode: circuit::SynthesisMode,
+    ) -> Result<circuit::Assignment<N::Field>> {
         A::with_fresh_circuit(|| {
             self.to_circuit_assignment_internal::<A>(
                 translation_index,
                 variable_limit,
                 constraint_limit,
                 non_zero_limit,
+                synthesis_mode,
             )?;
             Stack::log_circuit::<A>(
                 format_args!("Translation circuit for dynamic record with nonce {}", self.record_static.nonce()),

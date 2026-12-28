@@ -255,6 +255,12 @@ pub fn compare_constraints<F: PrimeField>(assignment_1: &Assignment<F>, assignme
                 lc1.to_constant(),
                 lc2.to_constant()
             );
+            ensure!(
+                lc1.to_terms().len() == lc2.to_terms().len(),
+                "Numbers of terms in constraint {letter}{i} do not match: {} vs. {}",
+                lc1.to_terms().len(),
+                lc2.to_terms().len()
+            );
 
             for (var1, var2) in lc1.to_terms().iter().zip(lc2.to_terms().iter()) {
                 ensure!(var1.1 == var2.1, "Coefficients in constraint {letter}{i} do not match: {var1:?} vs. {var2:?}");

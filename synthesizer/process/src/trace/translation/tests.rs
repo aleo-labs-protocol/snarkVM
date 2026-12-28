@@ -115,7 +115,15 @@ fn test_translation_simple() {
 
     let (translation_assignment, translation_index) =
         translation_assignment_from_record_str(record_static_str, false, false, None, &mut rng);
-    translation_assignment.to_circuit_assignment_internal::<CurrentAleo>(translation_index, None, None, None).unwrap();
+    translation_assignment
+        .to_circuit_assignment_internal::<CurrentAleo>(
+            translation_index,
+            None,
+            None,
+            None,
+            circuit::SynthesisMode::Full,
+        )
+        .unwrap();
     print_r1cs_data("simple");
     assert!(<CurrentAleo as circuit::Environment>::is_satisfied());
     let counts = count_is!(6155, 8, 24131, 24156);
@@ -130,7 +138,15 @@ fn test_translation_simple() {
     <CurrentAleo as circuit::Environment>::reset();
     let (translation_assignment, translation_index) =
         translation_assignment_from_record_str(record_static_str, true, false, None, &mut rng);
-    translation_assignment.to_circuit_assignment_internal::<CurrentAleo>(translation_index, None, None, None).unwrap();
+    translation_assignment
+        .to_circuit_assignment_internal::<CurrentAleo>(
+            translation_index,
+            None,
+            None,
+            None,
+            circuit::SynthesisMode::Full,
+        )
+        .unwrap();
     assert!(<CurrentAleo as circuit::Environment>::is_satisfied());
     let counts = count_is!(6155, 8, 24131, 24156);
     counts.assert_matches(
@@ -231,7 +247,15 @@ fn test_translation_recursive() {
     // is_to_static = false
     let (translation_assignment, translation_index) =
         translation_assignment_from_record_str(record_static_str, false, false, None, &mut rng);
-    translation_assignment.to_circuit_assignment_internal::<CurrentAleo>(translation_index, None, None, None).unwrap();
+    translation_assignment
+        .to_circuit_assignment_internal::<CurrentAleo>(
+            translation_index,
+            None,
+            None,
+            None,
+            circuit::SynthesisMode::Full,
+        )
+        .unwrap();
     print_r1cs_data("recursive");
     assert!(<CurrentAleo as circuit::Environment>::is_satisfied());
     let counts = count_is!(8853, 8, 32721, 32750);
@@ -246,7 +270,15 @@ fn test_translation_recursive() {
     <CurrentAleo as circuit::Environment>::reset();
     let (translation_assignment, translation_index) =
         translation_assignment_from_record_str(record_static_str, true, false, None, &mut rng);
-    translation_assignment.to_circuit_assignment_internal::<CurrentAleo>(translation_index, None, None, None).unwrap();
+    translation_assignment
+        .to_circuit_assignment_internal::<CurrentAleo>(
+            translation_index,
+            None,
+            None,
+            None,
+            circuit::SynthesisMode::Full,
+        )
+        .unwrap();
     assert!(<CurrentAleo as circuit::Environment>::is_satisfied());
 
     let counts = count_is!(8853, 8, 32721, 32750);
@@ -320,7 +352,15 @@ fn test_translation_complex() {
     // is_to_static = false
     let (translation_assignment, translation_index) =
         translation_assignment_from_record_str(record_static_str, false, false, None, &mut rng);
-    translation_assignment.to_circuit_assignment_internal::<CurrentAleo>(translation_index, None, None, None).unwrap();
+    translation_assignment
+        .to_circuit_assignment_internal::<CurrentAleo>(
+            translation_index,
+            None,
+            None,
+            None,
+            circuit::SynthesisMode::Full,
+        )
+        .unwrap();
     print_r1cs_data("complex");
     assert!(<CurrentAleo as circuit::Environment>::is_satisfied());
     let counts = count_is!(11398, 8, 68798, 68844);
@@ -335,7 +375,15 @@ fn test_translation_complex() {
     <CurrentAleo as circuit::Environment>::reset();
     let (translation_assignment, translation_index) =
         translation_assignment_from_record_str(record_static_str, true, false, None, &mut rng);
-    translation_assignment.to_circuit_assignment_internal::<CurrentAleo>(translation_index, None, None, None).unwrap();
+    translation_assignment
+        .to_circuit_assignment_internal::<CurrentAleo>(
+            translation_index,
+            None,
+            None,
+            None,
+            circuit::SynthesisMode::Full,
+        )
+        .unwrap();
     assert!(<CurrentAleo as circuit::Environment>::is_satisfied());
     let counts = count_is!(11398, 8, 68798, 68844);
     counts.assert_matches(
@@ -461,7 +509,13 @@ fn test_definition_invariance() {
     // Checking parameters of the first translation separately
     translation_assignments[0]
         .0
-        .to_circuit_assignment_internal::<CurrentAleo>(translation_assignments[0].1, None, None, None)
+        .to_circuit_assignment_internal::<CurrentAleo>(
+            translation_assignments[0].1,
+            None,
+            None,
+            None,
+            circuit::SynthesisMode::Full,
+        )
         .unwrap();
     let counts = count_is!(7868, 8, 31043, 31070);
     counts.assert_matches(
@@ -710,7 +764,15 @@ fn test_external_translation() {
         id_static,
     );
 
-    translation_assignment.to_circuit_assignment_internal::<CurrentAleo>(translation_index, None, None, None).unwrap();
+    translation_assignment
+        .to_circuit_assignment_internal::<CurrentAleo>(
+            translation_index,
+            None,
+            None,
+            None,
+            circuit::SynthesisMode::Full,
+        )
+        .unwrap();
     assert!(<CurrentAleo as circuit::Environment>::is_satisfied());
 
     let counts = count_is!(8867, 8, 32562, 32591);
@@ -740,7 +802,15 @@ fn test_translation_negative_corrupt_id_dynamic() {
     // Corrupt the dynamic ID — any field != the correct one should fail.
     assignment.id_dynamic = Field::<CurrentNetwork>::one();
 
-    assignment.to_circuit_assignment_internal::<CurrentAleo>(translation_index, None, None, None).unwrap();
+    assignment
+        .to_circuit_assignment_internal::<CurrentAleo>(
+            translation_index,
+            None,
+            None,
+            None,
+            circuit::SynthesisMode::Full,
+        )
+        .unwrap();
     assert!(
         !<CurrentAleo as circuit::Environment>::is_satisfied(),
         "Circuit should be unsatisfied with a corrupted id_dynamic"
@@ -766,7 +836,15 @@ fn test_translation_negative_corrupt_id_static() {
     // Corrupt the static ID — should fail because the circuit verifies the commitment.
     assignment.id_static = Field::<CurrentNetwork>::one();
 
-    assignment.to_circuit_assignment_internal::<CurrentAleo>(translation_index, None, None, None).unwrap();
+    assignment
+        .to_circuit_assignment_internal::<CurrentAleo>(
+            translation_index,
+            None,
+            None,
+            None,
+            circuit::SynthesisMode::Full,
+        )
+        .unwrap();
     assert!(
         !<CurrentAleo as circuit::Environment>::is_satisfied(),
         "Circuit should be unsatisfied with a corrupted id_static"
@@ -797,7 +875,15 @@ fn test_psd8_console_circuit_id_equivalence() {
         translation_assignment_from_record_str(record_str, false, false, None, &mut rng);
 
     // Run the circuit.
-    assignment.to_circuit_assignment_internal::<CurrentAleo>(translation_index, None, None, None).unwrap();
+    assignment
+        .to_circuit_assignment_internal::<CurrentAleo>(
+            translation_index,
+            None,
+            None,
+            None,
+            circuit::SynthesisMode::Full,
+        )
+        .unwrap();
 
     // If satisfied, the circuit agreed with the console computation.
     assert!(
@@ -843,4 +929,36 @@ fn test_to_circuit_assignment_leaves_the_callers_circuit() {
         assert!(halted.is_err(), "the constraint limit must halt synthesis");
         assert_eq!(circuit_snapshot(), callers);
     });
+}
+
+// Without values, the translation circuit has the constraints of a synthesis with values, and computes no witness
+// values.
+#[test]
+fn test_translation_circuit_without_values() {
+    let mut rng = TestRng::default();
+    let record_static_str = r#"{
+        owner: aleo1d5hg2z3ma00382pngntdp68e74zv54jdxy249qhaujhks9c72yrs33ddah.private,
+        location_x: 100field.public,
+        target_coords: [
+            92u8.private,
+            3u8.private
+        ],
+        has_allies: false.public,
+        interstellar_signing_key: 2group.private,
+        _nonce: 0group.public,
+        _version: 1u8.public
+    }"#;
+
+    for is_to_static in [false, true] {
+        let (translation_assignment, translation_index) =
+            translation_assignment_from_record_str(record_static_str, is_to_static, false, None, &mut rng);
+        let [expected, candidate] =
+            [circuit::SynthesisMode::Full, circuit::SynthesisMode::WithoutValues].map(|synthesis_mode| {
+                translation_assignment
+                    .to_circuit_assignment_with_mode::<CurrentAleo>(translation_index, None, None, None, synthesis_mode)
+                    .unwrap()
+            });
+        compare_constraints(&expected, &candidate).unwrap();
+        assert!(expected.private_inputs() != candidate.private_inputs());
+    }
 }

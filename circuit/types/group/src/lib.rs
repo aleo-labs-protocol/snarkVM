@@ -100,8 +100,6 @@ impl<E: Environment> Group<E> {
 impl<E: Environment> Group<E> {
     /// Enforces that `self` is on the curve and in the largest prime-order subgroup.
     pub fn enforce_in_group(&self) {
-        let self_witness = self.eject_value();
-
         // Each point in the subgroup is the quadruple of some point on the curve,
         // where 'quadruple' refers to the cofactor 4 of the curve.
         // Thus, to enforce that a given point is in the group,
@@ -109,15 +107,12 @@ impl<E: Environment> Group<E> {
         // The point on the curve is existentially quantified,
         // so the constraints introduce new coordinate variables for that point.
 
-        // For the internal variables of this circuit,
-        // the mode is constant if the input point is constant, otherwise private.
-        let mode = if self.eject_mode().is_constant() { Mode::Constant } else { Mode::Private };
-
         // Postulate a point (two new R1CS variables) on the curve,
         // whose witness is the witness of the input point divided by the cofactor.
-        let point_witness = self_witness.div_by_cofactor();
-        let point_x = Field::new(mode, point_witness.to_x_coordinate());
-        let point_y = Field::new(mode, point_witness.to_y_coordinate());
+        let (point_x, point_y) = witness!(|self| {
+            let point = self.div_by_cofactor();
+            (point.to_x_coordinate(), point.to_y_coordinate())
+        });
         let point = Self { x: point_x, y: point_y };
         point.enforce_on_curve();
 

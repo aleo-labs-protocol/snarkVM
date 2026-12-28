@@ -74,7 +74,7 @@ impl<E: Environment> Field<E> {
     #[doc(hidden)]
     fn to_non_unique_bits_le(&self) -> Vec<Boolean<E>> {
         // Construct a vector of `Boolean`s comprising the bits of the field value.
-        let bits_le = witness!(|self| self.to_bits_le());
+        let bits_le = witness!([E::BaseField::size_in_bits()] | self | self.to_bits_le());
 
         // Reconstruct the bits as a linear combination representing the original field value.
         let mut accumulator = Field::zero();
