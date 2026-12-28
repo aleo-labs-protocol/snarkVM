@@ -77,6 +77,7 @@ pub mod prelude {
     pub use crate::{
         CommitmentsRoot,
         ConsensusVersion,
+        IDENTITY_CONSENSUS_VERSION,
         MAINNET_V0_CONSENSUS_VERSION_HEIGHTS,
         MainnetV0,
         Network,
@@ -173,21 +174,9 @@ pub trait Network:
     /// The maximum number of solutions that can be included per block.
     const MAX_SOLUTIONS: usize = 1 << Self::MAX_SOLUTIONS_AS_POWER_OF_TWO; // 4 solutions
 
-    /// Default V25 schedule for clients that cannot load a runtime height override.
-    const CREDITS_T_ACTIVATION_HEIGHT: Option<u32> = {
-        #[cfg(any(test, feature = "dev-network"))]
-        let schedule = Self::TEST_CONSENSUS_VERSION_HEIGHTS;
-        #[cfg(not(any(test, feature = "dev-network")))]
-        let schedule = Self::_CONSENSUS_VERSION_HEIGHTS;
-        let height = schedule[ConsensusVersion::V25 as usize - 1].1;
-        if height == u32::MAX { None } else { Some(height) }
-    };
-    const CREDITS_T_STAKING_HEIGHT: Option<u32> = Self::CREDITS_T_ACTIVATION_HEIGHT;
-    const CREDITS_T_LEGACY_DELEGATION_HEIGHT: Option<u32> = Self::CREDITS_T_ACTIVATION_HEIGHT;
-
-    /// Returns whether this block uses V25 identities and built-in transactions.
+    /// Returns whether a block at this height may hold short identities. An unscheduled version is never active.
     fn identities_active(height: u32) -> bool {
-        Self::CONSENSUS_HEIGHT(ConsensusVersion::V25).is_ok_and(|start| start != u32::MAX && height >= start)
+        Self::CONSENSUS_HEIGHT(IDENTITY_CONSENSUS_VERSION).is_ok_and(|start| start != u32::MAX && height >= start)
     }
 
     /// The starting supply of Aleo credits.
@@ -424,7 +413,7 @@ pub trait Network:
     fn transaction_fee_version(tip: u32) -> anyhow::Result<ConsensusVersion> {
         let version = Self::CONSENSUS_VERSION(tip)?;
         if !version.prices_identities() && Self::identities_active(tip.saturating_add(1)) {
-            return Ok(ConsensusVersion::V25);
+            return Ok(IDENTITY_CONSENSUS_VERSION);
         }
         Ok(version)
     }

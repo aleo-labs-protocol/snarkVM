@@ -20,9 +20,11 @@ use crate::Stack;
 use console::network::prelude::*;
 
 #[test]
-fn test_v25_upgrade_preserves_existing_address_members() -> Result<()> {
-    let vm =
-        sample_vm_at_height(CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)? - 1, &mut TestRng::fixed(117));
+fn test_identity_upgrade_preserves_existing_address_members() -> Result<()> {
+    let vm = sample_vm_at_height(
+        CurrentNetwork::CONSENSUS_HEIGHT(IDENTITY_CONSENSUS_VERSION)? - 1,
+        &mut TestRng::fixed(117),
+    );
     let original = "program teams.aleo;
         struct members:
             accounts as [address; 117u32];
@@ -78,8 +80,9 @@ fn run_check_at_v20_with_imports(imports: &[&str], program_text: &str) -> Result
 }
 
 #[test]
-fn test_v25_address_member_encoding() -> Result<()> {
-    let vm = sample_vm_at_height(CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)? - 1, &mut TestRng::default());
+fn test_address_member_encoding() -> Result<()> {
+    let vm =
+        sample_vm_at_height(CurrentNetwork::CONSENSUS_HEIGHT(IDENTITY_CONSENSUS_VERSION)? - 1, &mut TestRng::default());
     for length in [116, 117, 200] {
         let program = Program::<CurrentNetwork>::from_str(&format!(
             "program owners.aleo;
