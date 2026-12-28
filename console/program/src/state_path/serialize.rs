@@ -38,11 +38,69 @@ impl<'de, N: Network> Deserialize<'de> for StatePath<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use snarkvm_console_collections::merkle_tree::MerklePath;
     use snarkvm_console_network::MainnetV0;
+    use snarkvm_console_types::U64;
 
     type CurrentNetwork = MainnetV0;
 
     const ITERATIONS: usize = 100;
+
+    /// Returns a Merkle path with a random leaf index and random siblings.
+    fn sample_merkle_path<const DEPTH: u8>(rng: &mut TestRng) -> MerklePath<CurrentNetwork, DEPTH> {
+        let leaf_index = U64::new(u64::rand(rng) >> (64 - DEPTH));
+        let siblings = (0..DEPTH).map(|_| Field::rand(rng)).collect();
+        // The leaf index is less than `2^DEPTH`, and the path has `DEPTH` siblings.
+        MerklePath::try_from((leaf_index, siblings)).unwrap()
+    }
+
+    fn check_merkle_path_serde_json<const DEPTH: u8>(rng: &mut TestRng) -> Result<()> {
+        let expected = sample_merkle_path::<DEPTH>(rng);
+
+        // Serialize
+        let expected_bytes = expected.to_bytes_le()?;
+        assert_eq!(8 + 32 * DEPTH as usize, expected_bytes.len());
+        let candidate_string = serde_json::to_string(&expected)?;
+        assert_eq!(candidate_string, serde_json::to_string(&expected_bytes)?);
+
+        // Deserialize
+        assert_eq!(expected, serde_json::from_str(&candidate_string)?);
+
+        // Check that one missing byte is rejected.
+        let short = serde_json::to_string(&expected_bytes[..expected_bytes.len() - 1])?;
+        assert!(serde_json::from_str::<MerklePath<CurrentNetwork, DEPTH>>(&short).is_err());
+
+        // Check that one extra byte is rejected.
+        let long = serde_json::to_string(&[&expected_bytes[..], &[0u8]].concat())?;
+        assert!(serde_json::from_str::<MerklePath<CurrentNetwork, DEPTH>>(&long).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_merkle_path_serde_json() -> Result<()> {
+        let rng = &mut TestRng::default();
+        check_merkle_path_serde_json::<{ HEADER_DEPTH }>(rng)?;
+        check_merkle_path_serde_json::<{ BLOCKS_DEPTH }>(rng)?;
+        check_merkle_path_serde_json::<42>(rng)
+    }
+
+    #[test]
+    fn test_merkle_path_serde_json_rejects_other_depth() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let shallow = sample_merkle_path::<32>(rng);
+        // Extend the shallower path, so that the leaf index is valid at both depths.
+        let siblings = shallow.siblings().iter().copied().chain((32..42).map(|_| Field::rand(rng))).collect();
+        let deep = MerklePath::<CurrentNetwork, 42>::try_from((shallow.leaf_index(), siblings))?;
+
+        // Check that a deeper path is rejected.
+        let deep = serde_json::to_string(&deep)?;
+        assert!(serde_json::from_str::<MerklePath<CurrentNetwork, 32>>(&deep).is_err());
+
+        // Check that a shallower path is rejected.
+        let shallow = serde_json::to_string(&shallow)?;
+        assert!(serde_json::from_str::<MerklePath<CurrentNetwork, 42>>(&shallow).is_err());
+        Ok(())
+    }
 
     #[test]
     fn test_serde_json() -> Result<()> {
