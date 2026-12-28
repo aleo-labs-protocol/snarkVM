@@ -207,6 +207,7 @@ use super::*;
 
 #[cfg(feature = "rocks")]
 use console::network::MerkleTreeState;
+use console::program::COMMITMENTS_DEPTH;
 
 use std::{collections::HashSet, path::Path, time::Instant};
 use tracing::warn;
@@ -301,9 +302,9 @@ pub struct CommitmentsTreeProgress {
 /// removes its key if the value is `None`.
 pub struct CommitmentsMapsWrite<N: Network> {
     /// The leaf map's entries.
-    pub(crate) leaves: Vec<(u32, Option<Field<N>>)>,
+    pub(crate) leaves: Vec<(u64, Option<Field<N>>)>,
     /// The reverse leaf map's entries.
-    pub(crate) leaf_indexes: Vec<(Field<N>, Option<u32>)>,
+    pub(crate) leaf_indexes: Vec<(Field<N>, Option<u64>)>,
     /// The count map's entries.
     pub(crate) counts: Vec<(u32, Option<u64>)>,
     /// The root map's entries.
@@ -462,9 +463,11 @@ fn get_header_at<N: Network, B: BlockStorage<N>>(storage: &B, height: u32) -> Re
     Ok(header)
 }
 
-/// Returns the leaf map key of the leaf at `index`.
-fn leaf_key(index: u64) -> Result<u32> {
-    u32::try_from(index).map_err(|_| anyhow!("The record commitments tree cannot hold leaf {index}"))
+/// Returns the leaf map key of the leaf at `index`, or an error if a tree of depth `COMMITMENTS_DEPTH`
+/// has no such leaf.
+fn leaf_key(index: u64) -> Result<u64> {
+    ensure!(index >> COMMITMENTS_DEPTH == 0, "The record commitments tree cannot hold leaf {index}");
+    Ok(index)
 }
 
 /// Writes the count map entry of the block at `height`, which leaves the tree with `leaves` leaves, and
@@ -601,7 +604,7 @@ pub(super) fn find_commitment_leaf_index<N: Network, B: BlockStorage<N>>(
     storage: &B,
     commitment: &Field<N>,
 ) -> Result<Option<u64>> {
-    Ok(storage.reverse_commitment_leaf_map().get_confirmed(commitment)?.map(|index| u64::from(*index)))
+    Ok(storage.reverse_commitment_leaf_map().get_confirmed(commitment)?.map(|index| *index))
 }
 
 /// Returns the record commitments tree of a store whose latest block is at `latest_height`, or `None` if
@@ -1637,8 +1640,8 @@ mod tests {
     /// A store's record commitments maps and their watermark, in key order.
     #[derive(Debug, PartialEq, Eq)]
     struct Maps {
-        leaf_map: Vec<(u32, Field<CurrentNetwork>)>,
-        reverse_leaf_map: Vec<(Field<CurrentNetwork>, u32)>,
+        leaf_map: Vec<(u64, Field<CurrentNetwork>)>,
+        reverse_leaf_map: Vec<(Field<CurrentNetwork>, u64)>,
         count_map: Vec<(u32, u64)>,
         root_map: Vec<(u32, Field<CurrentNetwork>)>,
         reverse_root_map: Vec<(Field<CurrentNetwork>, u32)>,
@@ -2091,6 +2094,18 @@ mod tests {
         }
         set_commitments_watermark(&storage, None).unwrap();
         assert_eq!(get_commitments_watermark(&storage).unwrap(), None);
+    }
+
+    /// Ensures the leaf map takes the last leaf index of the tree, and rejects the first index above it.
+    #[test]
+    fn test_leaf_key_ends_at_the_capacity_of_the_tree() {
+        let capacity = 1u64 << COMMITMENTS_DEPTH;
+        assert_eq!(leaf_key(0).unwrap(), 0);
+        assert_eq!(leaf_key(capacity - 1).unwrap(), capacity - 1);
+        for index in [capacity, capacity + 1, u64::MAX] {
+            let error = leaf_key(index).unwrap_err().to_string();
+            assert_eq!(error, format!("The record commitments tree cannot hold leaf {index}"));
+        }
     }
 
     /// Inserts 20 blocks of the chain, then checks that a failed insert, direct or deferred, leaves the trees,
@@ -3128,7 +3143,7 @@ mod tests {
             (root(4), 4)
         ]);
         check_map_joins_the_batches!(storage, reverse_commitment_leaf_map, [
-            (field(1), 1u32),
+            (field(1), 1u64),
             (field(2), 2),
             (field(3), 3),
             (field(4), 4)
