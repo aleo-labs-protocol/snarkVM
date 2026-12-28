@@ -102,7 +102,6 @@ pub enum ConsensusVersion {
     V24 = 24,
     /// V25: Introduces the `ecdsa.verify.p521.sha512`, `mldsa65.verify` and `mldsa65.verify.ctx` opcodes.
     ///      Increases the maximum number of array elements to 8192.
-    ///      Activates short identities, typed validator signatures and identity pricing.
     ///      Retires the prover puzzle: blocks accept no solutions, and every solution that reaches a
     ///      committed subdag is aborted without being verified.
     ///      Puts the root of the record commitments tree in the block header.
@@ -115,8 +114,12 @@ pub enum ConsensusVersion {
     ///      executions paying a signed fee are rejected with the fee charged, and other executions are aborted.
     V25 = 25,
     /// V26: Activates links between nodes, over which blocks are served (snarkOS message version 37).
+    ///      Activates short identities, typed validator signatures and identity pricing.
     V26 = 26,
 }
+
+/// The consensus version that activates short identities and the price of the address slots that hold them.
+pub const IDENTITY_CONSENSUS_VERSION: ConsensusVersion = ConsensusVersion::V26;
 
 impl ToBytes for ConsensusVersion {
     fn write_le<W: io::Write>(&self, writer: W) -> io::Result<()> {
@@ -162,7 +165,7 @@ impl FromBytes for ConsensusVersion {
 impl ConsensusVersion {
     /// Whether the fee schedule includes the native identity layout.
     pub fn prices_identities(self) -> bool {
-        self >= Self::V25
+        self >= IDENTITY_CONSENSUS_VERSION
     }
 
     pub fn latest() -> Self {
@@ -772,12 +775,23 @@ mod tests {
         assert_eq!(varuna_version_from_consensus(ConsensusVersion::V26), VarunaVersion::V3);
     }
 
+    /// Checks that identities and their price start together at V26, and that V25 activates neither.
     #[test]
-    fn test_v25_identity_activation() -> anyhow::Result<()> {
-        let height = MainnetV0::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
-        assert!(!ConsensusVersion::V24.prices_identities());
-        assert!(ConsensusVersion::V25.prices_identities());
+    fn test_identity_activation() -> anyhow::Result<()> {
+        assert_eq!(IDENTITY_CONSENSUS_VERSION, ConsensusVersion::V26);
+        assert!(!ConsensusVersion::V25.prices_identities());
+        assert!(ConsensusVersion::V26.prices_identities());
+
+        // The first block of V25 is priced by the version at its tip, as every version before V26 is.
+        let v25 = MainnetV0::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        if v25 != u32::MAX {
+            assert!(!MainnetV0::identities_active(v25));
+            assert_eq!(MainnetV0::transaction_fee_version(v25 - 1)?, ConsensusVersion::V24);
+        }
+
+        let height = MainnetV0::CONSENSUS_HEIGHT(IDENTITY_CONSENSUS_VERSION)?;
         if height == u32::MAX {
+            // An unscheduled version stays inactive at the maximum height.
             assert!(!MainnetV0::identities_active(u32::MAX));
             assert!(!MainnetV0::transaction_fee_version(height - 1)?.prices_identities());
             return Ok(());
@@ -785,9 +799,17 @@ mod tests {
         assert!(!MainnetV0::identities_active(height - 1));
         assert!(MainnetV0::identities_active(height));
         assert!(!MainnetV0::transaction_fee_version(height - 2)?.prices_identities());
-        assert_eq!(MainnetV0::transaction_fee_version(height - 1)?, ConsensusVersion::V25);
-        assert_eq!(MainnetV0::transaction_fee_version(height)?, ConsensusVersion::V25);
+        assert_eq!(MainnetV0::transaction_fee_version(height - 1)?, IDENTITY_CONSENSUS_VERSION);
+        assert_eq!(MainnetV0::transaction_fee_version(height)?, IDENTITY_CONSENSUS_VERSION);
         Ok(())
+    }
+
+    /// Ensure that no published network schedules identities.
+    #[test]
+    fn test_identities_are_unscheduled_on_published_networks() {
+        for heights in [MAINNET_V0_CONSENSUS_VERSION_HEIGHTS, TESTNET_V0_CONSENSUS_VERSION_HEIGHTS] {
+            assert_eq!(heights[IDENTITY_CONSENSUS_VERSION as usize - 1], (IDENTITY_CONSENSUS_VERSION, u32::MAX));
+        }
     }
 
     /// Ensure that every published consensus height table is well-formed.

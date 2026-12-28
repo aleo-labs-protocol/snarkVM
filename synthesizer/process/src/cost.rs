@@ -1966,8 +1966,8 @@ finalize verify:
 
     #[test]
     fn test_identity_pricing_at_activation() -> Result<()> {
-        let before = ConsensusVersion::V24;
-        let active = ConsensusVersion::V25;
+        let before = ConsensusVersion::V25;
+        let active = ConsensusVersion::V26;
         assert!(!before.prices_identities() && active.prices_identities());
         let process = Process::<MainnetV0>::load()?;
         let stack = process.get_stack(ProgramID::credits())?;
