@@ -390,18 +390,16 @@ pub struct ProtocolVote<N: Network> {
 impl<N: Network> ProtocolVote<N> {
     /// Returns a protocol vote with at most [`MAX_PROTOCOL_VOTE_ENTRIES`] entries.
     pub fn new(vote: impl Into<ProtocolVoteMessage>, entries: Vec<(Address<N>, Signature<N>)>) -> Result<Self> {
-        let vote = Self { vote: vote.into(), entries };
-        vote.check_entries()?;
-        Ok(vote)
+        Self::check_entry_count(entries.len())?;
+        Ok(Self { vote: vote.into(), entries })
     }
 
-    /// Checks that the vote carries at most [`MAX_PROTOCOL_VOTE_ENTRIES`] entries, which is what its
-    /// encoding can hold.
-    pub(super) fn check_entries(&self) -> Result<()> {
+    /// Checks that a vote can carry `count` entries: at most [`MAX_PROTOCOL_VOTE_ENTRIES`], which is
+    /// what its encoding can hold.
+    pub(super) fn check_entry_count(count: usize) -> Result<()> {
         ensure!(
-            self.entries.len() <= MAX_PROTOCOL_VOTE_ENTRIES,
-            "A protocol vote carries at most {MAX_PROTOCOL_VOTE_ENTRIES} entries, found {}",
-            self.entries.len()
+            count <= MAX_PROTOCOL_VOTE_ENTRIES,
+            "A protocol vote carries at most {MAX_PROTOCOL_VOTE_ENTRIES} entries, found {count}"
         );
         Ok(())
     }
@@ -1028,5 +1026,34 @@ mod tests {
         let mut extra = json.clone();
         extra["builtin"]["body"]["vote"]["control"] = serde_json::json!(0);
         assert!(serde_json::from_value::<Transaction<CurrentNetwork>>(extra).is_err());
+    }
+
+    /// The JSON reader checks the number of signatures before it parses an entry: a body with one
+    /// entry too many is refused for its count, even when no signature in it parses.
+    #[test]
+    fn test_protocol_vote_json_entry_limit() {
+        let rng = &mut TestRng::default();
+        let full = vote_transaction(MAX_PROTOCOL_VOTE_ENTRIES, rng);
+        let json = serde_json::to_value(&full).unwrap();
+        assert_eq!(serde_json::from_value::<Transaction<CurrentNetwork>>(json.clone()).unwrap(), full);
+
+        let read_error = |json: serde_json::Value| {
+            serde_json::from_value::<Transaction<CurrentNetwork>>(json).unwrap_err().to_string()
+        };
+        let count_error =
+            ProtocolVote::<CurrentNetwork>::check_entry_count(MAX_PROTOCOL_VOTE_ENTRIES + 1).unwrap_err().to_string();
+
+        // Sixty-four entries that do not parse are refused for an entry.
+        let mut unparsable = json;
+        let signatures = unparsable["builtin"]["body"]["signatures"].as_array_mut().unwrap();
+        for entry in signatures.iter_mut() {
+            entry["signature"] = serde_json::json!("sign1");
+        }
+        let one_more = signatures[0].clone();
+        assert!(!read_error(unparsable.clone()).contains(&count_error));
+
+        // Sixty-five of them are refused for their count.
+        unparsable["builtin"]["body"]["signatures"].as_array_mut().unwrap().push(one_more);
+        assert!(read_error(unparsable).contains(&count_error));
     }
 }
