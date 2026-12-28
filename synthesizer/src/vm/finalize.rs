@@ -1483,8 +1483,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     signed.body.function_name()
                 ));
             }
-            // Abort a built-in transaction whose body fails the checks that need no ledger state.
-            if let Err(error) = signed.body.validate() {
+            // Abort a built-in transaction whose body fails the checks that need no ledger state, or that carries a
+            // short identity before short identities are active.
+            let height = self.block_store().current_block_height().saturating_add(1);
+            if let Err(error) = signed
+                .body
+                .validate()
+                .and_then(|()| Self::ensure_signed_identities_are_active(signed.body.contains_identity(), height))
+            {
                 return ShouldAbortResult::Abort(format!("Invalid built-in transaction - {error}"));
             }
             // Abort a built-in transaction whose ID is already in this block or in the ledger. It adds no compute
@@ -1517,8 +1523,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             }
             // Abort a signed execution whose body fails the checks that need no ledger state, whose call is
             // not for the edition of the program, or whose function refuses the call: the inputs do not match
-            // the inputs of the function, or an instruction in the body of the function fails.
-            if let Err(error) = body.validate().and_then(|()| self.evaluate_signed_call(body)) {
+            // the inputs of the function, or an instruction in the body of the function fails. Abort one that carries
+            // a short identity before short identities are active too.
+            let height = self.block_store().current_block_height().saturating_add(1);
+            if let Err(error) = body
+                .validate()
+                .and_then(|()| Self::ensure_signed_identities_are_active(body.contains_identity(), height))
+                .and_then(|()| self.evaluate_signed_call(body))
+            {
                 return ShouldAbortResult::Abort(format!("Invalid signed execution - {error}"));
             }
             // Abort a signed execution whose ID is already in this block or in the ledger. It adds no compute

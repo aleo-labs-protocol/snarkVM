@@ -101,6 +101,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             Self::is_signed_function_active_at(function, height),
             "Signed executions are inactive at height {height}"
         );
+        Self::ensure_signed_identities_are_active(body.contains_identity(), height)?;
         // The restrictions list applies to the call as it applies to the transitions of an execution: at the
         // height of the tip that the block at `height` extends.
         let (program_id, function_name) = (&call.program_id, &call.function_name);
@@ -225,6 +226,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         process!(self, logic)
     }
 
+    /// Ensures that a signed transaction in the block at `height` carries no short identity before short identities
+    /// are active. `contains_identity` is `true` if its signer, an input of its call or a voter is a short identity.
+    pub(super) fn ensure_signed_identities_are_active(contains_identity: bool, height: u32) -> Result<()> {
+        ensure!(!contains_identity || N::identities_active(height), "Short identities are inactive at height {height}");
+        Ok(())
+    }
+
     /// Returns the total fee of a signed transaction with the given header, after checking its base
     /// fee covers `minimum_base_fee`, the minimum for its payload.
     pub(super) fn intent_fee(header: &IntentHeader<N>, minimum_base_fee: u64) -> Result<u64> {
@@ -298,6 +306,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             Self::is_signed_function_active_at(function, height),
             "Signed executions are inactive at height {height}"
         );
+        Self::ensure_signed_identities_are_active(body.contains_identity(), height)?;
         // Evaluate the body of the function before the fee debit: a call that its body refuses pays no fee.
         let arguments = self.evaluate_signed_call(body)?;
 
