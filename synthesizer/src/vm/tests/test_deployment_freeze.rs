@@ -1283,6 +1283,21 @@ impl SubmitVotes {
     }
 }
 
+/// Returns the entries of a built-in vote that carry the signatures of a submission: the members
+/// of `list` whose slot is set in `mask`, each with its signature.
+fn signed_entries(
+    list: &[Address<CurrentNetwork>],
+    mask: u64,
+    signatures: &[Signature<CurrentNetwork>],
+) -> Vec<(Address<CurrentNetwork>, Signature<CurrentNetwork>)> {
+    list.iter()
+        .zip_eq(&signatures[..list.len()])
+        .enumerate()
+        .filter(|(slot, _)| mask & (1 << slot) != 0)
+        .map(|(_, (member, signature))| (*member, *signature))
+        .collect()
+}
+
 /// The circuit and its cost; one microcredit below the threshold fails; at the threshold, anyone can
 /// submit. Once the nonce has moved, the same signatures cannot be used again: a submission of them
 /// is aborted, as the tip is in the version of the built-in vote, and a built-in vote that carries
@@ -1344,13 +1359,7 @@ fn test_deployment_freeze_submit_votes_threshold_and_replay() {
     // The same signatures cannot be used again. A submission is aborted. A built-in vote reaches the
     // tally, and is rejected there: the nonce moved on.
     let replay = env.try_submit_unproven_raw(&env.keys[0], list, 4, mask, &signatures, &good, rng).unwrap();
-    let entries: Vec<_> = list
-        .iter()
-        .zip_eq(&signatures[..list.len()])
-        .enumerate()
-        .filter(|(slot, _)| mask & (1 << slot) != 0)
-        .map(|(_, (member, signature))| (*member, *signature))
-        .collect();
+    let entries = signed_entries(list, mask, &signatures);
     assert_eq!(entries.len(), QUORUM.len());
     let builtin_replay = env.builtin_vote_with(&env.keys[0], setup.good_vote(), entries, 1, rng);
     assert!(!env.would_pass(&builtin_replay));
@@ -2001,4 +2010,100 @@ fn test_deployment_freeze_vote_matches_submit_votes() {
     assert_eq!(outcome(&block, &renewal), "accepted");
     assert_eq!(env.freeze_value(), Some(FreezeWindow { start: 10, end: height + 200 }));
     assert_eq!(env.nonce(), 4);
+}
+
+/// Returns an env on a new VM that holds the blocks of `env`, added in order.
+fn copy_of(env: &Env, rng: &mut TestRng) -> Env {
+    let copy = Env::new(rng);
+    let block_store = env.vm.block_store();
+    for height in 1..=env.height() {
+        let hash = block_store.get_block_hash(height).unwrap().unwrap();
+        copy.vm.add_next_block(&block_store.get_block(&hash).unwrap().unwrap()).unwrap();
+    }
+    assert_eq!(copy.vm.block_store().current_state_root(), block_store.current_state_root());
+    copy
+}
+
+/// Block 28 accepts a submission and a built-in vote, and both read and write `freeze[0u8]` and
+/// `nonce[0u8]`. One freeze vote, signed once by a quorum, is in block 28 in both forms, each from
+/// its own submitter, in one order and in the other. The first form passes: it writes the window
+/// and moves the nonce to 1. The second form is then on a stale nonce: it is rejected, and its fee
+/// is its only finalize operation. Each submitter pays the fee of its transaction in full, whether
+/// it is accepted or rejected. A second VM checks each block and reaches the same state, and both
+/// orders leave the same finalize state.
+#[test]
+#[ignore = "slow"]
+fn test_deployment_freeze_vote_and_submission_in_one_block() {
+    let rng = &mut TestRng::default();
+    // Two outsiders are funded before the activation block, so that each can submit in block 28.
+    let base = Env::new(rng);
+    base.advance_to(24, rng);
+    let submitters = [PrivateKey::<CurrentNetwork>::new(rng).unwrap(), PrivateKey::new(rng).unwrap()];
+    let payers = submitters.each_ref().map(|key| Address::try_from(key).unwrap());
+    for payer in payers {
+        let inputs = [payer.to_string(), "10000000000u64".to_string()];
+        let funding = base.credits(&base.keys[0], "transfer_public", &inputs, rng);
+        let block = base.add_block(std::slice::from_ref(&funding), rng);
+        assert_eq!(outcome(&block, &funding), "accepted");
+    }
+    base.advance_to(27, rng);
+    let setup = SubmitVotes::from_env(base);
+    let (base, list, vote) = (&setup.env, &setup.list, setup.good_vote());
+
+    // One payload and one set of signatures, in a submission and in a built-in vote. Each passes alone.
+    let (mask, signatures) = base.sign_list(list, &QUORUM, &vote.literal(), rng);
+    let submission = base.try_submit_raw(&submitters[0], list, 4, mask, &signatures, &vote.literal(), rng).unwrap();
+    let builtin = base.builtin_vote_with(&submitters[1], vote, signed_entries(list, mask, &signatures), 1, rng);
+    assert!(base.would_pass(&builtin));
+    let fees = [*submission.fee_amount().unwrap(), *builtin.fee_amount().unwrap()];
+    assert!(fees.iter().all(|fee| *fee > 0));
+    let window = FreezeWindow { start: 28 + FREEZE_DELAY, end: 28 + 200 };
+    let state = |env: &Env| {
+        let finalize_checksum = env.vm.finalize_store().get_checksum_confirmed().unwrap();
+        (env.freeze_value(), env.nonce(), payers.map(|payer| env.public_balance(payer)), finalize_checksum)
+    };
+
+    let mut final_states = Vec::with_capacity(2);
+    for (first, second) in [(&submission, &builtin), (&builtin, &submission)] {
+        let case = if first.is_builtin() { "the built-in vote first" } else { "the submission first" };
+        let (env, replica) = (copy_of(base, rng), copy_of(base, rng));
+        let (_, _, balances_before, _) = state(&env);
+        assert_eq!((env.freeze_value(), env.nonce()), (None, 0), "{case}");
+
+        let block = env.add_block(&[first.clone(), second.clone()], rng);
+        assert_eq!(block.height(), 28, "{case}");
+        assert!(block.aborted_transaction_ids().is_empty(), "{case}");
+        assert_eq!(block.transactions().len(), 2, "{case}");
+        assert_eq!(outcome(&block, first), "accepted", "{case}");
+        assert_eq!(outcome(&block, second), "rejected", "{case}");
+        // The first form writes the window, the nonce and its fee; the second form, its fee.
+        assert_eq!(confirmed(&block, first).finalize_operations().len(), 3, "{case}");
+        assert_eq!(confirmed(&block, second).finalize_operations().len(), 1, "{case}");
+        let (freeze, nonce, balances, _) = state(&env);
+        assert_eq!((freeze, nonce), (Some(window), 1), "{case}");
+        assert_eq!(balances, [balances_before[0] - fees[0], balances_before[1] - fees[1]], "{case}");
+
+        // A second VM checks the block, computes the finalize root of its header, and reaches the same state.
+        let operations = replica
+            .vm
+            .check_speculate(
+                replica.next_state(),
+                CurrentNetwork::BLOCK_TIME as i64,
+                block.ratifications(),
+                block.solutions(),
+                block.transactions(),
+                rng,
+            )
+            .unwrap();
+        assert_eq!(
+            block.transactions().to_finalize_root(operations).unwrap(),
+            block.header().finalize_root(),
+            "{case}"
+        );
+        replica.vm.add_next_block(&block).unwrap();
+        assert_eq!(state(&replica), state(&env), "{case}");
+        assert_eq!(replica.vm.block_store().current_state_root(), env.vm.block_store().current_state_root(), "{case}");
+        final_states.push(state(&env));
+    }
+    assert_eq!(final_states[0], final_states[1]);
 }
