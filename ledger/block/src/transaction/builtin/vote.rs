@@ -22,6 +22,7 @@ use console::{
     account::{AccountSignature, Identity},
     program::{Identifier, Literal, Plaintext, Value},
 };
+use rayon::prelude::*;
 
 /// The consensus version from which the proof switch is enforced and `protocol_vote` built-in
 /// transactions are accepted.
@@ -476,7 +477,7 @@ impl<N: Network> ProtocolVote<N> {
     pub fn verify_signatures(&self) -> Result<bool> {
         let fields = self.vote.to_fields::<N>()?;
         let bytes = self.vote.signing_bytes()?;
-        Ok(self.entries.iter().all(|(address, sig)| match (address, sig) {
+        Ok(cfg_iter!(self.entries).all(|(address, sig)| match (address, sig) {
             (Identity::Old(a), AccountSignature::Old(s)) => s.verify(a, &fields),
             (Identity::New(a), AccountSignature::New(s)) => s.verify_vote(*a, &bytes),
             _ => false,
