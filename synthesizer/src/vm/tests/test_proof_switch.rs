@@ -216,7 +216,7 @@ fn unproven_transfer(env: &Env, index: usize, rng: &mut TestRng) -> Transaction<
     let execution =
         Execution::from(authorization.transitions().into_values(), env.vm.block_store().current_state_root(), None)
             .unwrap();
-    let consensus_version = CurrentNetwork::CONSENSUS_VERSION(env.height()).unwrap();
+    let consensus_version = CurrentNetwork::transaction_fee_version(env.height()).unwrap();
     let (cost, _) = execution_cost(env.vm.process(), &execution, consensus_version).unwrap();
     let fee = env.vm.authorize_fee_public(key, cost, 0, execution.to_execution_id().unwrap(), rng).unwrap();
     let fee = env.vm.execute_fee_authorization(fee, None, rng).unwrap();
