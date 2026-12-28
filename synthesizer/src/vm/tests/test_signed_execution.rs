@@ -33,6 +33,7 @@ use snarkvm_ledger_block::{
     SignedCall,
     SignedExecution,
     SignedExecutionBody,
+    SignedFunction,
     Transactions,
 };
 use snarkvm_ledger_test_helpers::{sample_builtin_transaction, sample_credits_call};
@@ -40,7 +41,8 @@ use snarkvm_ledger_test_helpers::{sample_builtin_transaction, sample_credits_cal
 /// The priority fee of every signed execution in these tests.
 pub(super) const PRIORITY_FEE: u64 = 5;
 
-/// The compute spend of a `transfer_public` signed execution at the signed execution version.
+/// The compute charge of a `transfer_public` signed execution at the latest consensus version, which
+/// `SignedExecutionBody::new` pays.
 pub(super) const TRANSFER_PUBLIC_SPEND: u64 = 1_596;
 
 /// Returns the first block height of the signed execution version.
@@ -1389,7 +1391,8 @@ fn test_signed_execution_with_wrong_inputs_refused() {
 
 /// Returns the compute spend of a `transfer_public` signed execution.
 fn transfer_spend(env: &Env) -> u64 {
-    CreditsCall::TransferPublic { recipient: env.address(0), amount: 1 }.compute_spend()
+    let version = CurrentNetwork::CONSENSUS_VERSION(env.height() + 1).unwrap();
+    signed_execution_compute_spend_in_microcredits(SignedFunction::TransferPublic, version)
 }
 
 /// Returns the finalize state of the env's next block with the given block spend limit.
@@ -1465,10 +1468,10 @@ fn test_signed_execution_compute_spend_matches_execution() {
         transaction_compute_spend_in_microcredits(process, &signed_execution, consensus_version).unwrap();
     assert_eq!(signed_execution_spend, execution_spend);
     assert_eq!(signed_execution_spend, transfer_spend(&env));
-    assert_eq!(signed_execution_spend, TRANSFER_PUBLIC_SPEND);
 
-    // The base fee of the signed execution charges its compute spend, as the base fee of the execution does.
-    assert_eq!(total_fee(&signed_execution), 1_000 + 425 + signed_execution_spend + PRIORITY_FEE);
+    // The base fee of the signed execution covers its compute spend, as the base fee of the execution does.
+    assert_eq!(total_fee(&signed_execution), 1_000 + 425 + TRANSFER_PUBLIC_SPEND + PRIORITY_FEE);
+    assert!(TRANSFER_PUBLIC_SPEND >= signed_execution_spend);
 }
 
 #[test]
