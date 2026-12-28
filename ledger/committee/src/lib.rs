@@ -132,6 +132,7 @@ impl<N: Network> Committee<N> {
         self.members.keys().any(|id| matches!(id, Identity::New(_)))
     }
 
+    /// Returns the number of validators in the committee.
     pub fn num_members(&self) -> usize {
         self.members.len()
     }

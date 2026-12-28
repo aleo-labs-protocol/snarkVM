@@ -7144,8 +7144,9 @@ fn test_builtin_first_transmission_and_mixed_quorum() -> Result<()> {
     let rng = &mut TestRng::fixed(40554);
     let crate::test_helpers::TestEnv { ledger, private_key, address, validators, .. } =
         crate::test_helpers::sample_test_env(rng);
-    let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+    let height = crate::test_helpers::identities_activation_height();
     let genesis = ledger.latest_hash();
+    let genesis_block = ledger.latest_block();
     crate::test_helpers::advance_to_height(&ledger, &validators, height - 1, rng);
     let payer = PrivateKey::new(rng)?;
     let payer_id = Identity::Old(Address::try_from(&payer)?);
@@ -7230,6 +7231,36 @@ fn test_builtin_first_transmission_and_mixed_quorum() -> Result<()> {
                 assert_eq!(cached.to_bytes_le()?, certificate.to_bytes_le()?);
                 cached.verify_signatures(ledger.genesis_block.hash())?;
             }
+
+            // A second ledger reaches the same state from the stored blocks, and keeps it over a restart.
+            let storage = StorageMode::new_test(None);
+            let replay = CurrentLedger::load(genesis_block.clone(), storage.clone())?;
+            for height in 1..=ledger.latest_height() {
+                let block = ledger.get_block(height)?;
+                replay.check_next_block(&block, rng)?;
+                replay.advance_to_next_block(&block)?;
+            }
+            #[cfg(feature = "rocks")]
+            let replay = {
+                drop(replay);
+                CurrentLedger::load(genesis_block, storage)?
+            };
+            assert_eq!(replay.latest_block().to_bytes_le()?, decoded.to_bytes_le()?);
+            assert_eq!(replay.latest_state_root(), ledger.latest_state_root());
+            assert_eq!(replay.latest_committee()?, ledger.latest_committee()?);
+            for certificate in dag.certificates() {
+                let committee = replay
+                    .get_committee_lookback_for_round(certificate.round())?
+                    .ok_or_else(|| anyhow!("Missing committee"))?;
+                assert_eq!(committee.id(), certificate.committee_id());
+                let stored =
+                    replay.get_batch_certificate(&certificate.id())?.ok_or_else(|| anyhow!("Missing certificate"))?;
+                assert_eq!(stored.to_bytes_le()?, certificate.to_bytes_le()?);
+                stored.verify_signatures(genesis)?;
+                let mut signers: std::collections::HashSet<_> = stored.signer_identities().collect();
+                signers.insert(stored.author_identity());
+                assert!(committee.is_quorum_threshold_reached(&signers));
+            }
             return Ok(());
         }
     }
@@ -7250,7 +7281,7 @@ fn test_builtin_public_transfers_on_local_ledger() -> Result<()> {
     let genesis = ledger.latest_block();
     let replay_storage = StorageMode::new_test(None);
     let replay = CurrentLedger::load(genesis.clone(), replay_storage.clone())?;
-    let activation = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+    let activation = crate::test_helpers::identities_activation_height();
     let credits = ProgramID::credits();
     let account = Identifier::from_str("account")?;
     let legacy_signer = Identity::Old(address);
@@ -7591,7 +7622,7 @@ fn test_validator_registration_and_replay() -> Result<()> {
     let restart_store = crate::test_helpers::CurrentConsensusStore::open(StorageMode::new_test(None))?;
     let restart_vm = VM::from(restart_store.clone())?;
     restart_vm.add_next_block(&genesis)?;
-    let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+    let height = crate::test_helpers::identities_activation_height();
     let advance = |transactions, rng: &mut TestRng| -> Result<_> {
         let block = ledger.prepare_advance_to_next_beacon_block_with_timestamp(
             &private_key,
@@ -7737,7 +7768,7 @@ fn test_identity_program_activation_and_replay() -> Result<()> {
     let rng = &mut TestRng::fixed(4054);
     let crate::test_helpers::TestEnv { ledger, private_key, .. } = crate::test_helpers::sample_test_env(rng);
     let replay = CurrentLedger::load(ledger.latest_block(), StorageMode::new_test(None))?;
-    let activation = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+    let activation = crate::test_helpers::identities_activation_height();
     let key = MlDsa65SigningKey::from_seed(&[42; 32]);
     let signer = IdentitySigningKey::MlDsa65(&key);
     let owner = ShortIdentity::from_signer(signer, ReceiveHash::from_digest([62; 64]));

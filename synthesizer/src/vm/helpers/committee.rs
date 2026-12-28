@@ -644,6 +644,128 @@ mod tests {
         Ok(())
     }
 
+    /// Compares the balances of a mixed committee with separate arithmetic over consecutive blocks.
+    #[test]
+    fn test_mixed_staking_rewards_match_independent_accounts() -> Result<()> {
+        use crate::vm::staking_rewards;
+        use rand::RngExt;
+        use snarkvm_ledger_committee::{MIN_DELEGATOR_STAKE, MIN_VALIDATOR_STAKE};
+
+        type N = console::network::MainnetV0;
+        const BLOCKS: u64 = 50;
+        const BLOCK_REWARD: u64 = 400_000_007;
+
+        /// The account of one staker. `validator` is the index of the validator that holds the bond.
+        struct Account {
+            identity: Identity<N>,
+            validator: usize,
+            stake: u128,
+        }
+
+        let rng = &mut TestRng::default();
+        let mut next_byte = 0;
+        let mut sample_identity = |is_short: bool, rng: &mut TestRng| {
+            next_byte += 1;
+            match is_short {
+                true => Identity::<N>::New(ShortIdentity::from_spend(
+                    &[next_byte; 64],
+                    console::account::ReceiveHash::ZERO_TAG,
+                )),
+                false => Identity::Old(Address::new(rng.random())),
+            }
+        };
+
+        // The kinds alternate, and the last validator holds more than a quarter of the stake.
+        let commissions = [0u8, 7, 33, 100, 50, 10];
+        let mut accounts = Vec::new();
+        for validator in 0..commissions.len() {
+            let stake = match validator + 1 == commissions.len() {
+                true => 6 * MIN_VALIDATOR_STAKE,
+                false => MIN_VALIDATOR_STAKE + rng.random_range(0..MIN_VALIDATOR_STAKE / 10),
+            };
+            accounts.push(Account {
+                identity: sample_identity(validator % 2 == 0, rng),
+                validator,
+                stake: stake.into(),
+            });
+        }
+        // Every validator has a delegator of each kind, and one of each kind below the delegator minimum.
+        for validator in 0..commissions.len() {
+            for is_short in [false, true] {
+                for stake in [rng.random_range(MIN_DELEGATOR_STAKE..MIN_VALIDATOR_STAKE / 10), MIN_DELEGATOR_STAKE - 1]
+                {
+                    accounts.push(Account { identity: sample_identity(is_short, rng), validator, stake: stake.into() });
+                }
+            }
+        }
+
+        let sum_for = |accounts: &[Account], validator: usize| -> u128 {
+            accounts.iter().filter(|account| account.validator == validator).map(|account| account.stake).sum()
+        };
+        let mut stakers = accounts
+            .iter()
+            .map(|account| {
+                Ok((account.identity, (accounts[account.validator].identity, u64::try_from(account.stake)?)))
+            })
+            .collect::<Result<IndexMap<_, _>>>()?;
+        let members = commissions.iter().enumerate().map(|(index, commission)| {
+            Ok((accounts[index].identity, (u64::try_from(sum_for(&accounts, index))?, true, *commission)))
+        });
+        let mut committee = Committee::<N>::new_typed(1, members.collect::<Result<_>>()?)?;
+
+        for block in 0..BLOCKS {
+            // Compute the next accounts from the rules alone.
+            let total: u128 = accounts.iter().map(|account| account.stake).sum();
+            let mut paid = 0;
+            for (validator, commission) in commissions.iter().enumerate() {
+                let validator_stake = sum_for(&accounts, validator);
+                if validator_stake > total / 4 {
+                    continue;
+                }
+                let percent = u128::from(*commission);
+                let delegated = validator_stake - accounts[validator].stake;
+                for (index, account) in accounts.iter_mut().enumerate() {
+                    if account.validator != validator {
+                        continue;
+                    }
+                    let share = u128::from(BLOCK_REWARD) * account.stake / total;
+                    let reward = match index == validator {
+                        true => share + u128::from(BLOCK_REWARD) * delegated / total * percent / 100,
+                        false if account.stake < u128::from(MIN_DELEGATOR_STAKE) => 0,
+                        false => share - share * percent / 100,
+                    };
+                    account.stake += reward;
+                    paid += reward;
+                }
+            }
+            assert!(paid > 0);
+
+            // Run the finalization steps, including the round trip through the mapping values.
+            let rewarded = staking_rewards(&stakers, &committee, BLOCK_REWARD);
+            let next_delegated = to_next_delegated(&rewarded);
+            let next_committee = to_next_committee(&committee, 2 * (block + 1) + 1, &next_delegated)?;
+            let (members, bonds, totals) =
+                to_next_committee_bonded_delegated_map(&next_committee, &rewarded, &next_delegated);
+            committee = committee_and_delegated_maps_into_committee(next_committee.starting_round(), members, totals)?;
+            stakers = bonded_map_into_stakers(bonds)?;
+            assert_eq!(committee, next_committee);
+            ensure_stakers_matches(&committee, &stakers)?;
+
+            // Each owner, each vote weight and the total supply agree.
+            assert_eq!(stakers.len(), accounts.len());
+            for account in &accounts {
+                let expected = (accounts[account.validator].identity, u64::try_from(account.stake)?);
+                assert_eq!(stakers[&account.identity], expected, "{} in block {block}", account.identity);
+            }
+            for validator in 0..commissions.len() {
+                let stake = committee.get_stake(accounts[validator].identity);
+                assert_eq!(u128::from(stake), sum_for(&accounts, validator));
+            }
+            assert_eq!(u128::from(committee.total_stake()), total + paid);
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "dev-network")]
     #[test]
     fn test_legacy_delegator_earns_commission_adjusted_short_identity_rewards() -> Result<()> {
