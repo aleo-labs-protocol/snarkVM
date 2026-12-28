@@ -222,7 +222,7 @@ fn unproven_transfer(env: &Env, index: usize, rng: &mut TestRng) -> Transaction<
         None,
     )
     .unwrap();
-    let consensus_version = CurrentNetwork::CONSENSUS_VERSION(env.height()).unwrap();
+    let consensus_version = CurrentNetwork::transaction_fee_version(env.height()).unwrap();
     let (cost, _) = execution_cost(env.vm.process(), &execution, consensus_version).unwrap();
     let fee = env.vm.authorize_fee_public(key, cost, 0, execution.to_execution_id().unwrap(), rng).unwrap();
     let fee = env.vm.execute_fee_authorization(fee, None, rng).unwrap();
@@ -2047,7 +2047,7 @@ fn test_disabled_execution_with_short_identity_is_aborted() {
             *transition.scm(),
         )
         .unwrap();
-        let execution = Execution::from([transition].into_iter(), execution.global_state_root(), None).unwrap();
+        let execution = Execution::from([transition].into_iter(), execution.inclusion_root(), None).unwrap();
         Transaction::from_execution(execution, transaction.fee_transition()).unwrap()
     };
     let unchanged = unproven_transfer(&env, 3, rng);
