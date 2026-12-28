@@ -37,17 +37,23 @@ use super::{
 };
 use crate::vm::SIGNED_EXECUTION_CONSENSUS_VERSION;
 
-use console::account::{IntentDomain, Signature};
+use console::{
+    account::{IntentDomain, ShortIdentity, Signature},
+    program::{Argument, Future},
+};
 use itertools::Itertools;
 use snarkvm_ledger_block::{
     BuiltinAction,
     BuiltinBody,
     Execution,
+    Input,
     MAX_PROTOCOL_VOTE_ENTRIES,
+    Output,
     ProofSwitchVote,
     ProtocolVote,
     Rejected,
     SignedBuiltin,
+    Transition,
 };
 use snarkvm_ledger_committee::{MIN_DELEGATOR_STAKE, MIN_VALIDATOR_STAKE};
 use snarkvm_synthesizer_process::aleo_protocol_controls::{
@@ -1933,4 +1939,51 @@ fn test_protocol_vote_unpayable_fee_aborted() {
     let rejected = ConfirmedTransaction::rejected_builtin(0, unpayable, vec![fee_debit]).unwrap();
     let [check_error, add_error] = assert_block_refused(&env, vec![rejected], rng);
     assert!(!check_error.is_empty() && !add_error.is_empty());
+}
+
+/// While proofs are disabled, an execution that carries a short identity in a public input or in a future argument
+/// is aborted, so that no block stores it. The identity replaces a value of the execution. A value is not part of
+/// the transition ID, so the signed fee stays valid.
+#[test]
+#[ignore = "slow"]
+fn test_disabled_execution_with_short_identity_is_aborted() {
+    let rng = &mut TestRng::default();
+    let env = env_at_activation(rng);
+    env.advance_to(first_signed_fee_height(), rng);
+    write_window(&env, ProofSystem::Varuna.control_key(), FreezeWindow { start: env.height() + 1, end: u32::MAX });
+
+    let identity = Plaintext::from(Literal::from_str(&ShortIdentity::try_from([1; 65]).unwrap().to_string()).unwrap());
+    let with_values = |transaction: &Transaction<CurrentNetwork>, input: bool| {
+        let execution = transaction.execution().unwrap();
+        let transition = execution.peek().unwrap();
+        let mut inputs = transition.inputs().to_vec();
+        let mut outputs = transition.outputs().to_vec();
+        if input {
+            let Input::Public(_, value) = &mut inputs[0] else { panic!("Expected a public input") };
+            *value = Some(identity.clone());
+        } else {
+            let Some(Output::Future(_, value)) = outputs.last_mut() else { panic!("Expected a future output") };
+            let arguments = vec![Argument::Plaintext(identity.clone())];
+            *value = Some(Future::new(*transition.program_id(), *transition.function_name(), arguments));
+        }
+        let transition = Transition::new(
+            *transition.program_id(),
+            *transition.function_name(),
+            inputs,
+            outputs,
+            *transition.tpk(),
+            *transition.tcm(),
+            *transition.scm(),
+        )
+        .unwrap();
+        let execution = Execution::from([transition].into_iter(), execution.global_state_root(), None).unwrap();
+        Transaction::from_execution(execution, transaction.fee_transition()).unwrap()
+    };
+    let unchanged = unproven_transfer(&env, 3, rng);
+    let input = with_values(&unproven_transfer(&env, 0, rng), true);
+    let future = with_values(&unproven_transfer(&env, 1, rng), false);
+    let block = env.add_block(&[unchanged.clone(), input.clone(), future.clone()], rng);
+    assert_eq!(outcome(&block, &unchanged), "rejected");
+    assert_eq!(outcome(&block, &input), "aborted");
+    assert_eq!(outcome(&block, &future), "aborted");
 }

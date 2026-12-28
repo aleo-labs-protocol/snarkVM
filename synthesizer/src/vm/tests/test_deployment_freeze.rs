@@ -31,7 +31,7 @@
 
 use super::*;
 
-use console::account::{Signature, ViewKey};
+use console::account::{ShortIdentity, Signature, ViewKey};
 use snarkvm_ledger_block::{
     BuiltinAction,
     BuiltinBody,
@@ -2001,4 +2001,48 @@ fn test_deployment_freeze_vote_matches_submit_votes() {
     assert_eq!(outcome(&block, &renewal), "accepted");
     assert_eq!(env.freeze_value(), Some(FreezeWindow { start: 10, end: height + 200 }));
     assert_eq!(env.nonce(), 4);
+}
+
+/// Before `IDENTITY_CONSENSUS_VERSION`, a frozen deployment whose program contains a short identity is aborted, so
+/// that no block stores its program. From that version, it is rejected and pays its fee.
+#[test]
+#[ignore = "slow"]
+fn test_frozen_deployment_with_short_identity() {
+    let rng = &mut TestRng::default();
+    let env = env_at_activation(rng);
+    let activation_height = CurrentNetwork::CONSENSUS_HEIGHT(IDENTITY_CONSENSUS_VERSION).unwrap();
+    env.write_freeze(env.height() + 1, activation_height + 10);
+    env.advance_to(activation_height - 2, rng);
+
+    let identity = ShortIdentity::try_from([1; 65]).unwrap();
+    let mut deploy = |name: &str| {
+        let program = Program::from_str(&format!(
+            r"
+program {name}.aleo;
+
+function check:
+    input r0 as address.public;
+    async check r0 into r1;
+    output r1 as {name}.aleo/check.future;
+
+finalize check:
+    input r0 as address.public;
+    assert.neq r0 {identity};
+
+constructor:
+    assert.eq true true;
+"
+        ))
+        .unwrap();
+        let deployment = sample_vm().process().deploy::<CurrentAleo, _>(&program, rng).unwrap();
+        env.deploy_with(0, deployment, |frozen_min| frozen_min, rng)
+    };
+    let before = deploy("identity_before");
+    let after = deploy("identity_after");
+
+    for (transaction, expected) in [(before, "aborted"), (after, "rejected")] {
+        let block = env.add_block(std::slice::from_ref(&transaction), rng);
+        assert_eq!(outcome(&block, &transaction), expected, "height {}", block.height());
+    }
+    assert_eq!(env.height(), activation_height);
 }
