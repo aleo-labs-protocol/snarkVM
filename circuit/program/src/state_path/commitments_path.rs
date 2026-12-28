@@ -166,7 +166,7 @@ pub fn verify_commitments_path<A: Aleo>(
 /// the walk can give `hash_node`, and not only for unique bits: a node hash must fix its two children as field
 /// elements. A hash that is collision resistant on bit strings has this property. A hash that is collision
 /// resistant only on the unique bits of field elements does not.
-pub fn verify_commitments_path_with_hashes<A: Aleo>(
+fn verify_commitments_path_with_hashes<A: Aleo>(
     path: &CommitmentsPath<A>,
     commitments_root: &Field<A>,
     local_commitments_root: &Field<A>,
