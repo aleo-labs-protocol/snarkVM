@@ -696,6 +696,11 @@ pub(crate) mod test_helpers {
     #[cfg(feature = "rocks")]
     pub(crate) type LedgerType = snarkvm_ledger_store::helpers::rocksdb::ConsensusDB<CurrentNetwork>;
 
+    /// Returns the first height at which short identities are active.
+    pub(crate) fn identities_activation_height() -> u32 {
+        (0..=u32::MAX).find(|height| CurrentNetwork::identities_active(*height)).unwrap()
+    }
+
     /// Samples a new finalize state.
     pub(crate) fn sample_finalize_state(block_height: u32) -> FinalizeGlobalState {
         FinalizeGlobalState::from(block_height as u64, block_height, None, [0u8; 32], None, None)

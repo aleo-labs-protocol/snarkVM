@@ -807,7 +807,7 @@ mod fixtures {
             };
             use snarkvm_synthesizer_program::StackTrait;
 
-            let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+            let height = crate::vm::test_helpers::identities_activation_height();
             let (vm, _) = staking_vm()?;
             for op in ["lt", "lte", "gt", "gte"] {
                 let invalid = Program::from_str(&format!(
@@ -998,7 +998,7 @@ mod fixtures {
 
         fn staking_vm() -> Result<(TestVm, u32)> {
             let vm = TestVm::from(ConsensusStore::open(StorageMode::new_test(None))?)?;
-            let staking = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+            let staking = crate::vm::test_helpers::identities_activation_height();
             Ok((vm, staking))
         }
 
@@ -1085,7 +1085,7 @@ mod fixtures {
 
         fn legacy_delegation_vm() -> Result<(TestVm, u32, TestSigner, TestSigner)> {
             let (vm, _) = staking_vm()?;
-            let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+            let height = crate::vm::test_helpers::identities_activation_height();
             let validator = TestSigner::p521(41)?;
             let validator_withdrawal = TestSigner::ml_dsa(41);
             for signer in [&validator, &validator_withdrawal] {
@@ -1162,7 +1162,7 @@ mod fixtures {
             let state = TestStake::new(vm.finalize_store())?;
             let deposit = IntentAction::bond_public(Identity::New(validator_address), owner, MIN_DELEGATOR_STAKE);
 
-            assert_eq!(height, CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?);
+            assert_eq!(height, crate::vm::test_helpers::identities_activation_height());
             let opening_balance = balance(&vm, owner)?;
             assert!(execute(&vm, height - 1, &staker, deposit.clone()).is_err());
             assert_eq!(balance(&vm, owner)?, opening_balance);
@@ -1910,7 +1910,7 @@ mod fixtures {
         #[test]
         fn test_v25_all_transfer_directions() -> Result<()> {
             let (vm, _, validator, other) = legacy_delegation_vm()?;
-            let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+            let height = crate::vm::test_helpers::identities_activation_height();
             let legacy = TestSigner::legacy(45)?;
             fund(&vm, &legacy)?;
             let recipient = legacy.builtin_address()?;
@@ -1932,7 +1932,7 @@ mod fixtures {
         #[test]
         fn test_native_staking_preserves_m1_transfer_finalization() -> Result<()> {
             let (vm, _) = staking_vm()?;
-            let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+            let height = crate::vm::test_helpers::identities_activation_height();
             let rng = &mut TestRng::fixed(120);
             let legacy_key = PrivateKey::<CurrentNetwork>::new(rng)?;
             let legacy = Address::try_from(&legacy_key)?;

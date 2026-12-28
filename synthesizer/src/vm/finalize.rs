@@ -2981,7 +2981,7 @@ finalize transfer_public:
         use snarkvm_ledger_block::{Identity, IntentAction, IntentBody, SignedIntent};
 
         let rng = &mut TestRng::fixed(240);
-        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        let height = crate::vm::test_helpers::identities_activation_height();
         let cap = consensus_config_value!(CurrentNetwork, MAX_CERTIFICATES, height).context("Missing committee cap")?;
         let legacy = ProgramID::credits();
         let metadata = "metadata".parse()?;
@@ -2998,7 +2998,8 @@ finalize transfer_public:
 
         for delegation in [false, true] {
             let prepare_vm = |rng: &mut TestRng| -> Result<VM<CurrentNetwork, LedgerType>> {
-                let vm = test_helpers::sample_vm_with_genesis_block();
+                // The fixed seed gives both VMs the same blocks, so both know the state root of the transactions.
+                let vm = test_helpers::sample_vm_at_height(height - 1, &mut TestRng::fixed(241));
                 let store = vm.finalize_store();
                 let balance = Value::from(Plaintext::from(Literal::U64(U64::new(2 * MIN_VALIDATOR_STAKE))));
                 store.update_key_value(
@@ -3124,7 +3125,7 @@ finalize transfer_public:
         use snarkvm_ledger_block::{Identity, IntentAction, IntentBody, SignedIntent};
 
         let rng = &mut TestRng::fixed(1200);
-        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        let height = crate::vm::test_helpers::identities_activation_height();
         let legacy = ProgramID::credits();
         let account = "account".parse()?;
         let bonded = "bonded".parse()?;
@@ -3139,7 +3140,7 @@ finalize transfer_public:
         let native_staker_key = Plaintext::from(Identity::Old(staker));
 
         for delegate in [false, true] {
-            let vm = test_helpers::sample_vm_with_genesis_block();
+            let vm = test_helpers::sample_vm_at_height(height - 1, rng);
             let store = vm.finalize_store();
             let balance = Value::from(Literal::U64(U64::new(2 * MIN_VALIDATOR_STAKE)));
             store.update_key_value(legacy, account, legacy_staker_key.clone(), balance.clone())?;

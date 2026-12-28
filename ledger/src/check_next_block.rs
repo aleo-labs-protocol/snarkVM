@@ -585,7 +585,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             cfg_iter!(certificates).try_for_each(|certificate| -> Result<(), CheckBlockError<N>> {
                 if uses_typed_committee || certificate.genesis_hash().is_some() {
                     if !N::identities_active(block.height()) {
-                        return Err(anyhow!("Typed certificates require V25").into());
+                        return Err(anyhow!("Typed certificates are not active at this height").into());
                     }
                     Self::check_certificate_committee(certificate, &committee_lookback, genesis)
                 } else {

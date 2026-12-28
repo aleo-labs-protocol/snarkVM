@@ -120,6 +120,12 @@ pub fn sample_funded_test_env(version: ConsensusVersion, rng: &mut (impl Rng + C
     TestEnv { ledger, private_key, validators, view_key, address }
 }
 
+/// Returns the first height at which short identities are active.
+#[cfg(feature = "dev-network")]
+pub fn identities_activation_height() -> u32 {
+    (0..=u32::MAX).find(|height| CurrentNetwork::identities_active(*height)).unwrap()
+}
+
 /// Adds empty quorum blocks to `ledger` until its latest height is `height`.
 pub fn advance_to_height(
     ledger: &CurrentLedger,
