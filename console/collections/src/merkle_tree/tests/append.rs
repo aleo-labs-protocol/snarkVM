@@ -684,6 +684,45 @@ fn test_append_root_of_many_leaves_across_a_power_of_two() -> Result<()> {
     Ok(())
 }
 
+/// Ensures the root across a power of two is the root of the larger tree with the BHP hashers.
+#[test]
+fn test_append_root_across_a_power_of_two_with_bhp() -> Result<()> {
+    type LH = BHP1024<CurrentEnvironment>;
+    type PH = BHP512<CurrentEnvironment>;
+
+    let rng = &mut TestRng::default();
+    let (lh, ph) = (LH::setup("AleoMerkleTreeTest0")?, PH::setup("AleoMerkleTreeTest1")?);
+    let leaves = (0..20).map(|_| Field::<CurrentEnvironment>::rand(rng).to_bits_le()).collect::<Vec<Vec<bool>>>();
+    let new = |n: usize| MerkleTree::<CurrentEnvironment, LH, PH, 32>::new(&lh, &ph, &leaves[..n]);
+
+    for (old, total) in [(1, 3), (2, 5), (3, 5), (3, 9), (4, 6), (5, 20), (8, 17)] {
+        assert_eq!(new(old)?.append_root(&leaves[old..total])?, *new(total)?.root(), "old={old}, total={total}");
+    }
+    Ok(())
+}
+
+/// Ensures the root across a power of two is the root of the larger tree after a removal or an update.
+#[test]
+fn test_append_root_across_a_power_of_two_on_a_changed_tree() -> Result<()> {
+    let (lh, ph, leaves) = poseidon_setup(&mut TestRng::default())?;
+    let new = |leaves: &[PoseidonLeaf]| PoseidonTree::new(&lh, &ph, leaves);
+
+    // A removal within the capacity of the tree, and one that halves it.
+    for (removed, total) in [(4, 12), (6, 9), (6, 5)] {
+        let mut tree = new(&leaves[..9])?;
+        tree.remove_last_n(removed)?;
+        let old = 9 - removed;
+        assert_eq!(tree.append_root(&leaves[old..total])?, *new(&leaves[..total])?.root(), "removed={removed}");
+    }
+
+    let mut tree = new(&leaves[..5])?;
+    tree.update(1, &leaves[30])?;
+    let mut expected = leaves[..11].to_vec();
+    expected[1] = leaves[30].clone();
+    assert_eq!(tree.append_root(&leaves[5..11])?, *new(&expected)?.root());
+    Ok(())
+}
+
 #[test]
 fn test_append_if_matches() -> Result<()> {
     let (lh, ph, leaves) = poseidon_setup(&mut TestRng::default())?;

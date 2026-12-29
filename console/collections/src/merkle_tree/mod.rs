@@ -437,17 +437,11 @@ impl<E: Environment, LH: LeafHash<Hash = PH::Hash>, PH: PathHash<Hash = Field<E>
         let (fill, beyond) = new_leaves.split_at(capacity - self.number_of_leaves);
         let filled_root = match fill.is_empty() {
             true => self.tree[0],
-            false => {
-                let num_nodes = capacity - 1;
-                let leaf_hashes = self.leaf_hasher.hash_leaves(fill)?;
-                let start = num_nodes + self.number_of_leaves;
-                let old_depth = tree_depth::<DEPTH>(num_nodes + capacity)?;
-                let (_, mut updates) = self.path_updates((start..).zip(leaf_hashes).collect(), old_depth)?;
-                match updates.find(|(index, _)| *index == 0) {
-                    Some((_, hash)) => hash,
-                    None => bail!("Failed to compute the root of the filled Merkle tree"),
-                }
-            }
+            // The leaves end at the old capacity, so they append in place.
+            false => match self.in_place_append(fill)?.and_then(|(_, mut updates)| updates.find(|(i, _)| *i == 0)) {
+                Some((_, hash)) => hash,
+                None => bail!("Failed to compute the root of the filled Merkle tree"),
+            },
         };
 
         // Hashes one level of nodes into their parents; a node without a right sibling takes `empty`.
