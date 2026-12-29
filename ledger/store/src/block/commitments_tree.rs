@@ -66,8 +66,9 @@
 //! commitments root in the latest header, if that header has one; a store without blocks or entries is
 //! *ready* too. Otherwise it enters *behind*. If the watermark does not match, or the tree fails to
 //! rebuild or to match, the open first removes the watermark, so that the steps clear the maps and build
-//! them again. A secondary instance writes nothing, and its steps fail: it is *ready* only if it opens
-//! over checked maps that reach the latest block.
+//! them again. A failed read of the latest header says nothing about the maps: the open then fails, and
+//! writes nothing. A secondary instance writes nothing, and its steps fail: it is *ready* only if it
+//! opens over checked maps that reach the latest block.
 //!
 //! A stored watermark that does not parse, of another length, as one without the byte of the mark, or
 //! with a mark that is neither 0 nor 1, says nothing about the maps. It is no error of the open: the open removes it as a watermark that
@@ -616,6 +617,9 @@ pub(super) fn find_commitment_leaf_index<N: Network, B: BlockStorage<N>>(
 /// the watermark, so that the steps clear the maps and build them again. If the watermark is checked and
 /// below the latest block, a `writable` store removes its mark.
 ///
+/// Fails, and writes nothing, if the read of the latest header fails. A header the storage does not hold
+/// counts as one with another commitments root.
+///
 /// `latest_height` is the tip of the block tree. If the watermark is above it, and storage holds the
 /// watermark's block, the block tree is not the tree of the stored blocks, and the open writes nothing.
 ///
@@ -700,8 +704,13 @@ fn open_commitments_tree_with_cache<N: Network, B: BlockStorage<N>>(
         }
         return Ok(None);
     }
+    // A header that fails to read says nothing about the maps: the open fails, and the watermark stays.
+    let header = storage.get_block_header(&watermark.block_hash)?;
     let check_header = |tree: CommitmentsTree<N>| {
-        check_header_commitments_root(&get_header_at(storage, watermark.height)?, *tree.root())?;
+        let Some(header) = &header else {
+            bail!("Missing header for block {} ('{}')", watermark.height, watermark.block_hash);
+        };
+        check_header_commitments_root(header, *tree.root())?;
         Ok(tree)
     };
     // A cache file that fails a check is not an error: the tree is rebuilt from the leaf map instead.
@@ -5578,5 +5587,84 @@ mod tests {
         // The primary's files are as they were, and the secondary's directory has none.
         assert_eq!(files(primary.path()), cached);
         assert_eq!(files(secondary.path()), [None, None]);
+    }
+
+    /// Ensures a failed read of the latest header fails the open, of a store that can write and of a
+    /// secondary instance, and writes nothing. Once the header reads again, the store opens ready over the
+    /// same maps.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_failed_header_read_keeps_the_commitments_watermark() {
+        use crate::helpers::rocksdb::{BlockMap, DataMap, Database, MapID, RocksDB};
+
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain_with_roots(rng);
+        // The open of a store reads its latest block before the tree, unless that block is genesis.
+        for stored in [1, blocks.len()] {
+            let tip = &blocks[stored - 1];
+            let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir().unwrap())));
+            let store = open_rocks(&storage_mode, Some(ANCHOR_HEIGHT)).unwrap();
+            for block in &blocks[..stored] {
+                store.insert(block).unwrap();
+            }
+            let before = snapshot(&store);
+            let storage = store.storage.clone();
+            drop(store);
+            let open = |writable| open_commitments_tree(&storage, Some(tip.height()), Some(ANCHOR_HEIGHT), writable);
+
+            // A value that is no header, under the key of the latest header.
+            let values: DataMap<<CurrentNetwork as Network>::BlockHash, u8> =
+                RocksDB::open_map(CurrentNetwork::ID, storage_mode.clone(), MapID::Block(BlockMap::Header)).unwrap();
+            values.insert(tip.hash(), 0).unwrap();
+            let read_error = storage.get_block_header(&tip.hash()).unwrap_err().to_string();
+            for writable in [true, false] {
+                assert_eq!(open(writable).err().unwrap().to_string(), read_error, "{stored} blocks");
+                assert_eq!(maps(&storage), before.maps, "{stored} blocks");
+            }
+            if stored == 1 {
+                let error = open_rocks(&storage_mode, Some(ANCHOR_HEIGHT)).err().unwrap().to_string();
+                assert_eq!(error, read_error);
+                assert_eq!(maps(&storage), before.maps);
+            }
+
+            storage.header_map().insert(tip.hash(), *tip.header()).unwrap();
+            let store = open_rocks(&storage_mode, Some(ANCHOR_HEIGHT)).unwrap();
+            assert_eq!(snapshot(&store), before, "{stored} blocks");
+        }
+    }
+
+    /// Checks that the open of a store that can write removes the watermark if the storage holds no header
+    /// for the latest block, and that the open of a secondary instance fails and writes nothing.
+    fn check_missing_header_removes_the_watermark<B: BlockStorage<CurrentNetwork>>(
+        store: BlockStore<CurrentNetwork, B>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain_with_roots(rng);
+        let tip = blocks.last().unwrap();
+        for block in &blocks {
+            store.insert(block).unwrap();
+        }
+        let before = maps(&store.storage);
+        store.storage.header_map().remove(&tip.hash()).unwrap();
+        let open = |writable| open_commitments_tree(&store.storage, Some(tip.height()), Some(ANCHOR_HEIGHT), writable);
+
+        let error = open(false).err().unwrap().to_string();
+        assert!(error.contains("Missing header for block"), "{error}");
+        assert_eq!(maps(&store.storage), before);
+        assert!(open(true).unwrap().is_none());
+        assert_eq!(maps(&store.storage), Maps { watermark: None, ..before });
+    }
+
+    /// Ensures a missing latest header makes the open remove the watermark, with in-memory storage.
+    #[test]
+    fn test_missing_header_removes_the_watermark() {
+        check_missing_header_removes_the_watermark(open_memory(Some(ANCHOR_HEIGHT)));
+    }
+
+    /// Ensures a missing latest header makes the open remove the watermark, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_missing_header_removes_the_watermark_rocksdb() {
+        check_missing_header_removes_the_watermark(open_fresh_rocks());
     }
 }
