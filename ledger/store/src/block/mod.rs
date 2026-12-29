@@ -24,11 +24,13 @@ mod commitments_tree;
 pub(crate) use commitments_tree::CommitmentsMapsWrite;
 use commitments_tree::{
     BuildingTree,
+    UpgradeLeafIndex,
     check_header_commitments_root,
     commitment_leaves,
     insert_block_commitments,
     open_commitments_tree,
     remove_block_commitments,
+    upgrade_leaf_index,
 };
 pub use commitments_tree::{
     CommitmentsTreeError,
@@ -1757,6 +1759,8 @@ pub struct BlockStore<N: Network, B: BlockStorage<N>> {
     prepared_roots: Arc<Mutex<Option<PreparedRoots<N>>>>,
     /// The first height whose record commitments root is an anchor, see [`commitments_anchor_height`].
     commitments_anchor_height: Option<u32>,
+    /// The upgrade leaf index of the network, or `None` if it has none, see `commitments_tree::upgrade_leaf_index`.
+    upgrade_leaf_index: Option<UpgradeLeafIndex>,
     /// The record commitments tree that `advance_commitments_tree` builds while the tree is behind. The lock
     /// lets one step run at a time.
     commitments_step: Arc<Mutex<Option<BuildingTree<N>>>>,
@@ -1860,6 +1864,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             trees: Arc::new(RwLock::new(Trees { block: tree, commitments, removal_epoch: 0 })),
             prepared_roots: Arc::new(Mutex::new(None)),
             commitments_anchor_height,
+            upgrade_leaf_index: upgrade_leaf_index::<N>()?,
             commitments_step: Default::default(),
             #[cfg(test)]
             commitments_size_checks: Default::default(),
