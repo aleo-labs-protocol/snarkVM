@@ -1758,6 +1758,16 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let transaction_spend_limit =
             consensus_config_value_by_version!(N, TRANSACTION_SPEND_LIMIT, consensus_version).unwrap();
 
+        // The IDs that more than one signed candidate has. The ID of a signed transaction does not cover its
+        // signature, and an unchecked read trusts the ID, so a candidate can have the ID of another transaction.
+        let mut intent_ids = HashSet::new();
+        let repeated_intent_ids: HashSet<_> = transactions
+            .iter()
+            .filter(|transaction| transaction.intent_header().is_some())
+            .map(|transaction| transaction.id())
+            .filter(|id| !intent_ids.insert(*id))
+            .collect();
+
         // Abort duplicate, overspending, invalid, or disallowed transactions before verification.
         for transaction in transactions.iter() {
             match self.should_abort_transaction(
@@ -1781,6 +1791,17 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 }
                 // An execution while proofs are disabled is tracked as any execution is.
                 ShouldAbortResult::RejectUnverified | ShouldAbortResult::Finalize(_) => {
+                    // A signed candidate with a repeated ID is tracked only if it is the transaction that the
+                    // ID names, with a signature that verifies. Otherwise it is aborted here, so that it does
+                    // not make a later candidate with the same ID a duplicate. The verification below would
+                    // abort it too, but only after its ID is tracked. That verification checks every candidate
+                    // that is tracked, so a candidate with an ID of its own needs no check here.
+                    if repeated_intent_ids.contains(&transaction.id())
+                        && let Err(error) = Self::check_intent_id_and_signature(transaction)
+                    {
+                        aborted_transactions.push((*transaction, error.to_string()));
+                        continue;
+                    }
                     // Track the accepted transaction details.
                     candidate_transaction_details.record_transaction(transaction);
                     // Mark the transaction ready to verify.

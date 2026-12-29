@@ -257,6 +257,49 @@ impl Env {
         self.add_built_block(self.next_block(transactions, rng), rng)
     }
 
+    /// Returns an env on a new VM that holds the blocks of this env, added in order.
+    pub(super) fn copy(&self, rng: &mut TestRng) -> Self {
+        let copy = Self::new(rng);
+        let block_store = self.vm.block_store();
+        for height in 1..=self.height() {
+            let hash = block_store.get_block_hash(height).unwrap().unwrap();
+            copy.vm.add_next_block(&block_store.get_block(&hash).unwrap().unwrap()).unwrap();
+        }
+        assert_eq!(copy.vm.block_store().current_state_root(), block_store.current_state_root());
+        copy
+    }
+
+    /// Builds the next block from `candidates` and adds it, as `add_block` does. A copy of this env at
+    /// the previous block then checks the block with `check_speculate`, computes the finalize root
+    /// of its header, adds it, and holds the same finalize state and state root.
+    pub(super) fn add_block_and_replay(
+        &self,
+        candidates: &[Transaction<CurrentNetwork>],
+        rng: &mut TestRng,
+    ) -> Block<CurrentNetwork> {
+        let replica = self.copy(rng);
+        let block = self.add_block(candidates, rng);
+        let operations = replica
+            .vm
+            .check_speculate(
+                replica.next_state(),
+                CurrentNetwork::BLOCK_TIME as i64,
+                block.ratifications(),
+                block.solutions(),
+                block.transactions(),
+                rng,
+            )
+            .unwrap();
+        assert_eq!(block.transactions().to_finalize_root(operations).unwrap(), block.header().finalize_root());
+        replica.vm.add_next_block(&block).unwrap();
+        assert_eq!(
+            replica.vm.finalize_store().get_checksum_confirmed().unwrap(),
+            self.vm.finalize_store().get_checksum_confirmed().unwrap()
+        );
+        assert_eq!(replica.vm.block_store().current_state_root(), self.vm.block_store().current_state_root());
+        block
+    }
+
     /// Builds the next block with `next_block_unverified` and adds it without `check_speculate`, which
     /// verifies the proof of every accepted execution. This serves for blocks that accept unproven
     /// submissions: those tests check what finalize does, and the proven path and the block checker
