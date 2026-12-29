@@ -2055,18 +2055,6 @@ fn test_deployment_freeze_vote_matches_submit_votes() {
     assert_eq!(env.nonce(), 4);
 }
 
-/// Returns an env on a new VM that holds the blocks of `env`, added in order.
-fn copy_of(env: &Env, rng: &mut TestRng) -> Env {
-    let copy = Env::new(rng);
-    let block_store = env.vm.block_store();
-    for height in 1..=env.height() {
-        let hash = block_store.get_block_hash(height).unwrap().unwrap();
-        copy.vm.add_next_block(&block_store.get_block(&hash).unwrap().unwrap()).unwrap();
-    }
-    assert_eq!(copy.vm.block_store().current_state_root(), block_store.current_state_root());
-    copy
-}
-
 /// Block 28 accepts a submission and a built-in vote, and both read and write `freeze[0u8]` and
 /// `nonce[0u8]`. One freeze vote, signed once by a quorum, is in block 28 in both forms, each from
 /// its own submitter, in one order and in the other. The first form passes: it writes the window
@@ -2109,11 +2097,12 @@ fn test_deployment_freeze_vote_and_submission_in_one_block() {
     let mut final_states = Vec::with_capacity(2);
     for (first, second) in [(&submission, &builtin), (&builtin, &submission)] {
         let case = if first.is_builtin() { "the built-in vote first" } else { "the submission first" };
-        let (env, replica) = (copy_of(base, rng), copy_of(base, rng));
+        let env = base.copy(rng);
         let (_, _, balances_before, _) = state(&env);
         assert_eq!((env.freeze_value(), env.nonce()), (None, 0), "{case}");
 
-        let block = env.add_block(&[first.clone(), second.clone()], rng);
+        // A second VM checks the block, computes the finalize root of its header, and reaches the same state.
+        let block = env.add_block_and_replay(&[first.clone(), second.clone()], rng);
         assert_eq!(block.height(), 28, "{case}");
         assert!(block.aborted_transaction_ids().is_empty(), "{case}");
         assert_eq!(block.transactions().len(), 2, "{case}");
@@ -2125,27 +2114,6 @@ fn test_deployment_freeze_vote_and_submission_in_one_block() {
         let (freeze, nonce, balances, _) = state(&env);
         assert_eq!((freeze, nonce), (Some(window), 1), "{case}");
         assert_eq!(balances, [balances_before[0] - fees[0], balances_before[1] - fees[1]], "{case}");
-
-        // A second VM checks the block, computes the finalize root of its header, and reaches the same state.
-        let operations = replica
-            .vm
-            .check_speculate(
-                replica.next_state(),
-                CurrentNetwork::BLOCK_TIME as i64,
-                block.ratifications(),
-                block.solutions(),
-                block.transactions(),
-                rng,
-            )
-            .unwrap();
-        assert_eq!(
-            block.transactions().to_finalize_root(operations).unwrap(),
-            block.header().finalize_root(),
-            "{case}"
-        );
-        replica.vm.add_next_block(&block).unwrap();
-        assert_eq!(state(&replica), state(&env), "{case}");
-        assert_eq!(replica.vm.block_store().current_state_root(), env.vm.block_store().current_state_root(), "{case}");
         final_states.push(state(&env));
     }
     assert_eq!(final_states[0], final_states[1]);
