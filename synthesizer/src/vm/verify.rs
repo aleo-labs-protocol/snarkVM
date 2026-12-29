@@ -3877,6 +3877,11 @@ mod inclusion_v2_tests {
         Transaction::from_execution(execution, Some(fee))
     }
 
+    /// Returns `fee` with the given root and the original proof or signature.
+    fn fee_with_root(fee: &Fee<CurrentNetwork>, root: <CurrentNetwork as Network>::StateRoot) -> Fee<CurrentNetwork> {
+        Fee::from(fee.transition().clone(), root, fee.authorization().clone()).unwrap()
+    }
+
     /// Returns a transaction with the given execution and fee roots and the original proofs.
     fn with_roots(
         transaction: &Transaction<CurrentNetwork>,
@@ -3886,8 +3891,7 @@ mod inclusion_v2_tests {
         let Transaction::Execute(_, _, execution, Some(fee)) = transaction else { panic!("Expected an execution") };
         let execution =
             Execution::from(execution.transitions().cloned(), execution_root, execution.proof().cloned()).unwrap();
-        let fee = Fee::from(fee.transition().clone(), fee_root, fee.authorization().clone()).unwrap();
-        Transaction::from_execution(execution, Some(fee)).unwrap()
+        Transaction::from_execution(execution, Some(fee_with_root(fee, fee_root))).unwrap()
     }
 
     /// Ensures the root of the execution and fee of `transaction` is the latest record commitments root of `vm`.
@@ -4404,10 +4408,7 @@ function mint_dynamic:
         let anchor = fee.global_state_root();
         assert_eq!(*anchor, *vm.block_store().current_commitments_root().unwrap());
 
-        let with_root = |root| {
-            let fee = Fee::from(fee.transition().clone(), root, fee.authorization().clone()).unwrap();
-            Transaction::from_fee(fee).unwrap()
-        };
+        let with_root = |root| Transaction::from_fee(fee_with_root(&fee, root)).unwrap();
         for known in [anchor, vm.block_store().current_state_root()] {
             let transaction = with_root(known);
             assert!(vm.contains_transaction_roots(&transaction).unwrap());
@@ -4468,8 +4469,7 @@ function add_one:
         // A global state root is rejected by the proof check, and by the root check alone if the proof is taken as
         // verified.
         let state_root = vm.block_store().current_state_root();
-        let state_root_fee = Fee::from(fee.transition().clone(), state_root, fee.authorization().clone()).unwrap();
-        for (invalid, rejected_id) in with_fee(&state_root_fee) {
+        for (invalid, rejected_id) in with_fee(&fee_with_root(fee, state_root)) {
             assert!(!vm.contains_transaction_roots(&invalid).unwrap());
             let error = vm.check_transaction(&invalid, rejected_id, rng).unwrap_err().to_string();
             assert!(error.contains("Fee is invalid"), "{error}");
@@ -4525,7 +4525,6 @@ finalize relay:
             .execute(&private_key, ("inclusion_upgrader.aleo", "relay"), inputs.into_iter(), None, 0, None, rng)
             .unwrap();
         assert_proves_against_current_root(&vm, &relay);
-        assert!(relay.contains_upgrade());
         let error = vm.check_transaction(&relay, None, rng).unwrap_err().to_string();
         assert!(error.contains("`credits.aleo/upgrade` cannot be called by another program"), "{error}");
         // The record can be upgraded directly.

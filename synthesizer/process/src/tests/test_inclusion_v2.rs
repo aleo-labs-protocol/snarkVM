@@ -576,7 +576,7 @@ function spend: input r0 as coin.record; add r0.amount 0u64 into r1; output r1 a
 
 /// Returns the output of `future`, which must complete without waiting, as a future over a `StaticQuery` does.
 #[cfg(feature = "async")]
-fn poll_ready<F: std::future::Future>(future: F) -> F::Output {
+fn poll_ready<F: Future>(future: F) -> F::Output {
     use std::task::{Context, Poll, Waker};
 
     match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
@@ -611,10 +611,9 @@ fn test_prepare_async_selects_inclusion_v2() -> Result<()> {
     let (query, root) = sample_query(&global, 4, 6, upgrade_leaf_index, rng)?;
     let (commitments_root, paths) = snarkvm_ledger_query::QueryTrait::get_commitment_paths(&query, &global)?;
     let query_at = |height| {
-        let paths = global.iter().copied().zip_eq(paths.iter().cloned()).collect();
         StaticQuery::new(height, Default::default(), HashMap::new()).with_commitments(
             commitments_root,
-            paths,
+            HashMap::from([(global[0], paths[0].clone())]),
             upgrade_leaf_index,
         )
     };
