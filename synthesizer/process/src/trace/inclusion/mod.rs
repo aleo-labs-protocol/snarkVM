@@ -337,36 +337,34 @@ impl<N: Network> Inclusion<N> {
             // Iterate through the inputs.
             let mut local_commitments_root = None;
             let mut upgrade_check = None;
-            for input in transition.inputs() {
-                // Filter the inputs for records.
-                if let Some(serial_number) = input.serial_number() {
-                    // Compute the local commitments root once for the transition.
-                    let local_commitments_root = match local_commitments_root {
-                        Some(root) => root,
-                        None => *local_commitments_root.insert(local_commitments_tree.root()?),
-                    };
-                    // Determine the `is_record_leaf_index_reached` flag and the threshold once for the transition.
-                    // This should be consistent with `Inclusion::prepare_v2`.
-                    let (is_record_leaf_index_reached, upgrade_leaf_index) = match upgrade_check {
-                        Some(check) => check,
-                        None => *upgrade_check.insert(Self::upgrade_check_v2(transition, || {
-                            upgrade_leaf_index.ok_or_else(|| {
-                                anyhow!(
-                                    "Inclusion V2 needs the upgrade leaf index to verify a record spent by credits.aleo"
-                                )
-                            })
-                        })?),
-                    };
-                    // Add the public inputs to the batch verifier inputs.
-                    batch_verifier_inputs.push(vec![
-                        N::Field::one(),
-                        **commitments_root,
-                        *local_commitments_root,
-                        **serial_number,
-                        *Field::<N>::from_bits_le(&[is_record_leaf_index_reached])?,
-                        *Field::<N>::from_u32(upgrade_leaf_index),
-                    ]);
-                }
+            // Each record input has one proof input. `Transition::serial_numbers` defines the record inputs.
+            for serial_number in transition.serial_numbers() {
+                // Compute the local commitments root once for the transition.
+                let local_commitments_root = match local_commitments_root {
+                    Some(root) => root,
+                    None => *local_commitments_root.insert(local_commitments_tree.root()?),
+                };
+                // Determine the `is_record_leaf_index_reached` flag and the threshold once for the transition.
+                // This should be consistent with `Inclusion::prepare_v2`.
+                let (is_record_leaf_index_reached, upgrade_leaf_index) = match upgrade_check {
+                    Some(check) => check,
+                    None => *upgrade_check.insert(Self::upgrade_check_v2(transition, || {
+                        upgrade_leaf_index.ok_or_else(|| {
+                            anyhow!(
+                                "Inclusion V2 needs the upgrade leaf index to verify a record spent by credits.aleo"
+                            )
+                        })
+                    })?),
+                };
+                // Add the public inputs to the batch verifier inputs.
+                batch_verifier_inputs.push(vec![
+                    N::Field::one(),
+                    **commitments_root,
+                    *local_commitments_root,
+                    **serial_number,
+                    *Field::<N>::from_bits_le(&[is_record_leaf_index_reached])?,
+                    *Field::<N>::from_u32(upgrade_leaf_index),
+                ]);
             }
 
             // Append the record outputs of the transition to the local commitments tree.

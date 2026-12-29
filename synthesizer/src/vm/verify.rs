@@ -1268,9 +1268,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         upgrade_leaf_index: impl FnOnce() -> Result<u32>,
     ) -> Result<InclusionVersion> {
         if InclusionVersion::is_v2_for_next_block::<N>(block_height)? {
-            let spends_credits_record = transitions.into_iter().any(|transition| {
-                transition.is_credits() && transition.inputs().iter().any(|input| input.serial_number().is_some())
-            });
+            let spends_credits_record = transitions
+                .into_iter()
+                .any(|transition| transition.is_credits() && transition.serial_numbers().next().is_some());
             let upgrade_leaf_index = match spends_credits_record {
                 true => Some(upgrade_leaf_index().map_err(|error| {
                     anyhow!("Cannot verify a record spent by 'credits.aleo' without the upgrade leaf index - {error}")
@@ -1305,7 +1305,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// Returns `true` if an execution or a fee with `transitions` can carry `root` under `inclusion_version`.
     ///
     /// Throughout V2, an execution or fee without record inputs can use either a known global state root or a
-    /// record commitments anchor. Any record input requires a record commitments anchor.
+    /// record commitments anchor. Any record input requires a record commitments anchor. `Transition::serial_numbers`
+    /// defines a record input here and in the proof inputs of inclusion V2.
+    ///
+    /// No consensus version ends the use of a global state root. A consensus version that ends it must gate the
+    /// lookup of the state root below.
     fn accepts_root<'a>(
         &self,
         inclusion_version: InclusionVersion,
@@ -1313,9 +1317,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         transitions: impl IntoIterator<Item = &'a Transition<N>>,
     ) -> Result<bool> {
         if matches!(inclusion_version, InclusionVersion::V2 { .. }) {
-            let spends_record = transitions
-                .into_iter()
-                .any(|transition| transition.inputs().iter().any(|input| input.serial_number().is_some()));
+            let spends_record = transitions.into_iter().any(|transition| transition.serial_numbers().next().is_some());
             if !spends_record && self.block_store().contains_state_root(root)? {
                 return Ok(true);
             }
