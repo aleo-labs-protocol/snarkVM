@@ -290,6 +290,10 @@ impl<N: Network> BlockStorage<N> for BlockDB<N> {
         self.commitment_leaf_map.write_outside_batch(batch)
     }
 
+    fn keeps_commitments_tree_cache(&self) -> bool {
+        true
+    }
+
     fn background_error_count(&self) -> u64 {
         // Any map can be used to retrieve the common RocksDB instance.
         self.id_map().background_error_count()
