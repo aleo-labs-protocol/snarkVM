@@ -17,7 +17,7 @@ use crate::QueryTrait;
 
 use snarkvm_console::{
     network::prelude::*,
-    program::{ProgramID, StatePath},
+    program::{CommitmentsPath, ProgramID, StatePath},
     types::Field,
 };
 use snarkvm_ledger_block::Transaction;
@@ -200,9 +200,80 @@ impl<N: Network, B: BlockStorage<N>> QueryTrait<N> for Query<N, B> {
             Self::STATIC(query) => query.current_block_height_async().await,
         }
     }
+
+    /// Returns the current record commitments root.
+    fn current_commitments_root(&self) -> Result<Field<N>> {
+        match self {
+            Self::VM(block_store) => block_store.current_commitments_root(),
+            Self::REST(query) => query.current_commitments_root(),
+            Self::STATIC(query) => query.current_commitments_root(),
+        }
+    }
+
+    /// Returns the current record commitments root.
+    #[cfg(feature = "async")]
+    async fn current_commitments_root_async(&self) -> Result<Field<N>> {
+        match self {
+            Self::VM(block_store) => block_store.current_commitments_root(),
+            Self::REST(query) => query.current_commitments_root_async().await,
+            Self::STATIC(query) => query.current_commitments_root_async().await,
+        }
+    }
+
+    /// Returns a record commitments root, and the path of each of the given `commitment`s against it.
+    fn get_commitment_paths(&self, commitments: &[Field<N>]) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
+        match self {
+            Self::VM(block_store) => block_store.get_commitment_paths(commitments),
+            Self::REST(query) => query.get_commitment_paths(commitments),
+            Self::STATIC(query) => query.get_commitment_paths(commitments),
+        }
+    }
+
+    /// Returns a record commitments root, and the path of each of the given `commitment`s against it.
+    #[cfg(feature = "async")]
+    async fn get_commitment_paths_async(
+        &self,
+        commitments: &[Field<N>],
+    ) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
+        match self {
+            Self::VM(block_store) => block_store.get_commitment_paths(commitments),
+            Self::REST(query) => query.get_commitment_paths_async(commitments).await,
+            Self::STATIC(query) => query.get_commitment_paths_async(commitments).await,
+        }
+    }
+
+    /// Returns the number of record commitments in blocks up to and including `N::INCLUSION_UPGRADE_HEIGHT()`.
+    fn upgrade_leaf_index(&self) -> Result<u32> {
+        match self {
+            Self::VM(block_store) => Self::upgrade_leaf_index_from_block_store(block_store),
+            Self::REST(query) => query.upgrade_leaf_index(),
+            Self::STATIC(query) => query.upgrade_leaf_index(),
+        }
+    }
+
+    /// Returns the number of record commitments in blocks up to and including `N::INCLUSION_UPGRADE_HEIGHT()`.
+    #[cfg(feature = "async")]
+    async fn upgrade_leaf_index_async(&self) -> Result<u32> {
+        match self {
+            Self::VM(block_store) => Self::upgrade_leaf_index_from_block_store(block_store),
+            Self::REST(query) => query.upgrade_leaf_index_async().await,
+            Self::STATIC(query) => query.upgrade_leaf_index_async().await,
+        }
+    }
 }
 
 impl<N: Network, B: BlockStorage<N>> Query<N, B> {
+    /// Returns the number of record commitments in the blocks of `block_store` at heights up to and including
+    /// `N::INCLUSION_UPGRADE_HEIGHT()`, which is the leaf index of the first record commitment of a later block.
+    /// Fails if `block_store` holds no count for that height yet.
+    pub fn upgrade_leaf_index_from_block_store(block_store: &BlockStore<N, B>) -> Result<u32> {
+        let height = N::INCLUSION_UPGRADE_HEIGHT()?;
+        let Some(count) = block_store.get_commitment_count(height)? else {
+            bail!("The block store holds no record commitment count for block {height}, the inclusion upgrade height")
+        };
+        u32::try_from(count).map_err(|_| anyhow!("The upgrade leaf index {count} does not fit in 32 bits"))
+    }
+
     /// Returns the transaction for the given transaction ID.
     pub fn get_transaction(&self, transaction_id: &N::TransactionID) -> Result<Transaction<N>> {
         match self {

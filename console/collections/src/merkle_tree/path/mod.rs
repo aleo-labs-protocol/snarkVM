@@ -141,7 +141,127 @@ impl<E: Environment, const DEPTH: u8> Serialize for MerklePath<E, DEPTH> {
 impl<'de, E: Environment, const DEPTH: u8> Deserialize<'de> for MerklePath<E, DEPTH> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         // Compute the size for: u64 + (Field::SIZE_IN_BYTES * DEPTH).
-        let size = 8 + DEPTH as usize * (Field::<E>::size_in_bits() + 7) / 8;
-        FromBytesDeserializer::<Self>::deserialize(deserializer, "Merkle path", size)
+        let size = 8 + Field::<E>::SIZE_IN_BYTES * DEPTH as usize;
+        let bytes = deserializer.deserialize_tuple(size, MerklePathBytesVisitor(size))?;
+        FromBytes::read_le(&*bytes).map_err(de::Error::custom)
+    }
+}
+
+/// A visitor that returns the bytes of a Merkle path, and rejects a sequence that is not the given number of bytes.
+struct MerklePathBytesVisitor(usize);
+
+impl<'de> Visitor<'de> for MerklePathBytesVisitor {
+    type Value = Vec<u8>;
+
+    fn expecting(&self, formatter: &mut Formatter) -> fmt::Result {
+        write!(formatter, "a Merkle path of {} bytes", self.0)
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+        let mut bytes = Vec::with_capacity(self.0);
+        while let Some(byte) = seq.next_element()? {
+            // Ensure the sequence is not longer than the Merkle path.
+            if bytes.len() == self.0 {
+                return Err(de::Error::custom(format_args!("found more than the {} bytes of a Merkle path", self.0)));
+            }
+            bytes.push(byte);
+        }
+        // Ensure the sequence is not shorter than the Merkle path.
+        if bytes.len() != self.0 {
+            return Err(de::Error::invalid_length(bytes.len(), &self));
+        }
+        Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snarkvm_console_types::prelude::Console;
+
+    use serde::de::value::{Error as ValueError, SeqDeserializer};
+
+    type CurrentEnvironment = Console;
+
+    /// Returns a Merkle path with a random leaf index and random siblings.
+    fn sample_path<const DEPTH: u8>(rng: &mut TestRng) -> MerklePath<CurrentEnvironment, DEPTH> {
+        let leaf_index = U64::new(u64::rand(rng) >> (64 - DEPTH));
+        let siblings = (0..DEPTH).map(|_| Field::rand(rng)).collect();
+        // The leaf index is less than `2^DEPTH`, and the path has `DEPTH` siblings.
+        MerklePath::try_from((leaf_index, siblings)).unwrap()
+    }
+
+    /// Deserializes a Merkle path from a sequence of any length, which is how a self-describing format gives the bytes.
+    fn from_sequence<const DEPTH: u8>(bytes: &[u8]) -> Result<MerklePath<CurrentEnvironment, DEPTH>, ValueError> {
+        MerklePath::deserialize(SeqDeserializer::new(bytes.iter().copied()))
+    }
+
+    fn check_round_trip<const DEPTH: u8>(rng: &mut TestRng) -> Result<()> {
+        let expected = sample_path::<DEPTH>(rng);
+        let expected_bytes = expected.to_bytes_le()?;
+        assert_eq!(8 + 32 * DEPTH as usize, expected_bytes.len());
+
+        // Check the fixed-size encoding.
+        let candidate_bytes = bincode::serialize(&expected)?;
+        assert_eq!(expected_bytes, candidate_bytes);
+        assert_eq!(expected, bincode::deserialize(&candidate_bytes)?);
+
+        // Check the sequence encoding.
+        assert_eq!(expected, from_sequence(&expected_bytes)?);
+        Ok(())
+    }
+
+    fn check_rejects_wrong_length<const DEPTH: u8>(rng: &mut TestRng) -> Result<()> {
+        let mut bytes = sample_path::<DEPTH>(rng).to_bytes_le()?;
+        assert!(from_sequence::<DEPTH>(&bytes).is_ok());
+
+        // Check that one missing byte is rejected.
+        let short = &bytes[..bytes.len() - 1];
+        assert!(from_sequence::<DEPTH>(short).is_err());
+        assert!(bincode::deserialize::<MerklePath<CurrentEnvironment, DEPTH>>(short).is_err());
+        assert!(from_sequence::<DEPTH>(&[]).is_err());
+
+        // Check that one extra byte is rejected.
+        bytes.push(0);
+        assert!(from_sequence::<DEPTH>(&bytes).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_serde_round_trip() -> Result<()> {
+        let rng = &mut TestRng::default();
+        check_round_trip::<1>(rng)?;
+        check_round_trip::<3>(rng)?;
+        check_round_trip::<32>(rng)?;
+        check_round_trip::<42>(rng)?;
+        check_round_trip::<64>(rng)
+    }
+
+    #[test]
+    fn test_deserialize_rejects_wrong_length() -> Result<()> {
+        let rng = &mut TestRng::default();
+        check_rejects_wrong_length::<1>(rng)?;
+        check_rejects_wrong_length::<3>(rng)?;
+        check_rejects_wrong_length::<32>(rng)?;
+        check_rejects_wrong_length::<42>(rng)?;
+        check_rejects_wrong_length::<64>(rng)
+    }
+
+    #[test]
+    fn test_deserialize_rejects_other_depth() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let shallow = sample_path::<32>(rng);
+        // Extend the shallower path, so that the leaf index is valid at both depths.
+        let siblings = shallow.siblings().iter().copied().chain((32..42).map(|_| Field::rand(rng))).collect();
+        let deep = MerklePath::<CurrentEnvironment, 42>::try_from((shallow.leaf_index(), siblings))?;
+
+        // Check that a deeper path is rejected.
+        assert!(from_sequence::<32>(&deep.to_bytes_le()?).is_err());
+
+        // Check that a shallower path is rejected.
+        let shallow = shallow.to_bytes_le()?;
+        assert!(from_sequence::<42>(&shallow).is_err());
+        assert!(bincode::deserialize::<MerklePath<CurrentEnvironment, 42>>(&shallow).is_err());
+        Ok(())
     }
 }
