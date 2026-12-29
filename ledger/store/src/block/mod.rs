@@ -2042,16 +2042,19 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         };
         let start_height = *heights.start();
         // Fetch the block hashes to remove.
-        let hashes = cfg_into_iter!(heights)
-            .map(|height| match self.storage.get_block_hash(height)? {
-                Some(hash) => Ok(hash),
-                None => bail!("Failed to remove last '{n}' blocks: missing block hash for block {height}"),
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let hashes = in_trees_pool(|| {
+            cfg_into_iter!(heights)
+                .map(|height| match self.storage.get_block_hash(height)? {
+                    Some(hash) => Ok(hash),
+                    None => bail!("Failed to remove last '{n}' blocks: missing block hash for block {height}"),
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
 
         // Prepare updated Merkle trees removing the last 'n' block hashes and, unless the record commitments
         // tree is behind, their record commitments. Behind, the removal rolls back only the maps.
-        let updated_tree = trees.block.prepare_remove_last_n(usize::try_from(n)?)?;
+        let block_tree = &trees.block;
+        let updated_tree = in_trees_pool(|| block_tree.prepare_remove_last_n(usize::try_from(n)?))?;
         let updated_commitments = match &trees.commitments {
             Some(tree) => {
                 // The record commitments of the remaining blocks.
@@ -2385,12 +2388,16 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 
     /// Returns a state path for the given `commitment`.
     pub fn get_state_path_for_commitment(&self, commitment: &Field<N>) -> Result<StatePath<N>> {
-        self.storage.get_state_path_for_commitment(commitment, &self.trees.read().block)
+        let trees = self.trees.read();
+        let block_tree = &trees.block;
+        in_trees_pool(|| self.storage.get_state_path_for_commitment(commitment, block_tree))
     }
 
     /// Returns a list of state paths for the given list of `commitment`s.
     pub fn get_state_paths_for_commitments(&self, commitments: &[Field<N>]) -> Result<Vec<StatePath<N>>> {
-        self.storage.get_state_paths_for_commitments(commitments, &self.trees.read().block)
+        let trees = self.trees.read();
+        let block_tree = &trees.block;
+        in_trees_pool(|| self.storage.get_state_paths_for_commitments(commitments, block_tree))
     }
 
     /// Returns the previous block hash of the given `block height`.

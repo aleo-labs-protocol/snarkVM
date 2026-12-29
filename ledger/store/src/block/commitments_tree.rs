@@ -4122,4 +4122,51 @@ mod tests {
         one_thread.install(|| blocks.iter().try_for_each(|block| store.insert(block))).unwrap();
         assert_tree_holds(&store, &blocks, Some(ANCHOR_HEIGHT));
     }
+
+    /// Ensures the removal of hundreds of blocks, which reads their hashes and hashes the block tree in the
+    /// rayon pool, does not wait for the global rayon pool while it holds the trees' lock.
+    #[test]
+    fn test_removal_of_blocks_with_a_busy_pool() {
+        let rng = &mut TestRng::default();
+        let mut blocks = vec![snarkvm_ledger_test_helpers::sample_genesis_block(rng)];
+        let store = open_memory(Some(ANCHOR_HEIGHT));
+        for _ in 1..480 {
+            store.insert(blocks.last().unwrap()).unwrap();
+            let block = sample_successor_block(blocks.last().unwrap(), rng);
+            blocks.push(block);
+        }
+        store.insert(blocks.last().unwrap()).unwrap();
+        // The block tree keeps its number of levels, so it hashes the nodes above the removed leaves.
+        run_with_a_busy_pool(&store, "remove_last_n", true, || store.remove_last_n(210)).unwrap();
+        assert_eq!(store.current_block_height(), 269);
+        let block_tree: BlockTree<CurrentNetwork> = CurrentNetwork::merkle_tree_bhp(
+            &blocks[..270].iter().map(|block| block.hash().to_bits_le()).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(store.get_block_tree_root(), *block_tree.root());
+        assert_tree_holds(&store, &blocks[..270], Some(ANCHOR_HEIGHT));
+    }
+
+    /// Ensures the state path of a commitment in a block with more transactions than the transactions tree
+    /// hashes on one thread does not wait for the global rayon pool while it holds the trees' read lock.
+    #[test]
+    fn test_state_path_with_a_busy_pool() {
+        let rng = &mut TestRng::default();
+        let genesis = snarkvm_ledger_test_helpers::sample_genesis_block(rng);
+        let block = sample_block(&genesis, &[1; 120], rng);
+        let store = open_memory(Some(ANCHOR_HEIGHT));
+        for block in [&genesis, &block] {
+            store.insert(block).unwrap();
+        }
+        let commitment = *block.commitments().next().unwrap();
+        let expected = store.get_state_path_for_commitment(&commitment).unwrap();
+        let path = run_with_a_busy_pool(&store, "get_state_path_for_commitment", false, || {
+            store.get_state_path_for_commitment(&commitment)
+        });
+        assert_eq!(path.unwrap(), expected);
+        let paths = run_with_a_busy_pool(&store, "get_state_paths_for_commitments", false, || {
+            store.get_state_paths_for_commitments(&[commitment])
+        });
+        assert_eq!(paths.unwrap(), [expected]);
+    }
 }
