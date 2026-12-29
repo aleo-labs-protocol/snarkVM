@@ -22,6 +22,9 @@ pub use execution::*;
 mod fee;
 pub use fee::*;
 
+mod inclusion_root;
+pub use inclusion_root::*;
+
 mod builtin;
 pub use builtin::*;
 
