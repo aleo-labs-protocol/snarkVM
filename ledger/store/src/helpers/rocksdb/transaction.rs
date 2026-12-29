@@ -386,6 +386,12 @@ impl<N: Network> FeeStorage<N> for FeeDB<N> {
         &self.transition_store
     }
 
+    /// Returns the ID of the fee transition of the transaction `transaction_id`, without decoding the
+    /// rest of its row, which holds a proof.
+    fn get_fee_transition_id(&self, transaction_id: &N::TransactionID) -> Result<Option<N::TransitionID>> {
+        self.fee_map.get_confirmed_prefix(transaction_id)
+    }
+
     /// Stamps the database with the version that a fee authorized by a signature needs.
     fn allow_signed_fees(&self) -> Result<()> {
         self.fee_map.raise_storage_version(rocksdb::StorageVersion::V3)
