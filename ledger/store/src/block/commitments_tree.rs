@@ -2661,6 +2661,44 @@ mod tests {
         assert_eq!(store.get_commitment_count(u32::try_from(blocks.len()).unwrap()).unwrap(), None);
     }
 
+    /// Ensures the paths from leaf indexes that were read before the lock are right: after an insert, which
+    /// adds a commitment that had no leaf, and after a removal, which moves a commitment to another leaf.
+    #[test]
+    fn test_commitment_paths_from_leaf_indexes_read_before_an_insert_or_a_removal() {
+        let rng = &mut TestRng::default();
+        let genesis = snarkvm_ledger_test_helpers::sample_genesis_block(rng);
+        let base = u64::try_from(genesis.commitments().count()).unwrap();
+        let (first, moved, late) = (Field::rand(rng), Field::rand(rng), Field::rand(rng));
+        let block = sample_block_with_commitments(&genesis, &[first, moved], rng);
+        let store = open_memory(Some(0));
+        store.insert(&genesis).unwrap();
+        store.insert(&block).unwrap();
+        let check = |commitments: &[Field<CurrentNetwork>], leaf_indexes: &[Option<u64>], epoch, expected: &[u64]| {
+            let (root, paths) = store.prove_commitment_paths(commitments, leaf_indexes, epoch).unwrap();
+            assert_eq!(root, store.current_commitments_root().unwrap());
+            for ((commitment, path), expected) in commitments.iter().zip_eq(&paths).zip_eq(expected) {
+                assert_eq!(*path.leaf_index(), *expected);
+                assert!(CurrentNetwork::verify_merkle_path_bhp(path, &root, &commitment.to_bits_le()));
+            }
+        };
+
+        // An insert after the reads gives `late` a leaf.
+        let commitments = [first, late, moved];
+        let (leaf_indexes, epoch) = store.find_commitment_leaf_indexes(&commitments).unwrap();
+        assert_eq!(leaf_indexes, [Some(base), None, Some(base + 1)]);
+        store.insert(&sample_block_with_commitments(&block, &[late], rng)).unwrap();
+        check(&commitments, &leaf_indexes, epoch, &[base, base + 2, base + 1]);
+
+        // A removal after the reads, and another block, move `moved` and leave `late` without a leaf.
+        let (leaf_indexes, epoch) = store.find_commitment_leaf_indexes(&commitments).unwrap();
+        assert_eq!(leaf_indexes, [Some(base), Some(base + 2), Some(base + 1)]);
+        store.remove_last_n(2).unwrap();
+        store.insert(&sample_block_with_commitments(&genesis, &[first, Field::rand(rng), moved], rng)).unwrap();
+        check(&[first, moved], &[leaf_indexes[0], leaf_indexes[2]], epoch, &[base, base + 2]);
+        let error = store.prove_commitment_paths(&commitments, &leaf_indexes, epoch).unwrap_err();
+        assert_eq!(error.to_string(), format!("Commitment '{late}' does not exist"));
+    }
+
     /// Ensures a record commitment that occurs more than once keeps the leaf index of its first leaf, whether
     /// the maps were written by inserts or by the steps, and after the blocks with its later leaves are
     /// removed.
@@ -5727,5 +5765,287 @@ mod tests {
     #[test]
     fn test_missing_header_removes_the_watermark_rocksdb() {
         check_missing_header_removes_the_watermark(open_fresh_rocks());
+    }
+
+    /// The record outputs of the executions of two blocks after genesis. The tree hashes the record
+    /// commitments of each in the rayon pool. The first block adds levels to the tree and the second adds
+    /// none, so the tree hashes in the pool again when it removes the second.
+    const BUSY_POOL_RECORDS: [&[usize]; 2] = [&[15; 40], &[15; 26]];
+
+    /// How long an operation may take while the global rayon pool is busy.
+    const BUSY_POOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// Lets one test at a time keep the global rayon pool busy.
+    static BUSY_POOL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Runs `operation` on a new thread while every worker of the global rayon pool is busy, and returns its
+    /// result. Panics if `operation` does not return within `BUSY_POOL_TIMEOUT`.
+    ///
+    /// With `writes`, `operation` must take the trees' write lock before anything else. It waits for a read
+    /// lock that this function holds until every worker but one waits behind it in `current_block_height`.
+    /// The last worker waits for this function. Without `writes`, every worker waits for this function, and
+    /// `operation` starts then.
+    ///
+    /// The workers that wait for this function are released when `operation` returns or is out of time, so
+    /// an `operation` that waits for the pool returns late, and no thread stays blocked.
+    fn run_with_a_busy_pool<B: BlockStorage<CurrentNetwork>, T: Send>(
+        store: &BlockStore<CurrentNetwork, B>,
+        name: &str,
+        writes: bool,
+        operation: impl FnOnce() -> T + Send,
+    ) -> T {
+        let _one_at_a_time = BUSY_POOL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let gate = std::sync::RwLock::new(());
+        let (start, started) = std::sync::mpsc::channel::<()>();
+        let (ready, readied) = std::sync::mpsc::channel();
+        let (done, finished) = std::sync::mpsc::channel();
+        let result = std::thread::scope(|scope| {
+            let closed = gate.write().unwrap();
+            // Dropped if this thread panics, which ends the thread below.
+            let start = start;
+            scope.spawn(move || {
+                if started.recv().is_ok() {
+                    done.send(operation()).unwrap();
+                }
+            });
+            let held = writes.then(|| {
+                let held = store.trees.read();
+                start.send(()).unwrap();
+                // A waiting writer keeps new readers out.
+                let deadline = Instant::now() + BUSY_POOL_TIMEOUT;
+                while store.trees.try_read().is_some() {
+                    assert!(Instant::now() < deadline, "`{name}` did not take the trees' write lock");
+                    std::thread::yield_now();
+                }
+                held
+            });
+            scope.spawn(|| {
+                rayon::broadcast(|context| {
+                    ready.send(()).unwrap();
+                    match writes && context.index() > 0 {
+                        true => _ = store.current_block_height(),
+                        false => drop(gate.read()),
+                    }
+                })
+            });
+            for _ in 0..rayon::current_num_threads() {
+                readied.recv().unwrap();
+            }
+            match held {
+                Some(held) => drop(held),
+                None => start.send(()).unwrap(),
+            }
+            let result = finished.recv_timeout(BUSY_POOL_TIMEOUT);
+            drop(closed);
+            result
+        });
+        result.unwrap_or_else(|_| panic!("`{name}` waited for the global rayon pool while it held the trees' lock"))
+    }
+
+    /// Returns genesis and a block per entry of `BUSY_POOL_RECORDS`.
+    fn sample_busy_pool_chain(rng: &mut TestRng) -> Vec<Block<CurrentNetwork>> {
+        let mut blocks = vec![snarkvm_ledger_test_helpers::sample_genesis_block(rng)];
+        for records in BUSY_POOL_RECORDS {
+            let block = sample_block(blocks.last().unwrap(), records, rng);
+            blocks.push(block);
+        }
+        // The last block adds no level to the tree.
+        assert!(leaves_of(&blocks[..2]).len() > 512 && leaves_of(&blocks).len() <= 1024);
+        blocks
+    }
+
+    /// Checks that blocks with hundreds of record commitments are inserted, directly or deferred, while
+    /// every worker of the global rayon pool is busy, and give the tree built over every leaf.
+    fn check_insert_with_a_busy_pool<B: BlockStorage<CurrentNetwork>>(
+        store: BlockStore<CurrentNetwork, B>,
+        paused: bool,
+    ) {
+        let blocks = sample_busy_pool_chain(&mut TestRng::default());
+        store.insert(&blocks[0]).unwrap();
+        for block in &blocks[1..] {
+            if paused {
+                store.pause_atomic_writes().unwrap();
+                run_with_a_busy_pool(&store, "insert_deferring_block_tree", false, || {
+                    store.insert_deferring_block_tree(block)
+                })
+                .unwrap();
+                run_with_a_busy_pool(&store, "commit_paused_writes_and_publish_block_tree", true, || {
+                    store.commit_paused_writes_and_publish_block_tree(block)
+                })
+                .unwrap();
+            } else {
+                run_with_a_busy_pool(&store, "insert", true, || store.insert(block)).unwrap();
+            }
+        }
+        assert_tree_holds(&store, &blocks, Some(ANCHOR_HEIGHT));
+    }
+
+    /// Ensures an insert does not wait for the global rayon pool while it holds the trees' lock, with
+    /// in-memory storage: the pool's workers may all wait for that lock.
+    #[test]
+    fn test_insert_with_a_busy_pool() {
+        for paused in [false, true] {
+            check_insert_with_a_busy_pool(open_memory(Some(ANCHOR_HEIGHT)), paused);
+        }
+    }
+
+    /// Ensures an insert does not wait for the global rayon pool while it holds the trees' lock, with
+    /// RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_insert_with_a_busy_pool_rocksdb() {
+        for paused in [false, true] {
+            let temp_dir = Arc::new(tempfile::tempdir().unwrap());
+            check_insert_with_a_busy_pool(
+                open_rocks(&StorageMode::new_test(Some(temp_dir)), Some(ANCHOR_HEIGHT)).unwrap(),
+                paused,
+            );
+        }
+    }
+
+    /// Ensures `commitments_root_after` does not wait for the global rayon pool while it holds the trees'
+    /// read lock: a writer that waits for the lock keeps the pool's workers that read the trees waiting too.
+    #[test]
+    fn test_commitments_root_after_with_a_busy_pool() {
+        let blocks = sample_busy_pool_chain(&mut TestRng::default());
+        let store = open_memory(Some(ANCHOR_HEIGHT));
+        store.insert(&blocks[0]).unwrap();
+        let root = run_with_a_busy_pool(&store, "commitments_root_after", false, || {
+            store.commitments_root_after(1, blocks[1].transactions())
+        })
+        .unwrap();
+        let leaves = leaves_of(&blocks[..2]).iter().map(|leaf| leaf.to_bits_le()).collect::<Vec<_>>();
+        let expected: Tree = CurrentNetwork::merkle_tree_bhp(&leaves).unwrap();
+        assert_eq!(root, CommitmentsRoot::from(*expected.root()));
+    }
+
+    /// Ensures the removal of a block with hundreds of record commitments does not wait for the global rayon
+    /// pool while it holds the trees' lock.
+    #[test]
+    fn test_removal_with_a_busy_pool() {
+        let blocks = sample_busy_pool_chain(&mut TestRng::default());
+        let store = open_memory(Some(ANCHOR_HEIGHT));
+        for block in &blocks {
+            store.insert(block).unwrap();
+        }
+        run_with_a_busy_pool(&store, "remove_last_n", true, || store.remove_last_n(1)).unwrap();
+        assert_tree_holds(&store, &blocks[..2], Some(ANCHOR_HEIGHT));
+    }
+
+    /// Ensures an insert whose storage write fails does not wait for the global rayon pool while it removes
+    /// the block's record commitments from the tree again.
+    #[test]
+    fn test_failed_insert_with_a_busy_pool() {
+        let blocks = sample_busy_pool_chain(&mut TestRng::default());
+        let store = open_memory(Some(ANCHOR_HEIGHT));
+        for block in &blocks[..2] {
+            store.insert(block).unwrap();
+        }
+        let before = snapshot(&store);
+        // A malformed authority-pruning watermark fails the storage write of a store that prunes at the block.
+        store.storage.block_metadata_map().insert(BlockMetadataKey::AuthorityPruned, vec![1, 2, 3]).unwrap();
+        let failing = BlockStore { authority_retention: Some(1), ..store.clone() };
+        assert!(run_with_a_busy_pool(&failing, "insert", true, || failing.insert(&blocks[2])).is_err());
+        assert_eq!(snapshot(&store), before);
+    }
+
+    /// Ensures a worker of the global rayon pool that inserts a block runs no other task of that pool while
+    /// it holds the trees' lock: such a task may take the lock, and the worker would then wait for itself.
+    #[test]
+    fn test_insert_from_a_pool_worker_runs_no_other_task() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let blocks = sample_busy_pool_chain(&mut TestRng::default());
+        let store = open_memory(Some(ANCHOR_HEIGHT));
+        store.insert(&blocks[0]).unwrap();
+
+        let _one_at_a_time = BUSY_POOL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let gate = std::sync::RwLock::new(());
+        let all_workers = std::sync::Barrier::new(rayon::current_num_threads());
+        let (inserting, ran_during_insert) = (AtomicBool::new(false), AtomicBool::new(false));
+        let (done, finished) = std::sync::mpsc::channel();
+        let result = std::thread::scope(|scope| {
+            let closed = gate.write().unwrap();
+            scope.spawn(|| {
+                rayon::broadcast(|context| {
+                    all_workers.wait();
+                    // The other workers stay busy, so only the first worker can run its task.
+                    if context.index() > 0 {
+                        return drop(gate.read());
+                    }
+                    rayon::scope(|tasks| {
+                        tasks.spawn(|_| ran_during_insert.store(inserting.load(Ordering::SeqCst), Ordering::SeqCst));
+                        inserting.store(true, Ordering::SeqCst);
+                        let result = blocks[1..].iter().try_for_each(|block| store.insert(block));
+                        inserting.store(false, Ordering::SeqCst);
+                        done.send(result).unwrap();
+                    });
+                })
+            });
+            let result = finished.recv_timeout(BUSY_POOL_TIMEOUT);
+            drop(closed);
+            result
+        });
+        result.expect("`insert` did not return").unwrap();
+        assert!(!ran_during_insert.load(Ordering::SeqCst));
+        assert_tree_holds(&store, &blocks, Some(ANCHOR_HEIGHT));
+    }
+
+    /// Ensures inserts called from the worker of a rayon pool of one thread, which hashes the record
+    /// commitments itself, give the tree built over every leaf.
+    #[test]
+    fn test_insert_in_a_pool_of_one_thread() {
+        let blocks = sample_busy_pool_chain(&mut TestRng::default());
+        let store = open_memory(Some(ANCHOR_HEIGHT));
+        let one_thread = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        one_thread.install(|| blocks.iter().try_for_each(|block| store.insert(block))).unwrap();
+        assert_tree_holds(&store, &blocks, Some(ANCHOR_HEIGHT));
+    }
+
+    /// Ensures the removal of hundreds of blocks, which reads their hashes and hashes the block tree in the
+    /// rayon pool, does not wait for the global rayon pool while it holds the trees' lock.
+    #[test]
+    fn test_removal_of_blocks_with_a_busy_pool() {
+        let rng = &mut TestRng::default();
+        let mut blocks = vec![snarkvm_ledger_test_helpers::sample_genesis_block(rng)];
+        let store = open_memory(Some(ANCHOR_HEIGHT));
+        for _ in 1..480 {
+            store.insert(blocks.last().unwrap()).unwrap();
+            let block = sample_successor_block(blocks.last().unwrap(), rng);
+            blocks.push(block);
+        }
+        store.insert(blocks.last().unwrap()).unwrap();
+        // The block tree keeps its number of levels, so it hashes the nodes above the removed leaves.
+        run_with_a_busy_pool(&store, "remove_last_n", true, || store.remove_last_n(210)).unwrap();
+        assert_eq!(store.current_block_height(), 269);
+        let block_tree: BlockTree<CurrentNetwork> = CurrentNetwork::merkle_tree_bhp(
+            &blocks[..270].iter().map(|block| block.hash().to_bits_le()).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(store.get_block_tree_root(), *block_tree.root());
+        assert_tree_holds(&store, &blocks[..270], Some(ANCHOR_HEIGHT));
+    }
+
+    /// Ensures the state path of a commitment in a block with more transactions than the transactions tree
+    /// hashes on one thread does not wait for the global rayon pool while it holds the trees' read lock.
+    #[test]
+    fn test_state_path_with_a_busy_pool() {
+        let rng = &mut TestRng::default();
+        let genesis = snarkvm_ledger_test_helpers::sample_genesis_block(rng);
+        let block = sample_block(&genesis, &[1; 120], rng);
+        let store = open_memory(Some(ANCHOR_HEIGHT));
+        for block in [&genesis, &block] {
+            store.insert(block).unwrap();
+        }
+        let commitment = *block.commitments().next().unwrap();
+        let expected = store.get_state_path_for_commitment(&commitment).unwrap();
+        let path = run_with_a_busy_pool(&store, "get_state_path_for_commitment", false, || {
+            store.get_state_path_for_commitment(&commitment)
+        });
+        assert_eq!(path.unwrap(), expected);
+        let paths = run_with_a_busy_pool(&store, "get_state_paths_for_commitments", false, || {
+            store.get_state_paths_for_commitments(&[commitment])
+        });
+        assert_eq!(paths.unwrap(), [expected]);
     }
 }
