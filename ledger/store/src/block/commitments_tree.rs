@@ -5590,8 +5590,8 @@ mod tests {
     }
 
     /// Ensures a failed read of the latest header fails the open, of a store that can write and of a
-    /// secondary instance, and writes nothing. Once the header reads again, the store opens ready over the
-    /// same maps.
+    /// secondary instance, with and without a cache file, and writes nothing to the maps. Once the header
+    /// reads again, the store opens ready over the same maps.
     #[cfg(feature = "rocks")]
     #[test]
     fn test_failed_header_read_keeps_the_commitments_watermark() {
@@ -5608,6 +5608,9 @@ mod tests {
                 store.insert(block).unwrap();
             }
             let before = snapshot(&store);
+            // The first open below finds the tree in the cache file, and the second rebuilds it.
+            store.cache_commitments_tree().unwrap();
+            assert!(cache_file(&storage_mode).exists());
             let storage = store.storage.clone();
             drop(store);
             let open = |writable| open_commitments_tree(&storage, Some(tip.height()), Some(ANCHOR_HEIGHT), writable);
