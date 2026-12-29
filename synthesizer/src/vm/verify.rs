@@ -309,6 +309,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             bail!("Transaction '{}' already exists in the ledger", transaction.id())
         }
 
+        // A built-in transaction has no proof and no fee transition: check it for the block after the tip.
+        if let Transaction::Builtin(_, signed) = transaction {
+            return self.check_builtin_for_next_block(transaction, signed, rejected_id, current_block_height);
+        }
+
         // A signed execution has no proof and no fee transition: check it for the block after the tip.
         if let Transaction::SignedExecution(_, signed) = transaction {
             return self.check_signed_execution_for_next_block(transaction, signed, rejected_id, current_block_height);
@@ -906,6 +911,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 }
             }
             Transaction::Fee(..) => { /* no-op */ }
+            Transaction::Builtin(id, _) => bail!("Built-in transaction '{id}' is checked by 'check_builtin_at'"),
             Transaction::SignedExecution(id, _) => {
                 bail!("Signed execution '{id}' is checked by 'check_signed_execution_at'")
             }
@@ -1009,6 +1015,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     // Ensure the fee can be safely skipped.
                     ensure!(!is_fee_required, "Transaction '{id}' is missing a fee (execution)");
                 }
+            }
+            // A built-in transaction is checked in full here, as `check_transaction` checks it.
+            Transaction::Builtin(_, signed) => {
+                self.check_builtin_for_next_block(transaction, signed, rejected_id, current_height)?;
             }
             // A signed execution is checked in full here, as `check_transaction` checks it.
             Transaction::SignedExecution(_, signed) => {

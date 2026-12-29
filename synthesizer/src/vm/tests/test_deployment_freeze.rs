@@ -122,7 +122,7 @@ impl Env {
     /// Builds the next block like `next_block`, but without the builder's `check_transaction` on each
     /// transaction, so a transaction whose execution has no proof reaches finalize. `check_speculate`
     /// verifies only the fee of a rejected execution, so such a block passes it if finalize rejects them.
-    fn next_block_unverified(
+    pub(super) fn next_block_unverified(
         &self,
         transactions: &[Transaction<CurrentNetwork>],
         rng: &mut TestRng,
@@ -142,7 +142,7 @@ impl Env {
         let (ratifications, transactions, aborted_transaction_ids, ratified_finalize_operations) = if verify {
             vm.speculate(state, time_since_last_block, None, vec![], &None.into(), transactions.iter(), rng).unwrap()
         } else {
-            let deployments_frozen = vm.is_deployment_frozen_at(state.block_height()).unwrap();
+            let controls = vm.block_controls_at(state.block_height()).unwrap();
             let (ratifications, confirmed, aborted, operations) = vm
                 .atomic_speculate(
                     state,
@@ -151,7 +151,7 @@ impl Env {
                     vec![],
                     None.into(),
                     transactions.to_vec(),
-                    deployments_frozen,
+                    controls,
                 )
                 .unwrap();
             let aborted = aborted.iter().map(|(transaction, _)| transaction.id()).collect();
@@ -236,11 +236,54 @@ impl Env {
         self.add_built_block(self.next_block(transactions, rng), rng)
     }
 
+    /// Returns an env on a new VM that holds the blocks of this env, added in order.
+    pub(super) fn copy(&self, rng: &mut TestRng) -> Self {
+        let copy = Self::new(rng);
+        let block_store = self.vm.block_store();
+        for height in 1..=self.height() {
+            let hash = block_store.get_block_hash(height).unwrap().unwrap();
+            copy.vm.add_next_block(&block_store.get_block(&hash).unwrap().unwrap()).unwrap();
+        }
+        assert_eq!(copy.vm.block_store().current_state_root(), block_store.current_state_root());
+        copy
+    }
+
+    /// Builds the next block from `candidates` and adds it, as `add_block` does. A copy of this env at
+    /// the previous block then checks the block with `check_speculate`, computes the finalize root
+    /// of its header, adds it, and holds the same finalize state and state root.
+    pub(super) fn add_block_and_replay(
+        &self,
+        candidates: &[Transaction<CurrentNetwork>],
+        rng: &mut TestRng,
+    ) -> Block<CurrentNetwork> {
+        let replica = self.copy(rng);
+        let block = self.add_block(candidates, rng);
+        let operations = replica
+            .vm
+            .check_speculate(
+                replica.next_state(),
+                CurrentNetwork::BLOCK_TIME as i64,
+                block.ratifications(),
+                block.solutions(),
+                block.transactions(),
+                rng,
+            )
+            .unwrap();
+        assert_eq!(block.transactions().to_finalize_root(operations).unwrap(), block.header().finalize_root());
+        replica.vm.add_next_block(&block).unwrap();
+        assert_eq!(
+            replica.vm.finalize_store().get_checksum_confirmed().unwrap(),
+            self.vm.finalize_store().get_checksum_confirmed().unwrap()
+        );
+        assert_eq!(replica.vm.block_store().current_state_root(), self.vm.block_store().current_state_root());
+        block
+    }
+
     /// Builds the next block with `next_block_unverified` and adds it without `check_speculate`, which
     /// verifies the proof of every accepted execution. This serves for blocks that accept unproven
     /// submissions: those tests check what finalize does, and the proven path and the block checker
     /// are covered by `add_block` in the activation and threshold tests.
-    fn add_block_unchecked(
+    pub(super) fn add_block_unchecked(
         &self,
         transactions: &[Transaction<CurrentNetwork>],
         rng: &mut TestRng,
@@ -306,13 +349,13 @@ impl Env {
     }
 
     /// Returns the raw committed value of `freeze[0u8]`.
-    fn freeze_value(&self) -> Option<FreezeWindow> {
+    pub(super) fn freeze_value(&self) -> Option<FreezeWindow> {
         self.mapping(PROTOCOL_CONTROLS_PROGRAM_ID, FREEZE_MAPPING, key_0u8())
             .map(|value| FreezeWindow::from_value(&value).unwrap())
     }
 
     /// Returns `nonce[0u8]`, which is 0 until a vote passes.
-    fn nonce(&self) -> u64 {
+    pub(super) fn nonce(&self) -> u64 {
         match self.mapping(PROTOCOL_CONTROLS_PROGRAM_ID, NONCE_MAPPING, key_0u8()) {
             Some(Value::Plaintext(Plaintext::Literal(Literal::U64(nonce), _))) => *nonce,
             None => 0,
@@ -322,7 +365,7 @@ impl Env {
 
     /// Writes `freeze[0u8]` directly into committed state, bypassing the program. The mapping exists
     /// from the activation block.
-    fn write_freeze(&self, start: u32, end: u32) {
+    pub(super) fn write_freeze(&self, start: u32, end: u32) {
         let value = Value::from_str(&format!("{{ start: {start}u32, end: {end}u32 }}")).unwrap();
         self.vm
             .finalize_store()
@@ -491,7 +534,7 @@ impl Env {
     }
 
     /// Builds a deployment of a small program from validator `index`.
-    fn deploy(&self, index: usize, name: &str, rng: &mut TestRng) -> Transaction<CurrentNetwork> {
+    pub(super) fn deploy(&self, index: usize, name: &str, rng: &mut TestRng) -> Transaction<CurrentNetwork> {
         self.vm.deploy(&self.keys[index], &small_program(name), None, 0, None, rng).unwrap()
     }
 
@@ -532,7 +575,7 @@ impl Env {
     }
 
     /// Builds a `transfer_public_to_private` of 1,000 credits from validator `index` to itself.
-    fn transfer_to_private(&self, index: usize, rng: &mut TestRng) -> Transaction<CurrentNetwork> {
+    pub(super) fn transfer_to_private(&self, index: usize, rng: &mut TestRng) -> Transaction<CurrentNetwork> {
         let inputs = [
             Value::<CurrentNetwork>::from_str(&self.address(index).to_string()).unwrap(),
             Value::from_str("1000000000u64").unwrap(),
@@ -551,7 +594,7 @@ impl Env {
     }
 
     /// Returns the record that `transfer_to_private` from validator `index` created.
-    fn private_credits(
+    pub(super) fn private_credits(
         &self,
         index: usize,
         transfer: &Transaction<CurrentNetwork>,
@@ -577,7 +620,11 @@ impl Env {
 }
 
 /// Signs `literal` as `snarkos account sign --message '<literal>'` does.
-fn sign_literal(key: &PrivateKey<CurrentNetwork>, literal: &str, rng: &mut TestRng) -> Signature<CurrentNetwork> {
+pub(super) fn sign_literal(
+    key: &PrivateKey<CurrentNetwork>,
+    literal: &str,
+    rng: &mut TestRng,
+) -> Signature<CurrentNetwork> {
     let fields = Value::<CurrentNetwork>::from_str(literal).unwrap().to_fields().unwrap();
     key.sign(&fields, rng).unwrap()
 }
@@ -620,7 +667,7 @@ constructor:
 }
 
 /// A small, valid program.
-fn small_program(name: &str) -> Program<CurrentNetwork> {
+pub(super) fn small_program(name: &str) -> Program<CurrentNetwork> {
     Program::from_str(&small_program_source(name)).unwrap()
 }
 
@@ -966,7 +1013,7 @@ fn test_deployment_freeze_per_block_rules() {
         as_version_2(Deployment::new(0, deployment.program().clone(), keys, None, None).unwrap(), env.address(0));
     let deployment_id = deployment.to_deployment_id().unwrap();
     let overflowing = env.deploy_transaction(0, deployment, 10_000_000_000, deployment_id, rng);
-    let error = env.vm.check_frozen_deployment_cheap(&overflowing, ConsensusVersion::latest()).unwrap_err();
+    let error = env.vm.check_frozen_deployment_cheap(&overflowing, ConsensusVersion::latest(), false).unwrap_err();
     assert!(error.to_string().contains("synthesis cost computation overflowed"), "{error}");
     let block = env.add_block(std::slice::from_ref(&overflowing), rng);
     assert_eq!(outcome(&block, &overflowing), "aborted");

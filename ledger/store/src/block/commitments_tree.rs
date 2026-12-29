@@ -2540,6 +2540,54 @@ mod tests {
         });
     }
 
+    /// Ensures the steps build the same maps as a live insert for a block that holds signed executions and
+    /// built-in transactions, accepted and rejected, beside an execution with record outputs. A transaction
+    /// without transitions adds no leaf.
+    #[test]
+    fn test_steps_rebuild_a_block_with_signed_transactions() {
+        use snarkvm_ledger_test_helpers::{sample_builtin_transaction, sample_signed_execution_transaction};
+
+        let rng = &mut TestRng::default();
+        let operations = |count: usize, rng: &mut TestRng| -> Vec<FinalizeOperation<CurrentNetwork>> {
+            (0..count)
+                .map(|_| FinalizeOperation::UpdateKeyValue(Uniform::rand(rng), Uniform::rand(rng), Uniform::rand(rng)))
+                .collect()
+        };
+        let execution = sample_execution(vec![sample_transition(sample_outputs(2, rng), rng)], None, rng);
+        let transactions = [
+            ConfirmedTransaction::accepted_signed_execution(
+                0,
+                sample_signed_execution_transaction(rng),
+                operations(2, rng),
+            ),
+            ConfirmedTransaction::accepted_execute(1, execution, vec![]),
+            ConfirmedTransaction::accepted_builtin(2, sample_builtin_transaction(rng), operations(2, rng)),
+            ConfirmedTransaction::rejected_signed_execution(
+                3,
+                sample_signed_execution_transaction(rng),
+                operations(1, rng),
+            ),
+            ConfirmedTransaction::rejected_builtin(4, sample_builtin_transaction(rng), operations(1, rng)),
+        ]
+        .map(Result::unwrap);
+        let genesis = snarkvm_ledger_test_helpers::sample_genesis_block(rng);
+        let block =
+            sample_successor_block_with_transactions(&genesis, Transactions::from_iter(transactions), vec![], rng);
+
+        let store = open_memory(Some(ANCHOR_HEIGHT));
+        store.insert(&genesis).unwrap();
+        let leaves_before = snapshot(&store).leaves;
+        store.insert(&block).unwrap();
+        let expected = snapshot(&store);
+        assert_eq!(expected.leaves, leaves_before + 2);
+
+        clear_commitments_maps(&store.storage);
+        let store = BlockStore::from_storage(store.storage.clone(), None, Some(ANCHOR_HEIGHT)).unwrap();
+        assert!(!is_ready(&store));
+        catch_up(&store, STEP_HEIGHTS).unwrap();
+        assert_eq!(snapshot(&store), expected);
+    }
+
     /// Ensures the steps build the same maps as live inserts, with RocksDB storage, reopened.
     #[cfg(feature = "rocks")]
     #[test]

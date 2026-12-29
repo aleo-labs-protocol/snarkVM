@@ -87,7 +87,15 @@ fn check_deployment_across_v25(opcode: &str) {
     let state =
         FinalizeGlobalState::from(tip_height as u64 + 1, tip_height + 1, Some(timestamp), [0u8; 32], None, None);
     let (_, confirmed, aborted, _) = vm
-        .atomic_speculate(state, CurrentNetwork::BLOCK_TIME as i64, None, vec![], None.into(), vec![held.clone()], true)
+        .atomic_speculate(
+            state,
+            CurrentNetwork::BLOCK_TIME as i64,
+            None,
+            vec![],
+            None.into(),
+            vec![held.clone()],
+            BlockControls { deployments_frozen: true, ..Default::default() },
+        )
         .unwrap();
     assert!(aborted.is_empty(), "{aborted:?}");
     assert!(matches!(confirmed.as_slice(), [ConfirmedTransaction::RejectedDeploy(..)]));

@@ -72,16 +72,27 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     ///
     /// This runs from `should_abort_transaction`, so the block builder (in `prepare_for_speculate`
     /// and in `atomic_speculate`) and the block checker (in `atomic_speculate`) run the same checks.
-    /// The fee proof is checked separately: in `prepare_for_speculate` when building, and in
-    /// `check_transactions` (as the fee of a rejected deployment) when checking.
+    /// The fee proof is checked separately: in `prepare_for_speculate` when building (see
+    /// `check_unverified_fee`), and in `check_transactions` (as the fee of a rejected deployment)
+    /// when checking.
+    ///
+    /// While proofs are disabled (`proofs_disabled`), the fee must be a signature: nothing else can
+    /// be charged without a proof.
     pub(crate) fn check_frozen_deployment_cheap(
         &self,
         transaction: &Transaction<N>,
         consensus_version: ConsensusVersion,
+        proofs_disabled: bool,
     ) -> Result<()> {
         let Transaction::Deploy(id, deployment_id, owner, deployment, fee) = transaction else {
             bail!("Transaction '{}' is not a deployment", transaction.id());
         };
+
+        // While proofs are disabled, only a signed fee is charged.
+        ensure!(
+            !proofs_disabled || fee.signature().is_some(),
+            "The fee of frozen deployment '{id}' is not a signature while proofs are disabled"
+        );
 
         // Deployment version: version 2 or later. A version 1 deployment ID does not cover the
         // verifying keys, so the fee would not be bound to them.
@@ -116,22 +127,5 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             "Frozen deployment '{id}' has an insufficient base fee - has {base_fee}, requires {minimum_cost} microcredits"
         );
         Ok(())
-    }
-
-    /// Verifies the fee of a frozen deployment, and the transaction's uniqueness in the ledger.
-    /// Unlike `check_transaction`, this never builds the deployment's stack and never verifies the deployment.
-    ///
-    /// The uniqueness of the fee transition's elements against the ledger and the block is checked
-    /// in `should_abort_transaction`.
-    pub(crate) fn check_frozen_deployment_fee(&self, transaction: &Transaction<N>) -> Result<()> {
-        let Transaction::Deploy(id, deployment_id, _, _, fee) = transaction else {
-            bail!("Transaction '{}' is not a deployment", transaction.id());
-        };
-        // Ensure the transaction ID is unique.
-        if self.block_store().contains_transaction_id(id)? {
-            bail!("Transaction '{id}' already exists in the ledger")
-        }
-        // Verify the fee proof, bound to the deployment ID. This is the same check as for any fee.
-        self.check_fee_internal(fee, *deployment_id, false)
     }
 }
