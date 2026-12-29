@@ -31,7 +31,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// and the ledger does not advance while it runs. See the locking section of [`Ledger`].
     ///
     /// From `ConsensusVersion::V25` on, it first waits until the record commitments tree of the block store
-    /// is ready, and fails if the tree stays behind.
+    /// is ready, and fails with [`CheckBlockError::CommitmentsTreeUnavailable`] if the tree stays behind.
     ///
     /// # Panics
     /// This function panics if called from an async context.
@@ -147,7 +147,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// `kind` is [`BlockTemplateKind::BeaconNow`] or [`BlockTemplateKind::BeaconAt`].
     ///
     /// From `ConsensusVersion::V25` on, it first waits until the record commitments tree of the block store
-    /// is ready, and fails if the tree stays behind.
+    /// is ready, and fails with [`CheckBlockError::CommitmentsTreeUnavailable`] if the tree stays behind.
     ///
     /// # Panics
     /// This function panics if called from an async context.
@@ -222,7 +222,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// It does not run the other checks of the block.
     ///
     /// From `ConsensusVersion::V25` on, this function first waits, without `advance_lock`, until the record
-    /// commitments tree of the block store is ready, and fails if the tree stays behind.
+    /// commitments tree of the block store is ready, and fails if the tree stays behind. That failure is a
+    /// [`CheckBlockError::CommitmentsTreeUnavailable`], which `downcast_ref` returns from the error.
     /// It does not wait for a block that is not the direct successor of the latest block.
     /// So the block store checks the commitments root in the header of every block from that version on.
     ///
@@ -230,7 +231,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// This function panics if called from an async context.
     pub fn advance_to_next_block(&self, block: &Block<N>) -> Result<()> {
         // Hold this lock until the caches are updated, so that no other advance, check, or preparation runs.
-        let _advance_guard = self.lock_advance_for_next_block(Some(block.height()), || self.advance_lock.write())?;
+        let _advance_guard = self
+            .lock_advance_for_next_block(Some(block.height()), || self.advance_lock.write())
+            .map_err(CheckBlockError::into_anyhow)?;
         // Only an advance changes the latest block, so it stays the same until the swap below.
         let previous = self.latest_snapshot();
 

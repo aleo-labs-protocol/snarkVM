@@ -82,14 +82,42 @@ pub enum CheckBlockError<N: Network> {
     /// the clock of this node. The checks after [`Block::verify`] did not run.
     #[error("Timestamp is in the future (found '{timestamp}', expected before '{current_timestamp}')")]
     TimestampInFuture { timestamp: i64, current_timestamp: i64 },
+    /// This node cannot check or build the block at `height`, because the record commitments tree of its block
+    /// store stays behind. The error is not a verdict on a block.
+    #[error("This node cannot compute the commitments root of block {height}")]
+    CommitmentsTreeUnavailable {
+        height: u32,
+        #[source]
+        cause: CommitmentsBuildError,
+    },
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
 
+/// Why the record commitments tree of the block store stays behind.
+#[derive(thiserror::Error, Debug)]
+pub enum CommitmentsBuildError {
+    /// The thread that builds the tree ended with `error`, or failed to start. The ledger starts no other thread.
+    #[error("The build of the record commitments tree failed: {error}")]
+    Failed { error: String },
+    /// [`Ledger::stop_commitments_build`] ended the thread before the tree was ready. The ledger starts no
+    /// other thread, and the next load resumes the build.
+    #[error("The build of the record commitments tree was stopped")]
+    Stopped,
+    /// No thread of this ledger builds the tree, and the block store fails to read the tree with `error`.
+    /// A secondary instance is in this state until it is reopened after its primary has built the tree.
+    #[error(transparent)]
+    NotRunning { error: anyhow::Error },
+}
+
 impl<N: Network> CheckBlockError<N> {
+    /// Returns the error as an `anyhow::Error`. [`Self::CommitmentsTreeUnavailable`] keeps its type, so that
+    /// `downcast_ref::<CheckBlockError<N>>()` returns it. `Other` gives its inner error, and every other variant
+    /// its `Debug` text.
     pub fn into_anyhow(self) -> anyhow::Error {
         match self {
             Self::Other(err) => err,
+            Self::CommitmentsTreeUnavailable { .. } => anyhow::Error::new(self),
             _ => anyhow::anyhow!("{self:?}"),
         }
     }
@@ -118,6 +146,7 @@ impl<N: Network> CheckBlockError<N> {
             | Self::PreviousSolutionNotFound { .. }
             | Self::PreviousTransactionNotFound { .. }
             | Self::TimestampInFuture { .. }
+            | Self::CommitmentsTreeUnavailable { .. }
             | Self::Other(_) => false,
         }
     }
@@ -214,9 +243,11 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// The subDAG check and the content check each hold `advance_lock` for reading.
     /// If the ledger advances between them, the content check rejects the block.
     ///
-    /// From `ConsensusVersion::V25` on, the content check first waits until the record commitments tree of
+    /// From `ConsensusVersion::V25` on, the content check waits until the record commitments tree of
     /// the block store is ready, and fails if the tree stays behind. That failure says nothing about the block.
-    /// The check does not wait for a block that is not at the next height.
+    /// It is a [`CheckBlockError::CommitmentsTreeUnavailable`], which `downcast_ref` returns from the error.
+    /// The check does not wait for a block that is not at the next height, or that its checks of the height,
+    /// the round, the solutions and the presence of the commitments root reject: that block gets their error.
     ///
     /// # Panics
     /// This function panics if called from an async context.
@@ -239,9 +270,11 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// # Notes
     /// - This check can only succeed for pending blocks that are a direct successor of the latest block in the ledger.
     /// - This function holds `advance_lock` for reading, so the ledger does not advance during its execution.
-    /// - From `ConsensusVersion::V25` on, this function first waits until the record commitments tree of the block
-    ///   store is ready, and fails if the tree stays behind. That failure says nothing about the block.
-    ///   It does not wait for a block that is not at the next height.
+    /// - From `ConsensusVersion::V25` on, this function waits until the record commitments tree of the block
+    ///   store is ready, and fails with [`CheckBlockError::CommitmentsTreeUnavailable`] if the tree stays behind.
+    ///   That failure says nothing about the block. It does not wait for a block that is not at the next height,
+    ///   or that its checks of the height, the round, the solutions and the presence of the commitments root
+    ///   reject: that block gets their error.
     /// - Even though this function may return `Ok(block)`, advancing the ledger to this block may still fail, if there was an update to the ledger
     ///   *between* calling `check_block_content` and `advance_to_next_block`.
     ///   If your implementation requires atomicity across these two steps, you need to implement your own locking mechanism.
@@ -264,37 +297,20 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         block: &Block<N>,
         rng: &mut R,
     ) -> Result<(), CheckBlockError<N>> {
+        // The lock below waits for the record commitments tree, and fails if the tree stays behind. Until the
+        // ledger has seen the tree ready, the checks that need no tree run first, so that a block they reject
+        // gets their error.
+        if !self.commitments_build.signal.ready.load(SeqCst) {
+            let _advance_guard = self.advance_lock.read();
+            self.check_block_content_without_tree(block, &self.latest_block_snapshot())?;
+        }
+
         // Hold this lock for the whole check, so that the ledger does not advance during it.
         let _advance_guard = self.lock_advance_for_next_block(Some(block.height()), || self.advance_lock.read())?;
         let LatestBlock { block: latest_block, epoch_hash: latest_epoch_hash, .. } = self.latest_snapshot();
         let latest_block_timestamp = latest_block.timestamp();
 
-        // Ensure, again, that the ledger has not advanced yet. This prevents cryptic errors form appearing during the block check.
-        if block.height() != latest_block.height() + 1 {
-            return Err(CheckBlockError::InvalidHeight { expected: latest_block.height() + 1, actual: block.height() });
-        }
-
-        // Also ensure the round is valid, otherwise speculation on transactions will fail with a cryptic error.
-        if block.round() <= latest_block.round() {
-            return Err(CheckBlockError::InvalidRound { new: block.round(), previous: latest_block.round() });
-        }
-
-        // From V25, the prover puzzle is retired, so reject a block with solutions before speculating on it.
-        // `Block::verify` repeats this check for callers that do not go through the ledger.
-        if N::CONSENSUS_VERSION(block.height())? >= ConsensusVersion::V25 && block.solutions().is_some() {
-            return Err(CheckBlockError::SolutionsAfterPuzzleRetirement { height: block.height() });
-        }
-
-        // Reject a header with a commitments root below V25, or without one from V25 on, before speculating on the
-        // block. `Header::verify` repeats this check for callers that do not go through the ledger.
-        Self::check_commitments_root_presence(block)?;
-
-        // Ensure the solutions do not already exist.
-        for solution_id in block.solutions().solution_ids() {
-            if self.contains_solution_id(solution_id)? {
-                return Err(CheckBlockError::SolutionAlreadyExists { solution_id: *solution_id });
-            }
-        }
+        self.check_block_content_without_tree(block, &latest_block)?;
 
         // Retrieve the committee lookback.
         let committee_lookback = self
@@ -377,6 +393,43 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         for existing_transaction_id in expected_existing_transaction_ids {
             if !self.contains_transaction_id(&existing_transaction_id)? {
                 return Err(CheckBlockError::PreviousTransactionNotFound { transaction_id: existing_transaction_id });
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Runs the checks of the content of `block` against `latest_block` that need neither the record
+    /// commitments tree nor the VM. The caller holds `advance_lock`.
+    fn check_block_content_without_tree(
+        &self,
+        block: &Block<N>,
+        latest_block: &Block<N>,
+    ) -> Result<(), CheckBlockError<N>> {
+        // Ensure, again, that the ledger has not advanced yet. This prevents cryptic errors form appearing during the block check.
+        if block.height() != latest_block.height() + 1 {
+            return Err(CheckBlockError::InvalidHeight { expected: latest_block.height() + 1, actual: block.height() });
+        }
+
+        // Also ensure the round is valid, otherwise speculation on transactions will fail with a cryptic error.
+        if block.round() <= latest_block.round() {
+            return Err(CheckBlockError::InvalidRound { new: block.round(), previous: latest_block.round() });
+        }
+
+        // From V25, the prover puzzle is retired, so reject a block with solutions before speculating on it.
+        // `Block::verify` repeats this check for callers that do not go through the ledger.
+        if N::CONSENSUS_VERSION(block.height())? >= ConsensusVersion::V25 && block.solutions().is_some() {
+            return Err(CheckBlockError::SolutionsAfterPuzzleRetirement { height: block.height() });
+        }
+
+        // Reject a header with a commitments root below V25, or without one from V25 on, before speculating on the
+        // block. `Header::verify` repeats this check for callers that do not go through the ledger.
+        Self::check_commitments_root_presence(block)?;
+
+        // Ensure the solutions do not already exist.
+        for solution_id in block.solutions().solution_ids() {
+            if self.contains_solution_id(solution_id)? {
+                return Err(CheckBlockError::SolutionAlreadyExists { solution_id: *solution_id });
             }
         }
 

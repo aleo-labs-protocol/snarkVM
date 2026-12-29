@@ -254,8 +254,52 @@ thread_local! {
 }
 
 /// The error of a read of the record commitments tree or its maps while the tree is behind.
-pub(super) const COMMITMENTS_TREE_BEHIND: &str =
+const COMMITMENTS_TREE_BEHIND: &str =
     "The record commitments tree is still being built: its maps do not reach the latest block yet";
+
+/// The cause of a failed read of the record commitments tree. The read returns it as its `anyhow::Error`,
+/// from which `downcast_ref` returns it, also under added context. A read that fails for another reason,
+/// such as a failed read of the storage, returns an error of another type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommitmentsTreeError<N: Network> {
+    /// The tree is behind: its maps do not reach the latest block yet. The read succeeds once the tree is
+    /// ready.
+    Behind,
+    /// The current root of the tree, `root`, is not an anchor. The roots from the block at `anchor_height` on
+    /// are anchors, and no root is one if that height is `None`.
+    RootNotAnchor { root: CommitmentsRoot<N>, anchor_height: Option<u32> },
+    /// No block holds `commitment`.
+    CommitmentNotFound { commitment: Field<N> },
+    /// The request has `found` commitments, more than `max`.
+    TooManyCommitments { max: usize, found: usize },
+    /// The store holds no block at `height`, the inclusion upgrade height, so it has no count of the record
+    /// commitments up to that block.
+    NoBlockAtUpgradeHeight { height: u32 },
+}
+
+impl<N: Network> Display for CommitmentsTreeError<N> {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        match self {
+            Self::Behind => write!(f, "{COMMITMENTS_TREE_BEHIND}"),
+            Self::RootNotAnchor { root, anchor_height: Some(height) } => {
+                write!(f, "The record commitments root '{root}' is not an anchor: roots are from block {height} on")
+            }
+            Self::RootNotAnchor { root, anchor_height: None } => {
+                write!(f, "The record commitments root '{root}' is not an anchor: no root is yet")
+            }
+            Self::CommitmentNotFound { commitment } => write!(f, "Commitment '{commitment}' does not exist"),
+            Self::TooManyCommitments { max, found } => {
+                write!(f, "Too many commitments provided: expected at most {max}, got {found}")
+            }
+            Self::NoBlockAtUpgradeHeight { height } => write!(
+                f,
+                "The block store holds no record commitment count for block {height}, the inclusion upgrade height"
+            ),
+        }
+    }
+}
+
+impl<N: Network> std::error::Error for CommitmentsTreeError<N> {}
 
 /// Returns the first height whose record commitments root is an anchor, or `None` if no root is an anchor.
 ///
@@ -3925,6 +3969,100 @@ mod tests {
         for (read, error) in reads(&store).into_iter().enumerate() {
             assert!(error.is_none(), "read {read}: {error:?}");
         }
+    }
+
+    /// Checks the typed cause of each failed read of the record commitments tree, and its text: a root that
+    /// is not an anchor, a commitment of no block, too many commitments, and a tree that is behind.
+    fn check_causes_of_failed_reads<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn(Option<u32>) -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        type Cause = CommitmentsTreeError<CurrentNetwork>;
+        let cause = |error: &anyhow::Error| error.downcast_ref::<Cause>().cloned();
+
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let tip = u32::try_from(blocks.len() - 1).unwrap();
+        let leaves = leaves_of(&blocks);
+        let unknown = Field::rand(rng);
+
+        // No root is an anchor without an anchor height, or below it.
+        for (anchor_height, since) in
+            [(None, "no root is yet".to_string()), (Some(tip + 1), format!("roots are from block {} on", tip + 1))]
+        {
+            let store = open(anchor_height);
+            for block in &blocks {
+                store.insert(block).unwrap();
+            }
+            let root = store.current_commitments_root().unwrap();
+            // The root is checked before the commitments.
+            let error = store.get_commitment_paths(&[leaves[0], unknown]).unwrap_err();
+            assert_eq!(cause(&error), Some(Cause::RootNotAnchor { root, anchor_height }));
+            assert_eq!(error.to_string(), format!("The record commitments root '{root}' is not an anchor: {since}"));
+        }
+
+        let store = open(Some(ANCHOR_HEIGHT));
+        for block in &blocks {
+            store.insert(block).unwrap();
+        }
+
+        // A commitment of no block, after one of a block.
+        let error = store.get_commitment_paths(&[leaves[0], unknown]).unwrap_err();
+        assert_eq!(cause(&error), Some(Cause::CommitmentNotFound { commitment: unknown }));
+        assert_eq!(error.to_string(), format!("Commitment '{unknown}' does not exist"));
+        // The cause stays under added context.
+        let error = error.context("Failed to get the commitment paths").context("Failed to serve the request");
+        assert_eq!(cause(&error), Some(Cause::CommitmentNotFound { commitment: unknown }));
+
+        // Too many commitments.
+        let max = BlockStore::<CurrentNetwork, B>::MAX_COMMITMENT_PATHS;
+        let too_many = vec![unknown; max + 1];
+        let error = store.get_commitment_paths(&too_many).unwrap_err();
+        assert_eq!(cause(&error), Some(Cause::TooManyCommitments { max, found: max + 1 }));
+        let text = format!("Too many commitments provided: expected at most {max}, got {}", max + 1);
+        assert_eq!(error.to_string(), text);
+
+        // Every read of a tree that is behind.
+        clear_commitments_maps(&store.storage);
+        let store = reopen(store).unwrap();
+        assert!(!is_ready(&store));
+        let root = CommitmentsRoot::rand(rng);
+        let next = sample_block(&blocks[tip as usize], &[1], rng);
+        let errors = [
+            store.current_commitments_root().err(),
+            store.contains_commitments_root(&root).err(),
+            store.get_commitments_root(0).err(),
+            store.find_block_height_from_commitments_root(&root).err(),
+            store.get_commitment_count(0).err(),
+            store.find_commitment_leaf_index(&leaves[0]).err(),
+            store.get_commitment_paths(&[leaves[0], unknown]).err(),
+            store.commitments_root_after(tip + 1, next.transactions()).err(),
+        ];
+        for (read, error) in errors.into_iter().enumerate() {
+            let Some(error) = error else { panic!("Read {read} succeeded") };
+            assert_eq!(cause(&error), Some(Cause::Behind), "read {read}: {error}");
+            assert_eq!(error.to_string(), COMMITMENTS_TREE_BEHIND, "read {read}");
+        }
+        // The number of commitments is checked before the tree.
+        let error = store.get_commitment_paths(&too_many).unwrap_err();
+        assert_eq!(cause(&error), Some(Cause::TooManyCommitments { max, found: max + 1 }));
+    }
+
+    /// Ensures each failed read of the record commitments tree has its typed cause, with in-memory storage.
+    #[test]
+    fn test_causes_of_failed_reads() {
+        check_causes_of_failed_reads(open_memory, reopen_memory);
+    }
+
+    /// Ensures each failed read of the record commitments tree has its typed cause, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_causes_of_failed_reads_rocksdb() {
+        let open = |anchor_height| {
+            let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir().unwrap())));
+            open_rocks(&storage_mode, anchor_height).unwrap()
+        };
+        check_causes_of_failed_reads(open, reopen_rocks);
     }
 
     /// Checks a store without blocks and a store with only genesis: a store without blocks opens ready, also
