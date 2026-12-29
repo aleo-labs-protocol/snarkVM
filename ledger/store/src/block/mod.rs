@@ -26,6 +26,7 @@ use commitments_tree::{
     BuildingTree,
     UpgradeLeafIndex,
     check_header_commitments_root,
+    check_upgrade_leaf_index,
     commitment_leaves,
     insert_block_commitments,
     open_commitments_tree,
@@ -1883,7 +1884,9 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     /// Stores the given block into storage.
     ///
     /// While the record commitments tree is ready, fails, and changes nothing, if the block's header has
-    /// a commitments root other than the tree's root after the block.
+    /// a commitments root other than the tree's root after the block. Fails in the same way, with
+    /// [`CommitmentsTreeError::UpgradeLeafIndexMismatch`], if the block is at the inclusion upgrade height
+    /// and leaves the tree with another number of leaves than the upgrade leaf index of the network.
     pub fn insert(&self, block: &Block<N>) -> Result<()> {
         let prepared = self.prepared_roots.lock();
         ensure!(prepared.is_none(), "Cannot insert a block while a block tree root is waiting to be installed");
@@ -1901,6 +1904,12 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         // Check the header's commitments root against the tree, removing the appended leaves again if it differs.
         if let Some(root) = trees.commitments.as_ref().map(|tree| *tree.root())
             && let Err(error) = check_header_commitments_root(block.header(), root)
+        {
+            return Self::undo_append(&mut trees, leaves.len(), error);
+        }
+        // Check the tree's leaves against the upgrade leaf index, removing the appended leaves again if they differ.
+        if let Some(leaves_after) = trees.commitments.as_ref().map(|tree| tree.number_of_leaves())
+            && let Err(error) = self.check_upgrade_leaf_index_after(block.height(), leaves_after)
         {
             return Self::undo_append(&mut trees, leaves.len(), error);
         }
@@ -1925,7 +1934,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     }
 
     /// Stores `block` and retains the block tree root and the record commitments root that contain it.
-    /// Fails as [`Self::insert`] does for a header with another commitments root.
+    /// Fails as [`Self::insert`] does for a header with another commitments root, and for a block at the
+    /// inclusion upgrade height that leaves the tree with another number of leaves than the upgrade leaf index.
     ///
     /// The live trees are unchanged, and `insert` and `remove_last_n` fail until the roots are
     /// installed or dropped. `commit_paused_writes_and_publish_block_tree` appends
@@ -1947,6 +1957,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
                     let leaves = commitment_leaves(block.transactions());
                     let root = in_trees_pool(|| tree.append_root(&leaves))?;
                     check_header_commitments_root(block.header(), root)?;
+                    self.check_upgrade_leaf_index_after(block.height(), tree.number_of_leaves() + leaves.len())?;
                     let update =
                         self.commitments_update(block.height(), tree.number_of_leaves(), leaves.len(), root)?;
                     (PreparedRoots { block: block_root, commitments: Some(root) }, Some(update))
@@ -2045,6 +2056,17 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
                 .with_context(|| format!("Failed to remove the record commitments after: {error}"))?;
         }
         Err(error)
+    }
+
+    /// Fails with [`CommitmentsTreeError::UpgradeLeafIndexMismatch`] if the block at `height`, after which the
+    /// record commitments tree has `leaves` leaves, is at the inclusion upgrade height, and `leaves` is not the
+    /// upgrade leaf index of the network.
+    fn check_upgrade_leaf_index_after(&self, height: u32, leaves: usize) -> Result<()> {
+        let found = match self.upgrade_leaf_index {
+            Some(expected) if expected.height == height => Some(u64::try_from(leaves)?),
+            _ => None,
+        };
+        check_upgrade_leaf_index::<N>(self.upgrade_leaf_index, found)
     }
 
     /// Ensures `block` is the next block for `trees`.
