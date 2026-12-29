@@ -2171,19 +2171,10 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         self.storage.catch_up_with_primary()
     }
 
-    /// Serializes and persists the current block tree and, if it is ready, the record commitments tree,
-    /// each in its own cache file. See "The cache file" in the `commitments_tree` module.
+    /// Serializes and persists the current block tree. The record commitments tree has its own cache file,
+    /// which [`Self::cache_commitments_tree`] writes.
     #[cfg(feature = "rocks")]
     pub fn cache_block_tree(&self) -> Result<()> {
-        // The files are independent: a failure to write one does not stop the write of the other.
-        let block_tree = self.write_block_tree_cache();
-        let commitments_tree = self.cache_commitments_tree();
-        block_tree.and(commitments_tree)
-    }
-
-    /// Serializes and persists the current block tree.
-    #[cfg(feature = "rocks")]
-    fn write_block_tree_cache(&self) -> Result<()> {
         // Prepare the path for the target file.
         let Some(path) = block_tree_cache_path::<N, _>(&self.storage) else {
             // The block tree is not cached for this storage.
