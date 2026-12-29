@@ -1739,4 +1739,382 @@ mod tests {
         }
         Ok(())
     }
+
+    /// Returns the number of groups of variables that differ between two satisfied assignments of the circuit, where
+    /// two variables are in one group if a constraint mentions both. With two groups or more, the values of one group
+    /// can be exchanged between the assignments: every constraint then sees only values of one assignment, so the
+    /// mixed assignment is satisfied too. A part of the circuit is then not bound to the rest.
+    fn num_independent_parts(
+        first: &InclusionV2Assignment<CurrentNetwork>,
+        second: &InclusionV2Assignment<CurrentNetwork>,
+    ) -> Result<usize> {
+        let (cs, public, private) = constraint_system(&first.to_circuit_assignment::<AleoV0>()?)?;
+        let (_, other_public, other_private) = constraint_system(&second.to_circuit_assignment::<AleoV0>()?)?;
+        ensure!(cs.is_satisfied(&public, &private) && cs.is_satisfied(&other_public, &other_private));
+
+        let differs = public
+            .iter()
+            .chain(&private)
+            .zip_eq(other_public.iter().chain(&other_private))
+            .map(|(value, other)| value != other)
+            .collect::<Vec<_>>();
+        let position = |index: &Index| match index {
+            Index::Public(i) => *i,
+            Index::Private(i) => public.len() + *i,
+        };
+        fn find(parents: &mut [usize], mut i: usize) -> usize {
+            while parents[i] != i {
+                parents[i] = parents[parents[i]];
+                i = parents[i];
+            }
+            i
+        }
+        let mut parents = (0..differs.len()).collect::<Vec<_>>();
+        for ((a, b), c) in cs.a.iter().zip_eq(&cs.b).zip_eq(&cs.c) {
+            let mut variables = a.iter().chain(b).chain(c).map(|(_, index)| position(index)).filter(|i| differs[*i]);
+            if let Some(first) = variables.next() {
+                for variable in variables {
+                    let (x, y) = (find(&mut parents, first), find(&mut parents, variable));
+                    parents[x] = y;
+                }
+            }
+        }
+        Ok((0..differs.len()).filter(|i| differs[*i] && find(&mut parents, *i) == *i).count())
+    }
+
+    /// Returns two global assignments that differ in `is_global` alone, and both are satisfied: the roots are the
+    /// nodes of one path after all levels, and after `LOCAL_COMMITMENTS_DEPTH` levels.
+    fn sample_global_and_local(
+        rng: &mut TestRng,
+    ) -> Result<(InclusionV2Assignment<CurrentNetwork>, InclusionV2Assignment<CurrentNetwork>)> {
+        let leaves = (0..6).map(|_| Field::<CurrentNetwork>::rand(rng).to_bits_le()).collect::<Vec<_>>();
+        let commitment = Field::from_bits_le(&leaves[5])?;
+        let (gamma, serial_number) = sample_serial_number(commitment, rng)?;
+        let local_tree = CurrentNetwork::merkle_tree_bhp::<LOCAL_COMMITMENTS_DEPTH>(&leaves)?;
+        let local_path = local_tree.prove(5, &leaves[5])?;
+        let path = assignment_v2::pad_local_commitments_path(&local_path)?;
+        let mut root = *local_tree.root();
+        for sibling in &path.siblings()[LOCAL_COMMITMENTS_DEPTH as usize..] {
+            root = CurrentNetwork::hash_bhp512(&[vec![true], root.to_bits_le(), sibling.to_bits_le()].concat())?;
+        }
+        let local_root = *local_tree.root();
+        Ok((
+            InclusionV2Assignment::new_global(path, commitment, gamma, serial_number, root, local_root, true, 0),
+            InclusionV2Assignment::new_local(&local_path, commitment, gamma, serial_number, root, local_root, true, 0)?,
+        ))
+    }
+
+    /// The circuit is one connected statement: no part of a proof can be taken from a proof for another commitment,
+    /// for another leaf index, or for the other tree.
+    #[test]
+    fn test_inclusion_v2_has_no_detached_part() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let gamma = Group::rand(rng);
+        let siblings = (0..COMMITMENTS_DEPTH).map(|_| Field::rand(rng)).collect::<Vec<_>>();
+        let sample = |commitment: Field<CurrentNetwork>, leaf_index: u64| -> Result<_> {
+            let mut root = CurrentNetwork::hash_bhp1024(&[&[false], &commitment.to_bits_le()[..]].concat())?;
+            for (level, sibling) in siblings.iter().enumerate() {
+                let (left, right) = if (leaf_index >> level) & 1 == 0 { (root, *sibling) } else { (*sibling, root) };
+                root = CurrentNetwork::hash_bhp512(&[vec![true], left.to_bits_le(), right.to_bits_le()].concat())?;
+            }
+            Ok(InclusionV2Assignment::new_global(
+                CommitmentsPath::<CurrentNetwork>::try_from((U64::new(leaf_index), siblings.clone()))?,
+                commitment,
+                gamma,
+                Record::<CurrentNetwork, Plaintext<CurrentNetwork>>::serial_number_from_gamma(&gamma, commitment)?,
+                root,
+                Field::zero(),
+                true,
+                7,
+            ))
+        };
+        let (commitment, other_commitment) = (Field::rand(rng), Field::rand(rng));
+        // The node is the left child at some levels, and the right child at others.
+        let leaf_index = 0x0155_5555_5555;
+        let expected = sample(commitment, leaf_index)?;
+        assert_eq!(num_independent_parts(&expected, &sample(other_commitment, leaf_index)?)?, 1, "commitment");
+        assert_eq!(num_independent_parts(&expected, &sample(commitment, leaf_index ^ (1 << 41))?)?, 1, "leaf index");
+        let (global, local) = sample_global_and_local(rng)?;
+        assert_eq!(num_independent_parts(&global, &local)?, 1, "is_global");
+        Ok(())
+    }
+
+    /// Returns `true` if one constraint on the variable `index` alone, and the constant one, admits only 0 and 1.
+    fn is_enforced_boolean(cs: &ConstraintSystem<F>, index: Index) -> bool {
+        cs.a.iter().zip_eq(&cs.b).zip_eq(&cs.c).any(|((a, b), c)| {
+            let mut indexes = a.iter().chain(b).chain(c).map(|(_, index)| *index);
+            if !indexes.all(|i| i == index || i == Index::Public(0)) {
+                return false;
+            }
+            let accepts = |value: F| {
+                let evaluate = |row: &[(F, Index)]| {
+                    row.iter().fold(F::zero(), |sum, (coefficient, i)| {
+                        sum + *coefficient * if *i == index { value } else { F::one() }
+                    })
+                };
+                evaluate(a) * evaluate(b) == evaluate(c)
+            };
+            // A constraint `A * B = C` in one variable is of degree two, so it admits no third value.
+            accepts(F::zero()) && accepts(F::one()) && !accepts(F::from(2u64))
+        })
+    }
+
+    /// The circuit enforces that the injected Booleans are 0 or 1. With another value of `is_global`, the two
+    /// ternaries of the walk give a root and a node that a prover can make equal for any commitment.
+    #[test]
+    fn test_inclusion_v2_injected_booleans() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let (global, local) = sample_global_and_local(rng)?;
+        let (cs, _, private) = constraint_system(&global.to_circuit_assignment::<AleoV0>()?)?;
+        let (_, _, other_private) = constraint_system(&local.to_circuit_assignment::<AleoV0>()?)?;
+        // The leaf index bits are the first 64 private variables.
+        for bit in 0..64 {
+            assert!(is_enforced_boolean(&cs, Index::Private(bit)), "leaf index bit {bit}");
+        }
+        // The first variable that differs between the two assignments is `is_global`, so `position` finds one.
+        let is_global = private.iter().zip_eq(&other_private).position(|(value, other)| value != other).unwrap();
+        assert!(private[is_global].is_one() && other_private[is_global].is_zero());
+        assert!(is_enforced_boolean(&cs, Index::Private(is_global)), "is_global");
+        // The fifth public input is `is_record_leaf_index_reached`.
+        assert!(is_enforced_boolean(&cs, Index::Public(4)), "is_record_leaf_index_reached");
+        Ok(())
+    }
+
+    /// The circuit does not accept `upgrade_leaf_index + 2^k`, for `k >= 32`, as its last public input: no single bit
+    /// of a satisfied assignment absorbs it.
+    #[test]
+    fn test_inclusion_v2_upgrade_leaf_index_is_u32() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let (assignment, _) = sample_global_v2("credits.aleo", "transfer_private", 9, 5, rng)?;
+        let (cs, mut public, mut private) = constraint_system(&assignment)?;
+        assert!(cs.is_satisfied(&public, &private));
+        for k in 32..46 {
+            let delta = F::from(1u64 << k);
+            public[5] += delta;
+            let unsatisfied = |public: &[F], private: &[F]| {
+                cs.a.iter()
+                    .zip_eq(&cs.b)
+                    .zip_eq(&cs.c)
+                    .filter(|((a, b), c)| {
+                        evaluate(a, public, private) * evaluate(b, public, private) != evaluate(c, public, private)
+                    })
+                    .map(|((a, b), c)| [&a[..], &b[..], &c[..]].concat())
+                    .collect::<Vec<_>>()
+            };
+            let rows = unsatisfied(&public, &private);
+            assert!(!rows.is_empty(), "bit {k}");
+            // Only a clear bit of weight `2^k` can absorb the change.
+            for (coefficient, index) in &rows[0] {
+                let Index::Private(i) = index else { continue };
+                if private[*i].is_zero() && (*coefficient == delta || *coefficient == -delta) {
+                    private[*i] = F::one();
+                    assert!(!unsatisfied(&public, &private).is_empty(), "bit {k}");
+                    private[*i] = F::zero();
+                }
+            }
+            public[5] -= delta;
+        }
+        Ok(())
+    }
+
+    /// The prover rejects a zero record commitments root, in `prepare_v2` and in `Trace::prove_batch`.
+    #[test]
+    fn test_prover_rejects_zero_root() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let transition = sample_transition(vec![Input::Public(Field::rand(rng), None)], vec![], rng);
+        let mut inclusion = Inclusion::<CurrentNetwork>::new();
+        inclusion.insert_transition(&[InputID::Public(Field::rand(rng))], &transition)?;
+        let query = |root: Field<CurrentNetwork>| {
+            snarkvm_ledger_query::StaticQuery::<CurrentNetwork>::new(0, Default::default(), HashMap::new())
+                .with_commitments(root, HashMap::new(), 0)
+        };
+        assert!(inclusion.prepare_v2(std::slice::from_ref(&transition), &query(Field::rand(rng))).is_ok());
+        let error = inclusion.prepare_v2(&[transition], &query(Field::zero())).unwrap_err();
+        assert!(error.to_string().contains("commitments root to *not* be zero"), "{error}");
+
+        let error = crate::Trace::<CurrentNetwork>::prove_batch::<AleoV0, _>(
+            "zero_root",
+            snarkvm_algorithms::snark::varuna::VarunaVersion::V3,
+            vec![],
+            &[],
+            &[],
+            Field::<CurrentNetwork>::zero().into(),
+            rng,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("to *not* be zero"), "{error}");
+        Ok(())
+    }
+
+    /// The prover rejects an inclusion V2 assignment whose commitments root is not the root that the proof carries.
+    #[test]
+    fn test_prover_rejects_another_root() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let assignment = InclusionAssignmentWrapper::V2(sample_v2_assignment(3, 1, true, rng)?);
+        let error = crate::Trace::<CurrentNetwork>::prove_batch::<AleoV0, _>(
+            "another_root",
+            snarkvm_algorithms::snark::varuna::VarunaVersion::V3,
+            vec![],
+            &[],
+            &[assignment],
+            Field::<CurrentNetwork>::rand(rng).into(),
+            rng,
+        )
+        .map(|_| ())
+        .unwrap_err();
+        assert!(error.to_string().contains("to be the same across iterations"), "{error}");
+        Ok(())
+    }
+
+    /// Returns the constraint system of `decompose` on a public `value`, and its public and private values. The first
+    /// 253 private variables are the bits.
+    fn decomposition(
+        value: Field<CurrentNetwork>,
+        decompose: impl Fn(&circuit::Field<AleoV0>) -> Vec<circuit::Boolean<AleoV0>>,
+    ) -> Result<(ConstraintSystem<F>, Vec<F>, Vec<F>)> {
+        use circuit::{Environment as _, Inject};
+        let assignment = AleoV0::with_fresh_circuit(|| {
+            let _ = decompose(&circuit::Field::<AleoV0>::new(circuit::Mode::Public, value));
+            AleoV0::eject_assignment_and_reset()
+        });
+        let system = constraint_system(&assignment)?;
+        assert!(system.0.is_satisfied(&system.1, &system.2));
+        Ok(system)
+    }
+
+    /// Returns the bits of the integer `1 + p`, for the field modulus `p`: the second representation of one.
+    fn second_bits_of_one() -> Vec<F> {
+        use snarkvm_utilities::BigInteger;
+        let mut sum = Field::<CurrentNetwork>::one().to_bigint();
+        assert!(!sum.add_nocarry(&F::modulus()));
+        let bits = sum.to_bits_le();
+        assert!(bits[253..].iter().all(|bit| !bit));
+        bits[..253].iter().map(|bit| F::from(*bit as u64)).collect()
+    }
+
+    /// The constraints that `to_non_unique_bits_le` itself adds bind its bits: they reject a flipped bit, and values
+    /// that are not Booleans but have the same weighted sum. They accept the bits of `value + modulus`.
+    #[test]
+    fn test_to_non_unique_bits_le_binds_its_bits() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let (cs, public, private) = decomposition(Field::rand(rng), |field| field.to_non_unique_bits_le())?;
+        for i in 0..private.len() {
+            // A flipped bit.
+            let mut wrong = private.clone();
+            wrong[i] = F::one() - wrong[i];
+            assert!(!cs.is_satisfied(&public, &wrong), "bit {i}");
+            // Two units of bit `i` in place of one unit of bit `i + 1`.
+            if i + 1 < private.len() {
+                let mut wrong = private.clone();
+                wrong[i] += F::from(2u64);
+                wrong[i + 1] -= F::one();
+                assert!(!cs.is_satisfied(&public, &wrong), "bit {i}");
+            }
+        }
+        let (cs, public, _) = decomposition(Field::one(), |field| field.to_non_unique_bits_le())?;
+        assert!(cs.is_satisfied(&public, &second_bits_of_one()));
+        Ok(())
+    }
+
+    /// The constraints that `to_bits_le` itself adds reject the bits of `value + modulus`.
+    #[test]
+    fn test_to_bits_le_rejects_the_second_representation() -> Result<()> {
+        let (cs, public, mut private) = decomposition(Field::one(), |field| field.to_bits_le())?;
+        private[..253].copy_from_slice(&second_bits_of_one());
+        assert!(!cs.is_satisfied(&public, &private));
+        Ok(())
+    }
+
+    /// A query that answers with `num_paths` copies of `path`, whatever it is asked for.
+    #[cfg(not(feature = "async"))]
+    struct FixedPathsQuery {
+        root: Field<CurrentNetwork>,
+        path: CommitmentsPath<CurrentNetwork>,
+        num_paths: usize,
+    }
+
+    #[cfg(not(feature = "async"))]
+    impl QueryTrait<CurrentNetwork> for FixedPathsQuery {
+        fn current_state_root(&self) -> Result<<CurrentNetwork as Network>::StateRoot> {
+            bail!("Unused")
+        }
+
+        fn get_state_path_for_commitment(&self, _: &Field<CurrentNetwork>) -> Result<StatePath<CurrentNetwork>> {
+            bail!("Unused")
+        }
+
+        fn get_state_paths_for_commitments(
+            &self,
+            _: &[Field<CurrentNetwork>],
+        ) -> Result<Vec<StatePath<CurrentNetwork>>> {
+            bail!("Unused")
+        }
+
+        fn current_block_height(&self) -> Result<u32> {
+            bail!("Unused")
+        }
+
+        fn get_commitment_paths(
+            &self,
+            _: &[Field<CurrentNetwork>],
+        ) -> Result<(Field<CurrentNetwork>, Vec<CommitmentsPath<CurrentNetwork>>)> {
+            Ok((self.root, vec![self.path.clone(); self.num_paths]))
+        }
+    }
+
+    /// The prover rejects a query that answers with more or fewer paths than the commitments it asked for.
+    #[cfg(not(feature = "async"))]
+    #[test]
+    fn test_prover_rejects_a_wrong_number_of_paths() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let commitment = Field::rand(rng);
+        let (gamma, serial_number) = sample_serial_number(commitment, rng)?;
+        let (path, root) = sample_commitments_path(commitment, 9, rng)?;
+        let transition = sample_transition(vec![Input::Record(serial_number, Field::rand(rng))], vec![], rng);
+        let mut inclusion = Inclusion::<CurrentNetwork>::new();
+        let input_id = InputID::Record(commitment, gamma, Field::rand(rng), serial_number, Field::rand(rng));
+        inclusion.insert_transition(&[input_id], &transition)?;
+        for num_paths in 0..3 {
+            let query = FixedPathsQuery { root, path: path.clone(), num_paths };
+            let is_ok = inclusion.prepare_v2(std::slice::from_ref(&transition), &query).is_ok();
+            assert_eq!(is_ok, num_paths == 1, "{num_paths} paths");
+        }
+        Ok(())
+    }
+
+    /// The verifier rejects a zero root of an execution or a fee that spends a record, before it looks at the proof.
+    #[test]
+    fn test_verifier_rejects_zero_root_with_records() -> Result<()> {
+        use snarkvm_algorithms::snark::varuna::VarunaVersion;
+        use snarkvm_ledger_block::{Execution, Fee, FeeAuthorization};
+
+        let rng = &mut TestRng::default();
+        let inclusion_version = InclusionVersion::V2 { upgrade_leaf_index: Some(7) };
+        let zero_root = <CurrentNetwork as Network>::StateRoot::from(Field::zero());
+        let transition = sample_transition(vec![Input::Record(Field::rand(rng), Field::rand(rng))], vec![], rng);
+
+        let execution = Execution::from([transition.clone()].into_iter(), zero_root, None)?;
+        let error = crate::Trace::<CurrentNetwork>::verify_execution_proof(
+            "zero_root",
+            VarunaVersion::V3,
+            inclusion_version,
+            vec![],
+            &execution,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("in the execution to *not* be zero"), "{error}");
+
+        let fee = Fee::from_unchecked(transition, zero_root, FeeAuthorization::None);
+        let verifying_key =
+            snarkvm_synthesizer_snark::VerifyingKey::new(CurrentNetwork::inclusion_v2_verifying_key().clone(), 0);
+        let error = crate::Trace::<CurrentNetwork>::verify_fee_proof(
+            VarunaVersion::V3,
+            inclusion_version,
+            (verifying_key, vec![]),
+            &fee,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("in the fee to *not* be zero"), "{error}");
+        Ok(())
+    }
 }
