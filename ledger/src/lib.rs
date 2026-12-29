@@ -1219,6 +1219,18 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         }
     }
 
+    /// Fails if the header of `block` has a commitments root other than `expected`. Passes if either is absent:
+    /// [`Self::check_commitments_root_presence`] makes that check.
+    fn check_commitments_root(block: &Block<N>, expected: Option<CommitmentsRoot<N>>) -> Result<()> {
+        match (block.header().commitments_root(), expected) {
+            (Some(found), Some(expected)) if found != expected => bail!(
+                "Commitments root is incorrect in block {} (found '{found}', expected '{expected}')",
+                block.height()
+            ),
+            _ => Ok(()),
+        }
+    }
+
     /// Returns the latest block.
     pub fn latest_block(&self) -> Block<N> {
         Block::clone(&self.latest_block_snapshot())

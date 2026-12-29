@@ -536,11 +536,21 @@ fn with_commitments_root(
     block: &Block<CurrentNetwork>,
     commitments_root: Option<CommitmentsRoot<CurrentNetwork>>,
 ) -> Result<Block<CurrentNetwork>> {
+    with_finalize_and_commitments_roots(block, block.header().finalize_root(), commitments_root)
+}
+
+/// Returns a copy of `block`, a quorum block, with `finalize_root` and `commitments_root` in its header and
+/// the block hash of that header.
+fn with_finalize_and_commitments_roots(
+    block: &Block<CurrentNetwork>,
+    finalize_root: Field<CurrentNetwork>,
+    commitments_root: Option<CommitmentsRoot<CurrentNetwork>>,
+) -> Result<Block<CurrentNetwork>> {
     let Authority::Quorum(subdag) = block.authority() else { bail!("The block is not a quorum block") };
     let header = Header::from(
         block.header().previous_state_root(),
         block.header().transactions_root(),
-        block.header().finalize_root(),
+        finalize_root,
         block.header().ratifications_root(),
         block.header().solutions_root(),
         block.header().subdag_root(),
@@ -705,8 +715,19 @@ fn test_check_next_block_checks_the_commitments_root_from_v25() -> Result<()> {
             let error = ledger.check_next_block(&wrong, rng).unwrap_err();
             let expected = format!("Commitments root is incorrect in block {height}");
             assert!(format!("{error:#}").contains(&expected), "{error:#}");
-            // The VM rejects it: only the VM compares the root with the expected one.
+            // The ledger rejects it with the error of the VM's check of the header.
             assert!(format!("{error:#}").contains("VerificationFailed"), "{error:#}");
+            // The ledger rejects it before the VM checks the block: the VM compares the finalize root, which
+            // only speculation gives, before the commitments root.
+            let wrong_finalize_root = block.header().finalize_root() + Field::from_u64(1);
+            let both_wrong = with_finalize_and_commitments_roots(&block, wrong_finalize_root, Some(wrong_root))?;
+            let error = ledger.check_next_block(&both_wrong, rng).unwrap_err();
+            assert!(format!("{error:#}").contains(&expected), "{error:#}");
+            assert!(format!("{error:#}").contains("VerificationFailed"), "{error:#}");
+            let right_root = with_finalize_and_commitments_roots(&block, wrong_finalize_root, Some(root))?;
+            let error = ledger.check_next_block(&right_root, rng).unwrap_err();
+            let wrong_finalize = format!("Finalize root is incorrect in block {height}");
+            assert!(format!("{error:#}").contains(&wrong_finalize), "{error:#}");
             // A caller that skips the check cannot store the block.
             let error = ledger.advance_to_next_block(&wrong).unwrap_err();
             let expected = "is not the root of the record commitments tree after the block";
