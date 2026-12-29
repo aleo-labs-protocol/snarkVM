@@ -113,7 +113,7 @@ pub type RecordMap<N> = IndexMap<Field<N>, Record<N, Plaintext<N>>>;
 const COMMITTEE_CACHE_SIZE: usize = 16;
 
 /// The number of heights that one step of the build of the record commitments tree reads. A step cannot
-/// be interrupted, so a drop of the ledger waits for the step in progress. Unit tests use a few heights,
+/// be interrupted, so a stop of the build waits for the step in progress. Unit tests use a few heights,
 /// so a short chain takes several steps.
 const COMMITMENTS_BUILD_STEP_HEIGHTS: u32 = if cfg!(test) { 4 } else { 1_000 };
 
@@ -272,7 +272,9 @@ pub enum RecordsFilter<N: Network> {
 /// the thread writes to the store, so [`Ledger::load`] starts it only after its checks of the genesis block
 /// and of random blocks have passed. A load that fails starts no thread.
 /// The thread calls [`BlockStore::advance_commitments_tree`] until the tree is ready, and then ends.
-/// It also ends at the first step that fails, and between two steps when the ledger drops, which joins it.
+/// It also ends at the first step that fails, and between two steps after a stop.
+/// [`Ledger::stop_commitments_build`] and the drop of the last clone of the ledger each stop the thread and join it.
+/// The ledger starts no other thread, and the next load resumes the build from the watermark.
 /// The steps run on a `rayon` pool that the thread owns, not on the global pool.
 /// The thread holds a clone of the block store, not the ledger, and takes none of the locks above.
 ///
@@ -289,7 +291,8 @@ pub enum RecordsFilter<N: Network> {
 /// and so do [`Ledger::check_block_content`], [`Ledger::check_next_block`], and [`Ledger::advance_to_next_block`]
 /// when their block is at the next height.
 /// If the tree is behind then, they release `advance_lock`, wait until the thread ends, and take `advance_lock` again.
-/// They return an error if the thread fails, or if no thread builds the tree, as on a secondary instance.
+/// They return an error if the thread fails, if a stop ends it before the tree is ready,
+/// or if no thread builds the tree, as on a secondary instance.
 /// They do not wait in the other cases:
 /// - Below that version, and once the tree is ready. The ledger advances while the thread builds the tree.
 /// - With a block that is not at the next height. The checks of the call reject that block with their own error.
@@ -298,8 +301,10 @@ pub enum RecordsFilter<N: Network> {
 ///
 /// `commitments_build` holds the state of the thread:
 /// - `ready`: set once the ledger has seen the tree ready. A ready tree stays ready while its store is open.
-/// - `state`: whether the thread runs, and the error it failed with.
+/// - `stop`: set by a stop, and never reset. The thread reads it before each step.
+/// - `state`: whether the thread runs, the error it failed with, and whether a stop ended it before the tree was ready.
 /// - `running`: the thread holds it for writing while it runs. A function that waits for the thread reads it.
+/// - `thread`: the handle of the thread. A stop holds this lock while it joins the thread.
 ///
 /// ## Lock order
 ///
@@ -309,6 +314,8 @@ pub enum RecordsFilter<N: Network> {
 /// `commitments_build.state` is a leaf lock too. No code holds `commitments_build.running` together with
 /// `advance_lock` or a cache lock: the thread takes neither, and a function that waits for the thread
 /// reads `running` while it holds no other lock of the ledger.
+/// A stop holds `commitments_build.thread` across its join, and no other lock of the ledger.
+/// The thread does not take it.
 ///
 /// ## Hazards
 ///
@@ -330,6 +337,11 @@ pub enum RecordsFilter<N: Network> {
 ///   The wait lasts as long as the build of the tree, and every check, preparation, and advance would wait with it.
 /// - A function that waits for the record commitments tree blocks its thread until the build ends.
 ///   On a `rayon` pool, it keeps a thread of that pool for that time.
+/// - A caller that waits for the record commitments tree keeps the ledger alive. So the drop of every other
+///   clone does not stop the thread, and the wait lasts until the tree is ready.
+///   Only [`Ledger::stop_commitments_build`] ends that wait earlier.
+/// - Do not join the thread `commitments-tree` while you hold `advance_lock` or a cache lock.
+///   The join lasts as long as the step in progress.
 /// - Do not take `advance_lock`, and do not run steps on the global `rayon` pool, on the thread `commitments-tree`.
 ///   A holder of `advance_lock` works on the global pool, and the steps mostly wait for disk reads.
 /// - Do not start the thread `commitments-tree` before the last check of a load. The thread clears and writes
@@ -436,10 +448,12 @@ impl<N: Network> LatestBlock<N> {
 /// The state of the thread that builds the record commitments tree of the block store.
 #[derive(Debug, PartialEq, Eq)]
 enum CommitmentsBuildState {
-    /// No thread runs: none started, or the thread made the tree ready, or the ledger stopped it.
+    /// No thread runs: none started, or the thread made the tree ready.
     Idle,
     /// The thread runs.
     Running,
+    /// A stop ended the thread before the tree was ready. The ledger starts no other thread.
+    Stopped,
     /// The thread ended with this error, or failed to start. The ledger starts no other thread.
     Failed(String),
 }
@@ -449,7 +463,8 @@ struct CommitmentsBuildSignal {
     /// `true` once the ledger has seen the tree ready. A ready tree stays ready while its store is open,
     /// so this is never reset.
     ready: AtomicBool,
-    /// Set when the ledger drops, so that the thread stops after its current step.
+    /// Set by [`Ledger::stop_commitments_build`] and by the drop of the ledger, so that the thread ends
+    /// after its current step. It is never reset.
     stop: AtomicBool,
     /// A leaf lock. See the locking section of [`Ledger`].
     state: Mutex<CommitmentsBuildState>,
@@ -465,7 +480,7 @@ struct CommitmentsBuildSignal {
 struct CommitmentsBuild {
     /// What the thread shares with the ledger.
     signal: Arc<CommitmentsBuildSignal>,
-    /// The thread, if one started.
+    /// The thread, if one started and no stop has joined it. A stop holds this lock across its join.
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -484,10 +499,13 @@ impl CommitmentsBuild {
     }
 
     /// Stops the thread, if one runs, and waits for it: the step in progress finishes, then the thread is
-    /// joined.
+    /// joined. A concurrent call returns only after that join. A call with no thread to join changes
+    /// only the stop flag.
     fn stop_and_join(&self) {
         self.signal.stop.store(true, SeqCst);
-        let Some(thread) = self.thread.lock().take() else {
+        // Held until this function returns, so that a concurrent call waits for the join.
+        let mut joining = self.thread.lock();
+        let Some(thread) = joining.take() else {
             return;
         };
         let running = !thread.is_finished();
@@ -920,12 +938,11 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
                 )
             }));
             let state = match result {
-                Ok(Ok(ready)) => {
-                    if ready {
-                        signal.ready.store(true, SeqCst);
-                    }
+                Ok(Ok(true)) => {
+                    signal.ready.store(true, SeqCst);
                     CommitmentsBuildState::Idle
                 }
+                Ok(Ok(false)) => CommitmentsBuildState::Stopped,
                 Ok(Err(error)) => {
                     error!("Failed to build the record commitments tree: {error:#}");
                     CommitmentsBuildState::Failed(format!("{error:#}"))
@@ -954,6 +971,32 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         Ok(())
     }
 
+    /// Stops the thread that builds the record commitments tree of the block store, and returns once the
+    /// thread has ended: the step in progress finishes, then the thread is joined.
+    /// This function blocks its thread for that time, which can be minutes on a large store.
+    ///
+    /// After it returns, no thread of this ledger writes the tree, and the ledger starts no other thread.
+    /// The next load of the ledger resumes the build from the watermark.
+    ///
+    /// If the step in progress makes the tree ready, the tree is ready, and no function fails.
+    /// Otherwise the tree stays behind, and from `ConsensusVersion::V25` on, each check, preparation, and
+    /// advance of the next block returns [`CheckBlockError::CommitmentsTreeUnavailable`] with the cause
+    /// [`CommitmentsBuildError::Stopped`]: a call that waits
+    /// for the tree returns it when the thread ends, and a later call returns it at once.
+    /// The ledger then does not advance to such a block. The error says nothing about the block.
+    /// Below that version, the ledger checks, prepares, and adds blocks as before.
+    ///
+    /// The drop of the last clone of the ledger also stops the thread. A caller that waits for the tree
+    /// keeps the ledger alive, so no drop ends its wait. Call this function to end the wait, for example
+    /// before a node drains its block sync at shutdown.
+    ///
+    /// This function changes nothing if the tree is ready, if the ledger started no thread, or if the
+    /// thread has ended. It can be called more than once, and from more than one thread: each call returns
+    /// only once the thread has ended.
+    pub fn stop_commitments_build(&self) {
+        self.commitments_build.stop_and_join();
+    }
+
     /// Returns the height of the next block if that block needs the record commitments tree and the
     /// ledger has not seen the tree ready, and `None` otherwise. Also `None` for a call with a block at
     /// `block_height` that is not the next height: the checks of the call reject that block without the tree.
@@ -971,7 +1014,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     }
 
     /// Waits until the record commitments tree is ready, for the block at `height`, which needs it.
-    /// Fails if the tree stays behind: the build failed, or no thread builds the tree.
+    /// Fails if the tree stays behind: the build failed, a stop ended it, or no thread builds the tree.
+    /// After a stop that left the tree behind, it fails without a wait.
     ///
     /// The wait takes as long as the build. Call it with no lock of the ledger held.
     fn wait_for_commitments_tree(&self, height: u32) -> Result<(), CommitmentsBuildError> {
@@ -994,6 +1038,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         if let CommitmentsBuildState::Failed(error) = &*signal.state.lock() {
             return Err(CommitmentsBuildError::Failed { error: error.clone() });
         }
+        if *signal.state.lock() == CommitmentsBuildState::Stopped {
+            return Err(CommitmentsBuildError::Stopped);
+        }
         // No thread builds the tree. The tree is ready only if another caller of the steps built it.
         let store = self.vm.block_store();
         let root = match aleo_secondary_ledger_dir(N::ID, store.storage_mode()) {
@@ -1014,7 +1061,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     ///
     /// If the next block needs the record commitments tree and the tree is behind, this first waits for the
     /// tree, without the lock. Fails with [`CheckBlockError::CommitmentsTreeUnavailable`] if the tree stays
-    /// behind. A call with a block at another height than the next does not wait.
+    /// behind, as after [`Self::stop_commitments_build`]. A call with a block at another height than the
+    /// next does not wait.
     fn lock_advance_for_next_block<G>(
         &self,
         block_height: Option<u32>,

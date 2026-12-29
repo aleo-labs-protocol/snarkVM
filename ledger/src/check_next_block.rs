@@ -100,6 +100,10 @@ pub enum CommitmentsBuildError {
     /// The thread that builds the tree ended with `error`, or failed to start. The ledger starts no other thread.
     #[error("The build of the record commitments tree failed: {error}")]
     Failed { error: String },
+    /// [`Ledger::stop_commitments_build`] ended the thread before the tree was ready. The ledger starts no
+    /// other thread, and the next load resumes the build.
+    #[error("The build of the record commitments tree was stopped")]
+    Stopped,
     /// No thread of this ledger builds the tree, and the block store fails to read the tree with `error`.
     /// A secondary instance is in this state until it is reopened after its primary has built the tree.
     #[error(transparent)]
