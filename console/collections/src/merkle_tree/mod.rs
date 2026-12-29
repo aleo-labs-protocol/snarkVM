@@ -410,30 +410,65 @@ impl<E: Environment, LH: LeafHash<Hash = PH::Hash>, PH: PathHash<Hash = Field<E>
         if new_leaves.is_empty() {
             return Ok(self.root);
         }
-        match (self.in_place_append(new_leaves)?, new_leaves) {
-            (Some((root, ..)), _) => Ok(root),
-            (None, [leaf]) => self.root_adding_a_level(leaf),
-            (None, _) => Ok(self.prepare_append(new_leaves)?.root),
+        match self.in_place_append(new_leaves)? {
+            Some((root, ..)) => Ok(root),
+            None => self.root_across_power_of_two(new_leaves),
         }
     }
 
-    /// Returns the root after appending `leaf` to a full tree, without building the larger tree.
+    /// Returns the root after appending the non-empty `new_leaves` across a power of two, without building the
+    /// larger tree.
     ///
-    /// The full tree becomes the left subtree of a new top node. The right subtree holds only `leaf`, so each sibling
-    /// on its path is the root of an empty subtree of that height.
-    fn root_adding_a_level(&self, leaf: &LH::Leaf) -> Result<PH::Hash> {
-        let tree_size =
-            self.number_of_leaves.checked_mul(4).ok_or_else(|| anyhow!("Integer overflow in the Merkle tree size"))?
-                - 1;
-        let tree_depth = tree_depth::<DEPTH>(tree_size)?;
-        let mut right = self.leaf_hasher.hash_leaf(leaf)?;
+    /// The tree of the old capacity, filled up, becomes the leftmost subtree of the larger tree. The leaves beyond
+    /// it hash up beside it, and a node without a leaf under it is the root of an empty subtree of its height.
+    fn root_across_power_of_two(&self, new_leaves: &[LH::Leaf]) -> Result<PH::Hash> {
+        // A tree without leaves has no nodes to reuse, and its larger tree holds only the new leaves.
+        if self.number_of_leaves == 0 {
+            return Ok(self.prepare_append(new_leaves)?.root);
+        }
+        let overflow = || anyhow!("Integer overflow when computing the maximum number of leaves in the Merkle tree");
+        let capacity = self.number_of_leaves.checked_next_power_of_two().ok_or_else(overflow)?;
+        let number_of_leaves = self.number_of_leaves.checked_add(new_leaves.len()).ok_or_else(overflow)?;
+        let max_leaves = number_of_leaves.checked_next_power_of_two().ok_or_else(overflow)?;
+        // Reject a tree deeper than `DEPTH` before hashing.
+        let new_depth = tree_depth::<DEPTH>(max_leaves + (max_leaves - 1))?;
+
+        // Compute the root of the tree of the old capacity, after the new leaves that fit in it.
+        let (fill, beyond) = new_leaves.split_at(capacity - self.number_of_leaves);
+        let filled_root = match fill.is_empty() {
+            true => self.tree[0],
+            // The leaves end at the old capacity, so they append in place.
+            false => match self.in_place_append(fill)?.and_then(|(_, mut updates)| updates.find(|(i, _)| *i == 0)) {
+                Some((_, hash)) => hash,
+                None => bail!("Failed to compute the root of the filled Merkle tree"),
+            },
+        };
+
+        // Hashes one level of nodes into their parents; a node without a right sibling takes `empty`.
+        let hash_level = |nodes: &[PH::Hash], empty: &PH::Hash| {
+            let children = nodes.chunks(2).map(|pair| (pair[0], *pair.get(1).unwrap_or(empty))).collect::<Vec<_>>();
+            self.path_hasher.hash_all_children(&children)
+        };
+
+        // Hash the leaves beyond the old capacity up to the height of its root. They start at an even index on
+        // every level below it.
+        let mut nodes = self.leaf_hasher.hash_leaves(beyond)?;
         let mut empty = self.empty_hash;
-        for _ in 0..self.number_of_leaves.trailing_zeros() {
-            right = self.path_hasher.hash_children(&right, &empty)?;
+        let old_levels = capacity.trailing_zeros();
+        for _ in 0..old_levels {
+            nodes = hash_level(&nodes, &empty)?;
             empty = self.path_hasher.hash_children(&empty, &empty)?;
         }
-        let mut root = self.path_hasher.hash_children(&self.tree[0], &right)?;
-        for _ in tree_depth..DEPTH {
+        // Hash the root of the old capacity and the nodes beside it up to the root of the larger tree.
+        nodes.insert(0, filled_root);
+        while nodes.len() > 1 {
+            nodes = hash_level(&nodes, &empty)?;
+            empty = self.path_hasher.hash_children(&empty, &empty)?;
+        }
+
+        // Compute the root hash, by iterating from the root level up to `DEPTH`.
+        let mut root = nodes[0];
+        for _ in new_depth..DEPTH {
             root = self.path_hasher.hash_children(&root, &self.empty_hash)?;
         }
         Ok(root)
