@@ -869,6 +869,28 @@ fn test_ready_commitments_tree_starts_no_thread() -> Result<()> {
     Ok(())
 }
 
+/// Ensures [`Ledger::stop_commitments_build`] changes nothing on a ledger that started no thread, also when
+/// it is called twice: the ledger advances, and a wait still reads the state of the tree from the store.
+#[test]
+fn test_stop_without_a_commitments_build_changes_nothing() -> Result<()> {
+    let rng = &mut TestRng::default();
+    let crate::test_helpers::TestEnv { ledger, validators, .. } = crate::test_helpers::sample_test_env(rng);
+    let build = &ledger.commitments_build;
+    for _ in 0..2 {
+        ledger.stop_commitments_build();
+        assert!(build.thread.lock().is_none());
+        assert_eq!(*build.signal.state.lock(), crate::CommitmentsBuildState::Idle);
+        assert!(build.signal.ready.load(SeqCst));
+    }
+    crate::test_helpers::advance_to_height(&ledger, &validators, 2, rng);
+
+    build.signal.ready.store(false, SeqCst);
+    ledger.wait_for_commitments_tree(CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?)?;
+    assert!(build.signal.ready.load(SeqCst));
+    assert_eq!(build.signal.waits.load(SeqCst), 0);
+    Ok(())
+}
+
 /// Tests of the thread that builds the record commitments tree, and of the functions that wait for it.
 /// Only a store that holds blocks opens with the tree behind, so the tests use RocksDB.
 #[cfg(feature = "rocks")]
@@ -880,6 +902,7 @@ mod commitments_build {
         BlockMetadataKey,
         BlockStorage,
         CommitmentsTreeProgress,
+        aleo_ledger_dir,
         helpers::{Map, MapRead, rocksdb::BlockDB},
     };
 
@@ -1152,7 +1175,7 @@ mod commitments_build {
         drop(ledger);
         assert!(gate.stopped.load(SeqCst));
         assert_eq!(Arc::strong_count(&signal), 1);
-        assert_eq!(*signal.state.lock(), CommitmentsBuildState::Idle);
+        assert_eq!(*signal.state.lock(), CommitmentsBuildState::Stopped);
         assert!(!signal.ready.load(SeqCst));
         assert_eq!(gate.started.load(SeqCst), steps);
 
@@ -1169,10 +1192,198 @@ mod commitments_build {
         gate.open();
         drop(ledger);
         assert_eq!(Arc::strong_count(&signal), 1);
-        assert_eq!(*signal.state.lock(), CommitmentsBuildState::Idle);
+        // The step in progress made the tree ready, or the thread stopped after it.
+        let stopped = *signal.state.lock() == CommitmentsBuildState::Stopped;
+        assert!(stopped || *signal.state.lock() == CommitmentsBuildState::Idle);
+        assert_ne!(signal.ready.load(SeqCst), stopped);
         let ledger = CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone())?;
         wait_for_build(&ledger);
         assert_eq!(snapshot(&ledger), expected);
+        Ok(())
+    }
+
+    /// Ensures [`Ledger::stop_commitments_build`] stops the thread while functions that wait for the build
+    /// each hold a clone of the ledger. The waits end with an error that says the build was stopped, and a
+    /// later call returns that error without a wait. The ledger does not advance, and the watermark stays.
+    /// The next load goes on from the watermark, and the same block passes once the tree is ready.
+    #[test]
+    fn test_stop_ends_the_commitments_build_and_its_waits() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        let (ledger, chain) = sample_chain(v25_height - 1, &[FIRST_RECORD_HEIGHT], rng);
+        let expected = snapshot(&ledger);
+        let block = prepare_block(&ledger, &chain.validators, true, rng)?;
+        assert_eq!(block.height(), v25_height);
+
+        // The thread is held between two steps, with the watermark below the latest block.
+        let (ledger, gate) = reload_behind(ledger, &chain, true);
+        let gate = gate.unwrap();
+        while progress(&ledger).watermark_height.is_none_or(|height| height < 4) {
+            gate.run(1);
+        }
+        let stopped_at = progress(&ledger);
+        assert!(stopped_at.watermark_height.is_some_and(|height| height < v25_height - 1));
+        let steps = gate.started.load(SeqCst);
+
+        // The check, the preparation, and the advance of the first block of V25 wait, each with a clone of
+        // the ledger.
+        let check = thread::spawn({
+            let (ledger, block) = (ledger.clone(), block.clone());
+            move || ledger.check_next_block(&block, &mut TestRng::default())
+        });
+        let prepare = thread::spawn({
+            let (ledger, validators) = (ledger.clone(), chain.validators.clone());
+            move || prepare_block(&ledger, &validators, false, &mut TestRng::default()).map(|_| ())
+        });
+        let advance = thread::spawn({
+            let (ledger, block) = (ledger.clone(), block.clone());
+            move || ledger.advance_to_next_block(&block)
+        });
+        let waiters = [check, prepare, advance];
+        wait_until(|| waits(&ledger) == 3 || waiters.iter().any(|waiter| waiter.is_finished()));
+        assert!(waiters.iter().all(|waiter| !waiter.is_finished()));
+        assert!(!ledger.commitments_build.signal.stop.load(SeqCst));
+
+        // The stop returns once the thread has ended, with the gate closed.
+        ledger.stop_commitments_build();
+        assert!(gate.stopped.load(SeqCst));
+        assert!(ledger.commitments_build.signal.running.try_read().is_some());
+        assert_eq!(*ledger.commitments_build.signal.state.lock(), CommitmentsBuildState::Stopped);
+        assert!(!ledger.commitments_build.signal.ready.load(SeqCst));
+
+        // The waits end with the error of a stopped build, which is not the error of a build that failed
+        // or that no thread runs.
+        let no_root = format!("This node cannot compute the commitments root of block {v25_height}");
+        let check_error = |error: anyhow::Error| {
+            assert_eq!(error.to_string(), no_root);
+            let stopped = format!("{no_root}: The build of the record commitments tree was stopped");
+            assert_eq!(format!("{error:#}"), stopped);
+        };
+        for waiter in waiters {
+            check_error(waiter.join().unwrap().unwrap_err());
+        }
+
+        // A call after the stop returns the error without a wait.
+        let later = without_wait(&ledger, {
+            let (ledger, block, validators) = (ledger.clone(), block.clone(), chain.validators.clone());
+            move || {
+                let rng = &mut TestRng::default();
+                [
+                    ledger.check_next_block(&block, rng).unwrap_err(),
+                    prepare_block(&ledger, &validators, false, rng).unwrap_err(),
+                    ledger.advance_to_next_block(&block).unwrap_err(),
+                ]
+            }
+        });
+        later.into_iter().for_each(check_error);
+        assert_eq!(waits(&ledger), 3);
+
+        // The thread ran no step after the stop, and the ledger did not advance.
+        assert_eq!(gate.started.load(SeqCst), steps);
+        assert_eq!(progress(&ledger), stopped_at);
+        assert_eq!(ledger.latest_height(), v25_height - 1);
+
+        // The drop after the stop has no thread to join.
+        let signal = ledger.commitments_build.signal.clone();
+        drop(ledger);
+        assert_eq!(Arc::strong_count(&signal), 1);
+
+        // The next load goes on from the watermark, and the block passes once the tree is ready.
+        let gate = CommitmentsBuildGate::hold_next_build();
+        let ledger = CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone())?;
+        assert!(ledger.commitments_build.thread.lock().is_some());
+        assert_eq!(progress(&ledger), stopped_at);
+        gate.run(1);
+        assert!(progress(&ledger).watermark_height > stopped_at.watermark_height);
+        gate.open();
+        wait_for_build(&ledger);
+        assert_eq!(snapshot(&ledger), expected);
+        ledger.check_next_block(&block, rng)?;
+        ledger.advance_to_next_block(&block)?;
+        assert_eq!((ledger.latest_height(), waits(&ledger)), (v25_height, 0));
+        Ok(())
+    }
+
+    /// Ensures each of two concurrent stops returns only once the thread has ended, and that a stopped
+    /// build leaves the rest of the ledger as it is: the ledger checks and adds blocks below
+    /// `ConsensusVersion::V25` without a wait, its drop caches the block tree, and the next load builds
+    /// the tree with those blocks.
+    #[test]
+    fn test_stopped_commitments_build_leaves_the_ledger_below_v25_as_it_is() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let first = FIRST_RECORD_HEIGHT;
+        let (ledger, mut chain) = sample_chain(first, &[first], rng);
+        let (ledger, gate) = reload_behind(ledger, &chain, true);
+        let gate = gate.unwrap();
+        gate.run(2);
+        let stopped_at = progress(&ledger);
+        assert!(!stopped_at.ready);
+
+        // The thread takes 500 ms to stop, and neither stop returns before it has.
+        gate.stop_millis.store(500, SeqCst);
+        let other = thread::spawn({
+            let (ledger, gate) = (ledger.clone(), gate.clone());
+            move || {
+                ledger.stop_commitments_build();
+                gate.stopped.load(SeqCst)
+            }
+        });
+        wait_until(|| ledger.commitments_build.signal.stop.load(SeqCst));
+        ledger.stop_commitments_build();
+        assert!(gate.stopped.load(SeqCst));
+        assert!(other.join().unwrap());
+        ledger.stop_commitments_build();
+        assert_eq!(*ledger.commitments_build.signal.state.lock(), CommitmentsBuildState::Stopped);
+        assert_eq!(progress(&ledger), stopped_at);
+
+        // Below V25 no block needs the tree, and no step follows the latest block.
+        extend_without_wait(&ledger, &mut chain, first + 2, &[first + 1]);
+        assert_eq!(waits(&ledger), 0);
+        let after = CommitmentsTreeProgress { tip_height: Some(first + 2), ..stopped_at };
+        assert_eq!(progress(&ledger), after);
+        assert_eq!(gate.started.load(SeqCst), 2);
+
+        // The load removed the cache file of the block tree, and the drop writes it.
+        let block_tree = aleo_ledger_dir(CurrentNetwork::ID, &chain.storage_mode).join("block_tree");
+        assert!(!block_tree.exists());
+        let signal = ledger.commitments_build.signal.clone();
+        drop(ledger);
+        assert_eq!(Arc::strong_count(&signal), 1);
+        assert!(block_tree.exists());
+
+        // The next load builds the tree, with the blocks that the ledger added after the stop.
+        let ledger = CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone())?;
+        assert!(ledger.commitments_build.thread.lock().is_some());
+        wait_for_build(&ledger);
+        let reference = inserted_ledger(&chain, &chain.blocks);
+        assert_eq!(snapshot(&ledger), snapshot(&reference));
+        Ok(())
+    }
+
+    /// Ensures a stop after the thread has made the record commitments tree ready changes nothing, also
+    /// when it is called twice: the ledger checks and adds the first block of `ConsensusVersion::V25`.
+    #[test]
+    fn test_stop_after_the_commitments_build_changes_nothing() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        let (ledger, chain) = sample_chain(v25_height - 1, &[FIRST_RECORD_HEIGHT], rng);
+        let expected = snapshot(&ledger);
+
+        let (ledger, _) = reload_behind(ledger, &chain, false);
+        wait_for_build(&ledger);
+        for _ in 0..2 {
+            ledger.stop_commitments_build();
+            assert_eq!(*ledger.commitments_build.signal.state.lock(), CommitmentsBuildState::Idle);
+            assert!(ledger.commitments_build.signal.ready.load(SeqCst));
+            assert_eq!(snapshot(&ledger), expected);
+        }
+
+        let block = prepare_block(&ledger, &chain.validators, true, rng)?;
+        ledger.check_next_block(&block, rng)?;
+        ledger.advance_to_next_block(&block)?;
+        let store = ledger.vm().block_store();
+        assert_eq!(block.header().commitments_root(), Some(store.current_commitments_root()?));
+        assert_eq!((ledger.latest_height(), waits(&ledger)), (v25_height, 0));
         Ok(())
     }
 
@@ -1414,6 +1625,9 @@ mod commitments_build {
         assert!(matches!(*ledger.commitments_build.signal.state.lock(), CommitmentsBuildState::Failed(_)));
         check_error(ledger.check_next_block(&block, rng).unwrap_err());
         check_error(ledger.advance_to_next_block(&block).unwrap_err());
+        // A stop keeps the error of the build.
+        ledger.stop_commitments_build();
+        check_error(ledger.check_next_block(&block, rng).unwrap_err());
         assert_eq!(waits(&ledger), 3);
         assert_eq!(ledger.latest_height(), v25_height - 1);
         let progress = progress(&ledger);
@@ -1573,6 +1787,13 @@ mod commitments_build {
             }
             assert_eq!(waits(&ledger), 0);
             assert!(!ledger.commitments_build.signal.ready.load(SeqCst));
+
+            // A stop has no thread to end, and the error stays that of a secondary instance.
+            ledger.stop_commitments_build();
+            assert_eq!(*ledger.commitments_build.signal.state.lock(), CommitmentsBuildState::Idle);
+            let chain = format!("{:#}", ledger.check_next_block(&block, rng).unwrap_err());
+            assert!(chain.contains("This secondary instance cannot build the record commitments tree"), "{chain}");
+            assert_eq!(waits(&ledger), 0);
             return Ok(());
         }
 
