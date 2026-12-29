@@ -40,7 +40,7 @@ const PROTOCOL_VOTE_TAG: u8 = 12;
 /// defines it, and a signed execution cannot make it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BuiltinAction<N: Network> {
-    /// Submits validators' signatures over a proof switch vote, tallied against the committee.
+    /// Submits validators' signatures over a vote on a protocol control, tallied against the committee.
     ProtocolVote(Box<ProtocolVote<N>>),
 }
 
@@ -63,7 +63,7 @@ impl<N: Network> BuiltinAction<N> {
     /// Returns the consensus version from which a block may contain this action.
     pub const fn consensus_version(&self) -> ConsensusVersion {
         match self {
-            Self::ProtocolVote(..) => PROOF_SWITCH_CONSENSUS_VERSION,
+            Self::ProtocolVote(vote) => vote.vote.consensus_version(),
         }
     }
 

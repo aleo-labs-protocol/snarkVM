@@ -16,8 +16,8 @@
 //! The VM side of built-in transactions: the checks a signed built-in transaction must pass to enter a
 //! block, and its finalization. The node runs the action of a built-in transaction in its own code. A
 //! protocol vote, the only action, is tallied against the committee and settles into
-//! `aleo_protocol_controls.aleo/freeze[k]` and `nonce[k]`, where `k` is the control key of the proof
-//! system that the vote names.
+//! `aleo_protocol_controls.aleo/freeze[k]` and `nonce[k]`, where `k` is the key of the control that the
+//! vote is on: the deployment freeze, or the switch of the proof system that the vote names.
 //!
 //! A built-in transaction is a signed transaction. The checks of the header of its body, its fee
 //! and the frame of its finalization are those of every signed transaction (see the methods named
@@ -27,11 +27,15 @@ use super::{signed_execution::IntentOutcome, *};
 
 use snarkvm_ledger_block::{BuiltinAction, ProtocolVote, SignedBuiltin};
 use snarkvm_synthesizer_process::aleo_protocol_controls::{
+    DEPLOYMENT_FREEZE_KEY,
     FREEZE_MAPPING,
+    FreezeVote,
     FreezeWindow,
     NONCE_MAPPING,
+    ProofSwitchVote,
+    ProtocolVoteMessage,
+    apply_freeze_vote,
     control_key,
-    is_proof_switch_enforced,
     protocol_controls_program_id,
 };
 
@@ -140,30 +144,30 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 }
 
 impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
-    /// Returns `true` if the proof switch vote would pass in the block at `height`, given the
-    /// committed state at the tip. It writes nothing.
+    /// Returns `true` if the protocol vote would pass in the block at `height`, given the committed
+    /// state at the tip. It writes nothing.
     ///
     /// The rule is the one finalize applies (see `tally_protocol_vote`), on the committed nonce and
-    /// switch state of the proof system that the vote names. Finalize reads those from the block's
-    /// speculative state, so the answers differ for a vote that follows a passing vote in the same
-    /// block. Before the proof switch version, no vote passes.
+    /// window of the control that the vote is on. Finalize reads those from the block's speculative
+    /// state, so the answers differ for a vote that follows a passing vote in the same block. Before
+    /// the consensus version of its message, no vote passes.
     ///
     /// This checks the vote only. `check_transaction` checks the built-in transaction that carries it.
     pub fn check_protocol_vote(&self, vote: &ProtocolVote<N>, height: u32) -> Result<bool> {
-        if !is_proof_switch_enforced::<N>(height) {
+        if !N::CONSENSUS_VERSION(height).is_ok_and(|version| version >= vote.vote.consensus_version()) {
             return Ok(false);
         }
         Ok(self.tally_protocol_vote(vote, height, false, &mut None)?.is_some())
     }
 
-    /// Tallies a proof switch vote in the block at `state`, and applies it if it passes. Returns
-    /// `None` if the vote fails (see `tally_protocol_vote`, which builds `committee` or reads it).
+    /// Tallies a protocol vote in the block at `state`, and applies it if it passes. Returns `None`
+    /// if the vote fails (see `tally_protocol_vote`, which builds `committee` or reads it).
     ///
-    /// The nonce and the switch state are read from the block's speculative state, so two votes in
-    /// one block are tallied in order.
+    /// The nonce and the window are read from the block's speculative state, so two votes in one
+    /// block are tallied in order.
     ///
-    /// A passing vote writes `freeze[k]` and increments `nonce[k]`, where `k` is the control key of
-    /// the proof system that the vote names. It reads and writes no other key.
+    /// A passing vote writes `freeze[k]` and increments `nonce[k]`, where `k` is the key of the
+    /// control that the vote is on. It reads and writes no other key.
     fn finalize_builtin_protocol_vote(
         &self,
         vote: &ProtocolVote<N>,
@@ -171,19 +175,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         committee: &mut Option<Committee<N>>,
     ) -> Result<Option<Vec<FinalizeOperation<N>>>> {
         let height = state.block_height();
-        let Some(nonce) = self.tally_protocol_vote(vote, height, true, committee)? else {
+        let Some((window, next_nonce)) = self.tally_protocol_vote(vote, height, true, committee)? else {
             return Ok(None);
         };
 
-        // Apply the vote: a disable is in force from the next block until an enable.
+        // Apply the vote.
         let store = self.finalize_store();
         let program_id = protocol_controls_program_id::<N>();
-        let key = control_key::<N>(vote.vote.system.control_key());
-        let window = match vote.vote.disables() {
-            true => FreezeWindow { start: height.saturating_add(1), end: u32::MAX },
-            false => FreezeWindow { start: 0, end: 0 },
-        };
-        let next_nonce = nonce.checked_add(1).ok_or_else(|| anyhow!("Proof switch nonce overflow"))?;
+        let key = control_key::<N>(vote.vote.control_key());
         Ok(Some(vec![
             store.update_key_value(
                 program_id,
@@ -200,16 +199,16 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         ]))
     }
 
-    /// Tallies a proof switch vote for the block at `height`, and returns the nonce it passes on.
-    /// Returns `None` if the vote fails: the message is for another network, carries a reserved
-    /// action, is on a stale nonce, has expired, or does not change the state; the vote has no
-    /// entries; an entry is listed twice, is not a committee member, or its signature does not
-    /// verify; or the signers' stake is short of the quorum threshold. It writes nothing.
+    /// Tallies a protocol vote for the block at `height`. Returns the window and the nonce that it
+    /// writes, or `None` if the vote fails: its message fails the rules of its control
+    /// (see `check_proof_switch_vote` and `check_freeze_vote`); the vote has no entries; an entry is
+    /// listed twice, is not a committee member, or its signature does not verify; or the signers'
+    /// stake is short of the quorum threshold. It writes nothing.
     ///
-    /// The nonce and the switch state are those of the proof system that the vote names. They are
-    /// read from the speculative state of the block in progress if `speculative` is set, and from
-    /// the committed state otherwise. The committee is always the one in the committed state after
-    /// the previous block, as the block rewards read it, so bonds earlier in the block do not count.
+    /// The nonce and the window are those of the control that the vote is on. They are read from the
+    /// speculative state of the block in progress if `speculative` is set, and from the committed
+    /// state otherwise. The committee is always the one in the committed state after the previous
+    /// block, as the block rewards read it, so bonds earlier in the block do not count.
     ///
     /// The committee is needed only by a vote that passes every check on the message, the state and
     /// the list of signers. The tally reads it from `committee`, or builds it into `committee` if
@@ -221,38 +220,15 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         height: u32,
         speculative: bool,
         committee: &mut Option<Committee<N>>,
-    ) -> Result<Option<u64>> {
-        let message = &vote.vote;
-        if message.validate().is_err() || message.network_id != N::ID || height >= message.expires {
-            return Ok(None);
-        }
-
-        // Read the nonce and switch state.
-        let store = self.finalize_store();
-        let program_id = protocol_controls_program_id::<N>();
-        let freeze_mapping = Identifier::from_str(FREEZE_MAPPING)?;
-        let nonce_mapping = Identifier::from_str(NONCE_MAPPING)?;
-        let key = control_key::<N>(message.system.control_key());
-        let read = |mapping: Identifier<N>| match speculative {
-            true => store.get_value_speculative(program_id, mapping, &key),
-            false => store.get_value_confirmed(program_id, mapping, &key),
+    ) -> Result<Option<(FreezeWindow, u64)>> {
+        // Check the message against the nonce and the window of its control.
+        let writes = match &vote.vote {
+            ProtocolVoteMessage::DeploymentFreeze(message) => self.check_freeze_vote(message, height, speculative)?,
+            ProtocolVoteMessage::ProofSwitch(message) => self.check_proof_switch_vote(message, height, speculative)?,
         };
-        let nonce = match read(nonce_mapping)? {
-            None => 0,
-            Some(Value::Plaintext(Plaintext::Literal(Literal::U64(nonce), _))) => *nonce,
-            Some(value) => bail!("Invalid value in '{program_id}/{nonce_mapping}' for key '{key}': {value}"),
-        };
-        if message.nonce != nonce {
+        let Some(writes) = writes else {
             return Ok(None);
-        }
-        let window = match read(freeze_mapping)? {
-            None => FreezeWindow::default(),
-            Some(value) => FreezeWindow::from_value(&value)?,
         };
-        // A disable is a change while no disable is in force or pending; an enable while one is.
-        if message.disables() == window.is_policy_active_at(height) {
-            return Ok(None);
-        }
 
         // The vote lists at least one signer, and each signer once.
         let mut signers = HashSet::with_capacity(vote.entries.len());
@@ -271,11 +247,94 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         {
             return Ok(None);
         }
-        let fields = message.to_fields::<N>()?;
+        let fields = vote.vote.to_fields::<N>()?;
         if !cfg_iter!(vote.entries).all(|(address, signature)| signature.verify(address, &fields)) {
             return Ok(None);
         }
-        Ok(Some(nonce))
+        Ok(Some(writes))
+    }
+
+    /// Checks the message of a proof switch vote for the block at `height`. Returns the window and
+    /// the nonce that it writes, or `None` if the message fails: it is for another network,
+    /// carries a reserved action, has expired, is on a stale nonce, or does not change the state.
+    ///
+    /// A disable is in force from the next block until an enable. A message that passes while the
+    /// stored nonce is `u64::MAX` is an error, not a failed vote.
+    fn check_proof_switch_vote(
+        &self,
+        message: &ProofSwitchVote,
+        height: u32,
+        speculative: bool,
+    ) -> Result<Option<(FreezeWindow, u64)>> {
+        if message.validate().is_err() || message.network_id != N::ID || height >= message.expires {
+            return Ok(None);
+        }
+        let key = message.system.control_key();
+        let nonce = self.protocol_control_nonce(key, speculative)?;
+        if message.nonce != nonce {
+            return Ok(None);
+        }
+        // A disable is a change while no disable is in force or pending; an enable while one is.
+        if message.disables() == self.protocol_control_window(key, speculative)?.is_policy_active_at(height) {
+            return Ok(None);
+        }
+        let window = match message.disables() {
+            true => FreezeWindow { start: height.saturating_add(1), end: u32::MAX },
+            false => FreezeWindow { start: 0, end: 0 },
+        };
+        let next_nonce = nonce.checked_add(1).ok_or_else(|| anyhow!("Protocol vote nonce overflow"))?;
+        Ok(Some((window, next_nonce)))
+    }
+
+    /// Checks the message of a deployment freeze vote for the block at `height`. Returns the window
+    /// and the nonce that it writes, or `None` if the message fails `apply_freeze_vote`, which
+    /// holds the rules of the finalize scope of `aleo_protocol_controls.aleo/submit_votes`.
+    fn check_freeze_vote(
+        &self,
+        message: &FreezeVote,
+        height: u32,
+        speculative: bool,
+    ) -> Result<Option<(FreezeWindow, u64)>> {
+        let key = DEPLOYMENT_FREEZE_KEY;
+        let nonce = self.protocol_control_nonce(key, speculative)?;
+        let window = self.protocol_control_window(key, speculative)?;
+        Ok(apply_freeze_vote::<N>(message, height, nonce, window))
+    }
+
+    /// Returns `aleo_protocol_controls.aleo/nonce[key]`, or zero if it is absent. The value is read
+    /// from the speculative state of the block in progress if `speculative` is set, and from the
+    /// committed state otherwise.
+    fn protocol_control_nonce(&self, key: u8, speculative: bool) -> Result<u64> {
+        let nonce_mapping = Identifier::from_str(NONCE_MAPPING)?;
+        match self.protocol_control_value(nonce_mapping, key, speculative)? {
+            None => Ok(0),
+            Some(Value::Plaintext(Plaintext::Literal(Literal::U64(nonce), _))) => Ok(*nonce),
+            Some(value) => bail!(
+                "Invalid value in '{}/{nonce_mapping}' for key '{key}u8': {value}",
+                protocol_controls_program_id::<N>()
+            ),
+        }
+    }
+
+    /// Returns `aleo_protocol_controls.aleo/freeze[key]`, or the window that is never in force if it
+    /// is absent. The value is read as `protocol_control_nonce` reads the nonce.
+    fn protocol_control_window(&self, key: u8, speculative: bool) -> Result<FreezeWindow> {
+        match self.protocol_control_value(Identifier::from_str(FREEZE_MAPPING)?, key, speculative)? {
+            None => Ok(FreezeWindow::default()),
+            Some(value) => FreezeWindow::from_value(&value),
+        }
+    }
+
+    /// Returns the value of `aleo_protocol_controls.aleo/{mapping}[key]`, from the speculative state
+    /// of the block in progress if `speculative` is set, and from the committed state otherwise.
+    fn protocol_control_value(&self, mapping: Identifier<N>, key: u8, speculative: bool) -> Result<Option<Value<N>>> {
+        let store = self.finalize_store();
+        let program_id = protocol_controls_program_id::<N>();
+        let key = control_key::<N>(key);
+        match speculative {
+            true => store.get_value_speculative(program_id, mapping, &key),
+            false => store.get_value_confirmed(program_id, mapping, &key),
+        }
     }
 
     /// Returns the committee built from the committed `credits.aleo/committee` and `delegated`

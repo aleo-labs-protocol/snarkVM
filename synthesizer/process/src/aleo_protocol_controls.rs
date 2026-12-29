@@ -43,6 +43,13 @@
 //! until the VM initializes them in the first block of that version. So until then a node behaves as
 //! one without the program.
 //!
+//! From [`DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION`] the signatures travel in a `protocol_vote`
+//! built-in transaction, which the VM tallies natively against the committee, with no proof, and
+//! the VM refuses a transaction that executes the program. [`apply_freeze_vote`] holds the rules of
+//! `submit_votes` on the vote message and the freeze window for that path. Blocks up to the first
+//! of that version may hold executions of `submit_votes`, so the program and its verifying key
+//! stay loaded.
+//!
 //! The same mappings hold one more control per [`ProofSystem`]: its proof switch (ARC-0053), under
 //! the key [`ProofSystem::control_key`]. Validators sign a [`ProofSwitchVote`] that names a system
 //! offline; anyone submits the signatures in a `protocol_vote` built-in transaction, which the VM
@@ -85,128 +92,23 @@ pub const FREEZE_MAPPING: &str = "freeze";
 /// The mapping that holds a vote nonce per control. A nonce increases by one each time a vote on
 /// its control passes.
 pub const NONCE_MAPPING: &str = "nonce";
-/// The key of the deployment freeze in `freeze` and `nonce`. The switch of a proof system is under
-/// [`ProofSystem::control_key`].
-pub const DEPLOYMENT_FREEZE_KEY: u8 = 0;
+pub use snarkvm_ledger_block::{
+    ACTION_FREEZE,
+    ACTION_THAW,
+    DEPLOYMENT_FREEZE_KEY,
+    DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION,
+    FREEZE_DELAY,
+    FreezeVote,
+    MAX_FREEZE_BLOCKS,
+    MAX_PROTOCOL_VOTE_ENTRIES,
+    ProofSwitchVote,
+    ProofSystem,
+    ProtocolVote,
+    ProtocolVoteMessage,
+};
 
-pub use snarkvm_ledger_block::{MAX_PROTOCOL_VOTE_ENTRIES, ProofSwitchVote, ProofSystem, ProtocolVote};
-
-/// The number of blocks between a freeze passing and it taking effect.
-///
-/// It must exceed the BFT garbage-collection window (`MAX_GC_ROUNDS` = 100 rounds, which is 50
-/// blocks, because leaders are on even rounds), so that a deployment certified before the freeze
-/// passed is committed or dropped before the freeze starts. The 10 blocks above 50 are margin.
-pub const FREEZE_DELAY: u32 = 60;
-/// The maximum length of a freeze, in blocks (about 7 days).
-pub const MAX_FREEZE_BLOCKS: u32 = 201_600;
 /// The length of the committee list `submit_votes` takes.
 pub const COMMITTEE_LIST_LENGTH: usize = 64;
-
-/// The `action` of a freeze vote.
-pub const ACTION_FREEZE: u8 = 1;
-/// The `action` of a thaw vote. A thaw has duration `0`.
-pub const ACTION_THAW: u8 = 2;
-
-/// The `freeze_vote` payload a validator signs: a vote for one action on the current nonce, valid
-/// in blocks with `height < expires`.
-///
-/// Validators sign [`FreezeVote::literal`] with `snarkos account sign --message '<literal>'`, which
-/// signs the literal's fields. Those fields include the member names and their order, so a payload
-/// counts only in exactly the program's form, which [`FreezeVote::parse`] enforces.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct FreezeVote {
-    /// The network ID.
-    pub network_id: u16,
-    /// [`ACTION_FREEZE`] or [`ACTION_THAW`].
-    pub action: u8,
-    /// The length of the freeze, in blocks. Zero for a thaw.
-    pub duration: u32,
-    /// The current `nonce[0u8]`.
-    pub nonce: u64,
-    /// The vote counts in blocks with `height < expires`.
-    pub expires: u32,
-}
-
-impl FreezeVote {
-    /// The members of the program's `freeze_vote` struct, in order. The first is a tag that is always
-    /// `true`; it ties a signature to this payload.
-    pub const MEMBERS: [&'static str; 6] =
-        ["aleo_protocol_controls", "network_id", "action", "duration", "nonce", "expires"];
-
-    /// Returns the payload as the one-line literal validators sign, with the members in the program's order.
-    pub fn literal(&self) -> String {
-        let Self { network_id, action, duration, nonce, expires } = self;
-        format!(
-            "{{ aleo_protocol_controls: true, network_id: {network_id}u16, action: {action}u8, duration: {duration}u32, nonce: {nonce}u64, expires: {expires}u32 }}"
-        )
-    }
-
-    /// Parses a payload literal. See [`FreezeVote::from_value`].
-    pub fn parse<N: Network>(literal: &str) -> Result<Self> {
-        let value = Value::<N>::from_str(literal.trim())
-            .map_err(|error| anyhow!("The payload is not an Aleo value: {error}"))?;
-        Self::from_value(&value)
-    }
-
-    /// Parses a payload value. It must be a struct with exactly the program's members, in order,
-    /// with the tag set to `true`.
-    pub fn from_value<N: Network>(value: &Value<N>) -> Result<Self> {
-        let Value::Plaintext(Plaintext::Struct(members, _)) = value else {
-            bail!("The payload is not a struct: {value}");
-        };
-        ensure!(
-            members.keys().map(ToString::to_string).eq(Self::MEMBERS),
-            "The payload members must be exactly {}, in that order",
-            Self::MEMBERS.join(", ")
-        );
-        let get = |name: &str| -> Result<&Literal<N>> {
-            match members.get(&Identifier::from_str(name)?) {
-                Some(Plaintext::Literal(literal, _)) => Ok(literal),
-                _ => bail!("The payload member '{name}' is not a literal"),
-            }
-        };
-        ensure!(
-            matches!(get("aleo_protocol_controls")?, Literal::Boolean(tag) if **tag),
-            "The payload member 'aleo_protocol_controls' must be true"
-        );
-        match (get("network_id")?, get("action")?, get("duration")?, get("nonce")?, get("expires")?) {
-            (
-                Literal::U16(network_id),
-                Literal::U8(action),
-                Literal::U32(duration),
-                Literal::U64(nonce),
-                Literal::U32(expires),
-            ) => Ok(Self {
-                network_id: **network_id,
-                action: **action,
-                duration: **duration,
-                nonce: **nonce,
-                expires: **expires,
-            }),
-            _ => bail!("The payload members have the wrong types"),
-        }
-    }
-
-    /// Checks the action and duration as the program does: a freeze lasts more than `FREEZE_DELAY`
-    /// and at most `MAX_FREEZE_BLOCKS` blocks, and a thaw has duration `0`.
-    pub fn validate(&self) -> Result<()> {
-        match self.action {
-            ACTION_FREEZE => {
-                ensure!(
-                    self.duration > FREEZE_DELAY,
-                    "The duration must be greater than FREEZE_DELAY ({FREEZE_DELAY} blocks)"
-                );
-                ensure!(
-                    self.duration <= MAX_FREEZE_BLOCKS,
-                    "The duration must be at most MAX_FREEZE_BLOCKS ({MAX_FREEZE_BLOCKS} blocks)"
-                );
-            }
-            ACTION_THAW => ensure!(self.duration == 0, "A thaw has duration 0"),
-            action => bail!("Unknown action {action}"),
-        }
-        Ok(())
-    }
-}
 
 /// Returns the committee list a submission carries, and the number of members: the members sorted
 /// by their `field` cast (the order the program checks with `lt`), padded to `COMMITTEE_LIST_LENGTH`
@@ -383,6 +285,43 @@ impl FreezeWindow {
     }
 }
 
+/// Returns what a deployment freeze vote writes if it passes in the block at `block_height`: the new
+/// `freeze[0u8]` and the new `nonce[0u8]`. `nonce` and `window` are the values under that key when
+/// the vote is tallied, with an absent nonce as `0` and an absent window as `{ start: 0, end: 0 }`.
+/// Returns `None` if the vote fails on its message or on that state.
+///
+/// These are the rules of the finalize scope of `submit_votes`, other than its checks of the
+/// committee list and its tally: the vote is for this network, has not expired, is on the current
+/// nonce, and has a valid action and duration. A thaw writes `{ start: 0, end: 0 }`. A freeze ends
+/// `vote.duration` blocks after `block_height`; it keeps the start of a window that has not ended,
+/// and otherwise starts [`FREEZE_DELAY`] blocks after `block_height`.
+///
+/// That scope adds `FREEZE_DELAY` and `vote.duration` to the block height, and one to the nonce,
+/// for every action and before it selects a result, so it fails if any of the three overflows, for
+/// a thaw too. This function does the same.
+///
+/// `submit_votes` settles the votes that executions carry, and this function those that built-in
+/// transactions carry from [`DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION`], so the two must agree on
+/// every input.
+pub fn apply_freeze_vote<N: Network>(
+    vote: &FreezeVote,
+    block_height: u32,
+    nonce: u64,
+    window: FreezeWindow,
+) -> Option<(FreezeWindow, u64)> {
+    if vote.network_id != N::ID || block_height >= vote.expires || vote.nonce != nonce || vote.validate().is_err() {
+        return None;
+    }
+    let delayed_start = block_height.checked_add(FREEZE_DELAY)?;
+    let end = block_height.checked_add(vote.duration)?;
+    let next_nonce = nonce.checked_add(1)?;
+    let window = match vote.action == ACTION_FREEZE {
+        true => FreezeWindow { start: if block_height < window.end { window.start } else { delayed_start }, end },
+        false => FreezeWindow { start: 0, end: 0 },
+    };
+    Some((window, next_nonce))
+}
+
 /// Returns `true` if `block_height` is the first height of [`DEPLOYMENT_FREEZE_CONSENSUS_VERSION`],
 /// where the VM initializes the freeze program's mappings.
 pub fn is_deployment_freeze_activation_height<N: Network>(block_height: u32) -> bool {
@@ -444,8 +383,14 @@ fn read_freeze_window<N: Network, P: FinalizeStorage<N>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cost::minimum_cost_in_microcredits_v3;
-    use console::network::MainnetV0;
+    use crate::{
+        cost::minimum_cost_in_microcredits_v3,
+        finalize::finalize_function_scope,
+        tests::test_execute::sample_finalize_state,
+    };
+    use console::{network::MainnetV0, types::U64};
+    use snarkvm_ledger_store::{StorageMode, helpers::memory::FinalizeMemory};
+    use snarkvm_synthesizer_program::FinalizeStoreTrait;
     use snarkvm_synthesizer_snark::ProvingKey;
 
     type CurrentNetwork = MainnetV0;
@@ -837,6 +782,265 @@ function check:
         assert_eq!(inputs[1].to_string(), "7u32");
         assert_eq!(inputs[2].to_string(), format!("{mask}u64"));
         assert_eq!(FreezeVote::from_value(&inputs[4]).unwrap(), FreezeVote::parse::<CurrentNetwork>(&literal).unwrap());
+    }
+
+    /// The stakes of the committee of `sample_controls_store`.
+    const STAKES: [u64; 4] = [10_000_000_000_001, 10_000_000_000_001, 20_000_000_000_001, 20_000_000_000_000];
+
+    type ControlsStore = FinalizeStore<CurrentNetwork, FinalizeMemory<CurrentNetwork>>;
+    /// The entries of the `freeze` mapping and of the `nonce` mapping.
+    type ControlsState = Vec<Vec<(Plaintext<CurrentNetwork>, Value<CurrentNetwork>)>>;
+
+    /// Returns a finalize store in which `members` are the committee of `credits.aleo`, with `STAKES`,
+    /// and `freeze[0u8]` and `nonce[0u8]` hold the given values, if any.
+    fn sample_controls_store(
+        members: &[Address<CurrentNetwork>],
+        window: Option<FreezeWindow>,
+        nonce: Option<u64>,
+    ) -> ControlsStore {
+        let store = ControlsStore::open(StorageMode::new_test(None)).unwrap();
+        let identifier = |name: &str| Identifier::<CurrentNetwork>::from_str(name).unwrap();
+        let credits = ProgramID::credits();
+        for mapping in ["committee", "delegated", "metadata"] {
+            store.initialize_mapping(credits, identifier(mapping)).unwrap();
+        }
+        for (member, stake) in members.iter().zip_eq(STAKES) {
+            let key = Plaintext::from(Literal::Address(*member));
+            let state = Value::from_str("{ is_open: true, commission: 0u8 }").unwrap();
+            store.insert_key_value(credits, identifier("committee"), key.clone(), state).unwrap();
+            let stake = Value::from(Literal::U64(U64::new(stake)));
+            store.insert_key_value(credits, identifier("delegated"), key, stake).unwrap();
+        }
+        // The number of committee members is under the zero address.
+        let size = Value::from_str(&format!("{}u32", members.len())).unwrap();
+        let key = Plaintext::from(Literal::Address(Address::zero()));
+        store.insert_key_value(credits, identifier("metadata"), key, size).unwrap();
+
+        let controls = protocol_controls_program_id::<CurrentNetwork>();
+        for mapping in [FREEZE_MAPPING, NONCE_MAPPING] {
+            store.initialize_mapping(controls, identifier(mapping)).unwrap();
+        }
+        let key = control_key::<CurrentNetwork>(DEPLOYMENT_FREEZE_KEY);
+        if let Some(window) = window {
+            let window = window.to_value().unwrap();
+            store.insert_key_value(controls, identifier(FREEZE_MAPPING), key.clone(), window).unwrap();
+        }
+        if let Some(nonce) = nonce {
+            let nonce = Value::from(Literal::U64(U64::new(nonce)));
+            store.insert_key_value(controls, identifier(NONCE_MAPPING), key, nonce).unwrap();
+        }
+        store
+    }
+
+    /// Returns the committed `freeze` and `nonce` mappings.
+    fn controls_state(store: &ControlsStore) -> ControlsState {
+        let controls = protocol_controls_program_id::<CurrentNetwork>();
+        [FREEZE_MAPPING, NONCE_MAPPING]
+            .map(|mapping| store.get_mapping_confirmed(controls, Identifier::from_str(mapping).unwrap()).unwrap())
+            .to_vec()
+    }
+
+    /// `apply_freeze_vote` is a faithful port of the finalize scope of `submit_votes`. On the same
+    /// vote message, block height, `freeze[0u8]` and `nonce[0u8]`, with the whole committee signing,
+    /// the scope fails exactly where `apply_freeze_vote` returns `None`, and otherwise it has two
+    /// finalize operations, and leaves the window and the nonce that `apply_freeze_vote` returns. The cases cover each failure, a new freeze, a renewal, a thaw, absent state, and
+    /// the heights and the nonce at which the additions of the scope overflow.
+    #[test]
+    fn test_apply_freeze_vote_matches_submit_votes_finalize() {
+        let rng = &mut TestRng::default();
+        let process = Process::<CurrentNetwork>::load().unwrap();
+        let controls = protocol_controls_program_id::<CurrentNetwork>();
+        let stack = process.get_stack(controls).unwrap();
+        let function_name = Identifier::from_str(SUBMIT_VOTES_FUNCTION).unwrap();
+        let members: Vec<_> = STAKES
+            .iter()
+            .map(|_| Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap())
+            .collect();
+        let (list, count) = committee_list(members.clone()).unwrap();
+
+        // The arguments of the scope are the inputs of the function, without the signatures: the list, the count,
+        // the mask and the vote. `scope_inputs` returns the first three, with the slots of `mask` signed. Each case
+        // adds its own vote, so the payload here is a placeholder.
+        let scope_inputs = |mask: u64| {
+            let mut inputs = submit_votes_inputs(&list, count, mask, &[], "0u8").unwrap();
+            inputs.truncate(3);
+            inputs
+        };
+        // Every member signs.
+        let all = scope_inputs((1u64 << count) - 1);
+        let key = control_key::<CurrentNetwork>(DEPLOYMENT_FREEZE_KEY);
+
+        // Runs the finalize scope of `submit_votes` on the given vote, height and state. Returns `freeze[0u8]` and
+        // `nonce[0u8]` after a scope that passes, and `None` for one that fails.
+        let run = |inputs: &[Value<CurrentNetwork>],
+                   vote: &FreezeVote,
+                   height: u32,
+                   window: Option<FreezeWindow>,
+                   nonce: Option<u64>| {
+            let vote_value = Value::from_str(&vote.literal()).unwrap();
+            let arguments = inputs.iter().cloned().chain([vote_value]).collect();
+            let store = sample_controls_store(&members, window, nonce);
+            let state = sample_finalize_state(height);
+            let operations = finalize_function_scope(state, &store, &stack, &function_name, arguments).ok()?;
+            // The scope writes the window and the nonce, and each mapping holds the key of the control alone.
+            assert_eq!(operations.len(), 2);
+            let state = controls_state(&store);
+            let ([(freeze_key, new_window)], [(nonce_key, new_nonce)]) = (&state[0][..], &state[1][..]) else {
+                panic!("A mapping does not hold exactly one key")
+            };
+            assert_eq!((freeze_key, nonce_key), (&key, &key));
+            let Value::Plaintext(Plaintext::Literal(Literal::U64(new_nonce), _)) = new_nonce else {
+                panic!("The nonce is not a u64")
+            };
+            Some((FreezeWindow::from_value(new_window).unwrap(), **new_nonce))
+        };
+        // Asserts that the scope and the port agree, and returns the window and the nonce that a passing vote writes.
+        let compare = |vote: FreezeVote, height: u32, window: Option<FreezeWindow>, nonce: Option<u64>| {
+            let program = run(&all, &vote, height, window, nonce);
+            let ported =
+                apply_freeze_vote::<CurrentNetwork>(&vote, height, nonce.unwrap_or(0), window.unwrap_or_default());
+            assert_eq!(program, ported, "{} at height {height} on {window:?} and nonce {nonce:?}", vote.literal());
+            ported
+        };
+        let vote = |action: u8, duration: u32, nonce: u64, expires: u32| FreezeVote {
+            network_id: CurrentNetwork::ID,
+            action,
+            duration,
+            nonce,
+            expires,
+        };
+        let window = |start: u32, end: u32| Some(FreezeWindow { start, end });
+        let passes = |start: u32, end: u32, nonce: u64| Some((FreezeWindow { start, end }, nonce));
+
+        // A new freeze, on absent state and on a thawed window. It starts after the delay.
+        assert_eq!(compare(vote(ACTION_FREEZE, 200, 0, 101), 100, None, None), passes(160, 300, 1));
+        assert_eq!(compare(vote(ACTION_FREEZE, 200, 4, 101), 100, window(0, 0), Some(4)), passes(160, 300, 5));
+        // The shortest and the longest freeze.
+        let (shortest, longest) = (FREEZE_DELAY + 1, MAX_FREEZE_BLOCKS);
+        assert_eq!(compare(vote(ACTION_FREEZE, shortest, 0, 101), 100, None, None), passes(160, 161, 1));
+        assert_eq!(compare(vote(ACTION_FREEZE, longest, 0, 101), 100, None, None), passes(160, 100 + longest, 1));
+        // A renewal keeps the start of a freeze that is in force, or that waits for its start. It may shorten the
+        // freeze, and it may end before a start that it keeps.
+        assert_eq!(compare(vote(ACTION_FREEZE, 200, 1, 101), 100, window(50, 400), Some(1)), passes(50, 300, 2));
+        assert_eq!(compare(vote(ACTION_FREEZE, 200, 1, 101), 100, window(150, 400), Some(1)), passes(150, 300, 2));
+        assert_eq!(compare(vote(ACTION_FREEZE, 61, 1, 101), 100, window(170, 400), Some(1)), passes(170, 161, 2));
+        // A freeze in its last block is renewed. One that has ended is replaced by a new freeze.
+        assert_eq!(compare(vote(ACTION_FREEZE, 200, 1, 101), 100, window(50, 101), Some(1)), passes(50, 300, 2));
+        assert_eq!(compare(vote(ACTION_FREEZE, 200, 1, 101), 100, window(50, 100), Some(1)), passes(160, 300, 2));
+        // A thaw, of a freeze and of no freeze.
+        assert_eq!(compare(vote(ACTION_THAW, 0, 1, 101), 100, window(50, 400), Some(1)), passes(0, 0, 2));
+        assert_eq!(compare(vote(ACTION_THAW, 0, 0, 101), 100, None, None), passes(0, 0, 1));
+        // A window without a nonce, and a nonce without a window.
+        assert_eq!(compare(vote(ACTION_FREEZE, 200, 0, 101), 100, window(50, 400), None), passes(50, 300, 1));
+        assert_eq!(compare(vote(ACTION_FREEZE, 200, 7, 101), 100, None, Some(7)), passes(160, 300, 8));
+
+        // Each failure on the message: the network, the expiry, the nonce, the action and the duration.
+        let good = vote(ACTION_FREEZE, 200, 3, 101);
+        assert!(compare(good, 100, window(50, 400), Some(3)).is_some());
+        let failing = [
+            FreezeVote { network_id: CurrentNetwork::ID + 1, ..good },
+            FreezeVote { expires: 100, ..good },
+            FreezeVote { expires: 0, ..good },
+            FreezeVote { nonce: 2, ..good },
+            FreezeVote { nonce: 4, ..good },
+            FreezeVote { action: 0, ..good },
+            FreezeVote { action: 3, ..good },
+            FreezeVote { duration: 0, ..good },
+            FreezeVote { duration: FREEZE_DELAY, ..good },
+            FreezeVote { duration: MAX_FREEZE_BLOCKS + 1, ..good },
+            FreezeVote { duration: u32::MAX, ..good },
+            FreezeVote { action: ACTION_THAW, ..good },
+            FreezeVote { action: ACTION_THAW, duration: 1, ..good },
+        ];
+        for vote in failing {
+            assert_eq!(compare(vote, 100, window(50, 400), Some(3)), None, "{}", vote.literal());
+        }
+        // A vote on nonce 0 fails on a nonce that is not 0, and a vote on another nonce fails on an absent nonce.
+        assert_eq!(compare(vote(ACTION_FREEZE, 200, 0, 101), 100, None, Some(1)), None);
+        assert_eq!(compare(vote(ACTION_FREEZE, 200, 1, 101), 100, None, None), None);
+
+        // The scope adds the delay and the duration to the height for a freeze and for a thaw, and one to the
+        // nonce, so each of them fails where an addition overflows.
+        let last = u32::MAX;
+        let no_expiry = |action: u8, duration: u32, nonce: u64| vote(action, duration, nonce, last);
+        let highest = last - MAX_FREEZE_BLOCKS;
+        assert_eq!(compare(no_expiry(ACTION_FREEZE, longest, 0), highest, None, None), passes(highest + 60, last, 1));
+        assert_eq!(compare(no_expiry(ACTION_FREEZE, longest, 0), highest + 1, None, None), None);
+        assert_eq!(compare(no_expiry(ACTION_FREEZE, 61, 0), last - 61, None, None), passes(last - 1, last, 1));
+        assert_eq!(compare(no_expiry(ACTION_FREEZE, 61, 0), last - 60, None, None), None);
+        assert_eq!(compare(no_expiry(ACTION_FREEZE, 61, 0), last - 60, window(5, last), None), None);
+        assert_eq!(compare(no_expiry(ACTION_THAW, 0, 0), last - 60, window(5, last), None), passes(0, 0, 1));
+        assert_eq!(compare(no_expiry(ACTION_THAW, 0, 0), last - 59, window(5, last), None), None);
+        assert_eq!(compare(no_expiry(ACTION_THAW, 0, 0), last - 1, None, None), None);
+        let nonce = u64::MAX;
+        assert_eq!(
+            compare(vote(ACTION_FREEZE, 200, nonce - 1, 101), 100, None, Some(nonce - 1)),
+            passes(160, 300, nonce)
+        );
+        assert_eq!(compare(vote(ACTION_FREEZE, 200, nonce, 101), 100, None, Some(nonce)), None);
+        assert_eq!(compare(vote(ACTION_THAW, 0, nonce, 101), 100, window(50, 400), Some(nonce)), None);
+
+        // The tally is not part of the port: with a signed stake below the threshold, the scope fails on a vote
+        // that the port accepts. The members with the two largest stakes hold less than two thirds.
+        let largest_two = list
+            .iter()
+            .enumerate()
+            .filter(|(_, member)| **member == members[2] || **member == members[3])
+            .fold(0u64, |mask, (slot, _)| mask | (1 << slot));
+        assert_eq!(run(&scope_inputs(largest_two), &good, 100, window(50, 400), Some(3)), None);
+        assert!(apply_freeze_vote::<CurrentNetwork>(&good, 100, 3, FreezeWindow { start: 50, end: 400 }).is_some());
+
+        // Random votes, heights and states, drawn from values on both sides of each rule.
+        let mut passed = 0;
+        for _ in 0..2_000 {
+            let height = match rng.random_range(0..8) {
+                0 => rng.random(),
+                1 => last - rng.random_range(0..=MAX_FREEZE_BLOCKS + 2),
+                2 => last - rng.random_range(0..=FREEZE_DELAY + 2),
+                _ => rng.random_range(0..1_000),
+            };
+            let current_nonce = match rng.random_range(0..8) {
+                0 => None,
+                1 => Some(u64::MAX - rng.random_range(0..2)),
+                _ => Some(rng.random_range(0..3)),
+            };
+            let current_window = match rng.random_range(0..6) {
+                0 => None,
+                1 => window(0, 0),
+                2 => window(rng.random(), rng.random()),
+                _ => {
+                    window(rng.random_range(0..1_200), height.saturating_sub(2).saturating_add(rng.random_range(0..5)))
+                }
+            };
+            let action = match rng.random_range(0..10) {
+                0 => rng.random(),
+                1..=5 => ACTION_FREEZE,
+                _ => ACTION_THAW,
+            };
+            let duration = match rng.random_range(0..10) {
+                0 => rng.random(),
+                1 => FREEZE_DELAY + rng.random_range(0..3),
+                2 => MAX_FREEZE_BLOCKS - 1 + rng.random_range(0..3),
+                3 => rng.random_range(0..2),
+                _ if action == ACTION_THAW => 0,
+                _ => rng.random_range(FREEZE_DELAY + 1..=MAX_FREEZE_BLOCKS),
+            };
+            let nonce = match rng.random_range(0..8) {
+                0 => rng.random_range(0..3),
+                1 => u64::MAX,
+                _ => current_nonce.unwrap_or(0),
+            };
+            let expires = match rng.random_range(0..8) {
+                0 => height.saturating_sub(rng.random_range(0..2)),
+                1 => rng.random(),
+                _ => height.saturating_add(1 + rng.random_range(0..2)),
+            };
+            let network_id = CurrentNetwork::ID + u16::from(rng.random_range(0..16) == 0);
+            let vote = FreezeVote { network_id, action, duration, nonce, expires };
+            passed += usize::from(compare(vote, height, current_window, current_nonce).is_some());
+        }
+        // Both outcomes are common among the random cases.
+        assert!((200..1_800).contains(&passed), "{passed} random votes passed");
     }
 
     /// The proof switch vote has a tag and a member set that differ from the freeze vote's, so a

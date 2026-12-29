@@ -269,7 +269,9 @@ pub fn signed_execution_compute_spend_in_microcredits(function: SignedFunction) 
 /// A `protocol_vote` action has no finalize scope. Its charge is the cost that `cost_per_command` assigns to the
 /// commands of an equivalent scope, divided by `N::ARC_0005_COMPUTE_DISCOUNT` like an execution's: each entry is
 /// priced as one signature verification and the reads of its `credits.aleo/committee` and `delegated` values, and
-/// the fixed part is the reads of the switch nonce and state, and the writes of both.
+/// the fixed part is the reads of the nonce and the window of the control, and the writes of both. The signature
+/// verification is priced for the message of a proof switch vote, which has no fewer fields than that of a
+/// deployment freeze vote.
 pub fn builtin_compute_spend_in_microcredits<N: Network>(action: &BuiltinAction<N>) -> u64 {
     action.compute_charge()
 }
