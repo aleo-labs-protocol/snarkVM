@@ -328,6 +328,10 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 
         // Determine the commitments root that the block header must contain.
         let expected_commitments_root = self.next_commitments_root(block.height(), block.transactions())?;
+        // Reject a header with another commitments root before speculating on the block. `Header::verify` repeats
+        // this check for callers that do not go through the ledger.
+        Self::check_commitments_root(block, expected_commitments_root)
+            .map_err(|inner| CheckBlockError::VerificationFailed { inner })?;
 
         let current_timestamp = OffsetDateTime::now_utc().unix_timestamp();
         // `Block::verify` uses its current timestamp only to reject a block from the future. `i64::MAX` turns that
