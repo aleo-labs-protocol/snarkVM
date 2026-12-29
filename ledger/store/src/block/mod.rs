@@ -24,14 +24,18 @@ mod commitments_tree;
 pub(crate) use commitments_tree::CommitmentsMapsWrite;
 use commitments_tree::{
     BuildingTree,
-    COMMITMENTS_TREE_BEHIND,
     check_header_commitments_root,
     commitment_leaves,
     insert_block_commitments,
     open_commitments_tree,
     remove_block_commitments,
 };
-pub use commitments_tree::{CommitmentsTreeProgress, CommitmentsTreeUpdate, commitments_anchor_height};
+pub use commitments_tree::{
+    CommitmentsTreeError,
+    CommitmentsTreeProgress,
+    CommitmentsTreeUpdate,
+    commitments_anchor_height,
+};
 
 use crate::{
     TransactionStorage,
@@ -2240,17 +2244,19 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     }
 
     /// Returns the current root of the record commitments tree, which may not be an anchor yet.
+    /// Fails with [`CommitmentsTreeError::Behind`] while the tree is behind.
     pub fn current_commitments_root(&self) -> Result<CommitmentsRoot<N>> {
         match &self.trees.read().commitments {
             Some(tree) => Ok(CommitmentsRoot::from(*tree.root())),
-            None => bail!("{COMMITMENTS_TREE_BEHIND}"),
+            None => bail!(CommitmentsTreeError::<N>::Behind),
         }
     }
 
-    /// Fails while the record commitments tree is behind. Its maps then lack blocks the store holds, so
-    /// the methods that read them call this first. A tree that is ready stays ready.
+    /// Fails with [`CommitmentsTreeError::Behind`] while the record commitments tree is behind. Its maps then
+    /// lack blocks the store holds, so the methods that read them call this first. A tree that is ready stays
+    /// ready.
     fn ensure_commitments_ready(&self) -> Result<()> {
-        ensure!(self.trees.read().commitments.is_some(), "{COMMITMENTS_TREE_BEHIND}");
+        ensure!(self.trees.read().commitments.is_some(), CommitmentsTreeError::<N>::Behind);
         Ok(())
     }
 
@@ -2293,34 +2299,30 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     /// commitment. Fails if the root is not an anchor, or if a commitment is in no block.
     ///
     /// Accepts at most [`Self::MAX_COMMITMENT_PATHS`] commitments.
+    ///
+    /// A failure that the state of the tree or the request causes is a [`CommitmentsTreeError`].
     pub fn get_commitment_paths(
         &self,
         commitments: &[Field<N>],
     ) -> Result<(CommitmentsRoot<N>, Vec<CommitmentsPath<N>>)> {
         if commitments.len() > Self::MAX_COMMITMENT_PATHS {
-            bail!(
-                "Too many commitments provided: expected at most {}, got {}",
-                Self::MAX_COMMITMENT_PATHS,
-                commitments.len()
-            );
+            bail!(CommitmentsTreeError::<N>::TooManyCommitments {
+                max: Self::MAX_COMMITMENT_PATHS,
+                found: commitments.len()
+            });
         }
         let trees = self.trees.read();
-        let Some(tree) = &trees.commitments else { bail!("{COMMITMENTS_TREE_BEHIND}") };
+        let Some(tree) = &trees.commitments else { bail!(CommitmentsTreeError::<N>::Behind) };
         let root = CommitmentsRoot::from(*tree.root());
         // Not `contains_commitments_root`: it takes the read lock again, which can deadlock behind a writer.
         if !self.storage.reverse_commitments_root_map().contains_key_confirmed(&root)? {
-            match self.commitments_anchor_height {
-                Some(height) => {
-                    bail!("The record commitments root '{root}' is not an anchor: roots are from block {height} on")
-                }
-                None => bail!("The record commitments root '{root}' is not an anchor: no root is yet"),
-            }
+            bail!(CommitmentsTreeError::RootNotAnchor { root, anchor_height: self.commitments_anchor_height });
         }
         let paths = commitments
             .iter()
             .map(|commitment| {
                 let Some(leaf_index) = commitments_tree::find_commitment_leaf_index(&self.storage, commitment)? else {
-                    bail!("Commitment '{commitment}' does not exist");
+                    bail!(CommitmentsTreeError::CommitmentNotFound { commitment: *commitment });
                 };
                 tree.prove(usize::try_from(leaf_index)?, &commitment.to_bits_le())
             })
@@ -2336,7 +2338,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             u64::from(height) == u64::try_from(trees.block.number_of_leaves())?,
             "Cannot compute the record commitments root of block {height}: it is not the next block"
         );
-        let Some(tree) = &trees.commitments else { bail!("{COMMITMENTS_TREE_BEHIND}") };
+        let Some(tree) = &trees.commitments else { bail!(CommitmentsTreeError::<N>::Behind) };
         tree.append_root(&commitment_leaves(transactions)).map(CommitmentsRoot::from)
     }
 }

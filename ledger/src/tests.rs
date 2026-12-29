@@ -845,6 +845,30 @@ fn test_behind_commitments_tree_from_v25() -> Result<()> {
     Ok(())
 }
 
+/// Ensures the upgrade leaf index of a block store is its number of record commitments up to the inclusion
+/// upgrade height, and that a store below that height fails with `CommitmentsTreeError::NoBlockAtUpgradeHeight`.
+#[test]
+fn test_upgrade_leaf_index_from_block_store() -> Result<()> {
+    use crate::query::Query;
+    use snarkvm_ledger_store::CommitmentsTreeError;
+
+    let rng = &mut TestRng::default();
+    let crate::test_helpers::TestEnv { ledger, validators, .. } = crate::test_helpers::sample_test_env(rng);
+    let store = ledger.vm().block_store();
+    let height = CurrentNetwork::INCLUSION_UPGRADE_HEIGHT()?;
+    assert!(height > 0);
+
+    crate::test_helpers::advance_to_height(&ledger, &validators, height - 1, rng);
+    let error = Query::upgrade_leaf_index_from_block_store(store).unwrap_err();
+    let cause = CommitmentsTreeError::<CurrentNetwork>::NoBlockAtUpgradeHeight { height };
+    assert_eq!(error.downcast_ref(), Some(&cause));
+
+    crate::test_helpers::advance_to_height(&ledger, &validators, height, rng);
+    let upgrade_leaf_index = Query::upgrade_leaf_index_from_block_store(store)?;
+    assert_eq!(Some(u64::from(upgrade_leaf_index)), store.get_commitment_count(height)?);
+    Ok(())
+}
+
 /// Ensures a ledger over a store whose record commitments tree is ready starts no thread to build it.
 #[test]
 fn test_ready_commitments_tree_starts_no_thread() -> Result<()> {
@@ -880,6 +904,7 @@ mod commitments_build {
     use snarkvm_ledger_store::{
         BlockMetadataKey,
         BlockStorage,
+        CommitmentsTreeError,
         CommitmentsTreeProgress,
         helpers::{Map, MapRead, rocksdb::BlockDB},
     };
@@ -1533,6 +1558,32 @@ mod commitments_build {
         Ok(())
     }
 
+    /// Ensures the lookups of the record commitments tree of a block store whose build failed, from the
+    /// store and through a query, fail with `CommitmentsTreeError::Behind`.
+    #[test]
+    fn test_lookups_after_a_failed_commitments_build_are_behind() -> Result<()> {
+        use crate::query::{Query, QueryTrait};
+
+        let rng = &mut TestRng::default();
+        let (ledger, _, block) = sample_failed_build(rng);
+        let store = ledger.vm().block_store();
+        let query = Query::from(store);
+        let commitment = *block.commitments().next().unwrap();
+        let errors = [
+            store.current_commitments_root().err(),
+            store.get_commitment_paths(&[commitment]).err(),
+            query.current_commitments_root().err(),
+            query.get_commitment_paths(&[commitment]).err(),
+            query.upgrade_leaf_index().err(),
+        ];
+        for (lookup, error) in errors.into_iter().enumerate() {
+            let Some(error) = error else { panic!("Lookup {lookup} succeeded") };
+            let cause = error.downcast_ref::<CommitmentsTreeError<CurrentNetwork>>();
+            assert_eq!(cause, Some(&CommitmentsTreeError::Behind), "lookup {lookup}: {error:#}");
+        }
+        Ok(())
+    }
+
     /// Returns a copy of `block`, a quorum block, with `round` in its header and the block hash of that header.
     fn with_round(block: &Block<CurrentNetwork>, round: u64) -> Result<Block<CurrentNetwork>> {
         let Authority::Quorum(subdag) = block.authority() else { bail!("The block is not a quorum block") };
@@ -1785,7 +1836,10 @@ mod commitments_build {
                     panic!("Expected CommitmentsTreeUnavailable, found {typed:?}")
                 };
                 assert_eq!(*height, v25_height);
-                assert!(matches!(cause, CommitmentsBuildError::NotRunning { .. }), "{cause:?}");
+                let CommitmentsBuildError::NotRunning { error: store_error } = cause else {
+                    panic!("Expected NotRunning, found {cause:?}")
+                };
+                assert_eq!(store_error.downcast_ref(), Some(&CommitmentsTreeError::<CurrentNetwork>::Behind));
                 assert!(!typed.is_block_fault());
             }
             assert_eq!(waits(&ledger), 0);
