@@ -431,7 +431,7 @@ impl<E: Environment, LH: LeafHash<Hash = PH::Hash>, PH: PathHash<Hash = Field<E>
         let number_of_leaves = self.number_of_leaves.checked_add(new_leaves.len()).ok_or_else(overflow)?;
         let max_leaves = number_of_leaves.checked_next_power_of_two().ok_or_else(overflow)?;
         // Reject a tree deeper than `DEPTH` before hashing.
-        let new_depth = tree_depth::<DEPTH>(max_leaves.checked_mul(2).ok_or_else(overflow)? - 1)?;
+        let new_depth = tree_depth::<DEPTH>(max_leaves + (max_leaves - 1))?;
 
         // Compute the root of the tree of the old capacity, after the new leaves that fit in it.
         let (fill, beyond) = new_leaves.split_at(capacity - self.number_of_leaves);
