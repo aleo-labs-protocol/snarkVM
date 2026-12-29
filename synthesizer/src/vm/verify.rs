@@ -1123,7 +1123,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 match self.accepts_root(inclusion_version, &execution.global_state_root(), execution.transitions()) {
                     Ok(true) => Ok(()),
                     Ok(false) => {
-                        bail!("Execution verification failed - {} does not exist (yet)", root_name(inclusion_version))
+                        let spends_record = spends_record(execution.transitions());
+                        bail!(
+                            "Execution verification failed - {} does not exist (yet)",
+                            root_name(inclusion_version, spends_record)
+                        )
                     }
                     Err(error) => bail!("Execution verification failed - {error}"),
                 }
@@ -1217,12 +1221,16 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let result = match verification {
             Ok(()) => match self.accepts_root(inclusion_version, &fee.global_state_root(), [fee.transition()]) {
                 Ok(true) => Ok(()),
-                Ok(false) => match inclusion_version {
-                    InclusionVersion::V0 | InclusionVersion::V1 => {
+                Ok(false) => match (inclusion_version, spends_record([fee.transition()])) {
+                    (InclusionVersion::V0 | InclusionVersion::V1, _) => {
                         bail!("Fee verification failed - State root {} not found", fee.global_state_root())
                     }
-                    InclusionVersion::V2 { .. } => {
-                        bail!("Fee verification failed - Record commitments root {} not found", fee.global_state_root())
+                    (InclusionVersion::V2 { .. }, true) => bail!(
+                        "Fee verification failed - Record commitments root {} not found",
+                        CommitmentsRoot::<N>::from(*fee.global_state_root())
+                    ),
+                    (InclusionVersion::V2 { .. }, false) => {
+                        bail!("Fee verification failed - Root {} not found", fee.global_state_root())
                     }
                 },
                 Err(error) => bail!("Fee verification failed - Storage error - {error}"),
@@ -1316,11 +1324,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         root: &N::StateRoot,
         transitions: impl IntoIterator<Item = &'a Transition<N>>,
     ) -> Result<bool> {
-        if matches!(inclusion_version, InclusionVersion::V2 { .. }) {
-            let spends_record = transitions.into_iter().any(|transition| transition.serial_numbers().next().is_some());
-            if !spends_record && self.block_store().contains_state_root(root)? {
-                return Ok(true);
-            }
+        if matches!(inclusion_version, InclusionVersion::V2 { .. })
+            && !spends_record(transitions)
+            && self.block_store().contains_state_root(root)?
+        {
+            return Ok(true);
         }
         self.contains_inclusion_root(inclusion_version, root)
     }
@@ -1353,11 +1361,18 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     }
 }
 
-/// Returns the name of the kind of root that `inclusion_version` proves against.
-fn root_name(inclusion_version: InclusionVersion) -> &'static str {
-    match inclusion_version {
-        InclusionVersion::V0 | InclusionVersion::V1 => "global state root",
-        InclusionVersion::V2 { .. } => "record commitments root",
+/// Returns `true` if a transition of `transitions` has a record input.
+fn spends_record<'a, N: Network>(transitions: impl IntoIterator<Item = &'a Transition<N>>) -> bool {
+    transitions.into_iter().any(|transition| transition.serial_numbers().next().is_some())
+}
+
+/// Returns the name of the kind of root that an execution or a fee can carry under `inclusion_version`. Under V2,
+/// one that spends no record can carry either kind of root.
+fn root_name(inclusion_version: InclusionVersion, spends_record: bool) -> &'static str {
+    match (inclusion_version, spends_record) {
+        (InclusionVersion::V0 | InclusionVersion::V1, _) => "global state root",
+        (InclusionVersion::V2 { .. }, true) => "record commitments root",
+        (InclusionVersion::V2 { .. }, false) => "root",
     }
 }
 
@@ -3961,7 +3976,7 @@ mod inclusion_v2_tests {
         assert_ne!(key, cached_key);
         assert!(vm.partially_verified_transactions().read().peek(&key).is_none());
         let error = vm.check_transaction(&v1_transfer, None, rng).unwrap_err().to_string();
-        assert!(error.contains("Execution verification failed"), "{error}");
+        assert!(error.contains("Execution is invalid"), "{error}");
         assert!(vm.partially_verified_transactions().read().peek(&key).is_none());
         let block =
             test_helpers::sample_next_block(&vm, &private_key, std::slice::from_ref(&v1_transfer), rng).unwrap();
@@ -4187,7 +4202,7 @@ function add_one:
         let upgrade_leaf_index = Query::upgrade_leaf_index_from_block_store(block_store).unwrap();
         assert_eq!(u64::from(upgrade_leaf_index), block_store.get_commitment_count(upgrade_height).unwrap().unwrap());
         assert_eq!(Query::from(block_store).upgrade_leaf_index().unwrap(), upgrade_leaf_index);
-        let leaf_index = |commitment| block_store.find_commitment_leaf_index(commitment).unwrap().unwrap();
+        let leaf_index = |commitment| leaf_index_in(&vm, commitment);
         assert!(old_records.iter().all(|(commitment, _)| leaf_index(commitment) < u64::from(upgrade_leaf_index)));
         assert!(new_records.iter().all(|(commitment, _)| leaf_index(commitment) >= u64::from(upgrade_leaf_index)));
         let tree = current_commitments_tree(&vm);
