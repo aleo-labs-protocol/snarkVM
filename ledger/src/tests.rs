@@ -959,9 +959,8 @@ fn test_upgrade_leaf_index_from_block_store() -> Result<()> {
 
     crate::test_helpers::advance_to_height(&ledger, &validators, height - 1, rng);
     let error = Query::upgrade_leaf_index_from_block_store(store).unwrap_err();
-    let cause = error.downcast_ref::<CommitmentsTreeError<CurrentNetwork>>();
     assert!(
-        matches!(cause, Some(CommitmentsTreeError::NoBlockAtUpgradeHeight { height: found }) if *found == height),
+        matches!(error, CommitmentsTreeError::NoBlockAtUpgradeHeight { height: found } if found == height),
         "{error:?}"
     );
 
@@ -1896,7 +1895,11 @@ mod commitments_build {
         let store = ledger.vm().block_store();
         let query = Query::from(store);
         let commitment = *block.commitments().next().unwrap();
-        let errors = [store.current_commitments_root().err(), store.get_commitment_paths(&[commitment]).err()];
+        let errors = [
+            store.current_commitments_root().err(),
+            store.get_commitment_paths(&[commitment]).err(),
+            Query::upgrade_leaf_index_from_block_store(store).err(),
+        ];
         for (lookup, error) in errors.into_iter().enumerate() {
             let Some(error) = error else { panic!("Lookup {lookup} of the store succeeded") };
             assert!(matches!(error, CommitmentsTreeError::Behind), "lookup {lookup} of the store: {error:?}");

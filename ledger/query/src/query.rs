@@ -249,7 +249,9 @@ impl<N: Network, B: BlockStorage<N>> QueryTrait<N> for Query<N, B> {
     /// Returns the number of record commitments in blocks up to and including `N::INCLUSION_UPGRADE_HEIGHT()`.
     fn upgrade_leaf_index(&self) -> Result<u32> {
         match self {
-            Self::VM(block_store) => Self::upgrade_leaf_index_from_block_store(block_store),
+            Self::VM(block_store) => {
+                Self::upgrade_leaf_index_from_block_store(block_store).map_err(CommitmentsTreeError::into_anyhow)
+            }
             Self::REST(query) => query.upgrade_leaf_index(),
             Self::STATIC(query) => query.upgrade_leaf_index(),
         }
@@ -259,7 +261,9 @@ impl<N: Network, B: BlockStorage<N>> QueryTrait<N> for Query<N, B> {
     #[cfg(feature = "async")]
     async fn upgrade_leaf_index_async(&self) -> Result<u32> {
         match self {
-            Self::VM(block_store) => Self::upgrade_leaf_index_from_block_store(block_store),
+            Self::VM(block_store) => {
+                Self::upgrade_leaf_index_from_block_store(block_store).map_err(CommitmentsTreeError::into_anyhow)
+            }
             Self::REST(query) => query.upgrade_leaf_index_async().await,
             Self::STATIC(query) => query.upgrade_leaf_index_async().await,
         }
@@ -271,11 +275,13 @@ impl<N: Network, B: BlockStorage<N>> Query<N, B> {
     /// `N::INCLUSION_UPGRADE_HEIGHT()`, which is the leaf index of the first record commitment of a later block.
     /// Fails with [`CommitmentsTreeError::Behind`] while the record commitments tree of `block_store` is behind,
     /// and with [`CommitmentsTreeError::NoBlockAtUpgradeHeight`] if `block_store` holds no block at that height.
-    pub fn upgrade_leaf_index_from_block_store(block_store: &BlockStore<N, B>) -> Result<u32> {
+    pub fn upgrade_leaf_index_from_block_store(block_store: &BlockStore<N, B>) -> Result<u32, CommitmentsTreeError<N>> {
         let height = N::INCLUSION_UPGRADE_HEIGHT()?;
-        let count = block_store.get_commitment_count(height).map_err(CommitmentsTreeError::into_anyhow)?;
-        let Some(count) = count else { bail!(CommitmentsTreeError::<N>::NoBlockAtUpgradeHeight { height }) };
-        u32::try_from(count).map_err(|_| anyhow!("The upgrade leaf index {count} does not fit in 32 bits"))
+        let Some(count) = block_store.get_commitment_count(height)? else {
+            return Err(CommitmentsTreeError::NoBlockAtUpgradeHeight { height });
+        };
+        u32::try_from(count)
+            .map_err(|_| CommitmentsTreeError::Other(anyhow!("The upgrade leaf index {count} does not fit in 32 bits")))
     }
 
     /// Returns the transaction for the given transaction ID.
@@ -356,17 +362,16 @@ mod tests {
         let height = CurrentNetwork::INCLUSION_UPGRADE_HEIGHT()?;
         let text = "The block store holds no record commitment count for block";
         let text = format!("{text} {height}, the inclusion upgrade height");
-        for error in [
-            CurrentQuery::upgrade_leaf_index_from_block_store(&store).unwrap_err(),
-            query.upgrade_leaf_index().unwrap_err(),
-        ] {
-            let cause = error.downcast_ref::<Cause>();
-            assert!(
-                matches!(cause, Some(Cause::NoBlockAtUpgradeHeight { height: found }) if *found == height),
-                "{error:?}"
-            );
-            assert_eq!(error.to_string(), text);
-        }
+        let error = CurrentQuery::upgrade_leaf_index_from_block_store(&store).unwrap_err();
+        assert!(matches!(error, Cause::NoBlockAtUpgradeHeight { height: found } if found == height), "{error:?}");
+        assert_eq!(error.to_string(), text);
+        let error = query.upgrade_leaf_index().unwrap_err();
+        let cause = error.downcast_ref::<Cause>();
+        assert!(
+            matches!(cause, Some(Cause::NoBlockAtUpgradeHeight { height: found }) if *found == height),
+            "{error:?}"
+        );
+        assert_eq!(error.to_string(), text);
 
         // Its root is not an anchor.
         let root = store.current_commitments_root()?;

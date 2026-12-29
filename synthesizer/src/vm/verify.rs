@@ -1291,6 +1291,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     ) -> Result<InclusionVersion> {
         Self::select_inclusion_version(block_height, consensus_version, transitions, || {
             Query::<N, C::BlockStorage>::upgrade_leaf_index_from_block_store(self.block_store())
+                .map_err(CommitmentsTreeError::into_anyhow)
         })
     }
 
