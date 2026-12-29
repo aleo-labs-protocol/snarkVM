@@ -532,8 +532,9 @@ fn test_check_next_block_rejects_a_beacon_block() {
     let rng = &mut TestRng::default();
     let crate::test_helpers::TestEnv { ledger, private_key, .. } = crate::test_helpers::sample_test_env(rng);
     let block = ledger.prepare_advance_to_next_beacon_block(&private_key, vec![], vec![], vec![], rng).unwrap();
-    let error = ledger.check_next_block(&block, rng).unwrap_err();
-    assert!(format!("{error:#}").contains("must be a quorum block"), "{error:#}");
+    assert!(ledger.check_next_block(&block, rng).is_err());
+    let error = ledger.check_block_subdag(block, &[]).unwrap_err();
+    assert!(matches!(error, crate::CheckBlockError::NotQuorumBlock), "{error:?}");
 }
 
 /// Returns a copy of `block`, a quorum block, with `commitments_root` in its header and the block hash of
@@ -542,11 +543,21 @@ fn with_commitments_root(
     block: &Block<CurrentNetwork>,
     commitments_root: Option<CommitmentsRoot<CurrentNetwork>>,
 ) -> Result<Block<CurrentNetwork>> {
+    with_finalize_and_commitments_roots(block, block.header().finalize_root(), commitments_root)
+}
+
+/// Returns a copy of `block`, a quorum block, with `finalize_root` and `commitments_root` in its header and
+/// the block hash of that header.
+fn with_finalize_and_commitments_roots(
+    block: &Block<CurrentNetwork>,
+    finalize_root: Field<CurrentNetwork>,
+    commitments_root: Option<CommitmentsRoot<CurrentNetwork>>,
+) -> Result<Block<CurrentNetwork>> {
     let Authority::Quorum(subdag) = block.authority() else { bail!("The block is not a quorum block") };
     let header = Header::from(
         block.header().previous_state_root(),
         block.header().transactions_root(),
-        block.header().finalize_root(),
+        finalize_root,
         block.header().ratifications_root(),
         block.header().solutions_root(),
         block.header().subdag_root(),
@@ -782,8 +793,19 @@ fn test_check_next_block_checks_the_commitments_root_from_v25() -> Result<()> {
             let error = ledger.check_next_block(&wrong, rng).unwrap_err();
             let expected = format!("Commitments root is incorrect in block {height}");
             assert!(format!("{error:#}").contains(&expected), "{error:#}");
-            // The VM rejects it: only the VM compares the root with the expected one.
+            // The ledger rejects it with the error of the VM's check of the header.
             assert!(format!("{error:#}").contains("VerificationFailed"), "{error:#}");
+            // The ledger rejects it before the VM checks the block: the VM compares the finalize root, which
+            // only speculation gives, before the commitments root.
+            let wrong_finalize_root = block.header().finalize_root() + Field::from_u64(1);
+            let both_wrong = with_finalize_and_commitments_roots(&block, wrong_finalize_root, Some(wrong_root))?;
+            let error = ledger.check_next_block(&both_wrong, rng).unwrap_err();
+            assert!(format!("{error:#}").contains(&expected), "{error:#}");
+            assert!(format!("{error:#}").contains("VerificationFailed"), "{error:#}");
+            let right_root = with_finalize_and_commitments_roots(&block, wrong_finalize_root, Some(root))?;
+            let error = ledger.check_next_block(&right_root, rng).unwrap_err();
+            let wrong_finalize = format!("Finalize root is incorrect in block {height}");
+            assert!(format!("{error:#}").contains(&wrong_finalize), "{error:#}");
             // A caller that skips the check cannot store the block.
             let error = ledger.advance_to_next_block(&wrong).unwrap_err();
             let expected = "is not the root of the record commitments tree after the block";
@@ -6178,4 +6200,208 @@ fn test_store_open_error_advice() {
 
     let error = crate::store_open_error(anyhow::anyhow!("Corruption: bad block")).to_string();
     assert!(error.contains("snarkos clean"), "{error}");
+}
+
+/// Checks the `CheckBlockError` variant of a rejected next block, and whether the error is a fault of the block.
+mod check_block_errors {
+    use super::*;
+    use crate::{
+        CheckBlockError,
+        test_helpers::{TestEnv, advance_to_height, prepare_quorum_block_at, sample_test_env},
+    };
+    use snarkvm_ledger_block::{Header, Metadata};
+    use snarkvm_ledger_narwhal::BatchCertificate;
+
+    use indexmap::IndexSet;
+    use std::collections::BTreeMap;
+    use time::OffsetDateTime;
+
+    type N = CurrentNetwork;
+
+    /// Runs the typed checks that `Ledger::check_next_block` runs, and returns their error.
+    fn check_error(ledger: &CurrentLedger, block: Block<N>, rng: &mut TestRng) -> Option<CheckBlockError<N>> {
+        match ledger.check_block_subdag(block, &[]) {
+            Ok(pending) => ledger.check_block_content(pending, rng).err(),
+            Err(error) => Some(error),
+        }
+    }
+
+    /// Returns a ledger at height 4, whose latest block is a quorum block in round 8, and its validator keys.
+    fn sample_env(rng: &mut TestRng) -> (CurrentLedger, Vec<PrivateKey<N>>) {
+        let TestEnv { ledger, validators, .. } = sample_test_env(rng);
+        advance_to_height(&ledger, &validators, 4, rng);
+        assert_eq!((ledger.latest_height(), ledger.latest_round()), (4, 8));
+        (ledger, validators)
+    }
+
+    /// Returns `template` as a beacon block that `key` signs, in round `round`.
+    fn beacon_block(template: &Block<N>, key: &PrivateKey<N>, round: u64, rng: &mut TestRng) -> Block<N> {
+        let header = template.header();
+        let m = header.metadata();
+        let metadata = Metadata::<N>::new(
+            m.network(),
+            round,
+            m.height(),
+            m.cumulative_weight(),
+            m.cumulative_proof_target(),
+            m.coinbase_target(),
+            m.proof_target(),
+            m.last_coinbase_target(),
+            m.last_coinbase_timestamp(),
+            m.timestamp(),
+        )
+        .unwrap();
+        let header = Header::from(
+            header.previous_state_root(),
+            header.transactions_root(),
+            header.finalize_root(),
+            header.ratifications_root(),
+            header.solutions_root(),
+            header.subdag_root(),
+            header.commitments_root(),
+            metadata,
+        )
+        .unwrap();
+        Block::new_beacon(
+            key,
+            template.previous_hash(),
+            header,
+            template.ratifications().clone(),
+            template.solutions().clone(),
+            template.aborted_solution_ids().clone(),
+            template.transactions().clone(),
+            template.aborted_transaction_ids().clone(),
+            rng,
+        )
+        .unwrap()
+    }
+
+    /// Returns `template` with a subdag of one certificate in `round`, which the first forger authors and the
+    /// others sign.
+    fn far_round_block(
+        ledger: &CurrentLedger,
+        template: &Block<N>,
+        forgers: &[PrivateKey<N>],
+        round: u64,
+        rng: &mut TestRng,
+    ) -> Block<N> {
+        let Authority::Quorum(latest_subdag) = ledger.latest_block().authority().clone() else {
+            panic!("Expected a quorum block")
+        };
+        let previous_ids = IndexSet::from([latest_subdag.leader_certificate().id()]);
+        let committee_id = ledger.latest_committee().unwrap().id();
+        let batch_header = BatchHeader::new(
+            &forgers[0],
+            round,
+            template.timestamp(),
+            committee_id,
+            IndexSet::new(),
+            previous_ids,
+            rng,
+        )
+        .unwrap();
+        let signatures = forgers[1..].iter().map(|key| key.sign(&[batch_header.batch_id()], rng).unwrap()).collect();
+        let certificate = BatchCertificate::from(batch_header, signatures).unwrap();
+        let subdag = Subdag::from(BTreeMap::from([(round, IndexSet::from([certificate]))])).unwrap();
+        let header = template.header();
+        let header = Header::from(
+            header.previous_state_root(),
+            header.transactions_root(),
+            header.finalize_root(),
+            header.ratifications_root(),
+            header.solutions_root(),
+            subdag.to_subdag_root().unwrap(),
+            header.commitments_root(),
+            *header.metadata(),
+        )
+        .unwrap();
+        Block::new_quorum(
+            template.previous_hash(),
+            header,
+            subdag,
+            template.ratifications().clone(),
+            template.solutions().clone(),
+            template.aborted_solution_ids().clone(),
+            template.transactions().clone(),
+            template.aborted_transaction_ids().clone(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_timestamp_in_future() {
+        let rng = &mut TestRng::default();
+        let (ledger, validators) = sample_env(rng);
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+
+        let block = prepare_quorum_block_at(&ledger, &validators, vec![], vec![], now + 120, rng).unwrap();
+        assert_eq!(block.timestamp(), now + 120);
+        let error = check_error(&ledger, block, rng).expect("The block was accepted");
+        let CheckBlockError::TimestampInFuture { timestamp, current_timestamp } = error else {
+            panic!("Expected TimestampInFuture, found {error:?}")
+        };
+        assert_eq!(timestamp, now + 120);
+        assert!(current_timestamp < timestamp, "{current_timestamp}");
+        assert!(!error.is_block_fault());
+        assert!(error.to_string().starts_with("Timestamp is in the future"), "{error}");
+
+        // A block is valid once the clock reaches its timestamp. The check runs in the first second that
+        // the clock shows `timestamp`, unless the block took more than two seconds to build.
+        let timestamp = OffsetDateTime::now_utc().unix_timestamp() + 2;
+        let block = prepare_quorum_block_at(&ledger, &validators, vec![], vec![], timestamp, rng).unwrap();
+        while OffsetDateTime::now_utc().unix_timestamp() < timestamp {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(check_error(&ledger, block, rng).is_none());
+    }
+
+    #[test]
+    fn test_forged_quorum_block() {
+        let rng = &mut TestRng::default();
+        let (ledger, validators) = sample_env(rng);
+        let forgers: Vec<_> = (0..4).map(|_| PrivateKey::<N>::new(rng).unwrap()).collect();
+        let template = prepare_quorum_block(&ledger, &validators, vec![], vec![], rng).unwrap();
+
+        let block = far_round_block(&ledger, &template, &forgers, ledger.latest_round() + 2, rng);
+        let error = check_error(&ledger, block, rng).unwrap();
+        assert!(matches!(error, CheckBlockError::SubdagQuorumNotMet { .. }), "{error:?}");
+        assert!(error.is_block_fault());
+        assert!(error.to_string().ends_with("does not meet quorum requirements"), "{error}");
+
+        // A subdag in a round with no committee lookback stays `Other`.
+        let block = far_round_block(&ledger, &template, &forgers, ledger.latest_round() + 1000, rng);
+        let error = check_error(&ledger, block, rng).unwrap();
+        assert!(
+            matches!(&error, CheckBlockError::Other(error) if error.to_string().starts_with("No committee lookback")),
+            "{error:?}"
+        );
+        assert!(!error.is_block_fault());
+    }
+
+    #[test]
+    fn test_beacon_block_after_genesis() {
+        let rng = &mut TestRng::default();
+        let (ledger, _) = sample_env(rng);
+        let key = PrivateKey::<N>::new(rng).unwrap();
+        let template = ledger.prepare_advance_to_next_beacon_block(&key, vec![], vec![], vec![], rng).unwrap();
+        let latest_round = ledger.latest_round();
+
+        for round in [latest_round, latest_round + 1, latest_round + 1000] {
+            let block = beacon_block(&template, &key, round, rng);
+            let error = check_error(&ledger, block, rng).unwrap();
+            assert!(matches!(error, CheckBlockError::NotQuorumBlock), "{round}: {error:?}");
+            assert!(error.is_block_fault());
+            assert_eq!(error.to_string(), "The next block must be a quorum block");
+        }
+
+        // A beacon block that the ledger holds, or that is not at the next height, keeps its error.
+        let error = check_error(&ledger, ledger.get_block(0).unwrap(), rng).unwrap();
+        assert!(matches!(error, CheckBlockError::BlockAlreadyExists { .. }), "{error:?}");
+        assert!(!error.is_block_fault());
+        let TestEnv { ledger: other, private_key, .. } = sample_test_env(rng);
+        let block = other.prepare_advance_to_next_beacon_block(&private_key, vec![], vec![], vec![], rng).unwrap();
+        let error = check_error(&ledger, block, rng).unwrap();
+        assert!(matches!(error, CheckBlockError::InvalidHeight { expected: 5, actual: 1 }), "{error:?}");
+        assert!(!error.is_block_fault());
+    }
 }
