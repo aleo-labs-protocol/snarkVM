@@ -1631,6 +1631,46 @@ struct Trees<N: Network> {
     removal_epoch: u64,
 }
 
+/// The rayon pool of [`in_trees_pool`]. Its threads never take `BlockStore::trees`.
+#[cfg(not(target_family = "wasm"))]
+static TREES_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+
+/// Runs `work` in a rayon pool whose threads never take `BlockStore::trees`, and blocks the caller until it
+/// returns. A caller that holds that lock runs its parallel work here.
+///
+/// Parallel work that such a caller runs in the global pool never returns once every worker of that pool
+/// waits for the lock. A caller that is a worker of another pool waits on a new thread: a worker that waits
+/// in `ThreadPool::install` runs other tasks of its own pool meanwhile, and such a task may take the lock.
+#[cfg(not(target_family = "wasm"))]
+fn in_trees_pool<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+    let is_worker = rayon::current_thread_index().is_some();
+    // The only worker of a pool runs all of `work` itself, and no other task until it returns.
+    if is_worker && rayon::current_num_threads() == 1 {
+        return work();
+    }
+    let pool = match TREES_POOL.get() {
+        Some(pool) => pool,
+        None => {
+            let pool = rayon::ThreadPoolBuilder::new().thread_name(|index| format!("store-trees-{index}")).build()?;
+            // If another caller set the pool first, this one is dropped.
+            TREES_POOL.get_or_init(|| pool)
+        }
+    };
+    match is_worker {
+        false => pool.install(work),
+        true => std::thread::scope(|scope| {
+            let waiter = std::thread::Builder::new().spawn_scoped(scope, || pool.install(work))?;
+            waiter.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        }),
+    }
+}
+
+/// Runs `work` on the calling thread. On wasm, rayon runs parallel work there and cannot build a pool.
+#[cfg(target_family = "wasm")]
+fn in_trees_pool<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+    work()
+}
+
 /// The roots after the block stored by `insert_deferring_block_tree`.
 #[derive(Clone, Copy, Debug)]
 struct PreparedRoots<N: Network> {
@@ -1828,7 +1868,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             match &trees.commitments {
                 Some(tree) => {
                     let leaves = commitment_leaves(block);
-                    let root = tree.append_root(&leaves)?;
+                    let root = in_trees_pool(|| tree.append_root(&leaves))?;
                     let update =
                         self.commitments_update(block.height(), tree.number_of_leaves(), leaves.len(), root)?;
                     (PreparedRoots { block: block_root, commitments: Some(root) }, Some(update))
@@ -1905,8 +1945,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         }
         let appended = match (&mut trees.commitments, expected.and_then(|roots| roots.commitments)) {
             (None, _) => Ok(()),
-            (Some(tree), Some(root)) => tree.append_if_matches(leaves, &root),
-            (Some(tree), None) => tree.append(leaves),
+            (Some(tree), Some(root)) => in_trees_pool(|| tree.append_if_matches(leaves, &root)),
+            (Some(tree), None) => in_trees_pool(|| tree.append(leaves)),
         };
         if let Err(error) = appended {
             trees.block.remove_last_n(1).with_context(|| format!("Failed to remove the block hash after: {error}"))?;
@@ -1923,7 +1963,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         if let Some(tree) = trees.commitments.as_mut()
             && num_leaves > 0
         {
-            tree.remove_last_n(num_leaves)
+            in_trees_pool(|| tree.remove_last_n(num_leaves))
                 .with_context(|| format!("Failed to remove the record commitments after: {error}"))?;
         }
         Err(error)
@@ -2029,7 +2069,10 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
                 // The tree rejects removing zero leaves.
                 match leaves_to_remove {
                     0 => None,
-                    leaves => Some(tree.prepare_remove_last_n(usize::try_from(leaves)?)?),
+                    leaves => {
+                        let leaves = usize::try_from(leaves)?;
+                        Some(in_trees_pool(|| tree.prepare_remove_last_n(leaves))?)
+                    }
                 }
             }
             None => None,
@@ -2287,7 +2330,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         );
         let Some(tree) = &trees.commitments else { bail!("{COMMITMENTS_TREE_BEHIND}") };
         let leaves = transactions.commitments().map(|commitment| commitment.to_bits_le()).collect::<Vec<_>>();
-        tree.append_root(&leaves)
+        in_trees_pool(|| tree.append_root(&leaves))
     }
 }
 
