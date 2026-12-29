@@ -669,6 +669,36 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         self.current_block.read().block.clone()
     }
 
+    /// Returns the commitments root of the header of the next block, at `height` with `transactions`:
+    /// none before `ConsensusVersion::V25`, and from it on the root of the record commitments tree after
+    /// the block.
+    ///
+    /// From `ConsensusVersion::V25` on, fails while the record commitments tree of the block store is
+    /// behind. The failure says nothing about the block.
+    fn next_commitments_root(&self, height: u32, transactions: &Transactions<N>) -> Result<Option<Field<N>>> {
+        if N::CONSENSUS_VERSION(height)? < ConsensusVersion::V25 {
+            return Ok(None);
+        }
+        let root = self
+            .vm
+            .block_store()
+            .commitments_root_after(height, transactions)
+            .with_context(|| format!("This node cannot compute the commitments root of block {height}"))?;
+        Ok(Some(root))
+    }
+
+    /// Fails if the header of `block` has a commitments root below `ConsensusVersion::V25`, or has none from it on.
+    fn check_commitments_root_presence(block: &Block<N>) -> Result<()> {
+        let needs_root = N::CONSENSUS_VERSION(block.height())? >= ConsensusVersion::V25;
+        match (block.header().commitments_root(), needs_root) {
+            (Some(found), false) => {
+                bail!("Commitments root is present in block {} (found '{found}', expected none)", block.height())
+            }
+            (None, true) => bail!("Commitments root is missing in block {}", block.height()),
+            (None, false) | (Some(_), true) => Ok(()),
+        }
+    }
+
     /// Returns the latest block.
     pub fn latest_block(&self) -> Block<N> {
         Block::clone(&self.latest_block_snapshot())

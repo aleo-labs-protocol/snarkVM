@@ -211,7 +211,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// It is still possible that a *previously* valid block is rejected by a call to this function,
     /// if the ledger advanced between calling `prepare_advance_to_next_*_block` and passing it to this function.
     ///
-    /// This function rejects a block whose header has a commitments root, as [`Self::check_next_block`] does.
+    /// This function rejects a block below `ConsensusVersion::V25` whose header has a commitments root, and a
+    /// block from that version on whose header has none, as [`Self::check_next_block`] does.
     /// It does not run the other checks of the block.
     ///
     /// # Panics
@@ -227,10 +228,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             previous.block.height().checked_add(1) == Some(block.height()),
             "The given block is not the direct successor of the latest block"
         );
-        // No consensus version puts a commitments root in the header. A caller can advance without a check.
-        if let Some(found) = block.header().commitments_root() {
-            bail!("Commitments root is present in block {} (found '{found}', expected none)", block.height());
-        }
+        // A header has a commitments root from `ConsensusVersion::V25` on, and none below. A caller can advance
+        // without a check. The block store compares the root with the root of its tree while that tree is ready.
+        Self::check_commitments_root_presence(block)?;
         // Update the VM.
         self.vm.add_next_block(block).with_context(|| "Failed to add block to VM")?;
         // Copy the block before the caches change, to keep the time from the cache updates to the swap below short.
@@ -595,8 +595,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             None => Field::zero(),
         };
 
-        // Determine the commitments root for the header. No header contains one.
-        let commitments_root = None;
+        // Determine the commitments root for the header.
+        let commitments_root = self.next_commitments_root(next_height, &transactions)?;
 
         // Construct the metadata.
         let metadata = Metadata::new(
