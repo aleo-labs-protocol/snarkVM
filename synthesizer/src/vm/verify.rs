@@ -1127,6 +1127,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             }
             // Do not allow upgrades to be callable by other programs.
             // This is to prevent local records from being upgraded, which would ignore the record block height checks.
+            // Nothing else enforces this: a program that calls `credits.aleo/upgrade` can be deployed and executed.
             if execution.transitions().len() > 1 {
                 bail!("Execution verification failed - `credits.aleo/upgrade` cannot be called by another program");
             }
