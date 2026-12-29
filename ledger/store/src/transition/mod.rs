@@ -557,6 +557,17 @@ impl<N: Network, T: TransitionStorage<N>> TransitionStore<N, T> {
         self.outputs.commitments()
     }
 
+    /// Returns the number of record commitments, for all transition outputs that are records.
+    pub(crate) fn num_commitments(&self) -> usize {
+        self.outputs.num_commitments()
+    }
+
+    /// Returns the output store.
+    #[cfg(feature = "rocks")]
+    pub(crate) fn output_store(&self) -> &OutputStore<N, T::OutputStorage> {
+        &self.outputs
+    }
+
     /// Returns an iterator over the external record output IDs, for all transition outputs that are external records.
     pub fn external_output_ids(&self) -> impl '_ + Iterator<Item = Cow<'_, Field<N>>> {
         self.outputs.external_output_ids()

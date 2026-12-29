@@ -15,7 +15,11 @@
 
 use crate::QueryTrait;
 
-use snarkvm_console::{network::prelude::*, program::StatePath, types::Field};
+use snarkvm_console::{
+    network::prelude::*,
+    program::{CommitmentsPath, StatePath},
+    types::Field,
+};
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -26,11 +30,37 @@ pub struct StaticQuery<N: Network> {
     block_height: u32,
     state_root: N::StateRoot,
     state_paths: HashMap<Field<N>, StatePath<N>>,
+    /// The record commitments root, if the query has one.
+    commitments_root: Option<Field<N>>,
+    /// The paths of record commitments against `commitments_root`.
+    commitment_paths: HashMap<Field<N>, CommitmentsPath<N>>,
+    /// The upgrade leaf index, if the query has one.
+    upgrade_leaf_index: Option<u32>,
 }
 
 impl<N: Network> StaticQuery<N> {
     pub fn new(block_height: u32, state_root: N::StateRoot, state_paths: HashMap<Field<N>, StatePath<N>>) -> Self {
-        Self { block_height, state_root, state_paths }
+        Self {
+            block_height,
+            state_root,
+            state_paths,
+            commitments_root: None,
+            commitment_paths: HashMap::new(),
+            upgrade_leaf_index: None,
+        }
+    }
+
+    /// Sets the record commitments root, the paths of record commitments against it, and the upgrade leaf index.
+    pub fn with_commitments(
+        mut self,
+        commitments_root: Field<N>,
+        commitment_paths: HashMap<Field<N>, CommitmentsPath<N>>,
+        upgrade_leaf_index: u32,
+    ) -> Self {
+        self.commitments_root = Some(commitments_root);
+        self.commitment_paths = commitment_paths;
+        self.upgrade_leaf_index = Some(upgrade_leaf_index);
+        self
     }
 }
 
@@ -38,6 +68,10 @@ impl<N: Network> StaticQuery<N> {
 struct StaticQueryInput {
     state_root: String,
     height: u32,
+    #[serde(default)]
+    commitments_root: Option<String>,
+    #[serde(default)]
+    upgrade_leaf_index: Option<u32>,
 }
 
 impl<N: Network> FromStr for StaticQuery<N> {
@@ -48,8 +82,19 @@ impl<N: Network> FromStr for StaticQuery<N> {
 
         let input: StaticQueryInput = serde_json::from_str(s).with_context(|| "Invalid JSON format in static query")?;
         let state_root = N::StateRoot::from_str(&input.state_root).map_err(|_| anyhow!("Invalid state root format"))?;
+        let commitments_root = input
+            .commitments_root
+            .map(|root| Field::from_str(&root).map_err(|_| anyhow!("Invalid commitments root format")))
+            .transpose()?;
 
-        Ok(Self { state_root, block_height: input.height, state_paths: HashMap::new() })
+        Ok(Self {
+            state_root,
+            block_height: input.height,
+            state_paths: HashMap::new(),
+            commitments_root,
+            commitment_paths: HashMap::new(),
+            upgrade_leaf_index: input.upgrade_leaf_index,
+        })
     }
 }
 
@@ -108,6 +153,52 @@ impl<N: Network> QueryTrait<N> for StaticQuery<N> {
         // There is no I/O in StaticQuery, so the sync version is identical.
         self.current_block_height()
     }
+
+    /// Returns the record commitments root.
+    fn current_commitments_root(&self) -> Result<Field<N>> {
+        self.commitments_root.ok_or_else(|| anyhow!("The static query has no record commitments root"))
+    }
+
+    /// Returns the record commitments root (async version).
+    #[cfg(feature = "async")]
+    async fn current_commitments_root_async(&self) -> Result<Field<N>> {
+        // There is no I/O in StaticQuery, so the sync version is identical.
+        self.current_commitments_root()
+    }
+
+    /// Returns the record commitments root, and the path of each of the given `commitment`s against it.
+    fn get_commitment_paths(&self, commitments: &[Field<N>]) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
+        let paths = commitments
+            .iter()
+            .map(|commitment| match self.commitment_paths.get(commitment) {
+                Some(path) => Ok(path.clone()),
+                None => bail!("Could not find a commitment path for commitment '{commitment}'"),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((self.current_commitments_root()?, paths))
+    }
+
+    /// Returns the record commitments root, and the path of each of the given `commitment`s against it (async version).
+    #[cfg(feature = "async")]
+    async fn get_commitment_paths_async(
+        &self,
+        commitments: &[Field<N>],
+    ) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
+        // There is no I/O in StaticQuery, so the sync version is identical.
+        self.get_commitment_paths(commitments)
+    }
+
+    /// Returns the number of record commitments in blocks up to and including `N::INCLUSION_UPGRADE_HEIGHT()`.
+    fn upgrade_leaf_index(&self) -> Result<u32> {
+        self.upgrade_leaf_index.ok_or_else(|| anyhow!("The static query has no upgrade leaf index"))
+    }
+
+    /// Returns the number of record commitments in blocks up to and including `N::INCLUSION_UPGRADE_HEIGHT()` (async version).
+    #[cfg(feature = "async")]
+    async fn upgrade_leaf_index_async(&self) -> Result<u32> {
+        // There is no I/O in StaticQuery, so the sync version is identical.
+        self.upgrade_leaf_index()
+    }
 }
 
 #[cfg(test)]
@@ -121,6 +212,24 @@ mod tests {
             .to_string();
         let query: Result<StaticQuery<TestnetV0>> = json.parse();
         assert!(query.is_ok());
+    }
+
+    #[test]
+    fn test_static_query_parse_commitments() -> Result<()> {
+        let json = r#"{"state_root": "sr1dz06ur5spdgzkguh4pr42mvft6u3nwsg5drh9rdja9v8jpcz3czsls9geg", "height": 14,
+            "commitments_root": "123field", "upgrade_leaf_index": 7}"#;
+        let query: StaticQuery<TestnetV0> = json.parse()?;
+        assert_eq!(query.current_commitments_root()?, Field::from_str("123field")?);
+        assert_eq!(query.upgrade_leaf_index()?, 7);
+        assert_eq!(query.get_commitment_paths(&[])?, (Field::from_str("123field")?, vec![]));
+        assert!(query.get_commitment_paths(&[Field::from_str("1field")?]).is_err());
+
+        // A static query without them has neither.
+        let json = r#"{"state_root": "sr1dz06ur5spdgzkguh4pr42mvft6u3nwsg5drh9rdja9v8jpcz3czsls9geg", "height": 14}"#;
+        let query: StaticQuery<TestnetV0> = json.parse()?;
+        assert!(query.current_commitments_root().is_err());
+        assert!(query.upgrade_leaf_index().is_err());
+        Ok(())
     }
 
     #[test]
