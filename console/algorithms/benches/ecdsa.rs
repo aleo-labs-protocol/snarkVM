@@ -16,12 +16,12 @@
 #[macro_use]
 extern crate criterion;
 
-use snarkvm_console_algorithms::{ECDSASignature, Keccak256, Keccak384, Keccak512};
+use snarkvm_console_algorithms::{ECDSAP521Sha512, ECDSASignature, Keccak256, Keccak384, Keccak512, MLDSA65};
 use snarkvm_console_types::prelude::*;
 use snarkvm_utilities::{TestRng, Uniform};
 
 use k256::{
-    ecdsa::{SigningKey, VerifyingKey},
+    ecdsa::{SigningKey, VerifyingKey, signature::hazmat::PrehashSigner},
     elliptic_curve::Generate,
 };
 
@@ -105,4 +105,52 @@ criterion_group! {
     targets = ecdsa_keccak256, ecdsa_keccak384, ecdsa_keccak512
 }
 
-criterion_main!(keccak);
+/// Compares secp256k1 verification of a 32-byte digest with P-521 verification under SHA-512 and ML-DSA-65
+/// verification. Each includes parsing the key and the signature from bytes, as the `ecdsa.verify.digest`,
+/// `ecdsa.verify.p521.sha512` and `mldsa65.verify` opcodes do.
+fn signature_verify(c: &mut Criterion) {
+    use k256::ecdsa::{Signature as K256Signature, signature::hazmat::PrehashVerifier};
+    use ml_dsa::{ExpandedSigningKey, MlDsa65, Seed};
+    use p521::ecdsa::{Signature as P521Signature, SigningKey as P521SigningKey, signature::Signer};
+
+    let rng = &mut TestRng::default();
+    let message: Vec<u8> = (0..32).map(|_| u8::rand(rng)).collect::<Vec<_>>();
+
+    let signing_key = SigningKey::generate_from_rng(rng);
+    let (signature, _) = signing_key.sign_prehash(&message).unwrap();
+    let (key, signature) =
+        (VerifyingKey::from(&signing_key).to_sec1_point(true).as_bytes().to_vec(), signature.to_bytes());
+    c.bench_function("ECDSA secp256k1 verify - 32-byte digest", |b| {
+        b.iter(|| {
+            let key = VerifyingKey::from_sec1_bytes(&key).unwrap();
+            let signature = K256Signature::from_slice(&signature).unwrap();
+            key.verify_prehash(&message, &signature).unwrap()
+        })
+    });
+
+    let signing_key = P521SigningKey::generate_from_rng(rng);
+    let signature: P521Signature = signing_key.sign(&message);
+    let (key, signature) = (signing_key.verifying_key().to_sec1_point(true).as_bytes().to_vec(), signature.to_bytes());
+    c.bench_function("ECDSA P-521 SHA-512 verify - input size 32", |b| {
+        b.iter(|| assert!(ECDSAP521Sha512::verify(&signature, &key, &message)))
+    });
+
+    // ML-DSA-65 is also measured on a 3310-byte message.
+    let signing_key = ExpandedSigningKey::<MlDsa65>::from_seed(&Seed::from([7u8; 32]));
+    let key = signing_key.verifying_key().encode();
+    for message_size in [32, 3310] {
+        let message: Vec<u8> = (0..message_size).map(|_| u8::rand(rng)).collect();
+        let signature = signing_key.sign_deterministic(&message, &[]).unwrap().encode();
+        c.bench_function(&format!("ML-DSA-65 verify - input size {message_size}"), |b| {
+            b.iter(|| assert!(MLDSA65::verify(&signature, &key, &message, &[])))
+        });
+    }
+}
+
+criterion_group! {
+    name = verify;
+    config = Criterion::default().sample_size(200);
+    targets = signature_verify
+}
+
+criterion_main!(keccak, verify);

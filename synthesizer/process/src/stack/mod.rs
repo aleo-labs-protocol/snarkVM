@@ -358,8 +358,11 @@ impl<N: Network> Stack<N> {
 
         // If the program exists in the process, check that the new program is valid.
         if let Ok(existing_stack) = process.get_stack(program_id) {
-            // Ensure the program is not `credits.aleo`.
-            ensure!(program_id != &ProgramID::from_str("credits.aleo")?, "Cannot re-initialize the 'credits.aleo'.");
+            // Ensure the program is not built in (`credits.aleo` or the freeze program).
+            ensure!(
+                !crate::aleo_protocol_controls::is_built_in_program(program_id),
+                "Cannot re-initialize the built-in program '{program_id}'."
+            );
             // Get the existing program.
             let existing_program = existing_stack.program();
             // If the existing program does not have a constructor, check that the new program matches the existing program.
@@ -527,18 +530,19 @@ impl<N: Network> Stack<N> {
         self.proving_keys.read().iter().map(|(name, key)| (*name, key.clone())).collect()
     }
 
-    /// Inserts the proving key if the program ID is 'credits.aleo'.
-    fn try_insert_credits_function_proving_key(&self, function_name: &Identifier<N>) -> Result<()> {
-        // If the program is 'credits.aleo' and it does not exist yet, load the proving key directly.
-        if self.program_id() == &ProgramID::from_str("credits.aleo")?
-            && !self.proving_keys.read().contains_key(function_name)
-        {
-            // Load the 'credits.aleo' function proving key.
-            let proving_key = N::get_credits_proving_key(function_name.to_string())?;
-            // Insert the 'credits.aleo' function proving key.
-            self.insert_proving_key(function_name, ProvingKey::new(proving_key.clone()))?;
+    /// Loads a built-in function's proving key from network parameters if it is not already held.
+    fn try_insert_built_in_function_proving_key(&self, function_name: &Identifier<N>) -> Result<()> {
+        if self.proving_keys.read().contains_key(function_name) {
+            return Ok(());
         }
-        Ok(())
+        let key = if self.program_id() == &ProgramID::credits() {
+            N::get_credits_proving_key(function_name.to_string())?
+        } else if self.program_id() == &crate::aleo_protocol_controls::protocol_controls_program_id::<N>() {
+            N::get_protocol_controls_proving_key(function_name.to_string())?
+        } else {
+            return Ok(());
+        };
+        self.insert_proving_key(function_name, ProvingKey::new(key.clone()))
     }
 }
 

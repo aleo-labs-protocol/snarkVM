@@ -41,6 +41,19 @@ pub use data_structures::*;
 mod polynomial;
 pub use polynomial::*;
 
+/// What `combine_group` produced.
+///
+/// The host path returns the combined polynomial for `KZG10::open` to divide
+/// and commit to. The device path does both itself, so what comes back is the
+/// commitment to the quotient and the polynomial never reaches the host.
+enum Combined<E: PairingEngine> {
+    Host(DensePolynomial<E::Fr>),
+    /// Constructed only with the `cuda` feature, but read by a match arm that
+    /// is not cfg-gated.
+    #[allow(dead_code)]
+    WitnessCommitment(E::G1Projective),
+}
+
 /// A linear combination whose polynomial has not been formed.
 ///
 /// `open_combinations` resolves each combination to the polynomials it names
@@ -270,6 +283,28 @@ impl<E: PairingEngine, S: AlgebraicSponge<E::Fq, 2>> SonicKZG10<E, S> {
                                 ck.powers()
                             };
 
+                            // A device-only polynomial without hiding is committed
+                            // from the device, as `KZG10::commit` would.
+                            #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+                            let polynomial = match p.info.device().device_only() {
+                                Some(d) if hiding_bound.is_none() => {
+                                    kzg10::KZG10::<E>::check_degree_is_too_large(
+                                        d.len().saturating_sub(1),
+                                        powers.size(),
+                                    )?;
+                                    let result = snarkvm_algorithms_cuda::msm_device::<E::G1Affine, E::G1Projective>(
+                                        &powers.powers_of_beta_g[..d.len()],
+                                        d,
+                                    );
+                                    let comm = crate::cuda_must_succeed!(result, "msm_device");
+                                    let comm = kzg10::KZGCommitment(comm.to_affine());
+                                    return Ok((
+                                        LabeledCommitment::new(label, comm, degree_bound),
+                                        Randomness::empty(),
+                                    ));
+                                }
+                                _ => self::polynomial::host_of(&p.info).map_or(polynomial, std::borrow::Cow::Borrowed),
+                            };
                             kzg10::KZG10::commit(&powers, &polynomial, hiding_bound, rng_ref)?
                         }
                     }
@@ -398,24 +433,25 @@ impl<E: PairingEngine, S: AlgebraicSponge<E::Fq, 2>> SonicKZG10<E, S> {
             }
 
             let combine_time = timing_span!("Combining combinations for the opening", count = group.len()).entered();
-            let mut polynomial = DensePolynomial::zero();
             let mut rand = Randomness::empty();
             for (c, challenge) in group.iter().zip_eq(challenges.iter()) {
                 rand += (*challenge, &c.randomness);
-                for (coeff, p) in &c.terms {
-                    let scale = *challenge * coeff;
-                    if scale.is_one() {
-                        polynomial += p.polynomial();
-                    } else {
-                        polynomial += (scale, p.polynomial());
-                    }
-                }
             }
+            let polynomial = Self::combine_group(ck, &group, &challenges, query)?;
             drop(combine_time);
 
             let proof = {
                 let _proof_time = timing_span!("Creating proof").entered();
-                kzg10::KZG10::open(&ck.powers(), &polynomial, query, &rand)?
+                match polynomial {
+                    Combined::Host(polynomial) => kzg10::KZG10::open(&ck.powers(), &polynomial, query, &rand)?,
+                    // The device returned the commitment to the quotient, so
+                    // only the hiding term remains.
+                    Combined::WitnessCommitment(w) => {
+                        let hiding_witness =
+                            rand.is_hiding().then(|| rand.blinding_polynomial.divide_by_monic_linear(query).0);
+                        kzg10::KZG10::finish_open(&ck.powers(), query, &rand, w, hiding_witness.as_ref())
+                    }
+                }
             };
             proofs.push(proof);
 
@@ -565,10 +601,13 @@ impl<E: PairingEngine, S: AlgebraicSponge<E::Fq, 2>> SonicKZG10<E, S> {
             randomizer = private_sponge.squeeze_short_nonnative_field_element::<E::Fr>();
         }
 
-        let [witness_terms, adjusted_terms] = witnesses.into_terms(vk);
-        let mut msms: Vec<&[_]> = Vec::with_capacity(groups.len() + 2);
+        let [witness_terms, negated_adjusted_terms] = witnesses.into_terms(vk);
+        // The adjusted witness pairs with `h`, as do the commitments without a
+        // degree bound, so one MSM sums both.
+        groups.entry(None).or_default().extend(negated_adjusted_terms);
+        let mut msms: Vec<&[_]> = Vec::with_capacity(groups.len() + 1);
         msms.extend(groups.values().map(Vec::as_slice));
-        msms.extend([witness_terms.as_slice(), adjusted_terms.as_slice()]);
+        msms.push(witness_terms.as_slice());
         let msm_time = timing_span!(
             "MSMs of the batch check",
             msms = msms.len(),
@@ -577,12 +616,11 @@ impl<E: PairingEngine, S: AlgebraicSponge<E::Fq, 2>> SonicKZG10<E, S> {
         .entered();
         let mut sums = VariableBase::msm_many(&msms);
         drop(msm_time);
-        // `msm_many` returns one sum per MSM, and `msms` ends with the two witness
-        // MSMs, so `sums` has both.
-        let combined_adjusted_witness = sums.pop().unwrap();
+        // `msm_many` returns one sum per MSM, and `msms` ends with the witness
+        // MSM, so `sums` has it.
         let combined_witness = sums.pop().unwrap();
         let combined_comms = groups.into_keys().zip_eq(sums).collect();
-        Self::check_elems(vk, combined_comms, combined_witness, combined_adjusted_witness)
+        Self::check_elems(vk, combined_comms, combined_witness)
     }
 
     pub fn open_combinations<'a>(
@@ -652,6 +690,75 @@ impl<E: PairingEngine, S: AlgebraicSponge<E::Fq, 2>> SonicKZG10<E, S> {
         let proof = Self::open_lazy_combinations(universal_prover, ck, &combinations, query_set, fs_rng)?;
 
         Ok(BatchLCProof { proof })
+    }
+
+    /// The opening's per-group work: `Σ (challenge_j · coeff_ji) · P_ji` over
+    /// every term of every combination. The device path also divides by
+    /// `X - z` and commits to the quotient.
+    fn combine_group(
+        ck: &CommitterUnionKey<E>,
+        group: &[&LazyCombination<'_, E>],
+        challenges: &[E::Fr],
+        query: E::Fr,
+    ) -> Result<Combined<E>> {
+        // With `cuda` and BLS12-377 the device path is unconditional: it does
+        // not consult `VariableBase::cuda_min_bases`. The host path runs
+        // without `cuda` or for any other field.
+        #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+        if core::any::TypeId::of::<E::Fr>() == core::any::TypeId::of::<snarkvm_curves::bls12_377::Fr>() {
+            // `to_dense` borrows a dense polynomial and converts a sparse one,
+            // such as `mask_poly`, as the host path's `AddAssign` does. The
+            // `Cow`s are held for the call because `terms` borrows from them.
+            // A device-only term has none.
+            let densified: Vec<(E::Fr, Option<std::borrow::Cow<'_, DensePolynomial<E::Fr>>>, _)> = group
+                .iter()
+                .zip_eq(challenges.iter())
+                .flat_map(|(c, challenge)| {
+                    c.terms.iter().map(move |(coeff, p)| {
+                        let d = p.info.device();
+                        (*challenge * coeff, d.device_only().is_none().then(|| p.polynomial().to_dense()), d)
+                    })
+                })
+                .collect();
+            let terms: Vec<(E::Fr, &[E::Fr], _)> = densified
+                .iter()
+                .map(|(c, p, d)| (*c, p.as_ref().map_or(&[][..], |p| p.coeffs.as_slice()), *d))
+                .collect();
+            let out_len = terms.iter().map(|(_, p, d)| d.coeffs_len(p)).max().unwrap_or(0);
+
+            // A quotient needs two coefficients. Below that only the host path
+            // is defined.
+            if out_len >= 2 {
+                let powers = ck.powers();
+                // `KZG10::open`'s check, against the bound `out_len - 1` rather
+                // than the trimmed degree, so it can only reject more.
+                kzg10::KZG10::<E>::check_degree_is_too_large(out_len - 1, powers.size())?;
+
+                let result = snarkvm_algorithms_cuda::accumulate_open(
+                    out_len,
+                    &terms,
+                    &query,
+                    &powers.powers_of_beta_g[..out_len - 1],
+                );
+                let w = crate::cuda_must_succeed!(result, "accumulate_open");
+                return Ok(Combined::WitnessCommitment(w));
+            }
+        }
+
+        let mut polynomial = DensePolynomial::zero();
+        for (c, challenge) in group.iter().zip_eq(challenges.iter()) {
+            for (coeff, p) in &c.terms {
+                let scale = *challenge * coeff;
+                if scale.is_one() {
+                    polynomial += p.polynomial();
+                } else {
+                    polynomial += (scale, p.polynomial());
+                }
+            }
+        }
+        // Live on the device path; unused only when the `cuda` cfg is off.
+        let _ = (ck, query);
+        Ok(Combined::Host(polynomial))
     }
 
     /// Checks that `values` are the true evaluations at `query_set` of the
@@ -757,18 +864,18 @@ impl<E: PairingEngine> WitnessTerms<E> {
     }
 
     /// Returns the terms of the combined witness, which pairs with `beta_h`,
-    /// and of the combined adjusted witness, which pairs with `h`:
+    /// and of the negated combined adjusted witness, which pairs with `h`:
     ///
-    /// `Σ r_p w_p` and `(Σ r_p v_p) g + (Σ r_p ρ_p) gamma_g - Σ r_p z_p w_p`.
+    /// `Σ r_p w_p` and `Σ r_p z_p w_p - (Σ r_p v_p) g - (Σ r_p ρ_p) gamma_g`.
     fn into_terms(self, vk: &UniversalVerifier<E>) -> [Vec<(E::G1Affine, E::Fr)>; 2] {
         let Self { g, gamma_g, passes } = self;
 
         let witness = passes.iter().map(|(w, randomizer, _)| (*w, *randomizer)).collect();
-        let mut adjusted = Vec::with_capacity(passes.len() + 2);
-        adjusted.push((vk.vk.g, g));
-        adjusted.push((vk.vk.gamma_g, gamma_g));
-        adjusted.extend(passes.iter().map(|(w, randomizer, point)| (*w, -(*randomizer * point))));
-        [witness, adjusted]
+        let mut negated_adjusted = Vec::with_capacity(passes.len() + 2);
+        negated_adjusted.push((vk.vk.g, -g));
+        negated_adjusted.push((vk.vk.gamma_g, -gamma_g));
+        negated_adjusted.extend(passes.iter().map(|(w, randomizer, point)| (*w, *randomizer * point)));
+        [witness, negated_adjusted]
     }
 }
 
@@ -815,11 +922,10 @@ impl<E: PairingEngine, S: AlgebraicSponge<E::Fq, 2>> SonicKZG10<E, S> {
         vk: &UniversalVerifier<E>,
         combined_comms: BTreeMap<Option<usize>, E::G1Projective>,
         combined_witness: E::G1Projective,
-        combined_adjusted_witness: E::G1Projective,
     ) -> Result<bool> {
         let _check_time = timing_span!("Checking elems").entered();
-        let mut g1_projective_elems = Vec::with_capacity(combined_comms.len() + 2);
-        let mut g2_prepared_elems = Vec::with_capacity(combined_comms.len() + 2);
+        let mut g1_projective_elems = Vec::with_capacity(combined_comms.len() + 1);
+        let mut g2_prepared_elems = Vec::with_capacity(combined_comms.len() + 1);
 
         for (degree_bound, comm) in combined_comms.into_iter() {
             let shift_power = if let Some(degree_bound) = degree_bound {
@@ -836,9 +942,6 @@ impl<E: PairingEngine, S: AlgebraicSponge<E::Fq, 2>> SonicKZG10<E, S> {
             g2_prepared_elems.push(shift_power);
         }
 
-        g1_projective_elems.push(-combined_adjusted_witness);
-        g2_prepared_elems.push(vk.vk.prepared_h.clone());
-
         g1_projective_elems.push(-combined_witness);
         g2_prepared_elems.push(vk.vk.prepared_beta_h.clone());
 
@@ -850,6 +953,371 @@ impl<E: PairingEngine, S: AlgebraicSponge<E::Fq, 2>> SonicKZG10<E, S> {
         ensure!(g1_prepared_elems_iter.len() == g2_prepared_elems.len());
         let g1_g2_prepared = g1_prepared_elems_iter.iter().zip_eq(g2_prepared_elems.iter());
         Ok(E::product_of_pairings(g1_g2_prepared).is_one())
+    }
+}
+
+/// Contract tests for the device accumulation against the host sequence. They
+/// require a device.
+#[cfg(all(test, feature = "cuda", target_arch = "x86_64"))]
+mod cuda_tests {
+    use crate::fft::DensePolynomial;
+    use snarkvm_curves::bls12_377::Fr;
+    use snarkvm_fields::{One, Zero};
+    use snarkvm_utilities::rand::{TestRng, Uniform};
+
+    /// The fused chain has to reproduce all three host steps: the sum, the
+    /// division by `X - z`, and the commitment to the quotient.
+    #[test]
+    fn accumulate_open_matches_the_host_sequence() {
+        use crate::msm::variable_base::batched;
+        use itertools::Itertools;
+        use snarkvm_curves::{ProjectiveCurve, bls12_377::G1Projective};
+        use snarkvm_fields::PrimeField;
+
+        let rng = &mut TestRng::default();
+        let mut bad: Vec<String> = Vec::new();
+
+        // The last case is the size of the largest query group in a real proof,
+        // which the `varuna` suite's small circuits do not reach.
+        for (out_len, lens) in [
+            (1usize << 10, vec![1usize << 10]),
+            (1 << 10, vec![1 << 10, 1 << 9, 700]),
+            (1 << 12, vec![1 << 12, 1 << 11, 1 << 12, 3000]),
+            (1 << 19, vec![1 << 19, 1 << 18, 1 << 18, 524287]),
+        ] {
+            let polys: Vec<DensePolynomial<Fr>> = lens
+                .iter()
+                .map(|n| DensePolynomial::from_coefficients_vec((0..*n).map(|_| Fr::rand(rng)).collect()))
+                .collect();
+            let coeffs: Vec<Fr> = lens.iter().map(|_| Fr::rand(rng)).collect();
+            let z = Fr::rand(rng);
+            // `bases[i] = (i + 1) · P`, built by repeated addition. The sum is
+            // `(Σ (i + 1) · s_i) · P`, so any shift or mis-slice of the scalars
+            // changes the result.
+            let bases: Vec<_> = {
+                let p = G1Projective::rand(rng);
+                let mut acc = G1Projective::zero();
+                let mut v = Vec::with_capacity(out_len - 1);
+                for _ in 0..out_len - 1 {
+                    acc += p;
+                    v.push(acc);
+                }
+                G1Projective::batch_normalization_into_affine(v)
+            };
+
+            // The host sequence, written out.
+            let mut combined = DensePolynomial::zero();
+            for (c, p) in coeffs.iter().zip_eq(&polys) {
+                combined += (*c, p);
+            }
+            let (quotient, _) = combined.divide_by_monic_linear(z);
+            // `VariableBase::msm` runs on the device from
+            // `VariableBase::cuda_min_bases` scalars up, so the reference is
+            // the CPU's MSM.
+            let want = {
+                let ints: Vec<_> = quotient.coeffs.iter().map(|c| c.to_bigint()).collect();
+                batched::msm(&bases[..ints.len()], &ints)
+            };
+
+            let none = snarkvm_algorithms_cuda::DeviceCopy::default();
+            let terms: Vec<(Fr, &[Fr], _)> =
+                coeffs.iter().zip_eq(&polys).map(|(c, p)| (*c, p.coeffs.as_slice(), &none)).collect();
+            match snarkvm_algorithms_cuda::accumulate_open::<_, G1Projective, _>(out_len, &terms, &z, &bases) {
+                Err(_) => bad.push(format!("out {out_len}: the device call failed")),
+                // The device commits to the untrimmed quotient and the host to
+                // the trimmed one; zero scalars contribute nothing, so the
+                // commitments agree.
+                Ok(got) => {
+                    if got.to_affine() != want.to_affine() {
+                        bad.push(format!("out {out_len}: commitment differs"));
+                    }
+                }
+            }
+        }
+
+        assert!(bad.is_empty(), "{}", bad.join("; "));
+    }
+
+    /// The commitment to `coeffs` without hiding, from the CPU's MSM.
+    /// `PC::commit` of a host polynomial runs `msm_field`, which goes to the
+    /// device from `VariableBase::cuda_min_bases` coefficients up.
+    fn commit_on_cpu(
+        ck: &super::CommitterUnionKey<snarkvm_curves::bls12_377::Bls12_377>,
+        coeffs: &[Fr],
+        bound: Option<usize>,
+    ) -> crate::polycommit::kzg10::KZGCommitment<snarkvm_curves::bls12_377::Bls12_377> {
+        use crate::msm::variable_base::batched;
+        use snarkvm_curves::ProjectiveCurve;
+        use snarkvm_fields::PrimeField;
+
+        let powers = match bound {
+            Some(bound) => ck.shifted_powers_of_beta_g(bound).expect("the key was trimmed for this bound"),
+            None => ck.powers(),
+        };
+        let ints: Vec<_> = coeffs.iter().map(|c| c.to_bigint()).collect();
+        crate::polycommit::kzg10::KZGCommitment(batched::msm(&powers.powers_of_beta_g[..ints.len()], &ints).to_affine())
+    }
+
+    /// The chain's outputs `[a, b, g, lhs]` on the device, and their
+    /// coefficients downloaded. Retention needs exactly one GPU.
+    fn chain(lg: u32) -> ([Vec<Fr>; 4], [snarkvm_algorithms_cuda::DevicePoly; 4]) {
+        let rng = &mut TestRng::fixed(lg as u64);
+        let n = 1usize << lg;
+        let mut array = || (0..n).map(|_| Fr::rand(rng)).collect::<Vec<_>>();
+        let (row, col, rcv) = (array(), array(), array());
+        let [alpha, beta, coeff, b_scale, selector_mult] = [(); 5].map(|_| Fr::rand(rng));
+        let mut f0 = Fr::zero();
+        let kept = snarkvm_algorithms_cuda::fourth_round_chain(
+            n - 1,
+            &mut f0,
+            &row,
+            &col,
+            &rcv,
+            lg,
+            lg + 1,
+            &alpha,
+            &beta,
+            &coeff,
+            &b_scale,
+            &(b_scale * coeff),
+            &selector_mult,
+        )
+        .map_err(|e| e.code)
+        .expect("the chain runs")
+        .expect("one GPU keeps the outputs");
+        let host = kept.each_ref().map(|d| {
+            let mut v = vec![Fr::zero(); d.len()];
+            d.download(&mut v).map_err(|e| e.code).expect("the download runs");
+            v
+        });
+        (host, kept)
+    }
+
+    /// `commit` reads a degree-bounded device-only polynomial from the device,
+    /// and after `polynomial_mut` commits to the changed host coefficients.
+    #[test]
+    fn commit_reads_the_device_copy() {
+        use super::{CommitterUnionKey, LabeledPolynomial, SonicKZG10};
+        use crate::{crypto_hash::PoseidonSponge, srs::UniversalProver};
+        use snarkvm_algorithms_cuda::device_poly::stats;
+        use snarkvm_curves::bls12_377::{Bls12_377, Fq};
+
+        type PC = SonicKZG10<Bls12_377, PoseidonSponge<Fq, 2, 1>>;
+        const LG: u32 = 11;
+
+        if !snarkvm_algorithms_cuda::resident_supported() {
+            return;
+        }
+        let rng = &mut TestRng::default();
+        let n = 1usize << LG;
+        let ([.., g, _], [.., d_g, _]) = chain(LG);
+
+        let pp = PC::load_srs(n).expect("the bundled SRS holds these powers");
+        let bound = n - 2;
+        let (ck, _) = PC::trim(&pp, n, [], 1, Some(&[bound])).expect("the SRS covers the trim");
+        let ck = CommitterUnionKey::union(std::iter::once(&ck));
+        let prover = UniversalProver::<Bls12_377> { max_degree: pp.max_degree(), _unused: None };
+        let commit = |p: &LabeledPolynomial<Fr>| {
+            *PC::commit(&prover, &ck, [p.into()], None).expect("the commitment runs").0[0].commitment()
+        };
+
+        let want = commit_on_cpu(&ck, &g, Some(bound));
+        let mut p = LabeledPolynomial::device_only("g", d_g, bound);
+        let reads = stats().device_reads;
+        assert_eq!(commit(&p), want);
+        assert!(stats().device_reads > reads, "the MSM read the device copy");
+        let coeffs = &mut p.polynomial_mut().as_dense_mut().expect("the polynomial is dense").coeffs;
+        coeffs[5] += Fr::rand(rng);
+        let changed = commit_on_cpu(&ck, coeffs, Some(bound));
+        assert_ne!(changed, want, "the change moves the commitment");
+        assert!(p.info().device().is_empty(), "the change left a stale device copy");
+        assert_eq!(commit(&p), changed);
+    }
+
+    /// Every host accessor of a device-only polynomial agrees with the same
+    /// polynomial built on the host.
+    #[test]
+    fn a_device_only_polynomial_matches_its_host_twin() {
+        use super::{CommitterUnionKey, LabeledPolynomial, LabeledPolynomialWithBasis, SonicKZG10};
+        use crate::{
+            crypto_hash::PoseidonSponge,
+            fft::Polynomial,
+            polycommit::sonic_pc::LinearCombination,
+            snark::varuna::EvaluationsProvider,
+            srs::UniversalProver,
+        };
+        use snarkvm_curves::bls12_377::{Bls12_377, Fq};
+        use snarkvm_utilities::{CanonicalSerialize, Compress};
+
+        type PC = SonicKZG10<Bls12_377, PoseidonSponge<Fq, 2, 1>>;
+        const LG: u32 = 11;
+
+        if !snarkvm_algorithms_cuda::resident_supported() {
+            return;
+        }
+        let rng = &mut TestRng::default();
+        let n = 1usize << LG;
+        let ([a, _, g, _], [d_a, _, d_g, _]) = chain(LG);
+        let bound = n - 2;
+        let twins = [
+            (LabeledPolynomial::new("a", DensePolynomial::from_coefficients_vec(a), None, None), d_a, None),
+            (LabeledPolynomial::new("g", DensePolynomial::from_coefficients_vec(g), bound, None), d_g, Some(bound)),
+        ];
+
+        let pp = PC::load_srs(n).expect("the bundled SRS holds these powers");
+        let (ck, _) = PC::trim(&pp, n, [], 1, Some(&[bound])).expect("the SRS covers the trim");
+        let ck = CommitterUnionKey::union(std::iter::once(&ck));
+        let prover = UniversalProver::<Bls12_377> { max_degree: pp.max_degree(), _unused: None };
+        let commit = |p: &LabeledPolynomial<Fr>| {
+            *PC::commit(&prover, &ck, [p.into()], None).expect("the commitment runs").0[0].commitment()
+        };
+        let bytes = |p: &LabeledPolynomial<Fr>| {
+            let mut out = Vec::new();
+            p.serialize_with_mode(&mut out, Compress::No).expect("a write to a Vec does not fail");
+            assert_eq!(out.len(), p.serialized_size(Compress::No));
+            out
+        };
+
+        for (host, d, bound) in twins {
+            let label = host.label().to_string();
+            let p = LabeledPolynomial::device_only(label.as_str(), d.clone(), bound);
+            let z = Fr::rand(rng);
+            assert_eq!(p.degree(), host.degree(), "{label}");
+            assert_eq!(p.evaluate(z), host.evaluate(z), "{label}");
+            let with_basis = LabeledPolynomialWithBasis::from(&p);
+            assert_eq!(with_basis.degree(), host.degree(), "{label}");
+            assert_eq!(with_basis.evaluate(z), host.evaluate(z), "{label}");
+            // `host` runs its closure only if nothing was downloaded before.
+            let fresh = LabeledPolynomial::device_only(label.as_str(), d.clone(), bound);
+            assert_eq!(LabeledPolynomialWithBasis::from(&fresh).evaluate(z), host.evaluate(z), "{label}");
+            let mut downloaded = true;
+            fresh.info().device().host(|_| {
+                downloaded = false;
+                Polynomial::<'static, Fr>::from(DensePolynomial::zero())
+            });
+            assert!(!downloaded, "{label}: the evaluation downloaded");
+            let coeffs = &host.polynomial().as_dense().expect("the polynomial is dense").coeffs;
+            assert_eq!(commit(&p), commit_on_cpu(&ck, coeffs, bound), "{label}");
+            let lc = LinearCombination::new(label.as_str(), [(Fr::one(), label.as_str())]);
+            let polys = vec![p.clone()];
+            assert!(polys.has_lc_eval(&lc, z), "{label}");
+            assert_eq!(
+                polys.get_lc_eval(&lc, z).expect("the map holds every label of the combination"),
+                host.evaluate(z),
+                "{label}"
+            );
+            assert!(p.polynomial() == host.polynomial(), "{label}: polynomial()");
+            assert!(*p == *host, "{label}: deref");
+            assert!(p == host, "{label}: eq");
+            assert_eq!(bytes(&p), bytes(&host), "{label}: serialization");
+            let mut q = LabeledPolynomial::device_only(label.as_str(), d, bound);
+            assert!(*q.polynomial_mut() == *host.polynomial(), "{label}: polynomial_mut");
+            assert!(q.info().device().is_empty(), "{label}: a mutable borrow left the device copy");
+        }
+    }
+
+    /// `polynomial_mut` of a device-only polynomial moves out its downloaded
+    /// coefficients when no clone shares them, and leaves a clone's intact.
+    #[test]
+    fn polynomial_mut_moves_an_unshared_download() {
+        use super::LabeledPolynomial;
+
+        const LG: u32 = 11;
+
+        if !snarkvm_algorithms_cuda::resident_supported() {
+            return;
+        }
+        let ([.., g, _], [.., d_g, _]) = chain(LG);
+        let coeffs = |p: &LabeledPolynomial<Fr>| p.polynomial().as_dense().expect("g is dense").coeffs.as_ptr();
+
+        let mut p = LabeledPolynomial::device_only("g", d_g.clone(), None);
+        let downloaded = coeffs(&p);
+        assert_eq!(p.polynomial_mut().as_dense().expect("g is dense").coeffs, g);
+        assert_eq!(coeffs(&p), downloaded, "the download was copied");
+
+        let mut p = LabeledPolynomial::device_only("g", d_g, None);
+        let shared = p.clone();
+        let downloaded = coeffs(&p);
+        assert_eq!(p.polynomial_mut().as_dense().expect("g is dense").coeffs, g);
+        assert_ne!(coeffs(&p), downloaded, "a clone's download was taken");
+        assert_eq!(coeffs(&shared), downloaded);
+        assert_eq!(shared.polynomial().as_dense().expect("g is dense").coeffs, g);
+    }
+
+    /// An opening over device-only polynomials is the opening over the same
+    /// polynomials built on the host.
+    #[test]
+    fn the_opening_reads_device_only_terms() {
+        use super::{CommitterUnionKey, LabeledPolynomial, LinearCombination, QuerySet, Randomness, SonicKZG10};
+        use crate::{crypto_hash::PoseidonSponge, srs::UniversalProver, traits::AlgebraicSponge};
+        use snarkvm_algorithms_cuda::device_poly::stats;
+        use snarkvm_curves::bls12_377::{Bls12_377, Fq};
+
+        type FS = PoseidonSponge<Fq, 2, 1>;
+        type PC = SonicKZG10<Bls12_377, FS>;
+        const LG: u32 = 11;
+
+        if !snarkvm_algorithms_cuda::resident_supported() {
+            return;
+        }
+        let rng = &mut TestRng::default();
+        let n = 1usize << LG;
+        let ([a, b, g, _], [d_a, _, d_g, _]) = chain(LG);
+        let bound = n - 2;
+        let host = [
+            LabeledPolynomial::new("a", DensePolynomial::from_coefficients_vec(a), None, None),
+            LabeledPolynomial::new("b", DensePolynomial::from_coefficients_vec(b), None, None),
+            LabeledPolynomial::new("g", DensePolynomial::from_coefficients_vec(g), bound, None),
+        ];
+        let device = [
+            LabeledPolynomial::device_only("a", d_a, None),
+            host[1].clone(),
+            LabeledPolynomial::device_only("g", d_g, bound),
+        ];
+        let (z, c) = (Fr::rand(rng), Fr::rand(rng));
+        let lcs = [
+            LinearCombination::new("g", [(Fr::one(), "g")]),
+            LinearCombination::new("ab", [(c, "a"), (-Fr::one(), "b")]),
+        ];
+        let query_set: QuerySet<Fr> =
+            ["g", "ab"].into_iter().map(|l| (l.to_string(), ("gamma".to_string(), z))).collect();
+
+        let pp = PC::load_srs(n).expect("the bundled SRS holds these powers");
+        let (ck, _) = PC::trim(&pp, n, [], 1, Some(&[bound])).expect("the SRS covers the trim");
+        let ck = CommitterUnionKey::union(std::iter::once(&ck));
+        let prover = UniversalProver::<Bls12_377> { max_degree: pp.max_degree(), _unused: None };
+        let rands = vec![Randomness::<Bls12_377>::empty(); 3];
+        let fs = FS::sample_parameters();
+        let open = |polys: [LabeledPolynomial<Fr>; 3]| {
+            let mut sponge = FS::new_with_parameters(&fs);
+            PC::open_combinations(&prover, &ck, &lcs, polys, &rands, &query_set, &mut sponge).expect("the opening runs")
+        };
+        let want = open(host);
+        let reads = stats().device_reads;
+        assert_eq!(open(device), want);
+        assert!(stats().device_reads >= reads + 2, "the device-only terms were read");
+    }
+
+    /// A quotient of zero commits to zero with every coordinate written.
+    #[test]
+    fn accumulate_open_of_zero_is_zero() {
+        use snarkvm_curves::{ProjectiveCurve, bls12_377::G1Projective};
+
+        let rng = &mut TestRng::default();
+        let out_len = 1 << 11;
+        let poly = vec![Fr::zero(); out_len];
+        let bases =
+            G1Projective::batch_normalization_into_affine((1..out_len).map(|_| G1Projective::rand(rng)).collect());
+        let none = snarkvm_algorithms_cuda::DeviceCopy::default();
+        let sum = snarkvm_algorithms_cuda::accumulate_open::<_, G1Projective, _>(
+            out_len,
+            &[(Fr::rand(rng), &poly, &none)],
+            &Fr::rand(rng),
+            &bases,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        // `==` reads only `z` of a zero point, while `Debug` prints every coordinate.
+        assert_eq!(format!("{sum:?}"), format!("{:?}", G1Projective::zero()));
     }
 }
 
@@ -1437,13 +1905,18 @@ mod tests {
     /// `deserialize_compressed_unchecked`. Over such a base, the curve's lanes
     /// and Straus's method return different sums. The pairing maps their
     /// difference to one, so `batch_check` reaches the same verdict with
-    /// the lanes on and with `SNARKVM_NO_IFMA` set. The lanes-off run is a
-    /// child process with the parent's `TEST_SEED`, so both runs check the
-    /// same commitments, proofs and shifts.
+    /// the lanes on and with `SNARKVM_NO_IFMA` set, and with every MSM on the
+    /// bucket method or on the small path by `SNARKVM_MSM_BUCKET_MIN_BASES`.
+    /// Each other setting is a child process with the parent's `TEST_SEED`, so
+    /// every run checks the same commitments, proofs and shifts.
     #[test]
     fn batch_check_verdict_outside_g1_does_not_depend_on_the_lanes() {
         use super::{Commitment, LabeledCommitment};
-        use crate::{AlgebraicSponge, polycommit::kzg10::KZGCommitment};
+        use crate::{
+            AlgebraicSponge,
+            msm::{BUCKET_MIN_BASES_VAR, MinBasesConfigSource, VariableBase},
+            polycommit::kzg10::KZGCommitment,
+        };
         use snarkvm_curves::{
             AffineCurve,
             ProjectiveCurve,
@@ -1454,17 +1927,24 @@ mod tests {
         use snarkvm_utilities::{BitIteratorBE, CanonicalDeserialize, CanonicalSerialize, Uniform};
 
         const NO_IFMA: &str = "SNARKVM_NO_IFMA";
+        const CHILD: &str = "SNARKVM_TEST_VERDICT_CHILD";
         const TEST_NAME: &str =
             "polycommit::sonic_pc::tests::batch_check_verdict_outside_g1_does_not_depend_on_the_lanes";
-        let lanes_off = std::env::var_os(NO_IFMA).is_some_and(|value| !value.is_empty());
+        let is_set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+        let lanes_off = is_set(NO_IFMA);
         if lanes_off {
             assert!(!ifma::is_supported::<FqParameters>(), "{NO_IFMA} did not turn the lanes off");
         }
-        let run_child = |name: &str, value: String, mode: &str| {
+        let min_bases_set = is_set(BUCKET_MIN_BASES_VAR);
+        if min_bases_set {
+            let (_, source) = VariableBase::bucket_min_bases();
+            assert_eq!(source, MinBasesConfigSource::Environment, "{BUCKET_MIN_BASES_VAR} did not set the cutoff");
+        }
+        let run_child = |envs: &[(&str, &str)], mode: &str| {
             let output =
                 std::process::Command::new(std::env::current_exe().expect("Failed to locate the test executable"))
                     .args([TEST_NAME, "--exact", "--nocapture"])
-                    .env(name, value)
+                    .envs(envs.iter().copied())
                     .output()
                     .expect("Failed to launch the child test process");
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1476,9 +1956,9 @@ mod tests {
         };
         // Without `TEST_SEED`, each `TestRng::default()` draws a fresh seed, here and
         // in `full_end_to_end_test`. So the test reruns itself with one, which
-        // its lanes-off child inherits.
+        // its children inherit.
         if std::env::var_os("TEST_SEED").is_none() {
-            run_child("TEST_SEED", rand::random::<u64>().to_string(), "with a fixed TEST_SEED");
+            run_child(&[("TEST_SEED", &rand::random::<u64>().to_string())], "with a fixed TEST_SEED");
             return;
         }
 
@@ -1527,15 +2007,33 @@ mod tests {
                 )
                 .unwrap()
             };
-            assert!(check(&evaluations), "a commitment shifted out of G1 failed, lanes off: {lanes_off}");
+            let mode = format!("lanes off: {lanes_off}, cutoff: {:?}", VariableBase::bucket_min_bases());
+            assert!(check(&evaluations), "a commitment shifted out of G1 failed, {mode}");
             let mut wrong = evaluations.clone();
             // `test_template` queries every polynomial at least once.
             *wrong.values_mut().next().unwrap() += Fr::one();
-            assert!(!check(&wrong), "a wrong evaluation passed, lanes off: {lanes_off}");
+            assert!(!check(&wrong), "a wrong evaluation passed, {mode}");
         }
 
-        if !lanes_off {
-            run_child(NO_IFMA, "1".to_string(), "with the lanes off");
+        // The first run with `TEST_SEED` runs every other setting of the lanes and
+        // the cutoff that its own variables leave open, each in a child.
+        if std::env::var_os(CHILD).is_none() {
+            let max = usize::MAX.to_string();
+            let cutoffs: &[Option<&str>] = if min_bases_set { &[None] } else { &[None, Some("1"), Some(&max)] };
+            let turn_lanes_off: &[bool] = if lanes_off { &[false] } else { &[false, true] };
+            for (&turn_off, &cutoff) in turn_lanes_off.iter().cartesian_product(cutoffs) {
+                if !turn_off && cutoff.is_none() {
+                    continue;
+                }
+                let mut envs = vec![(CHILD, "1")];
+                if turn_off {
+                    envs.push((NO_IFMA, "1"));
+                }
+                if let Some(cutoff) = cutoff {
+                    envs.push((BUCKET_MIN_BASES_VAR, cutoff));
+                }
+                run_child(&envs, &format!("with lanes off: {}, cutoff: {cutoff:?}", lanes_off || turn_off));
+            }
         }
     }
 }

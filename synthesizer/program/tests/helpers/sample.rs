@@ -17,7 +17,8 @@ use circuit::AleoV0;
 use console::{
     network::MainnetV0,
     prelude::*,
-    program::{Identifier, Plaintext, Register, Value},
+    program::{Identifier, Literal, Plaintext, Register, Value},
+    types::U8,
 };
 use snarkvm_synthesizer_process::{Authorization, CallStack, FinalizeRegisters, Process, Registers, Stack};
 use snarkvm_synthesizer_program::{FinalizeGlobalState, RegistersCircuit as _, RegistersTrait as _};
@@ -31,6 +32,15 @@ type CurrentAleo = AleoV0;
 pub fn shared_process() -> &'static Process<CurrentNetwork> {
     static PROCESS: OnceLock<Process<CurrentNetwork>> = OnceLock::new();
     PROCESS.get_or_init(|| Process::load().unwrap())
+}
+
+/// Returns `true` if `plaintext`, or a plaintext inside it, holds the bits that `to_bits_le` caches in it.
+pub fn has_cached_bits(plaintext: &Plaintext<CurrentNetwork>) -> bool {
+    match plaintext {
+        Plaintext::Literal(_, bits) => bits.get().is_some(),
+        Plaintext::Struct(members, bits) => bits.get().is_some() || members.values().any(has_cached_bits),
+        Plaintext::Array(elements, bits) => bits.get().is_some() || elements.iter().any(has_cached_bits),
+    }
 }
 
 /// Samples the registers. Note: Do not replicate this for real program use, it is insecure.
@@ -77,6 +87,7 @@ pub fn sample_finalize_registers(
         *function_name,
         stack.get_finalize_types(function_name)?.clone(),
         Some(0u64),
+        Default::default(),
     );
 
     // For each literal,
@@ -88,4 +99,17 @@ pub fn sample_finalize_registers(
     }
 
     Ok(finalize_registers)
+}
+
+/// Returns `bytes` as a `[u8; N]` plaintext.
+pub fn byte_array(bytes: &[u8]) -> Plaintext<CurrentNetwork> {
+    Plaintext::Array(
+        bytes.iter().map(|byte| Plaintext::from(Literal::U8(U8::new(*byte)))).collect(),
+        Default::default(),
+    )
+}
+
+/// Returns `bytes` as a `[[u8; bytes.len() / parts]; parts]` plaintext.
+pub fn nested_byte_array(bytes: &[u8], parts: usize) -> Plaintext<CurrentNetwork> {
+    Plaintext::Array(bytes.chunks(bytes.len() / parts).map(byte_array).collect(), Default::default())
 }

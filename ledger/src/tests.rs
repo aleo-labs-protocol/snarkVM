@@ -33,10 +33,10 @@ use console::{
     account::{Address, PrivateKey, ViewKey},
     network::{MainnetV0, prelude::*},
     program::{Entry, Identifier, Literal, Plaintext, ProgramID, Value},
-    types::U16,
+    types::{Field, U16},
 };
 use snarkvm_ledger_authority::Authority;
-use snarkvm_ledger_block::{Block, ConfirmedTransaction, Execution, Ratify, Rejected, Transaction};
+use snarkvm_ledger_block::{Block, ConfirmedTransaction, Execution, Ratifications, Ratify, Rejected, Transaction};
 use snarkvm_ledger_committee::{Committee, MIN_VALIDATOR_STAKE};
 use snarkvm_ledger_narwhal::{BatchHeader, Data, Subdag, Transmission, TransmissionID};
 use snarkvm_ledger_store::ConsensusStore;
@@ -135,6 +135,351 @@ fn test_load_unchecked() {
     assert_eq!(ledger.latest_block(), genesis);
 }
 
+/// Returns a ledger on a new genesis beacon block, the genesis block, and the private key of the beacon.
+fn sample_beacon_ledger(rng: &mut TestRng) -> (CurrentLedger, Block<CurrentNetwork>, PrivateKey<CurrentNetwork>) {
+    let private_key = PrivateKey::<CurrentNetwork>::new(rng).expect("failed to sample a private key");
+    let store = ConsensusStore::<_, LedgerType>::open(StorageMode::new_test(None)).expect("failed to open the store");
+    let genesis = VM::from(store)
+        .expect("failed to create the VM")
+        .genesis_beacon(&private_key, rng)
+        .expect("failed to create the genesis block");
+    let ledger = CurrentLedger::load(genesis.clone(), StorageMode::new_test(None)).expect("failed to load the ledger");
+    (ledger, genesis, private_key)
+}
+
+/// Pauses the finalize of the next block that `ledger` adds, before the finalize takes the process lock.
+///
+/// Returns a receiver that gets a message once the finalize is paused, and a sender that resumes the finalize.
+/// The finalize also resumes when the sender is dropped.
+fn pause_next_finalize(ledger: &CurrentLedger) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (paused_sender, paused_receiver) = std::sync::mpsc::channel();
+    let (resume_sender, resume_receiver) = std::sync::mpsc::channel::<()>();
+    ledger.vm().set_finalize_entry_hook(move || {
+        // An error means that the test no longer waits for the pause.
+        let _ = paused_sender.send(());
+        // An error means that the resume sender was dropped, which also resumes the finalize.
+        let _ = resume_receiver.recv();
+    });
+    (paused_receiver, resume_sender)
+}
+
+/// Advances `ledger` to `block` on a new thread.
+fn spawn_advance(ledger: &CurrentLedger, block: &Block<CurrentNetwork>) -> std::thread::JoinHandle<Result<()>> {
+    let ledger = ledger.clone();
+    let block = block.clone();
+    std::thread::spawn(move || ledger.advance_to_next_block(&block))
+}
+
+/// Waits until the finalize that [`pause_next_finalize`] paused has started, inside an advance of `ledger`.
+fn wait_for_paused_finalize(ledger: &CurrentLedger, paused: &std::sync::mpsc::Receiver<()>) {
+    paused.recv_timeout(std::time::Duration::from_secs(60)).expect("the finalize of the block did not start");
+    assert!(ledger.advance_lock.try_read().is_none(), "the block is finalized without advance_lock");
+}
+
+/// Calls `getter` on another thread, and panics if it does not return within 60 s.
+fn call_without_waiting<T: Send + 'static>(
+    ledger: &CurrentLedger,
+    getter: impl FnOnce(&CurrentLedger) -> T + Send + 'static,
+) -> T {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let ledger = ledger.clone();
+    std::thread::spawn(move || sender.send(getter(&ledger)).expect("the test stopped receiving"));
+    // The timeout only bounds a failure. On success, the getter returns at once.
+    receiver.recv_timeout(std::time::Duration::from_secs(60)).expect("the getter waited for advance_to_next_block")
+}
+
+#[test]
+fn test_latest_getters_do_not_wait_for_advance() {
+    let rng = &mut TestRng::default();
+    let (ledger, genesis, private_key) = sample_beacon_ledger(rng);
+    let next_block = ledger
+        .prepare_advance_to_next_beacon_block(&private_key, vec![], vec![], vec![], rng)
+        .expect("failed to prepare the next block");
+    let epoch_hash = ledger.latest_epoch_hash().expect("failed to get the epoch hash");
+    let committee = ledger.latest_committee().expect("failed to get the committee");
+
+    let (paused, resume) = pause_next_finalize(&ledger);
+    let advancer = spawn_advance(&ledger, &next_block);
+    wait_for_paused_finalize(&ledger, &paused);
+
+    // While the finalize is paused, the getters return the previous block and its caches.
+    let (hash_and_height, header, latest_epoch_hash, latest_committee) = call_without_waiting(&ledger, |ledger| {
+        (ledger.latest_hash_and_height(), ledger.latest_header(), ledger.latest_epoch_hash(), ledger.latest_committee())
+    });
+    assert_eq!(hash_and_height, (genesis.hash(), genesis.height()));
+    assert_eq!(header, *genesis.header());
+    assert_eq!(latest_epoch_hash.expect("failed to get the epoch hash"), epoch_hash);
+    assert_eq!(latest_committee.expect("failed to get the committee"), committee);
+
+    drop(resume);
+    advancer.join().expect("the advancing thread panicked").expect("failed to advance to the next block");
+    assert_eq!(ledger.latest_hash_and_height(), (next_block.hash(), next_block.height()));
+}
+
+#[test]
+fn test_failed_advance_leaves_the_ledger_at_the_previous_block() {
+    let rng = &mut TestRng::default();
+    let (ledger, genesis, private_key) = sample_beacon_ledger(rng);
+    let next_block = ledger
+        .prepare_advance_to_next_beacon_block(&private_key, vec![], vec![], vec![], rng)
+        .expect("failed to prepare the next block");
+    // The finalize rejects a genesis ratification above height 0. The VM inserts the block before the finalize.
+    let ratifications =
+        Ratifications::try_from_iter(genesis.ratifications().iter().chain(next_block.ratifications().iter()).cloned())
+            .expect("failed to construct the ratifications");
+    let failing_block = Block::new_beacon(
+        &private_key,
+        next_block.previous_hash(),
+        *next_block.header(),
+        ratifications,
+        next_block.solutions().clone(),
+        next_block.aborted_solution_ids().clone(),
+        next_block.transactions().clone(),
+        next_block.aborted_transaction_ids().clone(),
+        rng,
+    )
+    .expect("failed to construct the failing block");
+    assert_eq!(failing_block.hash(), next_block.hash());
+
+    let state_root = ledger.latest_state_root();
+    let epoch_hash = ledger.latest_epoch_hash().expect("failed to get the epoch hash");
+    let committee = ledger.latest_committee().expect("failed to get the committee");
+    let epoch_provers = ledger.epoch_provers_cache.read().clone();
+
+    let (paused, resume) = pause_next_finalize(&ledger);
+    let advancer = spawn_advance(&ledger, &failing_block);
+    wait_for_paused_finalize(&ledger, &paused);
+
+    // While the finalize is paused, the getters return the previous block.
+    let hash_and_height = call_without_waiting(&ledger, |ledger| ledger.latest_hash_and_height());
+    assert_eq!(hash_and_height, (genesis.hash(), genesis.height()));
+    // The in-memory block store already holds the new block. RocksDB writes the block in one batch with the finalize.
+    let contains_block = ledger.contains_block_hash(&next_block.hash()).expect("failed to check the block store");
+    assert_eq!(contains_block, !cfg!(feature = "rocks"));
+
+    drop(resume);
+    let error = advancer
+        .join()
+        .expect("the advancing thread panicked")
+        .expect_err("the advance to a block with a genesis ratification succeeded");
+    assert!(format!("{error:#}").contains("Ratify::Genesis(..) expected a genesis block"), "{error:#}");
+
+    // The ledger, its caches, and its stores stay at the previous block.
+    assert_eq!(ledger.latest_block(), genesis);
+    assert_eq!(ledger.latest_state_root(), state_root);
+    assert_eq!(ledger.latest_epoch_hash().expect("failed to get the epoch hash"), epoch_hash);
+    assert_eq!(ledger.latest_committee().expect("failed to get the committee"), committee);
+    assert_eq!(*ledger.epoch_provers_cache.read(), epoch_provers);
+    assert!(!ledger.contains_block_hash(&next_block.hash()).expect("failed to check the block store"));
+    assert!(!ledger.contains_block_height(next_block.height()).expect("failed to check the block store"));
+
+    // The ledger then advances to a valid block of the same height.
+    ledger.advance_to_next_block(&next_block).expect("failed to advance to the next block");
+    assert_eq!(ledger.latest_block(), next_block);
+}
+
+#[test]
+fn test_epoch_boundary_publishes_the_epoch_hash_with_the_block() {
+    let rng = &mut TestRng::default();
+    let crate::test_helpers::TestEnv { ledger, validators, .. } = crate::test_helpers::sample_test_env(rng);
+    let boundary = CurrentNetwork::NUM_BLOCKS_PER_EPOCH;
+    crate::test_helpers::advance_to_height(&ledger, &validators, boundary - 1, rng);
+    let previous_block = ledger.latest_block();
+    let previous_epoch_hash = ledger.latest_epoch_hash().expect("failed to get the epoch hash");
+    let boundary_block = prepare_quorum_block(&ledger, &validators, vec![], vec![], rng).expect("failed to prepare");
+    assert_eq!(boundary_block.height(), boundary);
+
+    let (paused, resume) = pause_next_finalize(&ledger);
+    let advancer = spawn_advance(&ledger, &boundary_block);
+    wait_for_paused_finalize(&ledger, &paused);
+
+    // While the finalize is paused, the getters return the previous block and the previous epoch hash.
+    let (hash_and_height, epoch_hash) =
+        call_without_waiting(&ledger, |ledger| (ledger.latest_hash_and_height(), ledger.latest_epoch_hash()));
+    assert_eq!(hash_and_height, (previous_block.hash(), previous_block.height()));
+    assert_eq!(epoch_hash.expect("failed to get the epoch hash"), previous_epoch_hash);
+
+    // From the resume to the end of the advance, the epoch hash changes together with the latest block.
+    // Two getter calls can straddle the swap, so each order checks one direction.
+    let advance_ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observer = {
+        let ledger = ledger.clone();
+        let advance_ended = advance_ended.clone();
+        std::thread::spawn(move || {
+            loop {
+                let ended = advance_ended.load(std::sync::atomic::Ordering::Acquire);
+                // A reader that sees the boundary block also sees the new epoch hash.
+                let height = ledger.latest_height();
+                let epoch_hash = ledger.latest_epoch_hash().expect("failed to get the epoch hash");
+                if height == boundary {
+                    assert_ne!(
+                        epoch_hash, previous_epoch_hash,
+                        "the boundary block is visible with the previous epoch"
+                    );
+                }
+                // A reader that sees the new epoch hash also sees the boundary block.
+                let epoch_hash = ledger.latest_epoch_hash().expect("failed to get the epoch hash");
+                let height = ledger.latest_height();
+                if epoch_hash != previous_epoch_hash {
+                    assert_eq!(height, boundary, "the new epoch hash is visible before the boundary block");
+                }
+                if ended {
+                    break;
+                }
+            }
+        })
+    };
+    drop(resume);
+    advancer.join().expect("the advancing thread panicked").expect("failed to advance to the boundary block");
+    advance_ended.store(true, std::sync::atomic::Ordering::Release);
+    observer.join().expect("the observer saw the epoch hash and the latest block out of step");
+
+    assert_eq!(ledger.latest_hash_and_height(), (boundary_block.hash(), boundary));
+    let epoch_hash = ledger.latest_epoch_hash().expect("failed to get the epoch hash");
+    assert_ne!(epoch_hash, previous_epoch_hash);
+    assert_eq!(epoch_hash, ledger.get_epoch_hash(boundary).expect("failed to get the epoch hash"));
+    assert_eq!(ledger.latest_proof_target(), boundary_block.proof_target());
+}
+
+/// Advances `ledger` to `block`, while another thread checks that `read` changes together with the latest block.
+///
+/// `read` must return a different value at the height of `block` than at the previous height.
+fn advance_and_check_that_it_changes_with_the_block<T: Clone + PartialEq + std::fmt::Debug + Send + 'static>(
+    ledger: &CurrentLedger,
+    block: &Block<CurrentNetwork>,
+    read: fn(&CurrentLedger) -> T,
+) {
+    let previous = read(ledger);
+    let height = block.height();
+    let advance_ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observer = {
+        let ledger = ledger.clone();
+        let advance_ended = advance_ended.clone();
+        let previous = previous.clone();
+        std::thread::spawn(move || {
+            // Two getter calls can straddle the swap, so each order checks one direction.
+            loop {
+                let ended = advance_ended.load(std::sync::atomic::Ordering::Acquire);
+                // A reader that sees the new block also sees the new value.
+                let latest_height = ledger.latest_height();
+                let value = read(&ledger);
+                if latest_height == height {
+                    assert_ne!(value, previous, "the new block is visible with the previous value");
+                }
+                // A reader that sees the new value also sees the new block.
+                let value = read(&ledger);
+                let latest_height = ledger.latest_height();
+                if value != previous {
+                    assert_eq!(latest_height, height, "the new value is visible before the new block");
+                }
+                if ended {
+                    break;
+                }
+            }
+        })
+    };
+    let result = ledger.advance_to_next_block(block);
+    advance_ended.store(true, std::sync::atomic::Ordering::Release);
+    observer.join().expect("the observer saw the value and the latest block out of step");
+    result.expect("failed to advance to the block");
+    assert_ne!(read(ledger), previous);
+}
+
+/// Asserts that the latest block, committee and epoch hash of `ledger` are those that its stores hold.
+fn assert_latest_block_matches_the_stores(ledger: &CurrentLedger) {
+    let height = ledger.vm().block_store().max_height().expect("the block store is empty");
+    assert_eq!(ledger.latest_block(), ledger.get_block(height).expect("failed to read the latest block"));
+    let committee =
+        ledger.vm().finalize_store().committee_store().current_committee().expect("failed to read the committee");
+    assert_eq!(ledger.latest_committee().expect("failed to get the committee"), committee);
+    let epoch_hash = ledger.get_epoch_hash(height).expect("failed to read the epoch hash");
+    assert_eq!(ledger.latest_epoch_hash().expect("failed to get the epoch hash"), epoch_hash);
+}
+
+#[test]
+fn test_advance_to_genesis_again_fails() {
+    let rng = &mut TestRng::default();
+    let (ledger, genesis, _) = sample_beacon_ledger(rng);
+    assert_latest_block_matches_the_stores(&ledger);
+    let state_root = ledger.latest_state_root();
+
+    let error = ledger.advance_to_next_block(&genesis).expect_err("advanced to the genesis block again");
+    assert!(format!("{error:#}").contains("not the direct successor"), "{error:#}");
+    assert_eq!(ledger.latest_block(), genesis);
+    assert_eq!(ledger.vm().block_store().max_height(), Some(0));
+    assert_eq!(ledger.latest_state_root(), state_root);
+    assert_latest_block_matches_the_stores(&ledger);
+}
+
+/// Returns `block` with `previous_hash` in place of its previous hash.
+fn with_previous_hash(
+    block: &Block<CurrentNetwork>,
+    previous_hash: <CurrentNetwork as Network>::BlockHash,
+) -> Block<CurrentNetwork> {
+    Block::from_unchecked(
+        block.hash(),
+        previous_hash,
+        *block.header(),
+        block.authority().clone(),
+        block.ratifications().clone(),
+        block.solutions().clone(),
+        block.aborted_solution_ids().clone(),
+        block.transactions().clone(),
+        block.aborted_transaction_ids().clone(),
+    )
+    .expect("failed to rebuild the block")
+}
+
+#[test]
+fn test_load_rejects_an_invalid_genesis_block() {
+    let rng = &mut TestRng::default();
+    let (ledger, genesis, private_key) = sample_beacon_ledger(rng);
+
+    // A block at the genesis round with a previous hash fails `Block::is_genesis`.
+    let invalid_genesis = with_previous_hash(&genesis, Field::<CurrentNetwork>::one().into());
+    let error = match CurrentLedger::load(invalid_genesis, StorageMode::new_test(None)) {
+        Ok(_) => panic!("loaded a ledger from an invalid genesis block"),
+        Err(error) => error,
+    };
+    assert!(format!("{error:#}").contains("Invalid previous hash"), "{error:#}");
+
+    // A block that is not at the genesis round is not a genesis block.
+    let next_block = ledger
+        .prepare_advance_to_next_beacon_block(&private_key, vec![], vec![], vec![], rng)
+        .expect("failed to prepare the next block");
+    let error = match CurrentLedger::load(next_block, StorageMode::new_test(None)) {
+        Ok(_) => panic!("loaded a ledger from a block that is not a genesis block"),
+        Err(error) => error,
+    };
+    assert!(format!("{error:#}").contains("is not a genesis block"), "{error:#}");
+}
+
+#[cfg(feature = "rocks")]
+#[test]
+fn test_reload_keeps_the_latest_block() {
+    let rng = &mut TestRng::default();
+    let crate::test_helpers::TestEnv { ledger, validators, .. } = crate::test_helpers::sample_test_env(rng);
+    let genesis = ledger.get_block(0).expect("failed to read the genesis block");
+    let storage_mode = ledger.vm().block_store().storage_mode().clone();
+    for _ in 0..2 {
+        let next_block = prepare_quorum_block(&ledger, &validators, vec![], vec![], rng).expect("failed to prepare");
+        ledger.advance_to_next_block(&next_block).expect("failed to advance to the next block");
+    }
+    assert_latest_block_matches_the_stores(&ledger);
+    let block = ledger.latest_block();
+    let committee = ledger.latest_committee().expect("failed to get the committee");
+    let epoch_hash = ledger.latest_epoch_hash().expect("failed to get the epoch hash");
+    let epoch_provers = ledger.epoch_provers_cache.read().clone();
+    drop(ledger);
+
+    let ledger = CurrentLedger::load(genesis, storage_mode).expect("failed to load the ledger again");
+    assert_eq!(ledger.latest_block(), block);
+    assert_eq!(ledger.latest_committee().expect("failed to get the committee"), committee);
+    assert_eq!(ledger.latest_epoch_hash().expect("failed to get the epoch hash"), epoch_hash);
+    assert_eq!(*ledger.epoch_provers_cache.read(), epoch_provers);
+    assert_latest_block_matches_the_stores(&ledger);
+}
+
 /// Loads a ledger whose genesis state root is `Field::one()`.
 #[cfg(feature = "dev-network")]
 #[test]
@@ -173,6 +518,66 @@ fn test_check_next_block_rejects_a_beacon_block() {
     assert!(ledger.check_next_block(&block, rng).is_err());
     let error = ledger.check_block_subdag(block, &[]).unwrap_err();
     assert!(matches!(error, crate::CheckBlockError::NotQuorumBlock), "{error:?}");
+}
+
+#[test]
+fn test_check_next_block_rejects_a_commitments_root() -> Result<()> {
+    use snarkvm_ledger_block::Header;
+
+    let rng = &mut TestRng::default();
+    let mut builder = TestChainBuilder::<CurrentNetwork>::new()?;
+    let ledger = builder.instantiate_ledger();
+
+    // The next block is valid.
+    let block = builder.generate_block(rng)?;
+    ledger.check_next_block(&block, rng)?;
+
+    let Authority::Quorum(subdag) = block.authority() else { unreachable!("The block is a quorum block") };
+    // Returns a copy of `block` with the given header and the block hash of that header.
+    let with_header = |header: Header<CurrentNetwork>| {
+        Block::<CurrentNetwork>::new_quorum(
+            block.previous_hash(),
+            header,
+            subdag.clone(),
+            block.ratifications().clone(),
+            block.solutions().clone(),
+            block.aborted_solution_ids().clone(),
+            block.transactions().clone(),
+            block.aborted_transaction_ids().clone(),
+        )
+    };
+
+    // The copy with the block's own header is the block.
+    assert_eq!(with_header(*block.header())?, block);
+
+    // The copy with a version 2 header that differs only in its commitments root is rejected.
+    let header = Header::from(
+        block.header().previous_state_root(),
+        block.header().transactions_root(),
+        block.header().finalize_root(),
+        block.header().ratifications_root(),
+        block.header().solutions_root(),
+        block.header().subdag_root(),
+        Some(console::types::Field::from_u64(1)),
+        *block.header().metadata(),
+    )?;
+    assert_eq!(header.version(), 2);
+    let block_with_root = with_header(header)?;
+    let error = ledger.check_next_block(&block_with_root, rng).unwrap_err();
+    assert!(format!("{error:#}").contains("Commitments root is present in block 1"), "{error:#}");
+    assert_eq!(ledger.latest_height(), 0);
+
+    // An advance without the check rejects the copy too, and stores nothing.
+    let error = ledger.advance_to_next_block(&block_with_root).unwrap_err();
+    assert!(format!("{error:#}").contains("Commitments root is present in block 1"), "{error:#}");
+    assert_eq!(ledger.latest_height(), 0);
+    assert!(!ledger.contains_block_hash(&block_with_root.hash())?);
+    assert_eq!(ledger.vm().block_store().max_height(), Some(0));
+
+    // The block itself is added.
+    ledger.advance_to_next_block(&block)?;
+    assert_eq!(ledger.latest_height(), 1);
+    Ok(())
 }
 
 #[test]
@@ -856,8 +1261,11 @@ fn test_bond_and_unbond_validator() {
     // Check that the next block is valid.
     ledger.check_next_block(&bond_validator_block, rng).unwrap();
 
-    // Add the bond public block to the ledger.
-    ledger.advance_to_next_block(&bond_validator_block).unwrap();
+    // Add the bond public block to the ledger. The new committee is published with the block.
+    advance_and_check_that_it_changes_with_the_block(&ledger, &bond_validator_block, |ledger| {
+        ledger.latest_committee().expect("failed to get the committee")
+    });
+    assert_latest_block_matches_the_stores(&ledger);
 
     // Check that the committee is updated with the new member.
     let committee = ledger.latest_committee().unwrap();
@@ -2668,9 +3076,10 @@ function foo:
 #[cfg(feature = "dev-network")]
 mod valid_solutions {
     use super::*;
-    use crate::is_solution_limit_reached::stake_requirements_per_solution;
+    use crate::{CheckBlockError, is_solution_limit_reached::stake_requirements_per_solution};
     use rand::prelude::SliceRandom;
-    use snarkvm_ledger_puzzle::Solution;
+    use snarkvm_ledger_block::{Header, Metadata, Solutions, block_reward, to_next_targets};
+    use snarkvm_ledger_puzzle::{PuzzleSolutions, Solution};
     use std::collections::HashSet;
 
     // Helper function to set up a prover's account with sufficient balance to generate solutions.
@@ -3331,6 +3740,274 @@ mod valid_solutions {
         let block_aborted_solution_id = block.aborted_solution_ids().first().unwrap();
         assert_eq!(*block_aborted_solution_id, invalid_solution.id(), "Aborted solutions do not match");
     }
+
+    /// Returns a solution by the given prover that meets the latest proof target of the ledger.
+    fn sample_valid_solution(
+        ledger: &CurrentLedger,
+        prover_address: Address<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Result<Solution<CurrentNetwork>> {
+        let epoch_hash = ledger.latest_epoch_hash()?;
+        let proof_target = ledger.latest_proof_target();
+        loop {
+            if let Ok(solution) = ledger.puzzle().prove(epoch_hash, prover_address, rng.random(), Some(proof_target)) {
+                return Ok(solution);
+            }
+        }
+    }
+
+    /// Returns a chain builder, its ledger, the address of its first validator and the V25 height,
+    /// with the ledger advanced until its latest height is `num_blocks` below the V25 height.
+    fn advance_to_before_v25(
+        num_blocks: u32,
+        rng: &mut TestRng,
+    ) -> Result<(TestChainBuilder<CurrentNetwork>, CurrentLedger, Address<CurrentNetwork>, u32)> {
+        let mut builder = TestChainBuilder::<CurrentNetwork>::new()?;
+        let ledger = builder.instantiate_ledger();
+        let prover_address = builder.validator_address(0);
+
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        while ledger.latest_height() + num_blocks < v25_height {
+            let block = builder.generate_block(rng)?;
+            ledger.advance_to_next_block(&block)?;
+        }
+
+        Ok((builder, ledger, prover_address, v25_height))
+    }
+
+    /// Adds the next block, which accepts a valid solution by the given prover, and returns the solution.
+    fn accept_valid_solution(
+        builder: &mut TestChainBuilder<CurrentNetwork>,
+        ledger: &CurrentLedger,
+        prover_address: Address<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Result<Solution<CurrentNetwork>> {
+        let solution = sample_valid_solution(ledger, prover_address, rng)?;
+        let block = builder
+            .generate_block_with_opts(GenerateBlockOptions { solutions: vec![solution], ..Default::default() }, rng)?;
+        ledger.check_next_block(&block, rng)?;
+        ledger.advance_to_next_block(&block)?;
+        assert_eq!(block.solutions().solution_ids().collect::<Vec<_>>(), [&solution.id()]);
+        assert!(block.aborted_solution_ids().is_empty());
+        Ok(solution)
+    }
+
+    #[test]
+    fn test_solutions_aborted_from_v25() -> Result<()> {
+        let rng = &mut TestRng::default();
+        // Advance to the second-to-last block before V25.
+        let (mut builder, ledger, prover_address, v25_height) = advance_to_before_v25(2, rng)?;
+
+        // Before V25, a valid solution is accepted.
+        accept_valid_solution(&mut builder, &ledger, prover_address, rng)?;
+
+        // From V25, every solution is aborted, including a valid one and a second transmission of it.
+        let previous_block = ledger.latest_block();
+        let solution = sample_valid_solution(&ledger, prover_address, rng)?;
+        let malleated_solution = Solution::new(*solution.partial_solution(), solution.target().wrapping_sub(1));
+        let block = builder.generate_block_with_opts(
+            GenerateBlockOptions { solutions: vec![solution, malleated_solution], ..Default::default() },
+            rng,
+        )?;
+        assert_eq!(block.height(), v25_height);
+        ledger.check_next_block(&block, rng)?;
+        ledger.advance_to_next_block(&block)?;
+        assert!(block.solutions().is_none());
+        assert_eq!(block.aborted_solution_ids(), &vec![solution.id()]);
+
+        // The puzzle reward is zero and remains the second ratification.
+        let expected_block_reward = block_reward::<CurrentNetwork>(
+            block.height(),
+            CurrentNetwork::STARTING_SUPPLY,
+            CurrentNetwork::BLOCK_TIME,
+            block.timestamp().saturating_sub(previous_block.timestamp()),
+            0,
+            0,
+        )?;
+        assert_eq!(block.ratifications().iter().collect::<Vec<_>>(), [
+            &Ratify::BlockReward(expected_block_reward),
+            &Ratify::PuzzleReward(0)
+        ]);
+        assert_eq!(block.cumulative_weight(), previous_block.cumulative_weight());
+
+        Ok(())
+    }
+
+    /// From V25, a solution in the committed subdag is listed as aborted unless the ledger already
+    /// contains it, whether as accepted or as aborted. Block construction and verification agree
+    /// on this, as they do before V25.
+    #[test]
+    fn test_solutions_in_ledger_are_not_aborted_from_v25() -> Result<()> {
+        let rng = &mut TestRng::default();
+        // Advance to the second-to-last block before V25.
+        let (mut builder, ledger, prover_address, v25_height) = advance_to_before_v25(2, rng)?;
+
+        // Before V25, a valid solution is accepted.
+        let accepted_solution = accept_valid_solution(&mut builder, &ledger, prover_address, rng)?;
+
+        // Constructs the next block from a subdag with the given solutions, leaving out the
+        // transmissions that the ledger contains, as a validator does when it commits a subdag.
+        let mut next_block = |solutions: Vec<Solution<CurrentNetwork>>, rng: &mut TestRng| -> Result<_> {
+            let (subdag, mut transmissions, leader_certificate) = builder
+                .build_quorum_subdag_and_transmissions_for_next_block(
+                    GenerateBlockOptions { solutions, ..Default::default() },
+                    rng,
+                )?;
+            for transmission_id in transmissions.keys().copied().collect::<Vec<_>>() {
+                if let TransmissionID::Solution(solution_id, _) = transmission_id
+                    && ledger.contains_solution_id(&solution_id)?
+                {
+                    transmissions.shift_remove(&transmission_id);
+                }
+            }
+            let block = ledger.prepare_advance_to_next_quorum_block(subdag, transmissions, rng)?;
+            ledger.check_next_block(&block, rng)?;
+            ledger.advance_to_next_block(&block)?;
+            builder.apply_prepared_quorum_block(&block, leader_certificate)?;
+            Ok(block)
+        };
+        // Returns a solution, which from V25 need not meet the proof target.
+        let sample_solution = |rng: &mut TestRng| -> Result<_> {
+            ledger.puzzle().prove(ledger.latest_epoch_hash()?, prover_address, rng.random(), None)
+        };
+
+        // The first V25 block commits the solution that the previous block accepted, and a new one.
+        // Only the new one is aborted.
+        let aborted_solution = sample_solution(rng)?;
+        let block = next_block(vec![accepted_solution, aborted_solution], rng)?;
+        assert_eq!(block.height(), v25_height);
+        assert!(block.solutions().is_none());
+        assert_eq!(block.aborted_solution_ids(), &vec![aborted_solution.id()]);
+
+        // The next block commits the solution that the previous block aborted, and a new one.
+        // Only the new one is aborted.
+        let solution = sample_solution(rng)?;
+        let block = next_block(vec![aborted_solution, solution], rng)?;
+        assert_eq!(block.height(), v25_height + 1);
+        assert!(block.solutions().is_none());
+        assert_eq!(block.aborted_solution_ids(), &vec![solution.id()]);
+
+        // A block whose subdag has no new solution aborts none.
+        let block = next_block(vec![accepted_solution, aborted_solution, solution], rng)?;
+        assert!(block.solutions().is_none());
+        assert!(block.aborted_solution_ids().is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_v25_block_with_solutions_is_rejected() -> Result<()> {
+        let rng = &mut TestRng::default();
+        // Advance to the last block before V25.
+        let (mut builder, ledger, prover_address, v25_height) = advance_to_before_v25(1, rng)?;
+
+        // Construct the first V25 block, with a valid solution in its subdag.
+        let previous_block = ledger.latest_block();
+        let solution = sample_valid_solution(&ledger, prover_address, rng)?;
+        let (subdag, transmissions, leader_certificate) = builder
+            .build_quorum_subdag_and_transmissions_for_next_block(
+                GenerateBlockOptions { solutions: vec![solution], ..Default::default() },
+                rng,
+            )?;
+        let block = ledger.prepare_advance_to_next_quorum_block(subdag.clone(), transmissions, rng)?;
+        assert_eq!(block.height(), v25_height);
+        assert_eq!(block.aborted_solution_ids(), &vec![solution.id()]);
+
+        // Returns a variant of the block with the given header and solutions, and no aborted solution IDs.
+        let forge_block = |header, solutions| {
+            Block::new_quorum(
+                block.previous_hash(),
+                header,
+                subdag.clone(),
+                block.ratifications().clone(),
+                solutions,
+                vec![],
+                block.transactions().clone(),
+                block.aborted_transaction_ids().clone(),
+            )
+        };
+
+        // Forge a variant of the block that accepts the solution, with a header consistent with it.
+        let solutions = PuzzleSolutions::new(vec![solution])?;
+        let (
+            coinbase_target,
+            proof_target,
+            cumulative_proof_target,
+            cumulative_weight,
+            last_coinbase_target,
+            last_coinbase_timestamp,
+        ) = to_next_targets::<CurrentNetwork>(
+            ConsensusVersion::V25,
+            previous_block.cumulative_proof_target(),
+            ledger.puzzle().get_combined_proof_target(&solutions)?,
+            previous_block.coinbase_target(),
+            previous_block.cumulative_weight(),
+            previous_block.last_coinbase_target(),
+            previous_block.last_coinbase_timestamp(),
+            block.timestamp(),
+        )?;
+        let metadata = Metadata::new(
+            CurrentNetwork::ID,
+            block.round(),
+            block.height(),
+            cumulative_weight,
+            cumulative_proof_target,
+            coinbase_target,
+            proof_target,
+            last_coinbase_target,
+            last_coinbase_timestamp,
+            block.timestamp(),
+        )?;
+        let header = Header::from(
+            block.header().previous_state_root(),
+            block.header().transactions_root(),
+            block.header().finalize_root(),
+            block.header().ratifications_root(),
+            solutions.to_accumulator_point()?,
+            block.header().subdag_root(),
+            block.header().commitments_root(),
+            metadata,
+        )?;
+        let block_with_solutions = forge_block(header, Solutions::from(Some(solutions)))?;
+        // The ledger rejects it before speculating on it.
+        let pending_block = ledger.check_block_subdag(block_with_solutions.clone(), &[])?;
+        let error = ledger.check_block_content(pending_block, rng).unwrap_err();
+        assert!(
+            matches!(error, CheckBlockError::SolutionsAfterPuzzleRetirement { height } if height == v25_height),
+            "{error}"
+        );
+        let error = ledger.check_next_block(&block_with_solutions, rng).unwrap_err();
+        assert!(error.to_string().contains("SolutionsAfterPuzzleRetirement"), "{error}");
+        // `Block::verify` rejects it as well, for callers that do not go through the ledger.
+        let committee_lookback = ledger.get_committee_lookback_for_round(block.round())?.unwrap();
+        let previous_committee_lookback = ledger.get_committee_lookback_for_round(block.round() - 1)?.unwrap();
+        let error = block_with_solutions
+            .verify(
+                &previous_block,
+                ledger.latest_state_root(),
+                block.header().commitments_root(),
+                &previous_committee_lookback,
+                &committee_lookback,
+                ledger.puzzle(),
+                ledger.latest_epoch_hash()?,
+                block.timestamp(),
+                vec![],
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("the prover puzzle is retired"), "{error}");
+
+        // Forge a variant of the block that omits the solution from the aborted solution IDs.
+        let block_without_aborted_solution = forge_block(*block.header(), block.solutions().clone())?;
+        let error = ledger.check_next_block(&block_without_aborted_solution, rng).unwrap_err();
+        assert!(error.to_string().contains("PreviousSolutionNotFound"), "{error}");
+
+        // The block itself is valid.
+        ledger.check_next_block(&block, rng)?;
+        ledger.advance_to_next_block(&block)?;
+        builder.apply_prepared_quorum_block(&block, leader_certificate)?;
+
+        Ok(())
+    }
 }
 
 /// Tests multiple attacks where the subDAG of a block is invalid
@@ -3983,6 +4660,7 @@ mod check_block_errors {
             header.ratifications_root(),
             header.solutions_root(),
             header.subdag_root(),
+            header.commitments_root(),
             metadata,
         )
         .unwrap();
@@ -4035,6 +4713,7 @@ mod check_block_errors {
             header.ratifications_root(),
             header.solutions_root(),
             subdag.to_subdag_root().unwrap(),
+            header.commitments_root(),
             *header.metadata(),
         )
         .unwrap();

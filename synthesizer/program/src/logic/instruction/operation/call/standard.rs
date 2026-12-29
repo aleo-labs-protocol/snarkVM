@@ -157,6 +157,12 @@ impl<N: Network> Call<N> {
         false
     }
 
+    /// Returns `true` if the instruction contains an array type with a size that exceeds the given maximum.
+    #[inline]
+    pub fn exceeds_max_array_size(&self, _max_array_size: u32) -> bool {
+        false
+    }
+
     /// Returns `true` if the instruction is a function call.
     #[inline]
     pub fn is_function_call(&self, stack: &impl StackTrait<N>) -> Result<bool> {
@@ -218,12 +224,14 @@ impl<N: Network> Call<N> {
         // resource-typed targets). Views are leaves — their bodies reject `is_call` at
         // construction — so this never recurses through `Command::finalize` back into another
         // view call.
+        // The view's stores count against the caller's finalize register budget.
+        let stored_bits = caller_registers.stored_bits();
         let outputs = match &self.operator {
             CallOperator::Locator(locator) => {
                 let external_stack = stack.get_external_stack(locator.program_id())?;
-                external_stack.evaluate_view(state, store, locator.resource(), inputs)?
+                external_stack.evaluate_view(state, store, locator.resource(), inputs, stored_bits)?
             }
-            CallOperator::Resource(name) => stack.evaluate_view(state, store, name, inputs)?,
+            CallOperator::Resource(name) => stack.evaluate_view(state, store, name, inputs, stored_bits)?,
         };
 
         // Type-check at deploy time guarantees this match, but we sanity-check at runtime too.

@@ -32,6 +32,7 @@ impl<N: Network> Header<N> {
         let ratifications_root = ratifications.to_ratifications_root()?;
         let solutions_root = Field::zero();
         let subdag_root = Field::zero();
+        let commitments_root = None;
         let metadata = Metadata::genesis()?;
 
         // Return the genesis block header.
@@ -42,6 +43,7 @@ impl<N: Network> Header<N> {
             ratifications_root,
             solutions_root,
             subdag_root,
+            commitments_root,
             metadata,
         )
     }
@@ -61,6 +63,7 @@ impl<N: Network> Header<N> {
         ensure!(self.ratifications_root != Field::zero(), "Invalid ratifications root");
         ensure!(self.solutions_root == Field::zero(), "Invalid solutions root");
         ensure!(self.subdag_root == Field::zero(), "Invalid subdag root");
+        ensure!(self.commitments_root.is_none(), "Invalid commitments root");
 
         Ok(true)
     }
@@ -94,6 +97,27 @@ mod tests {
         let genesis_header = crate::header::test_helpers::sample_block_header(rng);
         // Ensure the size of the genesis block header is correct.
         assert_eq!(expected_size, genesis_header.to_bytes_le().unwrap().len());
+    }
+
+    #[test]
+    fn test_header_size_with_commitments_root() {
+        let rng = &mut TestRng::default();
+
+        // A version 2 header is one field larger than a version 1 header.
+        let expected_size = get_expected_size::<CurrentNetwork>() + Field::<CurrentNetwork>::size_in_bytes();
+        let header = crate::header::test_helpers::sample_block_header_v2(rng);
+        assert_eq!(expected_size, header.to_bytes_le().unwrap().len());
+    }
+
+    #[test]
+    fn test_genesis_header_with_commitments_root_is_rejected() {
+        let rng = &mut TestRng::default();
+
+        let header = crate::header::test_helpers::sample_block_header(rng);
+        assert!(header.commitments_root().is_none());
+        let commitments_root = Some(Field::rand(rng));
+        let error = crate::header::test_helpers::with_commitments_root(&header, commitments_root).unwrap_err();
+        assert!(format!("{error:#}").contains("Invalid commitments root"), "{error:#}");
     }
 
     #[test]

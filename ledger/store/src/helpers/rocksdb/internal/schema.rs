@@ -22,9 +22,9 @@
 //! [`StorageVersion::V0`], and so is a new database. A database is stamped with a later version only
 //! when it first needs it, so until then the builds that know only the earlier version can open it.
 
-use super::{MapID, MetadataMap, PREFIX_LEN};
+use super::{BlockMap, MapID, MetadataMap, PREFIX_LEN, ProgramMap};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail, ensure};
 
 /// The on-disk schema versions a ledger can be at.
 ///
@@ -40,10 +40,18 @@ pub enum StorageVersion {
     /// never pruned. `V0` builds refuse this version; builds from before the version record open a
     /// pruned store without noticing.
     V1 = 1,
+    /// Program history ranges use a separate prefix from block metadata. Older builds must not
+    /// write history ranges into the block metadata map.
+    V2 = 2,
+    /// The fee map may hold a fee that a signature authorizes, and the transaction maps may hold a
+    /// signed execution. A database is stamped `V3` before it stores the first of either. Older
+    /// builds read the authorization of a fee as an optional proof, and would fail on a signature.
+    /// They do not know the type of a signed execution.
+    V3 = 3,
 }
 
 /// The newest storage schema version this build understands.
-pub const STORAGE_VERSION: StorageVersion = StorageVersion::V1;
+pub const STORAGE_VERSION: StorageVersion = StorageVersion::V3;
 
 /// The well-known keys of the storage metadata map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,7 +59,11 @@ pub const STORAGE_VERSION: StorageVersion = StorageVersion::V1;
 pub(crate) enum MetadataKey {
     /// The database's [`StorageVersion`], as a little-endian `u32`.
     StorageVersion = 0,
+    /// Program history configuration and its last indexed height.
+    ProgramHistory = 1,
 }
+
+const _: () = assert!(MetadataKey::ProgramHistory as u8 == crate::program::HISTORY_METADATA_KEY);
 
 impl StorageVersion {
     /// Decodes a version this build knows how to open.
@@ -59,6 +71,8 @@ impl StorageVersion {
         match version {
             0 => Ok(Self::V0),
             1 => Ok(Self::V1),
+            2 => Ok(Self::V2),
+            3 => Ok(Self::V3),
             version => bail!("Unknown storage schema version {version}"),
         }
     }
@@ -78,7 +92,7 @@ pub(crate) fn map_prefix(network_id: u16, map_id: MapID) -> [u8; PREFIX_LEN] {
 }
 
 /// Returns the raw database key for a metadata entry.
-fn metadata_key(network_id: u16, key: MetadataKey) -> Vec<u8> {
+pub(super) fn metadata_key(network_id: u16, key: MetadataKey) -> Vec<u8> {
     let mut raw = map_prefix(network_id, MapID::Metadata(MetadataMap::Metadata)).to_vec();
     raw.push(key as u8);
     raw
@@ -116,16 +130,60 @@ pub(crate) fn set_storage_version(database: &rocksdb::DB, network_id: u16, versi
     Ok(database.put(metadata_key(network_id, MetadataKey::StorageVersion), version.to_bytes())?)
 }
 
-/// Checks the version of `database` and stamps a database that has none.
-///
-/// A version newer than this build is an error. `V0` is written when the record is absent, which
-/// is the state of every database created before the record existed and of a database this build
-/// has just created.
-pub(crate) fn migrate_storage(database: &rocksdb::DB, network_id: u16) -> Result<()> {
-    get_storage_version(database, network_id)?;
-    // The stamp is `V0`, matching the implicit version of an absent record, so a second open
-    // observes the same version.
-    if database.get(metadata_key(network_id, MetadataKey::StorageVersion))?.is_none() {
+/// Checks the storage version and moves legacy program history ranges in bounded atomic batches.
+/// A secondary refuses pending migrations. A primary stamps an unversioned database with `V0`.
+pub(crate) fn migrate_storage(database: &rocksdb::DB, network_id: u16, read_only: bool) -> Result<()> {
+    let mut version = get_storage_version(database, network_id)?;
+    let legacy_prefix = map_prefix(network_id, MapID::Block(BlockMap::Metadata));
+    let history_prefix = map_prefix(network_id, MapID::Program(ProgramMap::ProgramHistory));
+    let mut iter = database.raw_iterator();
+    iter.seek(legacy_prefix);
+    let mut batch = rocksdb::WriteBatch::default();
+    let mut rows = 0;
+    let mut bytes = 0usize;
+    while iter.valid() {
+        let (key, value) = iter.item().ok_or_else(|| anyhow!("Missing storage migration entry"))?;
+        if !key.starts_with(&legacy_prefix) {
+            break;
+        }
+        // Block metadata keys are enum discriminants. History range keys also contain a program ID
+        // and a block height, so they cannot have the same length.
+        if key.len() == PREFIX_LEN + std::mem::size_of::<u32>() {
+            iter.next();
+            continue;
+        }
+        ensure!(key.len() > PREFIX_LEN + std::mem::size_of::<u32>(), "Malformed legacy program history range key");
+        if read_only {
+            return Err(crate::IncompatibleStore(
+                "Program history migration requires opening this ledger as a primary instance".into(),
+            )
+            .into());
+        }
+        // The version is durable before a range moves, so older writers cannot reopen a partial migration.
+        if version < StorageVersion::V2 {
+            raise_storage_version(database, network_id, StorageVersion::V2)?;
+            version = StorageVersion::V2;
+        }
+        let row_bytes = key.len().saturating_mul(2).saturating_add(value.len());
+        if rows > 0 && (rows == 1024 || bytes.saturating_add(row_bytes) > 8 * 1024 * 1024) {
+            database.write(std::mem::take(&mut batch))?;
+            rows = 0;
+            bytes = 0;
+        }
+        let mut destination = Vec::with_capacity(key.len());
+        destination.extend_from_slice(&history_prefix);
+        destination.extend_from_slice(&key[PREFIX_LEN..]);
+        batch.put(destination, value);
+        batch.delete(key);
+        rows += 1;
+        bytes = bytes.saturating_add(row_bytes);
+        iter.next();
+    }
+    iter.status()?;
+    if !batch.is_empty() {
+        database.write(batch)?;
+    }
+    if !read_only && database.get(metadata_key(network_id, MetadataKey::StorageVersion))?.is_none() {
         set_storage_version(database, network_id, StorageVersion::V0)?;
     }
     Ok(())
@@ -168,7 +226,7 @@ mod tests {
         assert_eq!(raw_version(&db, NETWORK_ID), 1u32.to_le_bytes());
         // Neither a lower version nor a later open lowers it.
         raise_storage_version(&db, NETWORK_ID, StorageVersion::V0).unwrap();
-        migrate_storage(&db, NETWORK_ID).unwrap();
+        migrate_storage(&db, NETWORK_ID, false).unwrap();
         assert_eq!(get_storage_version(&db, NETWORK_ID).unwrap(), StorageVersion::V1);
     }
 
@@ -198,13 +256,90 @@ mod tests {
         assert_eq!(version(), 1u32.to_le_bytes());
     }
 
+    /// Ensures a fee store is stamped `V3` when it first stores a fee that a signature authorizes, and
+    /// not when it stores a fee that a proof authorizes.
+    #[test]
+    fn test_only_a_signed_fee_stamps_v3() {
+        use crate::{
+            FeeStorage,
+            TransitionStore,
+            helpers::rocksdb::{FeeDB, TransitionDB},
+        };
+        use snarkvm_ledger_block::Transaction;
+        type CurrentNetwork = console::network::MainnetV0;
+        const ID: u16 = <CurrentNetwork as console::network::Network>::ID;
+
+        let rng = &mut console::prelude::TestRng::default();
+        let storage = StorageMode::new_test(Some(std::sync::Arc::new(tempfile::tempdir().unwrap())));
+        let open = || {
+            let transition_store = TransitionStore::<CurrentNetwork, TransitionDB<_>>::open(storage.clone()).unwrap();
+            FeeDB::open(transition_store).unwrap()
+        };
+        let version = || raw_version(&RocksDB::open(ID, storage.clone()).unwrap(), ID);
+        let fee_of = |transaction| match transaction {
+            Transaction::Fee(id, fee) => (id, fee),
+            _ => unreachable!("Invalid transaction type - expected a fee transaction"),
+        };
+
+        let fee_store = open();
+        assert_eq!(version(), 0u32.to_le_bytes());
+
+        let (proof_id, proof_fee) = fee_of(snarkvm_ledger_test_helpers::sample_fee_public_transaction(rng));
+        fee_store.insert(proof_id, &proof_fee).unwrap();
+        assert_eq!(version(), 0u32.to_le_bytes());
+
+        let (signed_id, signed_fee) = fee_of(snarkvm_ledger_test_helpers::sample_fee_public_signature_transaction(rng));
+        fee_store.insert(signed_id, &signed_fee).unwrap();
+        assert_eq!(version(), 3u32.to_le_bytes());
+        drop(fee_store);
+
+        // The stamped store opens again, and holds both fees.
+        let fee_store = open();
+        assert_eq!(version(), 3u32.to_le_bytes());
+        assert_eq!(fee_store.get_fee(&proof_id).unwrap(), Some(proof_fee));
+        assert_eq!(fee_store.get_fee(&signed_id).unwrap(), Some(signed_fee));
+    }
+
+    /// Ensures a transaction store is stamped `V3` when it first stores a signed execution.
+    #[test]
+    fn test_a_signed_execution_stamps_v3() {
+        use crate::{
+            TransactionStore,
+            TransitionStore,
+            helpers::rocksdb::{TransactionDB, TransitionDB},
+        };
+        type CurrentNetwork = console::network::MainnetV0;
+        const ID: u16 = <CurrentNetwork as console::network::Network>::ID;
+
+        let rng = &mut console::prelude::TestRng::default();
+        let storage = StorageMode::new_test(Some(std::sync::Arc::new(tempfile::tempdir().unwrap())));
+        let open = || {
+            let transition_store = TransitionStore::<CurrentNetwork, TransitionDB<_>>::open(storage.clone()).unwrap();
+            TransactionStore::<_, TransactionDB<_>>::open(transition_store).unwrap()
+        };
+        let version = || raw_version(&RocksDB::open(ID, storage.clone()).unwrap(), ID);
+
+        let transaction_store = open();
+        assert_eq!(version(), 0u32.to_le_bytes());
+
+        let signed_execution = snarkvm_ledger_test_helpers::sample_signed_execution_transaction(rng);
+        transaction_store.insert(&signed_execution).unwrap();
+        assert_eq!(version(), 3u32.to_le_bytes());
+        drop(transaction_store);
+
+        // The stamped store opens again, and holds the signed execution.
+        let transaction_store = open();
+        assert_eq!(version(), 3u32.to_le_bytes());
+        assert_eq!(transaction_store.get_transaction(&signed_execution.id()).unwrap(), Some(signed_execution));
+    }
+
     /// A build that predates `V1` takes this path on a `V1` store: the version is newer than it knows.
     #[test]
     fn test_newer_version_is_refused() {
         let db = RocksDB::open(NETWORK_ID, StorageMode::new_test(None)).unwrap();
         let newer = STORAGE_VERSION as u32 + 1;
         db.put(metadata_key(NETWORK_ID, MetadataKey::StorageVersion), newer.to_le_bytes()).unwrap();
-        let error = migrate_storage(&db, NETWORK_ID).unwrap_err();
+        let error = migrate_storage(&db, NETWORK_ID, false).unwrap_err();
         assert!(error.is::<crate::IncompatibleStore>(), "{error}");
         assert!(error.to_string().contains("newer version"), "{error}");
         // A secondary instance only reads the version, and refuses it the same way.
@@ -236,11 +371,176 @@ mod tests {
     }
 
     #[test]
+    fn test_delete_mapping_history_keeps_ledger_state() -> Result<()> {
+        let db = RocksDB::open(NETWORK_ID, StorageMode::new_test(None))?;
+        let mut history = Vec::with_capacity(6);
+        for map in [
+            ProgramMap::MappingUpdate,
+            ProgramMap::MappingUpdateHeights,
+            ProgramMap::StakingRewards,
+            ProgramMap::ProgramHistory,
+            ProgramMap::MappingHistory,
+            ProgramMap::KeyHistory,
+        ] {
+            let mut key = map_prefix(NETWORK_ID, MapID::Program(map)).to_vec();
+            key.push(1);
+            db.put(&key, b"history")?;
+            history.push(key);
+        }
+        let history_metadata = metadata_key(NETWORK_ID, MetadataKey::ProgramHistory);
+        db.put(&history_metadata, b"history")?;
+        let mut kept = map_prefix(NETWORK_ID, MapID::Program(ProgramMap::ProgramID)).to_vec();
+        kept.push(1);
+        db.put(&kept, b"program")?;
+        let mut kept_value = map_prefix(NETWORK_ID, MapID::Program(ProgramMap::KeyValueID)).to_vec();
+        kept_value.push(1);
+        db.put(&kept_value, b"value")?;
+
+        db.delete_mapping_history()?;
+        for key in &history {
+            assert!(db.get(key)?.is_none(), "{key:?}");
+        }
+        assert!(db.get(&history_metadata)?.is_none());
+        assert_eq!(db.get(&kept)?.as_deref(), Some(&b"program"[..]));
+        assert_eq!(db.get(&kept_value)?.as_deref(), Some(&b"value"[..]));
+        assert!(db.get(metadata_key(NETWORK_ID, MetadataKey::StorageVersion))?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn test_program_history_range_prefix_migration() -> Result<()> {
+        use crate::{FinalizeStore, helpers::rocksdb::FinalizeDB};
+        type CurrentNetwork = console::network::MainnetV0;
+        let storage = StorageMode::new_test(None);
+        let db = RocksDB::open(NETWORK_ID, storage.clone())?;
+        let program = "history.aleo".parse::<console::program::ProgramID<CurrentNetwork>>()?;
+        let mut watermark = vec![0, 0, 78, 0];
+        watermark.extend_from_slice(&0u32.to_le_bytes());
+        db.put(&watermark, b"watermark")?;
+        for height in 0u32..1025 {
+            let mut key = vec![0, 0, 78, 0];
+            key.extend_from_slice(&bincode::serialize(&(program, height.to_be_bytes()))?);
+            db.put(key, height.to_le_bytes())?;
+        }
+        let mapping = "account".parse::<console::program::Identifier<CurrentNetwork>>()?;
+        let key = "1u64".parse::<console::program::Plaintext<CurrentNetwork>>()?;
+        let value = "7u64".parse::<console::program::Value<CurrentNetwork>>()?;
+        let mut mapping_key = vec![0, 0, 79, 0];
+        mapping_key.extend_from_slice(&bincode::serialize(&(
+            program,
+            0u32.to_be_bytes(),
+            mapping,
+            0u32.to_be_bytes(),
+        ))?);
+        let mut value_key = vec![0, 0, 80, 0];
+        value_key.extend_from_slice(&bincode::serialize(&(
+            program,
+            0u32.to_be_bytes(),
+            mapping,
+            &key,
+            0u32.to_be_bytes(),
+        ))?);
+        let serialized_value = bincode::serialize(&Some(&value))?;
+        db.put(&mapping_key, bincode::serialize(&true)?)?;
+        db.put(&value_key, &serialized_value)?;
+
+        migrate_storage(&db, NETWORK_ID, false)?;
+
+        for height in 0u32..1025 {
+            let suffix = bincode::serialize(&(program, height.to_be_bytes()))?;
+            let mut old_key = vec![0, 0, 78, 0];
+            old_key.extend_from_slice(&suffix);
+            let mut new_key = vec![0, 0, 81, 0];
+            new_key.extend_from_slice(&suffix);
+            assert_eq!(db.get(new_key)?.as_deref(), Some(height.to_le_bytes().as_slice()));
+            assert!(db.get(old_key)?.is_none());
+        }
+        let store = FinalizeStore::<CurrentNetwork, FinalizeDB<_>>::open(storage)?;
+        assert_eq!(store.get_program_history_range(&program, 1024)?, Some((1024, 1024)));
+        assert_eq!(store.get_value_at_height(program, mapping, &key, 0)?, Some(value));
+        assert_eq!(db.get(&watermark)?.as_deref(), Some(b"watermark".as_slice()));
+        assert_eq!(db.get(&mapping_key)?.as_deref(), Some([1u8].as_slice()));
+        assert_eq!(db.get(&value_key)?.as_deref(), Some(serialized_value.as_slice()));
+        migrate_storage(&db, NETWORK_ID, false)?;
+        db.delete_mapping_history()?;
+        assert_eq!(db.get(&watermark)?.as_deref(), Some(b"watermark".as_slice()));
+        assert!(db.get(&mapping_key)?.is_none());
+        assert!(db.get(&value_key)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_program_history_migration_resumes() -> Result<()> {
+        let db = RocksDB::open(NETWORK_ID, StorageMode::new_test(None))?;
+        let program = "history.aleo".parse::<console::program::ProgramID<console::network::MainnetV0>>()?;
+        let suffix = bincode::serialize(&(program, 10u32.to_be_bytes()))?;
+        let mut source = vec![0, 0, 78, 0];
+        source.extend_from_slice(&suffix);
+        let mut destination = vec![0, 0, 81, 0];
+        destination.extend_from_slice(&suffix);
+        let mut completed = vec![0, 0, 81, 0];
+        completed.extend_from_slice(&bincode::serialize(&(program, 0u32.to_be_bytes()))?);
+        db.put(&source, 11u32.to_le_bytes())?;
+        db.put(&completed, 7u32.to_le_bytes())?;
+        db.put(metadata_key(NETWORK_ID, MetadataKey::StorageVersion), 2u32.to_le_bytes())?;
+
+        migrate_storage(&db, NETWORK_ID, false)?;
+
+        assert!(db.get(&source)?.is_none());
+        assert_eq!(db.get(destination)?.as_deref(), Some(11u32.to_le_bytes().as_slice()));
+        assert_eq!(db.get(completed)?.as_deref(), Some(7u32.to_le_bytes().as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn test_program_history_secondary_requires_migration() -> Result<()> {
+        let db = RocksDB::open(NETWORK_ID, StorageMode::new_test(None))?;
+        let program = "history.aleo".parse::<console::program::ProgramID<console::network::MainnetV0>>()?;
+        let mut key = vec![0, 0, 78, 0];
+        key.extend_from_slice(&bincode::serialize(&(program, 0u32.to_be_bytes()))?);
+        db.put(&key, 7u32.to_le_bytes())?;
+        let error = migrate_storage(&db, NETWORK_ID, true)
+            .err()
+            .ok_or_else(|| anyhow!("Accepted a secondary with unmigrated program history"))?;
+        assert!(error.is::<crate::IncompatibleStore>(), "{error}");
+        assert_eq!(raw_version(&db, NETWORK_ID), 0u32.to_le_bytes());
+        assert_eq!(db.get(&key)?.as_deref(), Some(7u32.to_le_bytes().as_slice()));
+        migrate_storage(&db, NETWORK_ID, false)?;
+        migrate_storage(&db, NETWORK_ID, true)?;
+        assert!(db.get(&key)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_program_history_writers_stamp_version() -> Result<()> {
+        use crate::{FinalizeStore, helpers::rocksdb::FinalizeDB};
+        type CurrentNetwork = console::network::MainnetV0;
+        for baseline in [true, false] {
+            let storage = StorageMode::new_test(None);
+            let store = FinalizeStore::<CurrentNetwork, FinalizeDB<_>>::open(storage.clone())?;
+            let db = RocksDB::open(NETWORK_ID, storage)?;
+            store.prepare_history_baseline(0)?;
+            store.prepare_history_baseline(0)?;
+            assert_eq!(raw_version(&db, NETWORK_ID), 0u32.to_le_bytes());
+            store.set_archival(true);
+            if baseline {
+                store.prepare_history_baseline(0)?;
+            } else {
+                store.start_atomic();
+                store.record_program_history(0)?;
+                store.finish_atomic()?;
+            }
+            assert_eq!(raw_version(&db, NETWORK_ID), 2u32.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_absent_version_is_v0() {
         let db = RocksDB::open(NETWORK_ID, StorageMode::new_test(None)).unwrap();
         db.delete(metadata_key(NETWORK_ID, MetadataKey::StorageVersion)).unwrap();
         assert_eq!(get_storage_version(&db, NETWORK_ID).unwrap(), StorageVersion::V0);
-        migrate_storage(&db, NETWORK_ID).unwrap();
+        migrate_storage(&db, NETWORK_ID, false).unwrap();
         assert_eq!(get_storage_version(&db, NETWORK_ID).unwrap(), StorageVersion::V0);
         assert_eq!(raw_version(&db, NETWORK_ID), 0u32.to_le_bytes());
     }

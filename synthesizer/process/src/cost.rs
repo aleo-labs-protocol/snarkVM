@@ -25,8 +25,17 @@ use console::{
 };
 use indexmap::IndexMap;
 use snarkvm_algorithms::snark::varuna::VarunaVersion;
-use snarkvm_ledger_block::{Deployment, Execution, Transaction};
-use snarkvm_synthesizer_program::{CallDynamic, CastType, Command, GetRecordDynamic, Instruction, Operand};
+use snarkvm_ledger_block::{Deployment, Execution, SignedFunction, Transaction};
+use snarkvm_synthesizer_program::{
+    CallDynamic,
+    CastType,
+    Command,
+    GetRecordDynamic,
+    Instruction,
+    Operand,
+    SignatureVerify,
+    SignatureVerifyVariant,
+};
 use snarkvm_synthesizer_snark::proof_size;
 
 pub type MinimumCost = u64;
@@ -232,8 +241,23 @@ pub fn transaction_compute_spend_in_microcredits<N: Network>(
             let (_, cost_details) = execution_cost(process, execution, consensus_version)?;
             Ok(execute_compute_cost_in_microcredits(cost_details, consensus_version))
         }
+        Transaction::SignedExecution(_, signed) => {
+            Ok(signed_execution_compute_spend_in_microcredits(signed.body.call.function()?))
+        }
         Transaction::Fee(id, _) => bail!("Fee transaction '{id}' does not have deployment or execution spend"),
     }
+}
+
+/// Returns the compute spend for a signed execution of `function` in microcredits.
+/// Like the compute spend of an execution, this limits the single-threaded compute of a transaction, a batch
+/// and a block. This does NOT represent the fee of a signed execution, which is
+/// `SignedExecutionBody::minimum_base_fee`. The spend is `SignedFunction::compute_charge`, the part of that fee
+/// that pays for it.
+///
+/// A signed execution runs the finalize scope of the function that it calls. The charge is the finalize cost
+/// of that scope, so the spend equals the compute spend of an execution of one transition of that function.
+pub fn signed_execution_compute_spend_in_microcredits(function: SignedFunction) -> u64 {
+    function.compute_charge()
 }
 
 /// Returns the minimum cost in microcredits to publish the given deployment (V5).
@@ -330,26 +354,8 @@ fn inner_deployment_cost_v3_v5<N: Network>(
     deployment: &Deployment<N>,
     consensus_version: Option<ConsensusVersion>,
 ) -> Result<(MinimumCost, DeployCostDetails)> {
-    // Determine the number of bytes in the deployment.
-    let size_in_bytes = deployment.size_in_bytes()?;
-    // Retrieve the program ID.
-    let program_id = deployment.program_id();
-    // Determine the number of characters in the program ID.
-    let num_characters = u32::try_from(program_id.name().to_string().len())?;
-    // Compute the number of combined variables in the program.
-    let num_combined_variables = deployment.num_combined_variables()?;
-    // Compute the number of combined constraints in the program.
-    let num_combined_constraints = deployment.num_combined_constraints()?;
-
-    // Compute the storage cost in microcredits, with a quadratic penalty above 512 kB.
-    let storage_cost = deployment_storage_cost::<N>(size_in_bytes)?;
-
-    // Compute the synthesis cost in microcredits.
-    // Note: The circuit sizes are the ones the verifying keys claim, and a caller may price a deployment
-    // before they are checked against the deployment limits, so the product saturates.
-    let synthesis_cost =
-        num_combined_variables.saturating_add(num_combined_constraints).saturating_mul(N::SYNTHESIS_FEE_MULTIPLIER)
-            / N::ARC_0005_COMPUTE_DISCOUNT;
+    // Compute the storage, synthesis and namespace costs in microcredits.
+    let (storage_cost, synthesis_cost, namespace_cost) = deployment_cost_terms_v3_and_v5(deployment)?;
 
     // Compute a Stack for the deployment.
     let stack = Stack::new(process, deployment.program())?;
@@ -381,12 +387,6 @@ fn inner_deployment_cost_v3_v5<N: Network>(
         );
     }
 
-    // Compute the namespace cost in microcredits: 10^(10 - num_characters) * 1e6
-    let namespace_cost = 10u64
-        .checked_pow(10u32.saturating_sub(num_characters))
-        .ok_or(anyhow!("The namespace cost computation overflowed for a deployment"))?
-        .saturating_mul(1_000_000); // 1 microcredit = 1e-6 credits.
-
     // Compute the minimum cost in microcredits.
     let minimum_cost = storage_cost
         .checked_add(synthesis_cost)
@@ -395,6 +395,49 @@ fn inner_deployment_cost_v3_v5<N: Network>(
         .ok_or(anyhow!("The total cost computation overflowed for a deployment"))?;
 
     Ok((minimum_cost, (storage_cost, synthesis_cost, constructor_cost, namespace_cost)))
+}
+
+/// Returns the `(storage, synthesis, namespace)` costs in microcredits of a deployment, as priced by
+/// deployment costs V3 and V5. These are the terms that need no stack: each comes from the deployment's
+/// bytes, the circuit sizes recorded in its verifying keys, or its program name.
+fn deployment_cost_terms_v3_and_v5<N: Network>(deployment: &Deployment<N>) -> Result<(u64, u64, u64)> {
+    deployment_cost_terms_from_sizes(
+        deployment.size_in_bytes()?,
+        deployment.program_id(),
+        deployment.num_combined_variables()?,
+        deployment.num_combined_constraints()?,
+    )
+}
+
+/// Returns the `(storage, synthesis, namespace)` costs of `deployment_cost_terms_v3_and_v5`, from the
+/// deployment's size in bytes, its program ID, and its combined circuit sizes.
+fn deployment_cost_terms_from_sizes<N: Network>(
+    size_in_bytes: u64,
+    program_id: &ProgramID<N>,
+    num_combined_variables: u64,
+    num_combined_constraints: u64,
+) -> Result<(u64, u64, u64)> {
+    // Determine the number of characters in the program ID.
+    let num_characters = u32::try_from(program_id.name().to_string().len())?;
+
+    // Compute the storage cost in microcredits, with a quadratic penalty above 512 kB.
+    let storage_cost = deployment_storage_cost::<N>(size_in_bytes)?;
+
+    // Compute the synthesis cost in microcredits.
+    // Note: The circuit sizes are the ones the verifying keys claim, and a caller may price a deployment
+    // before they are checked against the deployment limits, so the product saturates.
+    let synthesis_cost =
+        num_combined_variables.saturating_add(num_combined_constraints).saturating_mul(N::SYNTHESIS_FEE_MULTIPLIER)
+            / N::ARC_0005_COMPUTE_DISCOUNT;
+
+    // Compute the namespace cost in microcredits: 10^(10 - num_characters) * 1e6
+    // Note: the exponent is at most 10, so `checked_pow` cannot fail.
+    let namespace_cost = 10u64
+        .checked_pow(10u32.saturating_sub(num_characters))
+        .ok_or(anyhow!("The namespace cost computation overflowed for a deployment"))?
+        .saturating_mul(1_000_000); // 1 microcredit = 1e-6 credits.
+
+    Ok((storage_cost, synthesis_cost, namespace_cost))
 }
 
 /// Returns the minimum cost in microcredits to publish the given deployment (V3).
@@ -650,6 +693,40 @@ fn deployment_storage_cost<N: Network>(size_in_bytes: u64) -> Result<u64> {
     }
 }
 
+/// Returns the **frozen minimum** in microcredits for a deployment that is frozen by the
+/// deployment freeze: the storage, synthesis and namespace terms of the deployment cost.
+///
+/// The constructor term is left out, because computing it builds the program's stack, and a
+/// frozen deployment must be handled without touching its program. The function-finalize and view
+/// bounds that `deployment_cost` checks are left out for the same reason. Every term here comes
+/// from the deployment's bytes, the circuit sizes recorded in its verifying keys, and its name.
+///
+/// The synthesis term uses the circuit sizes that the verifying keys claim. A frozen deployment's
+/// verifying keys are never verified, so those sizes are unchecked, and the floor this guarantees
+/// is the storage and namespace terms. Sizes whose synthesis term overflows `u64` return an error.
+///
+/// The terms are those of `inner_deployment_cost_v3_v5`, which prices deployments from `V22`. The
+/// freeze is enforced only from a later version, so no other cost version is needed.
+pub fn frozen_deployment_minimum_cost<N: Network>(deployment: &Deployment<N>) -> Result<u64> {
+    let num_combined_variables = deployment.num_combined_variables()?;
+    let num_combined_constraints = deployment.num_combined_constraints()?;
+    // The synthesis term saturates, so reject sizes whose product overflows before pricing them.
+    num_combined_variables
+        .saturating_add(num_combined_constraints)
+        .checked_mul(N::SYNTHESIS_FEE_MULTIPLIER)
+        .ok_or(anyhow!("The synthesis cost computation overflowed for a frozen deployment"))?;
+    let (storage_cost, synthesis_cost, namespace_cost) = deployment_cost_terms_from_sizes(
+        deployment.size_in_bytes()?,
+        deployment.program_id(),
+        num_combined_variables,
+        num_combined_constraints,
+    )?;
+    storage_cost
+        .checked_add(synthesis_cost)
+        .and_then(|x| x.checked_add(namespace_cost))
+        .ok_or(anyhow!("The frozen minimum cost computation overflowed for a deployment"))
+}
+
 // Finalize costs for compute heavy operations, derived as:
 // `BASE_COST + (PER_BYTE_COST * SIZE_IN_BYTES)`.
 
@@ -667,6 +744,13 @@ const HASH_PSD_PER_BYTE_COST: u64 = 75;
 
 const ECDSA_VERIFY_BASE_COST: u64 = 60_000;
 const ECDSA_VERIFY_ETH_BASE_COST: u64 = 75_000;
+// `ECDSA_VERIFY_BASE_COST` scaled by the finalize time of `ecdsa.verify.p521.sha512` over that of
+// `ecdsa.verify.digest` (9.00 on an AWS c7i.4xlarge).
+const ECDSA_VERIFY_P521_SHA512_BASE_COST: u64 = 540_000;
+
+// `ECDSA_VERIFY_BASE_COST` scaled by the finalize time of `mldsa65.verify` with a 32-byte message over that of
+// `ecdsa.verify.digest` (1.89 on an AWS c7i.4xlarge), rounded up to a multiple of 5,000.
+const MLDSA65_VERIFY_BASE_COST: u64 = 115_000;
 
 const SNARK_VERIFY_BASE_COST: u64 = 100_000;
 const SNARK_VERIFY_PER_BYTE_COST: u64 = 50;
@@ -750,6 +834,31 @@ fn cost_in_size<'a, N: Network>(
     Ok(base_cost.saturating_add(byte_multiplier.saturating_mul(size_of_operands)))
 }
 
+/// Returns the cost of a `SignatureVerify` instruction: the variant's base cost, plus a per-byte cost on the bytes
+/// of the raw bits of the message and the context, which are what the instruction hashes. The signature and the
+/// public key have fixed sizes, so they are covered by the base cost.
+fn signature_verify_cost<N: Network, const VARIANT: u8>(
+    stack: &Stack<N>,
+    finalize_types: &FinalizeTypes<N>,
+    verify: &SignatureVerify<N, VARIANT>,
+) -> Result<u64> {
+    let base_cost = match SignatureVerifyVariant::new(VARIANT) {
+        SignatureVerifyVariant::P521Sha512 => ECDSA_VERIFY_P521_SHA512_BASE_COST,
+        SignatureVerifyVariant::MLDSA65 | SignatureVerifyVariant::MLDSA65Ctx => MLDSA65_VERIFY_BASE_COST,
+    };
+    let hashed = verify.operands().get(2..).ok_or_else(|| anyhow!("Instruction '{verify}' is missing its message"))?;
+    // Type checking ensures that the raw bits of the message and of the context are whole bytes.
+    let hashed_bits = hashed.iter().try_fold(0usize, |total, operand| {
+        let FinalizeType::Plaintext(plaintext_type) = finalize_types.get_type_from_operand(stack, operand)? else {
+            bail!("Instruction '{verify}' expects plaintext operands");
+        };
+        let size_in_bits = SignatureVerify::<N, VARIANT>::message_size_in_bits(stack, &plaintext_type)?;
+        total.checked_add(size_in_bits).ok_or_else(|| anyhow!("The size of '{verify}' overflowed"))
+    })?;
+    let hashed_bytes = u64::try_from(hashed_bits / 8)?;
+    Ok(base_cost.saturating_add(HASH_PER_BYTE_COST.saturating_mul(hashed_bytes)))
+}
+
 /// Returns the the cost of a command in a finalize scope.
 ///
 /// It is public for other snarkVM crates, but it is not part of the API, and semver does not cover it.
@@ -779,16 +888,7 @@ pub fn cost_per_command<N: Network>(
         let FinalizeType::Plaintext(plaintext_type) = finalize_types.get_type_from_operand(stack, input)? else {
             bail!("Expected a plaintext hash input");
         };
-        let encoded_bits = plaintext_type.size_in_bits_with_context(
-            &StackRef::Internal(stack),
-            &|context| *context.program_id(),
-            &|context, name| context.program().get_struct(name).cloned(),
-            &|context, locator| {
-                let external = context.get_external_stack(locator.program_id())?;
-                let definition = external.program().get_struct(locator.resource())?.clone();
-                Ok((StackRef::External(external), definition))
-            },
-        )?;
+        let encoded_bits = stack.plaintext_type_size_in_bits(&plaintext_type, &mut HashMap::new())?;
         let encoded_bytes = u64::try_from(encoded_bits.div_ceil(8))?;
         let input_cost =
             encoded_bytes.checked_mul(byte_multiplier).ok_or_else(|| anyhow!("Hash input cost overflowed"))?;
@@ -973,6 +1073,9 @@ pub fn cost_per_command<N: Network>(
         Command::Instruction(Instruction::ECDSAVerifySha3_512Eth(ecdsa)) => {
             cost_in_size(stack, finalize_types, ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_ETH_BASE_COST)
         }
+        Command::Instruction(Instruction::ECDSAVerifyP521Sha512(verify)) => {
+            signature_verify_cost(stack, finalize_types, verify)
+        }
         Command::Instruction(Instruction::GetRecordDynamic(_)) => {
             bail!("'{}' is not supported in finalize", GetRecordDynamic::<N>::opcode())
         }
@@ -1118,6 +1221,12 @@ pub fn cost_per_command<N: Network>(
         Command::Instruction(Instruction::IsNeq(_)) => Ok(500),
         Command::Instruction(Instruction::LessThan(_)) => Ok(500),
         Command::Instruction(Instruction::LessThanOrEqual(_)) => Ok(500),
+        Command::Instruction(Instruction::MLDSA65Verify(verify)) => {
+            signature_verify_cost(stack, finalize_types, verify)
+        }
+        Command::Instruction(Instruction::MLDSA65VerifyCtx(verify)) => {
+            signature_verify_cost(stack, finalize_types, verify)
+        }
         Command::Instruction(Instruction::Modulo(_)) => Ok(500),
         Command::Instruction(Instruction::Mul(mul)) => {
             // Ensure `mul` has exactly two operands.
@@ -1491,7 +1600,10 @@ mod tests {
         network::{ConsensusVersion, MainnetV0, TestnetV0, prelude::consensus_config_value_by_version},
         types::Address,
     };
+    use snarkvm_ledger_block::{SIGNED_EXECUTION_CONSENSUS_VERSION, SignedCall, Transition};
     use snarkvm_synthesizer_program::Program;
+    use snarkvm_synthesizer_snark::VerifyingKey;
+    use std::sync::Arc;
 
     // Test program with two functions just below and above the size threshold.
     const SIZE_BOUNDARY_PROGRAM: &str = r#"
@@ -1656,9 +1768,161 @@ finalize price:
     }
 
     #[test]
+    fn test_signature_verify_cost() -> Result<()> {
+        // Each case is an (opcode, signature type, public key type, context operand, context size, base cost).
+        for (opcode, signature_type, public_key_type, context, context_bytes, base_cost) in [
+            ("ecdsa.verify.p521.sha512", "[u8; 132u32]", "[u8; 67u32]", "", 0, ECDSA_VERIFY_P521_SHA512_BASE_COST),
+            ("mldsa65.verify", "[u8; 3309u32]", "[u8; 1952u32]", "", 0, MLDSA65_VERIFY_BASE_COST),
+            ("mldsa65.verify.ctx", "[u8; 3309u32]", "[u8; 1952u32]", " r2", 6, MLDSA65_VERIFY_BASE_COST),
+        ] {
+            // `outer` holds a struct that only the imported program declares.
+            let shapes = Program::<MainnetV0>::from_str(
+                r"
+program shapes.aleo;
+
+struct inner:
+    byte as u8;
+
+struct outer:
+    item as inner;
+
+function identity:
+    input r0 as outer.public;
+    output r0 as outer.public;
+",
+            )?;
+            let program = Program::<MainnetV0>::from_str(&format!(
+                r"
+import shapes.aleo;
+program verify.aleo;
+
+function verify:
+    input r0 as {signature_type}.public;
+    input r1 as {public_key_type}.public;
+    input r2 as [u8; 6u32].public;
+    input r3 as [[u16; 2u32]; 2u32].public;
+    input r4 as [boolean; 8u32].public;
+    input r5 as shapes.aleo/outer.public;
+    async verify r0 r1 r2 r3 r4 r5 into r6;
+    output r6 as verify.aleo/verify.future;
+
+finalize verify:
+    input r0 as {signature_type}.public;
+    input r1 as {public_key_type}.public;
+    input r2 as [u8; 6u32].public;
+    input r3 as [[u16; 2u32]; 2u32].public;
+    input r4 as [boolean; 8u32].public;
+    input r5 as shapes.aleo/outer.public;
+    {opcode} r0 r1 r2{context} into r6;
+    {opcode} r0 r1 r3{context} into r7;
+    {opcode} r0 r1 r4{context} into r8;
+    {opcode} r0 r1 r5{context} into r9;
+"
+            ))?;
+            let process = Process::<MainnetV0>::load()?;
+            process.lock().add_program(&shapes)?;
+            let stack = Stack::new(&process, &program)?;
+            let function_name = Identifier::from_str("verify")?;
+            let finalize = stack.get_function_ref(&function_name)?.finalize_logic().unwrap();
+            let finalize_types = stack.get_finalize_types(&function_name)?;
+            // Only the message and the context are priced, by the bytes of their raw bits.
+            for (command, message_bytes) in finalize.commands().iter().zip_eq([6, 8, 1, 1]) {
+                let cost = cost_per_command(
+                    &stack,
+                    &finalize_types,
+                    command,
+                    ConsensusFeeVersion::V3,
+                    Some(ConsensusVersion::V25),
+                )?;
+                assert_eq!(cost, base_cost + HASH_PER_BYTE_COST * (message_bytes + context_bytes), "{command}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_storage_cost_bounds_for_all_networks() {
         test_storage_cost_bounds::<MainnetV0>();
         test_storage_cost_bounds::<TestnetV0>();
+    }
+
+    /// Returns one signed call of each function, with random inputs.
+    fn sample_signed_calls(rng: &mut TestRng) -> Vec<SignedCall<MainnetV0>> {
+        use snarkvm_ledger_test_helpers::*;
+        let amount = rng.random_range(1_000_000..u64::MAX);
+        vec![
+            sample_bond_validator_call(Address::rand(rng), amount, 5),
+            sample_bond_public_call(Address::rand(rng), Address::rand(rng), amount),
+            sample_unbond_public_call(Address::rand(rng), rng.random()),
+            sample_claim_unbond_public_call(Address::rand(rng)),
+            sample_set_validator_state_call(rng.random()),
+            sample_transfer_public_call(Address::rand(rng), rng.random()),
+        ]
+    }
+
+    /// Returns every consensus version from the signed execution version to the latest.
+    fn signed_execution_consensus_versions() -> Vec<ConsensusVersion> {
+        (SIGNED_EXECUTION_CONSENSUS_VERSION as u16..=ConsensusVersion::latest() as u16)
+            .map(|version| ConsensusVersion::from_bytes_le(&version.to_le_bytes()).unwrap())
+            .collect()
+    }
+
+    /// Returns the finalize cost that an execution of one transition of `credits.aleo/{function_name}` pays in
+    /// its base fee at `consensus_version`.
+    fn credits_execution_finalize_cost(
+        process: &Process<MainnetV0>,
+        function_name: &str,
+        consensus_version: ConsensusVersion,
+        rng: &mut TestRng,
+    ) -> u64 {
+        let function_name = Identifier::from_str(function_name).unwrap();
+        let transition = Transition::new(
+            ProgramID::credits(),
+            function_name,
+            vec![],
+            vec![],
+            rng.random(),
+            rng.random(),
+            rng.random(),
+        )
+        .unwrap();
+        let execution = Execution::from([transition].into_iter(), Field::<MainnetV0>::rand(rng).into(), None).unwrap();
+        let (_, (_, finalize_cost)) = execution_cost(process, &execution, consensus_version).unwrap();
+        finalize_cost
+    }
+
+    /// The minimum base fee of a signed execution is `1_000` microcredits, plus the execution storage cost of
+    /// its wire size, plus what an execution of one transition of the function pays for its finalize scope. That
+    /// last part is the compute spend of the signed execution, at every consensus version from the signed
+    /// execution version.
+    #[test]
+    fn test_signed_execution_minimum_base_fee_matches_execution_cost() {
+        let rng = &mut TestRng::default();
+        let process = Process::<MainnetV0>::load().unwrap();
+        let genesis = Field::<MainnetV0>::rand(rng).into();
+        let state_root = Field::<MainnetV0>::rand(rng).into();
+        let calls = sample_signed_calls(rng);
+        assert_eq!(calls.iter().map(|call| call.function().unwrap()).collect::<Vec<_>>(), SignedFunction::ALL);
+        for call in calls {
+            let transaction =
+                snarkvm_ledger_test_helpers::sample_signed_execution_transaction_of(genesis, state_root, call, rng);
+            let size = u64::try_from(transaction.to_bytes_le().unwrap().len()).unwrap();
+            let body = &transaction.signed_execution().unwrap().body;
+            let function = body.call.function().unwrap();
+            let function_name = function.name();
+            assert_eq!(body.call.function_name.to_string(), function_name);
+            for consensus_version in signed_execution_consensus_versions() {
+                let finalize_cost = credits_execution_finalize_cost(&process, function_name, consensus_version, rng);
+                assert_eq!(function.compute_charge(), finalize_cost, "{function_name} at {consensus_version}");
+                let spend = signed_execution_compute_spend_in_microcredits(function);
+                assert_eq!(spend, finalize_cost, "{function_name} at {consensus_version}");
+                assert_eq!(
+                    body.minimum_base_fee().unwrap(),
+                    1_000 + execution_storage_cost::<MainnetV0>(size) + finalize_cost,
+                    "{function_name} at {consensus_version}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2006,6 +2270,51 @@ function dummy:",
         // Run the tests for all networks.
         run_test::<MainnetV0, AleoV0>();
         run_test::<TestnetV0, AleoTestnetV0>();
+    }
+
+    /// The frozen minimum uses the circuit sizes the verifying keys claim. Sizes whose synthesis term
+    /// overflows `u64` return an error, and smaller sizes are priced as `deployment_cost` prices them.
+    #[test]
+    fn test_frozen_deployment_minimum_cost_overflow() {
+        let process = Process::<MainnetV0>::load().unwrap();
+        let rng = &mut TestRng::default();
+
+        let program = Program::from_str(
+            r"
+program frozen_overflow.aleo;
+
+function noop:",
+        )
+        .unwrap();
+        let deployment = process.deploy::<AleoV0, _>(&program, rng).unwrap();
+
+        // Returns the deployment, with its verifying key claiming `size` variables and `size` constraints.
+        let mut with_claimed_size = |size: u64| {
+            let mut keys = deployment.verifying_keys().clone();
+            let mut circuit_key = (*keys[0].1.0).clone();
+            circuit_key.circuit_info.num_constraints = usize::try_from(size).unwrap();
+            keys[0].1.0 = VerifyingKey::new(Arc::new(circuit_key), size);
+            let mut deployment = Deployment::new(deployment.edition(), program.clone(), keys, None, None).unwrap();
+            deployment.set_program_checksum_raw(Some(deployment.program().to_checksum()));
+            deployment.set_program_owner_raw(Some(Address::rand(rng)));
+            deployment
+        };
+
+        // The synthesis term is `2 * size * SYNTHESIS_FEE_MULTIPLIER` before the discount.
+        assert_eq!(MainnetV0::SYNTHESIS_FEE_MULTIPLIER, 25);
+
+        // At `u64::MAX / 25` the synthesis term overflows, and the frozen minimum is an error.
+        let overflowing = with_claimed_size(u64::MAX / 25);
+        let error = frozen_deployment_minimum_cost(&overflowing).unwrap_err();
+        assert!(error.to_string().contains("synthesis cost computation overflowed"), "{error}");
+
+        // At `u64::MAX / 100` it fits, and the frozen minimum is `deployment_cost` without the constructor term.
+        let fitting = with_claimed_size(u64::MAX / 100);
+        let frozen_minimum = frozen_deployment_minimum_cost(&fitting).unwrap();
+        let (_, (storage_cost, synthesis_cost, _, namespace_cost)) =
+            deployment_cost(&process, &fitting, ConsensusVersion::latest()).unwrap();
+        assert_eq!(frozen_minimum, storage_cost + synthesis_cost + namespace_cost);
+        assert_eq!(synthesis_cost, 2 * (u64::MAX / 100) * 25 / MainnetV0::ARC_0005_COMPUTE_DISCOUNT);
     }
 
     #[test]

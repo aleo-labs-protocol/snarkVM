@@ -98,6 +98,12 @@ lazy_static! {
         snarkvm_parameters::insert_credit_keys!(map, VarunaVerifyingKey<Console>, Verifier);
         map
     };
+    pub static ref PROTOCOL_CONTROLS_VERIFYING_KEYS: IndexMap<String, Arc<VarunaVerifyingKey<Console>>> = {
+        let mut map = IndexMap::new();
+        snarkvm_parameters::insert_key!(map, "verifier", VarunaVerifyingKey<Console>,
+            ("submit_votes", snarkvm_parameters::mainnet::ProtocolControlsSubmitVotesVerifier::load_bytes()));
+        map
+    };
 }
 
 pub const TRANSACTION_PREFIX: &str = "at";
@@ -143,6 +149,9 @@ impl Environment for MainnetV0 {
 
 /// The inclusion proving key, read from the shipped bytes or loaded against an SRS.
 static INCLUSION_PROVING_KEY: OnceLock<Arc<VarunaProvingKey<Console>>> = OnceLock::new();
+
+/// The inclusion_v2 proving key, read from the shipped bytes or loaded against an SRS.
+static INCLUSION_V2_PROVING_KEY: OnceLock<Arc<VarunaProvingKey<Console>>> = OnceLock::new();
 
 impl crate::sealed::Sealed for MainnetV0 {}
 
@@ -237,6 +246,41 @@ impl Network for MainnetV0 {
         CREDITS_VERIFYING_KEYS
             .get(&function_name)
             .ok_or_else(|| anyhow!("Verifying key for credits.aleo/{function_name}' not found"))
+    }
+
+    /// Returns the proving key for the given function name in `aleo_protocol_controls.aleo`.
+    fn get_protocol_controls_proving_key(function_name: String) -> Result<&'static Arc<VarunaProvingKey<Self>>> {
+        ensure!(
+            function_name == "submit_votes",
+            "Proving key for 'aleo_protocol_controls.aleo/{function_name}' not found"
+        );
+        #[cfg(all(feature = "filesystem", not(feature = "wasm")))]
+        {
+            static KEY: OnceLock<Arc<VarunaProvingKey<Console>>> = OnceLock::new();
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            load_protocol_controls_proving_key::<Self>(&KEY, &LOCK, || {
+                Ok(snarkvm_parameters::mainnet::ProtocolControlsSubmitVotesProver::load_bytes()?)
+            })
+        }
+        #[cfg(any(not(feature = "filesystem"), feature = "wasm"))]
+        bail!(
+            "Automatic proving key loading is unavailable for 'aleo_protocol_controls.aleo/{function_name}'; supply or synthesize the key"
+        )
+    }
+
+    /// Returns the verifying key for the given function name in `aleo_protocol_controls.aleo`.
+    fn get_protocol_controls_verifying_key(function_name: String) -> Result<&'static Arc<VarunaVerifyingKey<Self>>> {
+        PROTOCOL_CONTROLS_VERIFYING_KEYS
+            .get(&function_name)
+            .ok_or_else(|| anyhow!("Verifying key for 'aleo_protocol_controls.aleo/{function_name}' not found"))
+    }
+
+    /// Checks that `file` is the shipped proving key file for `aleo_protocol_controls.aleo/{function_name}`.
+    fn verify_protocol_controls_proving_key_file(function_name: &str, file: &[u8]) -> Result<()> {
+        match function_name {
+            "submit_votes" => Ok(snarkvm_parameters::mainnet::ProtocolControlsSubmitVotesProver::verify_bytes(file)?),
+            _ => bail!("'aleo_protocol_controls.aleo/{function_name}' has no proving key file"),
+        }
     }
 
     /// Checks that `file` is the shipped proving key file for `credits.aleo/{function_name}`.
@@ -340,6 +384,62 @@ impl Network for MainnetV0 {
             Arc::new(
                 CircuitVerifyingKey::from_bytes_le(&snarkvm_parameters::mainnet::INCLUSION_VERIFYING_KEY[1..])
                     .expect("Failed to load inclusion verifying key."),
+            )
+        })
+    }
+
+    #[cfg(not(feature = "wasm"))]
+    /// Returns the `proving key` for the inclusion_v2 circuit.
+    fn inclusion_v2_proving_key() -> &'static Arc<VarunaProvingKey<Self>> {
+        INCLUSION_V2_PROVING_KEY.get_or_init(|| {
+            // Skipping the first byte, which is the encoded version.
+            Arc::new(
+                CircuitProvingKey::from_bytes_le(&snarkvm_parameters::mainnet::INCLUSION_V2_PROVING_KEY[1..])
+                    .expect("Failed to load inclusion_v2 proving key."),
+            )
+        })
+    }
+
+    /// Sets the inclusion_v2 proving key to the key in `file`, read against `srs` so that it shares its powers.
+    fn load_inclusion_v2_proving_key(file: &[u8], srs: &UniversalParams<Self::PairingCurve>) -> Result<()> {
+        ensure!(INCLUSION_V2_PROVING_KEY.get().is_none(), "The inclusion_v2 proving key is already loaded");
+        snarkvm_parameters::mainnet::InclusionV2Prover::verify_bytes(file)?;
+        let key = read_proving_key_with_srs::<Self>(file, srs)?;
+        INCLUSION_V2_PROVING_KEY
+            .set(Arc::new(key))
+            .map_err(|_| anyhow!("The inclusion_v2 proving key is already loaded"))
+    }
+
+    #[cfg(feature = "wasm")]
+    /// Returns the `proving key` for the inclusion_v2 circuit.
+    fn inclusion_v2_proving_key(inclusion_key_bytes: Option<Vec<u8>>) -> &'static Arc<VarunaProvingKey<Self>> {
+        INCLUSION_V2_PROVING_KEY.get_or_init(|| {
+            inclusion_key_bytes
+                .map(|bytes| {
+                    snarkvm_parameters::mainnet::InclusionV2Prover::verify_bytes(&bytes)
+                        .expect("Bytes provided did not match expected inclusion_v2 checksum.");
+                    Arc::new(
+                        CircuitProvingKey::from_bytes_le(&bytes[1..])
+                            .expect("Failed to load inclusion_v2 proving key."),
+                    )
+                })
+                .unwrap_or_else(|| {
+                    Arc::new(
+                        CircuitProvingKey::from_bytes_le(&snarkvm_parameters::mainnet::INCLUSION_V2_PROVING_KEY[1..])
+                            .expect("Failed to load inclusion_v2 proving key."),
+                    )
+                })
+        })
+    }
+
+    /// Returns the `verifying key` for the inclusion_v2 circuit.
+    fn inclusion_v2_verifying_key() -> &'static Arc<VarunaVerifyingKey<Self>> {
+        static INSTANCE: OnceLock<Arc<VarunaVerifyingKey<Console>>> = OnceLock::new();
+        INSTANCE.get_or_init(|| {
+            // Skipping the first byte, which is the encoded version.
+            Arc::new(
+                CircuitVerifyingKey::from_bytes_le(&snarkvm_parameters::mainnet::INCLUSION_V2_VERIFYING_KEY[1..])
+                    .expect("Failed to load inclusion_v2 verifying key."),
             )
         })
     }
@@ -746,6 +846,58 @@ mod tests {
         {
             assert_eq!(CurrentNetwork::g_scalar_multiply_public(&scalar), CurrentNetwork::g_scalar_multiply(&scalar));
         }
+    }
+
+    #[cfg(any(not(feature = "filesystem"), feature = "wasm"))]
+    #[test]
+    fn test_protocol_controls_proving_key_requires_supplied_key() {
+        for _ in 0..2 {
+            assert!(CurrentNetwork::get_protocol_controls_proving_key("submit_votes".to_string()).is_err());
+            assert!(CurrentNetwork::get_protocol_controls_proving_key("unknown".to_string()).is_err());
+        }
+    }
+
+    #[cfg(all(feature = "filesystem", not(feature = "wasm")))]
+    #[test]
+    fn test_verify_protocol_controls_proving_key_file() {
+        fn check<N: Network, Other: Network>(file: Vec<u8>) {
+            N::verify_protocol_controls_proving_key_file("submit_votes", &file).expect("the shipped file verifies");
+            assert!(N::verify_protocol_controls_proving_key_file("unknown", &file).is_err());
+            assert!(Other::verify_protocol_controls_proving_key_file("submit_votes", &file).is_err());
+            assert!(N::verify_protocol_controls_proving_key_file("submit_votes", &file[..file.len() - 1]).is_err());
+            let mut corrupted = file;
+            let middle = corrupted.len() / 2;
+            corrupted[middle] ^= 1;
+            assert!(N::verify_protocol_controls_proving_key_file("submit_votes", &corrupted).is_err());
+        }
+        check::<MainnetV0, TestnetV0>(
+            snarkvm_parameters::mainnet::ProtocolControlsSubmitVotesProver::load_bytes().expect("the file loads"),
+        );
+        check::<TestnetV0, MainnetV0>(
+            snarkvm_parameters::testnet::ProtocolControlsSubmitVotesProver::load_bytes().expect("the file loads"),
+        );
+    }
+
+    #[cfg(all(feature = "filesystem", not(feature = "wasm")))]
+    #[test]
+    fn test_protocol_controls_proving_key_retries_failed_load() {
+        let cache = OnceLock::new();
+        let lock = std::sync::Mutex::new(());
+        assert!(load_protocol_controls_proving_key::<MainnetV0>(&cache, &lock, || bail!("download failed")).is_err());
+        for bytes in [vec![], vec![0], vec![1]] {
+            assert!(load_protocol_controls_proving_key::<MainnetV0>(&cache, &lock, || Ok(bytes)).is_err());
+            assert!(cache.get().is_none());
+        }
+        let key = load_protocol_controls_proving_key::<MainnetV0>(&cache, &lock, || {
+            Ok(snarkvm_parameters::mainnet::ProtocolControlsSubmitVotesProver::load_bytes()?)
+        })
+        .expect("a valid load succeeds after failed attempts");
+        let cached = load_protocol_controls_proving_key::<MainnetV0>(&cache, &lock, || bail!("must use the cache"))
+            .expect("the cached key needs no download");
+        assert!(std::ptr::eq(key, cached));
+        let verifier = MainnetV0::get_protocol_controls_verifying_key("submit_votes".to_string())
+            .expect("the verifying key loads");
+        assert_eq!(key.circuit_verifying_key, **verifier);
     }
 
     #[cfg(all(feature = "filesystem", not(feature = "wasm")))]

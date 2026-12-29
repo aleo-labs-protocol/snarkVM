@@ -22,6 +22,7 @@ extern crate lazy_static;
 
 pub use snarkvm_console_network_environment as environment;
 pub use snarkvm_console_network_environment::*;
+pub use snarkvm_parameters::PROTOCOL_CONTROLS_PROGRAM_SOURCE;
 
 mod helpers;
 pub use helpers::*;
@@ -259,8 +260,12 @@ pub trait Network:
     /// The minimum number of elements in an array.
     const MIN_ARRAY_ELEMENTS: usize = 1; // This ensures the array is not empty.
     ///  A list of (consensus_version, size) pairs indicating the maximum number of elements in an array.
-    const MAX_ARRAY_ELEMENTS: [(ConsensusVersion, usize); 3] =
-        [(ConsensusVersion::V1, 32), (ConsensusVersion::V11, 512), (ConsensusVersion::V14, 2048)];
+    const MAX_ARRAY_ELEMENTS: [(ConsensusVersion, usize); 4] = [
+        (ConsensusVersion::V1, 32),
+        (ConsensusVersion::V11, 512),
+        (ConsensusVersion::V14, 2048),
+        (ConsensusVersion::V25, 8192),
+    ];
 
     /// The minimum number of entries in a record.
     const MIN_RECORD_ENTRIES: usize = 1; // This accounts for 'record.owner'.
@@ -291,6 +296,9 @@ pub trait Network:
     const MAX_INSTRUCTIONS: usize = u16::MAX as usize;
     /// The maximum number of commands in finalize.
     const MAX_COMMANDS: usize = u16::MAX as usize;
+    /// The maximum total declared size, in bits, of the values that one transaction stores in finalize registers,
+    /// from `ConsensusVersion::V25`.
+    const MAX_FINALIZE_REGISTER_BITS: u64 = 4 * 1024 * 1024 * 8;
     /// The maximum number of `call` commands in a finalize body. Matched to
     /// `Transaction::MAX_TRANSITIONS` so view-call arity in a finalize is bounded analogously
     /// to the static-call bound on transition graphs.
@@ -460,6 +468,18 @@ pub trait Network:
     /// Returns the verifying key for the given function name in `credits.aleo`.
     fn get_credits_verifying_key(function_name: String) -> Result<&'static Arc<VarunaVerifyingKey<Self>>>;
 
+    /// Returns the proving key for the given function name in `aleo_protocol_controls.aleo`.
+    /// Loading requires a native build with `filesystem`. Other builds can verify and insert a
+    /// caller-supplied key. A failed load leaves the cache unset and can be retried.
+    fn get_protocol_controls_proving_key(function_name: String) -> Result<&'static Arc<VarunaProvingKey<Self>>>;
+
+    /// Checks that `file` is the shipped proving key file for `aleo_protocol_controls.aleo/{function_name}`,
+    /// by its size and checksum. The file is a version byte, then the key.
+    fn verify_protocol_controls_proving_key_file(function_name: &str, file: &[u8]) -> Result<()>;
+
+    /// Returns the verifying key for the given function name in `aleo_protocol_controls.aleo`.
+    fn get_protocol_controls_verifying_key(function_name: String) -> Result<&'static Arc<VarunaVerifyingKey<Self>>>;
+
     /// Checks that `file` is the shipped proving key file for `credits.aleo/{function_name}`, by its size and
     /// checksum. The file is a version byte, then the key.
     fn verify_credits_proving_key_file(function_name: &str, _file: &[u8]) -> Result<()> {
@@ -487,12 +507,31 @@ pub trait Network:
     /// Returns the `verifying key` for the inclusion circuit.
     fn inclusion_verifying_key() -> &'static Arc<VarunaVerifyingKey<Self>>;
 
+    #[cfg(not(feature = "wasm"))]
+    /// Returns the `proving key` for the inclusion_v2 circuit.
+    fn inclusion_v2_proving_key() -> &'static Arc<VarunaProvingKey<Self>>;
+
+    #[cfg(feature = "wasm")]
+    /// Returns the `proving key` for the inclusion_v2 circuit.
+    fn inclusion_v2_proving_key(bytes: Option<Vec<u8>>) -> &'static Arc<VarunaProvingKey<Self>>;
+
+    /// Returns the `verifying key` for the inclusion_v2 circuit.
+    fn inclusion_v2_verifying_key() -> &'static Arc<VarunaVerifyingKey<Self>>;
+
     /// Sets the inclusion proving key to the key in `file`, read against `srs` so that it shares its powers. `file`
     /// must be the shipped inclusion proving key file, which this checks by its size and checksum. Call it before
     /// anything proves inclusion. Fails if the key is already set, if `file` is not the shipped file, or if `srs`
     /// does not hold the powers the key needs. A failed load leaves the key unset.
     fn load_inclusion_proving_key(_file: &[u8], _srs: &UniversalParams<Self::PairingCurve>) -> Result<()> {
         bail!("{} cannot load its inclusion proving key against an SRS", Self::NAME)
+    }
+
+    /// Sets the inclusion_v2 proving key to the key in `file`, read against `srs` so that it shares its powers. `file`
+    /// must be the shipped inclusion_v2 proving key file, which this checks by its size and checksum. Call it before
+    /// anything proves inclusion. Fails if the key is already set, if `file` is not the shipped file, or if `srs`
+    /// does not hold the powers the key needs. A failed load leaves the key unset.
+    fn load_inclusion_v2_proving_key(_file: &[u8], _srs: &UniversalParams<Self::PairingCurve>) -> Result<()> {
+        bail!("{} cannot load its inclusion_v2 proving key against an SRS", Self::NAME)
     }
 
     #[cfg(not(feature = "wasm"))]
@@ -700,6 +739,28 @@ pub trait Network:
 
     /// Returns the Poseidon path hasher for dynamic records (rate 2).
     fn dynamic_record_path_hasher() -> &'static Poseidon2<Self>;
+}
+
+/// Loads and caches the protocol controls proving key. A failed load leaves the cache unset.
+#[cfg(all(feature = "filesystem", not(feature = "wasm")))]
+fn load_protocol_controls_proving_key<'a, N: Environment>(
+    cache: &'a OnceLock<Arc<VarunaProvingKey<N>>>,
+    lock: &std::sync::Mutex<()>,
+    load_bytes: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<&'a Arc<VarunaProvingKey<N>>> {
+    if let Some(key) = cache.get() {
+        return Ok(key);
+    }
+    // Serialize loads so concurrent callers do not decode several copies of the large key.
+    let _guard = lock.lock().map_err(|_| anyhow!("The protocol controls proving key load lock is poisoned"))?;
+    if let Some(key) = cache.get() {
+        return Ok(key);
+    }
+    let file = load_bytes()?;
+    let Some((&1, mut bytes)) = file.split_first() else { bail!("The proving key file is not version 1") };
+    let key = VarunaProvingKey::<N>::read_le(&mut bytes)?;
+    ensure!(bytes.is_empty(), "{} bytes follow the proving key", bytes.len());
+    Ok(cache.get_or_init(|| Arc::new(key)))
 }
 
 /// Reads the proving key in the file `file`, sharing its committer key's powers with `srs`.

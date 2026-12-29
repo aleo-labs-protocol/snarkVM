@@ -1598,7 +1598,8 @@ mod unsatisfied_assignment {
 /// A proof, pinned by its hash, so the device and the host must agree on it.
 ///
 /// This checks the whole pipeline's output rather than one kernel. The circuit
-/// is sized so that every device entry point runs: `msm`, `ntt` and `polymul`.
+/// is sized so that every device entry point runs: `msm`, `ntt`, `polymul`,
+/// `lineval_interpolate_mul`, the fourth-round chain and `accumulate_open`.
 /// The prover's randomness comes from the `rng` argument alone, so a fixed
 /// seed fixes the proof.
 mod proof_vector {
@@ -1618,11 +1619,11 @@ mod proof_vector {
     const SETUP_SEED: u64 = 20260911;
     const PROVE_SEED: u64 = 777;
     const MUL_DEPTH: usize = 1;
-    /// Large enough that the commitment MSMs cross `VariableBase::msm`'s
-    /// `> 1024` threshold and run on the device. Below it, a wrong MSM kernel
-    /// would still produce the pinned hash.
-    const NUM_CONSTRAINTS: usize = 2000;
-    const NUM_VARIABLES: usize = 2000;
+    /// Large enough that the commitment MSMs reach the default of
+    /// `VariableBase::cuda_min_bases`, 4096 bases, and run on the device.
+    /// Below it, a wrong MSM kernel would still produce the pinned hash.
+    const NUM_CONSTRAINTS: usize = 4500;
+    const NUM_VARIABLES: usize = 4500;
     /// Per matrix: `max_degree` builds one non-zero domain from this, and
     /// `TestCircuit` writes one entry per matrix per constraint.
     const NUM_NON_ZERO: usize = NUM_CONSTRAINTS;
@@ -1636,24 +1637,55 @@ mod proof_vector {
     /// `universal_setup` produces also move it, so a dependency bump can land
     /// here without a prover change.
     const EXPECTED: [(VarunaVersion, &str); 2] = [
-        (VarunaVersion::V2, "620d8f2272d8496df5832bddeffa3cf70ed48c192ce6caffb624c27f73db34b3"),
-        (VarunaVersion::V3, "8e2b36c08794204430f20e5e1c26e52b7d8e4588acc8d7799669d9365bd8ef70"),
+        (VarunaVersion::V2, "5e9bb9017412eb2ca53a6c30ecb214a2a35cdb9af5fb89f6983975d1b708658e"),
+        (VarunaVersion::V3, "dc1ada320306ae21c74c4b595f6f71f2dcf68db57888eecf1a46d7026f6162c5"),
     ];
 
     #[test]
     fn a_fixed_input_proves_to_a_fixed_proof() {
         let max_degree = AHPForR1CS::<Fr, VarunaHidingMode>::max_degree(NUM_CONSTRAINTS, NUM_VARIABLES, NUM_NON_ZERO)
             .expect("the test circuit has a max degree");
-        prove_and_check(Inst::universal_setup(max_degree).expect("the SRS for the test circuit"));
+        prove_and_check(Inst::universal_setup(max_degree).expect("the SRS for the test circuit"), false);
     }
 
-    fn prove_and_check(srs: crate::snark::varuna::UniversalSRS<Bls12_377>) {
+    /// The same proof with the key's MSMs read from the device-resident
+    /// windows: 2^15 points each, which the bundled SRS holds and this circuit
+    /// fits.
+    #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+    #[test]
+    fn a_fixed_input_proves_to_the_same_proof_from_the_windows() {
+        // The windows load once per process, at one length and from one SRS
+        // instance, so any other unit test in this crate that loads them is
+        // refused with `LoadError::OtherSrs`.
+        const W: usize = 1 << 15;
+        let pp = crate::polycommit::kzg10::KZG10::<Bls12_377>::load_srs(W - 1).expect("the bundled SRS loads");
+        crate::polycommit::resident::load_windows_of(&pp, W).expect("the windows load");
+        prove_and_check(pp, true);
+    }
+
+    /// `resident` says whether the key must be read from the windows, which
+    /// only a test that loaded them may say: `circuit_setup` cuts it from the
+    /// snapshots they were uploaded from.
+    fn prove_and_check(
+        srs: crate::snark::varuna::UniversalSRS<Bls12_377>,
+        #[cfg_attr(not(all(feature = "cuda", target_arch = "x86_64")), allow(unused_variables))] resident: bool,
+    ) {
         let setup = &mut TestRng::fixed(SETUP_SEED);
         let prover = &srs.to_universal_prover().expect("a prover from the SRS");
         let verifier = &srs.to_universal_verifier().expect("a verifier from the SRS");
         let fs = FS::sample_parameters();
         let (circuit, inputs) = TestCircuit::gen_rand(MUL_DEPTH, NUM_CONSTRAINTS, NUM_VARIABLES, setup);
         let (pk, vk) = Inst::circuit_setup(&srs, &circuit).expect("the keys for the test circuit");
+        #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+        if resident {
+            assert!(
+                snarkvm_algorithms_cuda::resident::is_resident(&pk.committer_key.powers_of_beta_g),
+                "circuit_setup's key does not share the windows' snapshots"
+            );
+        }
+
+        #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+        let before = snarkvm_algorithms_cuda::device_poly::stats();
         for (version, expected) in EXPECTED {
             let rng = &mut TestRng::fixed(PROVE_SEED);
             let proof = Inst::prove(prover, &fs, &pk, version, &circuit, rng).expect("the test circuit proves");
@@ -1669,6 +1701,22 @@ mod proof_vector {
                 digest, expected,
                 "the {version:?} proof for a fixed input changed; see this constant's documentation"
             );
+        }
+        #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+        assert!(
+            !snarkvm_algorithms_cuda::resident_supported()
+                || snarkvm_algorithms_cuda::resident_evals::resident_bytes_of(&pk.circuit) > 0,
+            "proving did not keep the key's round-four evaluations on the device"
+        );
+        #[cfg(all(feature = "cuda", target_arch = "x86_64"))]
+        if snarkvm_algorithms_cuda::resident_supported() {
+            let after = snarkvm_algorithms_cuda::device_poly::stats();
+            assert!(after.retained >= before.retained + 8, "each proof keeps its three matrices' outputs and h_2");
+            assert!(
+                after.device_reads >= before.device_reads + 34,
+                "each proof reads them for h_2, its commitments and its opening"
+            );
+            assert_eq!(after.retain_failures, before.retain_failures);
         }
     }
 }

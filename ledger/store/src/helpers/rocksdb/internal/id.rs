@@ -221,6 +221,7 @@ pub enum TransitionOutputMap {
 #[non_exhaustive]
 pub enum TransactionMap {
     ID = DataID::TransactionIDMap as u16,
+    SignedExecution = DataID::TransactionSignedExecutionMap as u16,
 }
 
 /// The RocksDB map prefix for transition-related entries.
@@ -255,6 +256,9 @@ pub enum ProgramMap {
     MappingUpdateHeights = DataID::MappingUpdateHeightsMap as u16,
     StakingRewards = DataID::StakingRewardsMap as u16,
     RejectedReason = DataID::RejectedReasonMap as u16,
+    ProgramHistory = DataID::ProgramHistoryRangeMap as u16,
+    MappingHistory = DataID::ProgramMappingHistoryMap as u16,
+    KeyHistory = DataID::ProgramKeyHistoryMap as u16,
 }
 
 /// The RocksDB map prefix for storage metadata.
@@ -402,6 +406,13 @@ enum DataID {
 
     // Block-store metadata that shares the block store's atomic batches.
     BlockMetadataMap,
+
+    ProgramMappingHistoryMap,
+    ProgramKeyHistoryMap,
+    ProgramHistoryRangeMap,
+
+    // Signed executions, keyed by transaction ID.
+    TransactionSignedExecutionMap,
 
     // Testing
     #[cfg(test)]

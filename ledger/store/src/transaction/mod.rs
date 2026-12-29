@@ -49,6 +49,8 @@ pub enum TransactionType {
     Execute,
     /// A transaction that is a fee.
     Fee,
+    /// A transaction that is a signed execution.
+    SignedExecution,
 }
 
 /// A trait for transaction storage.
@@ -57,6 +59,8 @@ pub enum TransactionType {
 pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + Sync {
     /// The mapping of `transaction ID` to `transaction type`.
     type IDMap: for<'a> Map<'a, N::TransactionID, TransactionType>;
+    /// The mapping of `transaction ID` to `signed execution`.
+    type SignedExecutionMap: for<'a> Map<'a, N::TransactionID, Transaction<N>>;
     /// The deployment storage.
     type DeploymentStorage: DeploymentStorage<N, FeeStorage = Self::FeeStorage>;
     /// The execution storage.
@@ -71,6 +75,8 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
 
     /// Returns the ID map.
     fn id_map(&self) -> &Self::IDMap;
+    /// Returns the signed execution map.
+    fn signed_execution_map(&self) -> &Self::SignedExecutionMap;
     /// Returns the deployment store.
     fn deployment_store(&self) -> &DeploymentStore<N, Self::DeploymentStorage>;
     /// Returns the execution store.
@@ -92,6 +98,7 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
     /// Starts an atomic batch write operation.
     fn start_atomic(&self) {
         self.id_map().start_atomic();
+        self.signed_execution_map().start_atomic();
         self.deployment_store().start_atomic();
         self.execution_store().start_atomic();
         self.fee_store().start_atomic();
@@ -100,6 +107,7 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
     /// Checks if an atomic batch is in progress.
     fn is_atomic_in_progress(&self) -> bool {
         self.id_map().is_atomic_in_progress()
+            || self.signed_execution_map().is_atomic_in_progress()
             || self.deployment_store().is_atomic_in_progress()
             || self.execution_store().is_atomic_in_progress()
             || self.fee_store().is_atomic_in_progress()
@@ -108,6 +116,7 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
     /// Checkpoints the atomic batch.
     fn atomic_checkpoint(&self) {
         self.id_map().atomic_checkpoint();
+        self.signed_execution_map().atomic_checkpoint();
         self.deployment_store().atomic_checkpoint();
         self.execution_store().atomic_checkpoint();
         self.fee_store().atomic_checkpoint();
@@ -116,6 +125,7 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
     /// Clears the latest atomic batch checkpoint.
     fn clear_latest_checkpoint(&self) {
         self.id_map().clear_latest_checkpoint();
+        self.signed_execution_map().clear_latest_checkpoint();
         self.deployment_store().clear_latest_checkpoint();
         self.execution_store().clear_latest_checkpoint();
         self.fee_store().clear_latest_checkpoint();
@@ -124,6 +134,7 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
     /// Rewinds the atomic batch to the previous checkpoint.
     fn atomic_rewind(&self) {
         self.id_map().atomic_rewind();
+        self.signed_execution_map().atomic_rewind();
         self.deployment_store().atomic_rewind();
         self.execution_store().atomic_rewind();
         self.fee_store().atomic_rewind();
@@ -132,6 +143,7 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
     /// Aborts an atomic batch write operation.
     fn abort_atomic(&self) {
         self.id_map().abort_atomic();
+        self.signed_execution_map().abort_atomic();
         self.deployment_store().abort_atomic();
         self.execution_store().abort_atomic();
         self.fee_store().abort_atomic();
@@ -140,13 +152,25 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
     /// Finishes an atomic batch write operation.
     fn finish_atomic(&self) -> Result<()> {
         self.id_map().finish_atomic()?;
+        self.signed_execution_map().finish_atomic()?;
         self.deployment_store().finish_atomic()?;
         self.execution_store().finish_atomic()?;
         self.fee_store().finish_atomic()
     }
 
+    /// Marks the storage as one that may hold a signed execution, so that builds which do not know
+    /// that type refuse to open it. Storage without a schema version does nothing.
+    fn allow_signed_executions(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Stores the given `transaction` into storage.
     fn insert(&self, transaction: &Transaction<N>) -> Result<()> {
+        // Mark the storage before it holds the first signed execution.
+        if transaction.is_signed_execution() {
+            self.allow_signed_executions()?;
+        }
+
         atomic_batch_scope!(self, {
             match transaction {
                 Transaction::Deploy(..) => {
@@ -166,6 +190,19 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
                     self.id_map().insert(transaction.id(), TransactionType::Fee)?;
                     // Store the fee transaction.
                     self.fee_store().insert(transaction.id(), fee)?;
+                }
+                Transaction::SignedExecution(id, _) => {
+                    // A signed execution keeps its ID when it is rejected, so a second insert of the same ID is
+                    // a bug. The committed map answers with one lookup: `Transactions` holds an ID once, and a
+                    // batch inserts the transactions of one block.
+                    //
+                    // Hazard: this does not see the pending batch. A batch that inserts two blocks would hide a
+                    // duplicate, and a batch that removes an ID and inserts it again would be refused.
+                    ensure!(!self.id_map().contains_key_confirmed(id)?, "Signed execution '{id}' already stored");
+                    // Store the transaction type.
+                    self.id_map().insert(*id, TransactionType::SignedExecution)?;
+                    // Store the signed execution.
+                    self.signed_execution_map().insert(*id, transaction.clone())?;
                 }
             }
             Ok(())
@@ -190,6 +227,8 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
                 TransactionType::Execute => self.execution_store().remove(transaction_id)?,
                 // Remove the fee transaction.
                 TransactionType::Fee => self.fee_store().remove(transaction_id)?,
+                // Remove the signed execution.
+                TransactionType::SignedExecution => self.signed_execution_map().remove(transaction_id)?,
             }
             Ok(())
         })
@@ -265,6 +304,17 @@ pub trait TransactionStorage<N: Network>: crate::sealed::Sealed + Clone + Send +
             TransactionType::Fee => match self.fee_store().get_fee(transaction_id)? {
                 Some(fee) => Ok(Some(Transaction::Fee(*transaction_id, fee))),
                 None => bail!("Failed to get fee for transaction '{transaction_id}'"),
+            },
+            // Return the signed execution.
+            TransactionType::SignedExecution => match self.signed_execution_map().get_confirmed(transaction_id)? {
+                Some(transaction) => {
+                    ensure!(
+                        matches!(transaction.as_ref(), Transaction::SignedExecution(id, _) if id == transaction_id),
+                        "Corrupt signed execution '{transaction_id}'"
+                    );
+                    Ok(Some(transaction.into_owned()))
+                }
+                None => bail!("Failed to get signed execution '{transaction_id}'"),
             },
         }
     }
@@ -374,6 +424,10 @@ impl<N: Network, T: TransactionStorage<N>> TransactionStore<N, T> {
             TransactionType::Execute => bail!("Tried to get a deployment for execution transaction '{transaction_id}'"),
             // Throw an error.
             TransactionType::Fee => bail!("Tried to get a deployment for fee transaction '{transaction_id}'"),
+            // Throw an error.
+            TransactionType::SignedExecution => {
+                bail!("Tried to get a deployment for signed execution '{transaction_id}'")
+            }
         }
     }
 
@@ -391,6 +445,10 @@ impl<N: Network, T: TransactionStorage<N>> TransactionStore<N, T> {
             TransactionType::Execute => self.storage.execution_store().get_execution(transaction_id),
             // Throw an error.
             TransactionType::Fee => bail!("Tried to get an execution for fee transaction '{transaction_id}'"),
+            // Throw an error.
+            TransactionType::SignedExecution => {
+                bail!("Tried to get an execution for signed execution '{transaction_id}'")
+            }
         }
     }
 
@@ -411,7 +469,7 @@ impl<N: Network, T: TransactionStorage<N>> TransactionStore<N, T> {
             // Return 'None'.
             TransactionType::Execute => Ok(None),
             // Return 'None'.
-            TransactionType::Fee => Ok(None),
+            TransactionType::Fee | TransactionType::SignedExecution => Ok(None),
         }
     }
 
@@ -710,6 +768,64 @@ impl<N: Network, T: TransactionStorage<N>> TransactionStore<N, T> {
 mod tests {
     use super::*;
     use crate::helpers::memory::{TransactionMemory, TransitionMemory};
+    use snarkvm_ledger_test_helpers::sample_signed_execution_transaction;
+
+    #[test]
+    fn test_signed_execution_insert_rollback_reinsert() {
+        let rng = &mut TestRng::default();
+        let transaction = sample_signed_execution_transaction(rng);
+        let id = transaction.id();
+
+        let transition_store = TransitionStore::<_, TransitionMemory<_>>::open(StorageMode::new_test(None)).unwrap();
+        let store = TransactionStore::<_, TransactionMemory<_>>::open(transition_store).unwrap();
+
+        // An aborted atomic batch leaves no trace.
+        store.start_atomic();
+        store.insert(&transaction).unwrap();
+        store.abort_atomic();
+        assert!(!store.contains_transaction_id(&id).unwrap());
+        assert!(store.get_transaction(&id).unwrap().is_none());
+
+        // Insert, refuse a duplicate, get, remove, and insert again.
+        store.insert(&transaction).unwrap();
+        let error = store.insert(&transaction).unwrap_err().to_string();
+        assert!(error.contains("already stored"), "{error}");
+        assert!(store.contains_transaction_id(&id).unwrap());
+        assert_eq!(store.get_transaction(&id).unwrap(), Some(transaction.clone()));
+        assert_eq!(store.get_edition(&id).unwrap(), None);
+        assert!(store.get_deployment(&id).is_err());
+        assert!(store.get_execution(&id).is_err());
+        store.remove(&id).unwrap();
+        assert!(!store.contains_transaction_id(&id).unwrap());
+        assert!(store.get_transaction(&id).unwrap().is_none());
+        store.insert(&transaction).unwrap();
+        assert_eq!(store.get_transaction(&id).unwrap(), Some(transaction));
+    }
+
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_signed_execution_store_reopen() {
+        use crate::helpers::rocksdb::{TransactionDB, TransitionDB};
+        use std::sync::Arc;
+
+        let rng = &mut TestRng::default();
+        let transaction = sample_signed_execution_transaction(rng);
+        let id = transaction.id();
+
+        let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir().unwrap())));
+        let open = || {
+            let transition_store = TransitionStore::<_, TransitionDB<_>>::open(storage_mode.clone()).unwrap();
+            TransactionStore::<_, TransactionDB<_>>::open(transition_store).unwrap()
+        };
+
+        // The stored signed execution survives a reopen, and so does its removal.
+        open().insert(&transaction).unwrap();
+        let store = open();
+        assert_eq!(store.get_transaction(&id).unwrap(), Some(transaction));
+        store.remove(&id).unwrap();
+        drop(store);
+        assert!(open().get_transaction(&id).unwrap().is_none());
+    }
 
     #[test]
     fn test_insert_get_remove() {

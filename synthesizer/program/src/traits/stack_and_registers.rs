@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{borrow::Cow, cell::Cell, collections::HashSet, rc::Rc, sync::Arc};
 
 use crate::{FinalizeGlobalState, FinalizeStoreTrait, Function, Operand, Program};
 use console::{
@@ -190,12 +190,16 @@ pub trait StackTrait<N: Network>: crate::sealed_execution::Sealed {
     /// is the cross-crate hook that lets `Call::finalize` (in `snarkvm-synthesizer-program`)
     /// dispatch view-call evaluation into `snarkvm-synthesizer-process` without depending on
     /// concrete `Stack` / `FinalizeRegisters` types.
+    ///
+    /// The view's stores add to `stored_bits`, the total declared size of the values that the transaction stores in
+    /// finalize registers.
     fn evaluate_view(
         &self,
         state: FinalizeGlobalState,
         store: &dyn FinalizeStoreTrait<N>,
         view_name: &Identifier<N>,
         inputs: Vec<Value<N>>,
+        stored_bits: &Rc<Cell<u64>>,
     ) -> Result<Vec<Value<N>>>;
 }
 
@@ -389,6 +393,9 @@ pub trait FinalizeRegistersState<N: Network>: crate::sealed_execution::Sealed + 
     /// Returns the nonce for the finalize registers, if one is associated with this scope.
     /// `None` on the view path (no transition → no nonce); always `Some(...)` on finalize.
     fn nonce(&self) -> Option<u64>;
+
+    /// Returns the total declared size in bits of the values stored so far, shared by every scope of the transaction.
+    fn stored_bits(&self) -> &Rc<Cell<u64>>;
 }
 
 /// This trait is sealed. Only snarkVM implements it.
@@ -455,6 +462,18 @@ pub trait RegistersTrait<N: Network>: crate::sealed_execution::Sealed {
     /// In the case of register members, this method should halt if the member is not found.
     fn load(&self, stack: &impl StackTrait<N>, operand: &Operand<N>) -> Result<Value<N>>;
 
+    /// Loads the value of a given operand, as `load` does, without copying a value that the registers can lend.
+    /// Use it where the value is only read.
+    ///
+    /// A borrowed value is the one that the registers hold, so what a method caches inside the value, as
+    /// `to_bits_le` caches the bits of a plaintext, stays in the registers and is copied by each later `load`.
+    ///
+    /// # Errors
+    /// This method should halt as `load` does.
+    fn load_cow<'a>(&'a self, stack: &impl StackTrait<N>, operand: &Operand<N>) -> Result<Cow<'a, Value<N>>> {
+        self.load(stack, operand).map(Cow::Owned)
+    }
+
     /// Loads the literal of a given operand.
     ///
     /// # Errors
@@ -488,6 +507,22 @@ pub trait RegistersTrait<N: Network>: crate::sealed_execution::Sealed {
                 bail!("Operand must be a plaintext")
             }
         }
+    }
+
+    /// Loads the plaintext of a given operand, as `load_plaintext` does, without copying a plaintext that the
+    /// registers can lend. Use it where the plaintext is only read.
+    ///
+    /// A borrowed plaintext is the one that the registers hold, so what a method caches inside the plaintext, as
+    /// `to_bits_le` caches its bits, stays in the registers and is copied by each later `load`.
+    ///
+    /// # Errors
+    /// This method should halt as `load_plaintext` does.
+    fn load_plaintext_cow<'a>(
+        &'a self,
+        stack: &impl StackTrait<N>,
+        operand: &Operand<N>,
+    ) -> Result<Cow<'a, Plaintext<N>>> {
+        self.load_plaintext(stack, operand).map(Cow::Owned)
     }
 
     /// Assigns the given value to the given register, assuming the register is not already assigned.

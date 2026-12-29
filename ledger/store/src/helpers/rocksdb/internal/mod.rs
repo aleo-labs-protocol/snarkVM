@@ -238,9 +238,26 @@ impl Deref for RocksDB {
 }
 
 impl RocksDB {
+    /// Deletes program mapping history, its recording metadata, and legacy mapping history.
+    pub fn delete_mapping_history(&self) -> Result<()> {
+        for map in [ProgramMap::ProgramHistory, ProgramMap::MappingHistory, ProgramMap::KeyHistory] {
+            let prefix = schema::map_prefix(self.network_id, MapID::Program(map));
+            let end = u32::from_be_bytes(prefix)
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("Map prefix {prefix:?} has no successor"))?
+                .to_be_bytes();
+            let mut batch = rocksdb::WriteBatch::default();
+            batch.delete_range(&prefix, &end);
+            self.rocksdb.write(batch)?;
+            self.rocksdb.compact_range(Some(&prefix), Some(&end));
+        }
+        self.rocksdb.delete(schema::metadata_key(self.network_id, schema::MetadataKey::ProgramHistory))?;
+        self.delete_legacy_mapping_history()
+    }
+
     /// Deletes the mapping-history prefixes written by the compile-time `history` features.
     ///
-    /// The rest of the ledger is left in place. `snarkos clean --history` calls this.
+    /// The rest of the ledger is left in place.
     pub fn delete_legacy_mapping_history(&self) -> Result<()> {
         for map in [ProgramMap::MappingUpdate, ProgramMap::MappingUpdateHeights, ProgramMap::StakingRewards] {
             let prefix = schema::map_prefix(self.network_id, MapID::Program(map));
@@ -258,6 +275,35 @@ impl RocksDB {
     pub(crate) fn compact_prefix(&self, prefix: [u8; PREFIX_LEN]) -> Result<()> {
         self.rocksdb.compact_range(Some(&prefix), Some(&prefix_end(prefix)?));
         Ok(())
+    }
+
+    /// Compacts the keys in `lower..=end` now, rewriting bottom-level files too, which a plain
+    /// `compact_range` skips, so point deletes among live rows are reclaimed. RocksDB reports
+    /// compaction errors only in its LOG.
+    pub(crate) fn compact_key_range(&self, lower: &[u8], end: &[u8]) {
+        let mut options = rocksdb::CompactOptions::default();
+        options.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::ForceOptimized);
+        options.set_exclusive_manual_compaction(false);
+        self.rocksdb.compact_range_opt(Some(lower), Some(end), &options);
+    }
+
+    /// Returns the number of background flushes and compactions that have failed since the database
+    /// opened. The count never falls, so only a rise during a job says that the job failed. A failed
+    /// flush can stop the database without raising it.
+    pub(crate) fn background_error_count(&self) -> u64 {
+        self.rocksdb.property_int_value(rocksdb::properties::BACKGROUND_ERRORS).ok().flatten().unwrap_or(0)
+    }
+
+    /// Returns the error RocksDB's background work is stopped on, if one is set now.
+    pub(crate) fn background_error(&self) -> Option<String> {
+        let mut options = rocksdb::WaitForCompactOptions::default();
+        // Without a timeout the call waits for every running job. With one, it returns a stored error
+        // at once, and times out while jobs run without one.
+        options.set_timeout(1);
+        match self.rocksdb.wait_for_compact(&options) {
+            Err(error) if error.kind() != rocksdb::ErrorKind::TimedOut => Some(error.to_string()),
+            _ => None,
+        }
     }
 }
 
@@ -331,13 +377,8 @@ impl Database for RocksDB {
 
                 Arc::new(rocksdb::DB::open(&options, &primary_path)?)
             };
-            // Refuse a database written by a newer build before any map is opened.
-            // A secondary instance is read-only, so the primary is the one that stamps the version.
-            if secondary_path.is_some() {
-                schema::get_storage_version(&rocksdb, network_id)?;
-            } else {
-                schema::migrate_storage(&rocksdb, network_id)?;
-            }
+            // A primary completes pending migrations before any map is opened; a secondary refuses them.
+            schema::migrate_storage(&rocksdb, network_id, secondary_path.is_some())?;
 
             let db = RocksDB {
                 rocksdb,

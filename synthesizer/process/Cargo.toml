@@ -1,6 +1,6 @@
 [package]
 name = "snarkvm-synthesizer-process"
-version = "5.0.0"
+version = "5.1.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "A process for a decentralized virtual machine"
 homepage = "https://aleo.org"
@@ -42,6 +42,11 @@ harness = false
 [[bench]]
 name = "check_deployment"
 path = "benches/check_deployment.rs"
+harness = false
+
+[[bench]]
+name = "finalize_signature_verify"
+path = "benches/finalize_signature_verify.rs"
 harness = false
 
 [dependencies.snarkvm-algorithms]
@@ -104,6 +109,19 @@ workspace = true
 
 [dev-dependencies.criterion]
 workspace = true
+
+[dev-dependencies.k256]
+workspace = true
+
+[dev-dependencies.ml-dsa]
+workspace = true
+
+[dev-dependencies.p521]
+workspace = true
+
+[dev-dependencies.snarkvm-algorithms]
+workspace = true
+features = [ "test-helpers" ]
 
 [dev-dependencies.snarkvm-ledger-committee]
 workspace = true

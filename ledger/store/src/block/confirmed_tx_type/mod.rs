@@ -29,6 +29,10 @@ pub enum ConfirmedTxType<N: Network> {
     RejectedDeploy(u32, Rejected<N>),
     /// An execute transaction that was rejected.
     RejectedExecute(u32, Rejected<N>),
+    /// A signed execution that was accepted.
+    AcceptedSignedExecution(u32),
+    /// A signed execution whose call was rejected after its fee debit.
+    RejectedSignedExecution(u32),
 }
 
 #[cfg(test)]
@@ -79,6 +83,8 @@ pub mod test_helpers {
             sample_rejected_deploy(1, rng),
             sample_rejected_deploy(2, rng),
             sample_rejected_execute(rng),
+            ConfirmedTxType::AcceptedSignedExecution(rng.random()),
+            ConfirmedTxType::RejectedSignedExecution(rng.random()),
         ]
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "snarkvm-console-algorithms"
-version = "5.0.0"
+version = "5.1.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "Console algorithms for a decentralized virtual machine"
 homepage = "https://aleo.org"
@@ -43,6 +43,9 @@ workspace = true
 [dependencies.snarkvm-utilities]
 workspace = true
 
+[dependencies.blake2b_simd]
+workspace = true
+
 [dependencies.blake2s_simd]
 workspace = true
 
@@ -52,9 +55,18 @@ version = "0.4"
 [dependencies.k256]
 workspace = true
 
+[dependencies.ml-dsa]
+workspace = true
+
+[dependencies.p521]
+workspace = true
+
 [dependencies.serde]
 workspace = true
 features = ["rc"]
+
+[dependencies.sha2]
+workspace = true
 
 [dependencies.smallvec]
 workspace = true
@@ -88,3 +100,5 @@ workspace = true
 features = [ "test-helpers" ]
 
 [features]
+# Helpers for tests. They are not part of the API, and semver does not cover them.
+test-helpers = [ ]

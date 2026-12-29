@@ -256,6 +256,13 @@ pub fn compare_constraints<F: PrimeField>(assignment_1: &Assignment<F>, assignme
                 lc2.to_constant()
             );
 
+            ensure!(
+                lc1.to_terms().len() == lc2.to_terms().len(),
+                "Number of terms in constraint {letter}{i} do not match: {} vs. {}",
+                lc1.to_terms().len(),
+                lc2.to_terms().len()
+            );
+
             for (var1, var2) in lc1.to_terms().iter().zip(lc2.to_terms().iter()) {
                 ensure!(var1.1 == var2.1, "Coefficients in constraint {letter}{i} do not match: {var1:?} vs. {var2:?}");
                 match (&var1.0, &var2.0) {
@@ -502,6 +509,25 @@ mod tests {
         let private: Vec<_> = assignment.private_inputs().iter().map(|variable| variable.value()).collect();
         assert!(candidate.is_satisfied(&public, &private));
         Ok(())
+    }
+
+    /// `compare_constraints` rejects two systems that differ only by the last term of a linear combination.
+    #[test]
+    fn test_compare_constraints_trailing_term() {
+        use crate::{Circuit, Environment, LinearCombination, Mode, compare_constraints};
+
+        let synthesize = |has_trailing_term: bool| {
+            let x = LinearCombination::from(Circuit::new_variable(Mode::Private, Fr::one()));
+            let y = LinearCombination::from(Circuit::new_variable(Mode::Private, Fr::zero()));
+            let a = if has_trailing_term { x.clone() + y } else { x.clone() };
+            assert!(Circuit::enforce(|| (a, Circuit::one(), x)).is_ok());
+            assert!(Circuit::is_satisfied());
+            Circuit::eject_assignment_and_reset()
+        };
+        let (shorter, longer) = (synthesize(false), synthesize(true));
+        assert!(compare_constraints(&shorter, &shorter).is_ok());
+        assert!(compare_constraints(&shorter, &longer).is_err());
+        assert!(compare_constraints(&longer, &shorter).is_err());
     }
 
     /// A circuit, and private variable values that an adversarial prover substitutes into its witness.

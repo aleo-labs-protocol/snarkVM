@@ -17,7 +17,10 @@ mod helpers;
 pub use helpers::*;
 
 mod authorize;
+mod signed_execution;
+pub use snarkvm_ledger_block::SIGNED_EXECUTION_CONSENSUS_VERSION;
 mod deploy;
+mod deployment_freeze;
 mod execute;
 mod finalize;
 mod verify;
@@ -85,6 +88,7 @@ use snarkvm_synthesizer_process::{
     deployment_cost,
     execute_compute_cost_in_microcredits,
     execution_cost,
+    signed_execution_compute_spend_in_microcredits,
     transaction_compute_spend_in_microcredits,
 };
 use snarkvm_synthesizer_program::{
@@ -116,6 +120,12 @@ use rayon::prelude::*;
 // This is because program upgrades, amendments and consensus version changes can change verification behavior.
 pub type TransactionCacheKey<N> = (<N as Network>::TransactionID, Vec<([U8<N>; 32], u16, u64, ConsensusVersion)>);
 
+// The key for the verified-fees cache.
+// The key is a tuple of the SHA-256 hash of the fee, of its verifying key and of the public inputs of its proof,
+// the consensus version and the inclusion version. These fix every argument of `Trace::verify_fee_proof`.
+// The consensus version fixes the Varuna version.
+type FeeCacheKey = ([u8; 32], ConsensusVersion, InclusionVersion);
+
 #[derive(Clone)]
 pub struct VM<N: Network, C: ConsensusStorage<N>> {
     /// The process.
@@ -126,6 +136,8 @@ pub struct VM<N: Network, C: ConsensusStorage<N>> {
     store: ConsensusStore<N, C>,
     /// A cache containing the list of recent partially-verified transactions.
     partially_verified_transactions: Arc<RwLock<LruCache<TransactionCacheKey<N>, N::TransmissionChecksum>>>,
+    /// A cache containing the list of recent fees whose proof is verified.
+    verified_fees: Arc<RwLock<LruCache<FeeCacheKey, ()>>>,
     /// The restrictions list.
     restrictions: Restrictions<N>,
     /// The list of rejection reasons for pending confirmed transactions.
@@ -138,7 +150,14 @@ pub struct VM<N: Network, C: ConsensusStorage<N>> {
     /// The block transaction cap. Shared, because the sequential worker speculates on its own clone of the VM.
     #[cfg(any(test, feature = "test-helpers"))]
     maximum_confirmed_transactions: Arc<std::sync::atomic::AtomicUsize>,
+    /// Runs once, before the VM finalizes the next block that it adds. Shared with the sequential worker.
+    #[cfg(any(test, feature = "test-helpers"))]
+    finalize_entry_hook: Arc<snarkvm_utilities::locks::Mutex<Option<FinalizeEntryHook>>>,
 }
+
+/// A hook that [`VM::set_finalize_entry_hook`] sets.
+#[cfg(any(test, feature = "test-helpers"))]
+type FinalizeEntryHook = Box<dyn FnOnce() + Send>;
 
 impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// Initializes the VM from storage.
@@ -230,12 +249,18 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             partially_verified_transactions: Arc::new(RwLock::new(LruCache::new(
                 NonZeroUsize::new(Transactions::<N>::MAX_TRANSACTIONS).unwrap(),
             ))),
+            verified_fees: Arc::new(RwLock::new(LruCache::new(
+                // `MAX_TRANSACTIONS` is `2^TRANSACTIONS_DEPTH - 1`, which is not zero.
+                NonZeroUsize::new(Transactions::<N>::MAX_TRANSACTIONS).unwrap(),
+            ))),
             restrictions: Restrictions::load()?,
             sequential_ops_tx: Default::default(),
             pending_rejected_reasons: Default::default(),
             sequential_ops_thread_id: Default::default(),
             #[cfg(any(test, feature = "test-helpers"))]
             maximum_confirmed_transactions: Arc::new(Self::MAXIMUM_CONFIRMED_TRANSACTIONS.into()),
+            #[cfg(any(test, feature = "test-helpers"))]
+            finalize_entry_hook: Default::default(),
         };
 
         // Spawn a thread for sequential operations.
@@ -277,6 +302,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         &self,
     ) -> Arc<RwLock<LruCache<TransactionCacheKey<N>, N::TransmissionChecksum>>> {
         self.partially_verified_transactions.clone()
+    }
+
+    /// Clears the verified fees.
+    #[inline]
+    pub fn clear_verified_fees(&self) {
+        self.verified_fees.write().clear();
     }
 
     /// Returns the restrictions.
@@ -514,6 +545,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             block_synthesis_limit,
         )?;
 
+        // Check the signed executions while their IDs are not yet in the ledger.
+        self.check_signed_executions_for_finalize(block.height(), block.transactions())?;
+
         // Pause the atomic writes, so that both the insertion and finalization belong to a single batch.
         #[cfg(feature = "rocks")]
         self.block_store().pause_atomic_writes()?;
@@ -538,6 +572,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             return Err(insert_error);
         };
 
+        #[cfg(any(test, feature = "test-helpers"))]
+        {
+            let finalize_entry_hook = self.finalize_entry_hook.lock().take();
+            if let Some(finalize_entry_hook) = finalize_entry_hook {
+                finalize_entry_hook();
+            }
+        }
+
         // Next, finalize the transactions.
         let finalize_result =
             self.finalize(state, block.ratifications(), block.solutions(), block.transactions()).and_then(|_| {
@@ -552,7 +594,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 // Append the block to the live block tree and write the paused batch.
                 #[cfg(feature = "rocks")]
                 self.block_store().commit_paused_writes_and_publish_block_tree(&block)?;
-                // If the block advances to a new consensus version, clear the partial verification cache.
+                // If the block advances to a new consensus version, clear the verification caches.
                 if N::CONSENSUS_VERSION_HEIGHTS().iter().rev().any(|(_, height)| {
                     if block.height() < *height {
                         // If the block height is less than the consensus version height, break early.
@@ -561,6 +603,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     height == &block.height()
                 }) {
                     self.partially_verified_transactions().write().clear();
+                    self.clear_verified_fees();
                 }
                 Ok(())
             }
@@ -599,7 +642,7 @@ pub(crate) mod test_helpers {
         program::{DynamicRecord, Entry, InputID, Request, Signature, Value, ValueType, compute_function_id},
         types::{Field, Scalar, U16},
     };
-    use snarkvm_ledger_block::{Block, Header, Input, Metadata, Transition};
+    use snarkvm_ledger_block::{Block, FeeAuthorization, Header, Input, Metadata, Transition};
     use snarkvm_ledger_store::StorageMode;
     use snarkvm_ledger_test_helpers::{large_transaction_program, small_transaction_program};
     use snarkvm_synthesizer_process::{execution_cost_for_authorization, execution_cost_for_call};
@@ -652,6 +695,40 @@ pub(crate) mod test_helpers {
             let block = sample_next_block(vm, &genesis_private_key, &[], rng).unwrap();
             vm.add_next_block(&block).unwrap();
         }
+    }
+
+    /// Returns the fee of the given `fee_public` authorization, authorized by the signature of its request, at the
+    /// tip of the VM and at any consensus version.
+    pub(crate) fn sign_fee_authorization(
+        vm: &VM<CurrentNetwork, LedgerType>,
+        authorization: Authorization<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Result<Fee<CurrentNetwork>> {
+        let request = authorization.peek_next()?;
+        prepare_fee_trace(vm, authorization, rng)?.sign_fee(&request)
+    }
+
+    /// Returns the fee of the given fee authorization, authorized by a proof, at the tip of the VM and at any
+    /// consensus version.
+    pub(crate) fn prove_fee_authorization(
+        vm: &VM<CurrentNetwork, LedgerType>,
+        authorization: Authorization<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Result<Fee<CurrentNetwork>> {
+        let consensus_version = CurrentNetwork::CONSENSUS_VERSION(vm.block_store().current_block_height())?;
+        prepare_fee_trace(vm, authorization, rng)?
+            .prove_fee::<AleoV0, _>(console::network::varuna_version_from_consensus(consensus_version), rng)
+    }
+
+    /// Executes the given fee authorization and prepares its trace at the tip of the VM.
+    fn prepare_fee_trace(
+        vm: &VM<CurrentNetwork, LedgerType>,
+        authorization: Authorization<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Result<Trace<CurrentNetwork>> {
+        let (_, mut trace) = vm.process().execute::<AleoV0, _>(authorization, rng)?;
+        trace.prepare(&Query::VM(vm.block_store().clone()))?;
+        Ok(trace)
     }
 
     /// The seed of the RNG that builds the chain of `sample_vm_past_v8`.
@@ -1073,6 +1150,7 @@ function compute:
             ratifications.to_ratifications_root().unwrap(),
             Field::zero(),
             Field::zero(),
+            None,
             metadata,
         )?;
 
@@ -2979,7 +3057,7 @@ finalize transfer_public_to_private:
         // Get the proof.
         let proof = Proof::<CurrentNetwork>::from_str(fee.get("proof").unwrap().as_str().unwrap()).unwrap();
         // Construct the new fee.
-        let fee = Fee::from(transition, global_state_root, Some(proof)).unwrap();
+        let fee = Fee::from(transition, global_state_root, FeeAuthorization::Proof(Box::new(proof))).unwrap();
 
         // Construct the new transaction.
         let new_transaction = Transaction::from_execution(execution, Some(fee)).unwrap();

@@ -22,9 +22,25 @@ impl<N: Network> Signature<N> {
     /// The signature can be private, as a request's is while its transition is proven, so no step looks up a
     /// window table by its scalars.
     pub fn verify(&self, address: &Address<N>, message: &[Field<N>]) -> bool {
-        // Compute `g_r` := (response * G) + (challenge * pk_sig).
-        let g_r = || N::g_scalar_multiply(&self.response) + (self.compute_key.pk_sig() * self.challenge);
-        self.verify_challenge(address, message, g_r) && *address == self.to_address()
+        self.verify_and_recover_nonce(address, message).is_some()
+    }
+
+    /// Returns `g_r` := (response * G) + (challenge * pk_sig) if `verify` holds for `address` and `message`, and
+    /// `None` otherwise. For a valid signature, `g_r` is the public nonce `nonce * G` of the signer.
+    ///
+    /// Like `verify`, no step looks up a window table by the scalars of the signature.
+    pub fn verify_and_recover_nonce(&self, address: &Address<N>, message: &[Field<N>]) -> Option<Group<N>> {
+        let mut nonce = None;
+        let g_r = || {
+            // Compute `g_r` := (response * G) + (challenge * pk_sig).
+            let g_r = N::g_scalar_multiply(&self.response) + (self.compute_key.pk_sig() * self.challenge);
+            nonce = Some(g_r);
+            g_r
+        };
+        match self.verify_challenge(address, message, g_r) && *address == self.to_address() {
+            true => nonce,
+            false => None,
+        }
     }
 
     /// Returns the signer's address if the signature is valid for `message`, and `None` otherwise.
@@ -130,11 +146,22 @@ mod tests {
             let signature = Signature::sign(&private_key, &message, rng)?;
             assert!(signature.verify(&address, &message));
 
+            // Check that the recovered nonce is (response * G) + (challenge * pk_sig).
+            let g_r = CurrentNetwork::g_scalar_multiply(&signature.response())
+                + (signature.compute_key().pk_sig() * signature.challenge());
+            assert_eq!(signature.verify_and_recover_nonce(&address, &message), Some(g_r));
+
             // Check that the signature is invalid for an incorrect message.
             let failure_message: Vec<_> = (0..i).map(|_| Uniform::rand(rng)).collect();
             if message != failure_message {
                 assert!(!signature.verify(&address, &failure_message));
+                assert_eq!(signature.verify_and_recover_nonce(&address, &failure_message), None);
             }
+
+            // Check that the signature is invalid for another address.
+            let other_address = Address::try_from(&PrivateKey::<CurrentNetwork>::new(rng)?)?;
+            assert!(!signature.verify(&other_address, &message));
+            assert_eq!(signature.verify_and_recover_nonce(&other_address, &message), None);
         }
         Ok(())
     }

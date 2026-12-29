@@ -241,6 +241,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4388bee8683e3d04af747c73422af53102d2bd24d9eadb6cbc100baef4b43f8"
 
 [[package]]
+name = "blake2b_simd"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3560a7b1951efe814fcd721938313adc56753ca39f4b23847d7e9a2402f5dbff"
+dependencies = [
+ "arrayvec",
+ "constant_time_eq",
+]
+
+[[package]]
 name = "blake2s_simd"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -516,9 +526,9 @@ checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "cookie"
-version = "0.18.1"
+version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ddef33a339a91ea89fb53151bd0a4689cfce27055c291dfa69945475d22c747"
+checksum = "d55f2d6c30eeec7d5c6f98bd4395d4abb1895629eab97ee6522d340623615f8a"
 dependencies = [
  "percent-encoding",
  "time",
@@ -774,9 +784,9 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
  "digest",
@@ -794,9 +804,9 @@ checksum = "91622ff5e7162018101f2fea40d6ebf4a78bbe5a49736a2020649edf9693679e"
 
 [[package]]
 name = "elliptic-curve"
-version = "0.14.1"
+version = "0.14.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d65aa39b3a5c1c9c1b745c9a019234bb7a21b77abcb4f4d266d706e2d577d65"
+checksum = "900f37e7e18d74a2347389af6cd69e3a30d5cc9e697f40004865679aa75e9c7c"
 dependencies = [
  "base16ct",
  "crypto-bigint",
@@ -1217,6 +1227,7 @@ version = "0.4.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "818356c5132c1fede50f837ca96afbe78ff42413047f4abb886217845e1b6c8c"
 dependencies = [
+ "ctutils",
  "subtle",
  "typenum",
  "zeroize",
@@ -1543,6 +1554,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "keccak"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1687,9 +1708,9 @@ checksum = "88904434abc2901f197fe8cc55f0445e7ded921dba5911dad2e2b39b48e663c4"
 
 [[package]]
 name = "metrics"
-version = "0.24.6"
+version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89550ee9f79e88fef3119de263694973a8adb26c21d75322164fb8c493039fe2"
+checksum = "eb1b882a87a42420c952fbb7173ff4fa5d380b51eb26c95bf77435811201db7a"
 dependencies = [
  "portable-atomic",
  "rapidhash",
@@ -1730,6 +1751,31 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ml-dsa"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38e28827319205698f363692c269e81a627ed8a4817b0e2e94e26a062c39614f"
+dependencies = [
+ "crypto-common",
+ "ctutils",
+ "hybrid-array",
+ "module-lattice",
+ "shake",
+ "signature",
+]
+
+[[package]]
+name = "module-lattice"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c396ab437b035a3a853cb605424c527a62400ce0388cdd6391c2167b3e1e54b4"
+dependencies = [
+ "ctutils",
+ "hybrid-array",
+ "num-traits",
 ]
 
 [[package]]
@@ -1898,6 +1944,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
+name = "p521"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e6634cd83c1e13e476d1ffefb06c9c070ec60c3f556cd6f5191fe495759dc08"
+dependencies = [
+ "base16ct",
+ "ecdsa",
+ "elliptic-curve",
+ "primefield",
+ "primeorder",
+ "sha2",
+]
+
+[[package]]
 name = "page_size"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1953,9 +2013,9 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -2603,9 +2663,9 @@ checksum = "1bc711410fbe7399f390ca1c3b60ad0f53f80e95c5eb935e52268a0e2cd49acc"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -2613,18 +2673,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2633,10 +2693,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash",
  "indexmap 2.14.0",
  "itoa",
  "memchr",
@@ -2692,6 +2753,17 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
+]
+
+[[package]]
+name = "shake"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09057cb2149ad4cbd2da1e26b351f9a4c354219421229c69c3063e6f61947c4a"
+dependencies = [
+ "digest",
+ "keccak",
+ "sponge-cursor",
 ]
 
 [[package]]
@@ -2780,7 +2852,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "rand",
@@ -2803,7 +2875,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-algorithms"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -2835,8 +2907,9 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-algorithms-cuda"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
+ "anyhow",
  "blst",
  "cc",
  "snarkvm-curves",
@@ -2847,7 +2920,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-circuit"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "snarkvm-circuit-account",
  "snarkvm-circuit-algorithms",
@@ -2860,7 +2933,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-circuit-account"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "snarkvm-circuit-network",
@@ -2871,7 +2944,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-circuit-algorithms"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "snarkvm-circuit-types",
@@ -2883,7 +2956,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-circuit-collections"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "snarkvm-circuit-algorithms",
@@ -2897,7 +2970,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-circuit-environment"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "criterion",
@@ -2921,11 +2994,11 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-circuit-environment-witness"
-version = "5.0.0"
+version = "5.1.0"
 
 [[package]]
 name = "snarkvm-circuit-network"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "snarkvm-circuit-algorithms",
  "snarkvm-circuit-collections",
@@ -2936,7 +3009,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-circuit-program"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "rand",
@@ -2953,7 +3026,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-circuit-types"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-address",
@@ -2968,7 +3041,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-circuit-types-address"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-boolean",
@@ -2980,7 +3053,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-circuit-types-boolean"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "criterion",
  "snarkvm-circuit-environment",
@@ -2989,16 +3062,17 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-circuit-types-field"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-boolean",
  "snarkvm-console-types-field",
+ "snarkvm-utilities",
 ]
 
 [[package]]
 name = "snarkvm-circuit-types-group"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-boolean",
@@ -3010,7 +3084,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-circuit-types-integers"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "paste",
  "snarkvm-circuit-environment",
@@ -3023,7 +3097,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-circuit-types-scalar"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-boolean",
@@ -3033,7 +3107,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-circuit-types-string"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "rand",
  "snarkvm-circuit-environment",
@@ -3046,7 +3120,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-console"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "snarkvm-console-account",
  "snarkvm-console-algorithms",
@@ -3058,7 +3132,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-console-account"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "bincode",
  "bs58",
@@ -3073,16 +3147,20 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-console-algorithms"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "bincode",
+ "blake2b_simd",
  "blake2s_simd",
  "criterion",
  "expect-test",
  "hex",
  "k256",
+ "ml-dsa",
+ "p521",
  "serde",
  "serde_json",
+ "sha2",
  "smallvec",
  "snarkvm-console-types",
  "snarkvm-curves",
@@ -3093,7 +3171,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-console-collections"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "bincode",
  "criterion",
@@ -3109,7 +3187,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-console-network"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "enum-iterator",
@@ -3128,7 +3206,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-console-network-environment"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "bech32",
@@ -3145,7 +3223,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-console-program"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "bincode",
  "criterion",
@@ -3165,7 +3243,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-console-types"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "criterion",
  "snarkvm-console-network",
@@ -3181,7 +3259,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-console-types-address"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "bincode",
  "serde_json",
@@ -3193,7 +3271,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-console-types-boolean"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "bincode",
  "serde_json",
@@ -3202,7 +3280,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-console-types-field"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "bincode",
  "serde_json",
@@ -3214,7 +3292,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-console-types-group"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "bincode",
  "serde_json",
@@ -3226,7 +3304,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-console-types-integers"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "bincode",
  "serde_json",
@@ -3238,7 +3316,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-console-types-scalar"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "bincode",
  "serde_json",
@@ -3250,7 +3328,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-console-types-string"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "bincode",
  "serde_json",
@@ -3262,7 +3340,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-curves"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "bincode",
  "criterion",
@@ -3276,7 +3354,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-fields"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "criterion",
@@ -3293,7 +3371,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-ledger"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3325,7 +3403,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-ledger-authority"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3338,7 +3416,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-ledger-block"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3367,7 +3445,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-ledger-committee"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3387,7 +3465,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-ledger-narwhal"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "snarkvm-ledger-narwhal",
  "snarkvm-ledger-narwhal-batch-certificate",
@@ -3400,7 +3478,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-ledger-narwhal-batch-certificate"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "bincode",
  "indexmap 2.14.0",
@@ -3414,7 +3492,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-ledger-narwhal-batch-header"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "bincode",
  "indexmap 2.14.0",
@@ -3426,7 +3504,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-ledger-narwhal-data"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "bytes",
  "serde_json",
@@ -3438,7 +3516,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-ledger-narwhal-subdag"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "bincode",
  "indexmap 2.14.0",
@@ -3454,7 +3532,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-ledger-narwhal-transmission"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "bincode",
  "bytes",
@@ -3467,7 +3545,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-ledger-narwhal-transmission-id"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "bincode",
  "serde_json",
@@ -3477,7 +3555,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-ledger-puzzle"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3496,7 +3574,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-ledger-puzzle-epoch"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "colored",
@@ -3517,7 +3595,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-ledger-query"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3534,7 +3612,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-ledger-store"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3563,7 +3641,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-ledger-test-helpers"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "snarkvm-algorithms",
  "snarkvm-circuit",
@@ -3580,14 +3658,14 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-metrics"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "metrics",
 ]
 
 [[package]]
 name = "snarkvm-parameters"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "cfg-if",
@@ -3615,7 +3693,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-synthesizer"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3657,7 +3735,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-synthesizer-error"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "snarkvm-circuit-environment",
@@ -3668,13 +3746,16 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-synthesizer-process"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "bincode",
  "colored",
  "criterion",
  "indexmap 2.14.0",
  "itertools 0.15.0",
+ "k256",
+ "ml-dsa",
+ "p521",
  "rand",
  "rand_chacha",
  "rayon",
@@ -3696,10 +3777,11 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-synthesizer-program"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "bincode",
  "enum-iterator",
+ "hex",
  "indexmap 2.14.0",
  "k256",
  "paste",
@@ -3719,7 +3801,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-synthesizer-snark"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "bincode",
  "serde_json",
@@ -3731,7 +3813,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-testchain-generator"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3743,7 +3825,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-utilities"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3771,7 +3853,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-utilities-derives"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3780,7 +3862,7 @@ dependencies = [
 
 [[package]]
 name = "snarkvm-wasm"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "getrandom 0.4.3",
  "snarkvm-console",
@@ -3803,6 +3885,12 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "sponge-cursor"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
 
 [[package]]
 name = "sppark"

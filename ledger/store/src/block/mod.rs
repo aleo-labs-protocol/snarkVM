@@ -16,6 +16,8 @@
 pub mod confirmed_tx_type;
 pub use confirmed_tx_type::*;
 
+mod authority_compaction;
+use authority_compaction::CompactionState;
 mod cache;
 use cache::BlockCache;
 
@@ -85,6 +87,14 @@ fn to_confirmed_tuple<N: Network>(
             // Return the confirmed tuple.
             Ok((ConfirmedTxType::RejectedExecute(index, rejected), tx, finalize_operations))
         }
+        ConfirmedTransaction::AcceptedSignedExecution(index, tx, finalize_operations) => {
+            // Return the confirmed tuple.
+            Ok((ConfirmedTxType::AcceptedSignedExecution(index), tx, finalize_operations))
+        }
+        ConfirmedTransaction::RejectedSignedExecution(index, tx, finalize_operations) => {
+            // Return the confirmed tuple.
+            Ok((ConfirmedTxType::RejectedSignedExecution(index), tx, finalize_operations))
+        }
     }
 }
 
@@ -109,6 +119,14 @@ fn to_confirmed_transaction<N: Network>(
         ConfirmedTxType::RejectedExecute(index, rejected) => {
             // Return the confirmed transaction.
             ConfirmedTransaction::rejected_execute(index, transaction, rejected, finalize_operations)
+        }
+        ConfirmedTxType::AcceptedSignedExecution(index) => {
+            // Return the confirmed transaction.
+            ConfirmedTransaction::accepted_signed_execution(index, transaction, finalize_operations)
+        }
+        ConfirmedTxType::RejectedSignedExecution(index) => {
+            // Return the confirmed transaction.
+            ConfirmedTransaction::rejected_signed_execution(index, transaction, finalize_operations)
         }
     }
 }
@@ -195,6 +213,11 @@ pub fn check_authority_retention_blocks<N: Network>(retention_blocks: u32) -> Re
 pub enum BlockMetadataKey {
     /// The authority-pruning watermark. See [`BlockStore::authority_pruned_below`].
     AuthorityPruned,
+    /// The progress of the authority map compaction. Advisory: a missing or unreadable value means
+    /// the map was never compacted.
+    AuthorityCompaction,
+    /// The watermark the certificate map was last compacted at. Advisory, as `AuthorityCompaction`.
+    CertificateCompaction,
 }
 
 /// Returns the lowest block height whose authority data a node pruning with `retention_blocks` retains
@@ -217,21 +240,6 @@ const AUTHORITY_PRUNING_CHUNK_HEIGHTS: u32 = if cfg!(test) { 16 } else { 10_000 
 
 /// Insert-time pruning logs progress at debug level once per this many blocks.
 const AUTHORITY_PRUNING_LOG_INTERVAL: u32 = 10_000;
-
-/// The number of certificate index deletions in a startup pass at which the certificate map is
-/// compacted afterwards. RocksDB's own scheduling leaves most of a large deletion as tombstones that
-/// every later startup pass reads past.
-const AUTHORITY_PRUNING_COMPACTION_THRESHOLD: usize = if cfg!(test) { 5 } else { 1_000_000 };
-
-/// The certificate pass logs progress about this often.
-const CERTIFICATE_PRUNING_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// The certificate pass reads the clock once per this many rows.
-const CERTIFICATE_PRUNING_CLOCK_ROWS: usize = 100_000;
-
-/// The number of certificate index deletions in one startup batch. Unit tests use a small batch, so
-/// the pass flushes while its iterator is open.
-const CERTIFICATE_PRUNING_BATCH_SIZE: usize = if cfg!(test) { 3 } else { 10_000 };
 
 /// A block's authority, or why it is absent.
 #[derive(Clone, Debug)]
@@ -404,70 +412,22 @@ fn prune_authority_range<N: Network, B: BlockStorage<N>>(
     Ok(Some(floor))
 }
 
-/// Removes the certificate indexes of blocks below `below`, in one pass over the small index rows.
-/// It runs on every startup that prunes, since inserts leave these rows behind.
+/// Removes the certificate indexes of blocks below `below`, in one pass over the certificate map.
+/// It runs on every startup that prunes, since inserts leave these rows behind. The compaction
+/// thread compacts the map afterwards, when that is due.
 fn prune_certificate_indexes<N: Network, B: BlockStorage<N>>(storage: &B, below: u32) -> Result<()> {
-    let flush = |batch: &[Field<N>]| -> Result<()> {
-        if batch.is_empty() {
-            return Ok(());
-        }
-        atomic_batch_scope!(storage, {
-            for certificate_id in batch {
-                storage.certificate_map().remove(certificate_id)?;
-            }
-            Ok(())
-        })
-    };
-
-    info!("Removing certificate indexes of pruned blocks below block {below}");
+    debug!("Removing certificate indexes of pruned blocks below block {below}");
     let timer = std::time::Instant::now();
-    let mut next_report = CERTIFICATE_PRUNING_REPORT_INTERVAL;
-    let mut removed = 0;
-    let mut batch = Vec::with_capacity(CERTIFICATE_PRUNING_BATCH_SIZE);
-    // Keep one forward iterator to avoid rescanning RocksDB tombstones. Each batch removes only keys
-    // already yielded.
-    for (scanned, (certificate_id, index)) in storage.certificate_map().iter_confirmed().enumerate() {
-        if scanned.is_multiple_of(CERTIFICATE_PRUNING_CLOCK_ROWS) && timer.elapsed() >= next_report {
-            info!(
-                "Scanned {scanned} certificate indexes, removed {removed}, in {:.0} s",
-                timer.elapsed().as_secs_f64()
-            );
-            next_report += CERTIFICATE_PRUNING_REPORT_INTERVAL;
-        }
-        if is_pruned_height(below, index.0) {
-            batch.push(certificate_id.into_owned());
-            removed += 1;
-            if batch.len() == CERTIFICATE_PRUNING_BATCH_SIZE {
-                flush(&batch)?;
-                batch.clear();
-            }
-        }
-    }
-    flush(&batch)?;
-
-    if removed > 0 {
-        info!("Removed {removed} certificate indexes of pruned blocks in {:.1} s", timer.elapsed().as_secs_f64());
-    } else {
+    let (kept, removed) = storage.retain_certificate_indexes(|index| !is_pruned_height(below, index.0))?;
+    if removed == 0 {
         debug!("No certificate indexes of pruned blocks to remove ({:.1} s)", timer.elapsed().as_secs_f64());
+    } else {
+        info!(
+            "Removed {removed} certificate indexes of pruned blocks, kept {kept}, in {:.1} s",
+            timer.elapsed().as_secs_f64()
+        );
     }
-
-    // Compact after a large deletion, so later startups do not read past its tombstones.
-    if removed < AUTHORITY_PRUNING_COMPACTION_THRESHOLD {
-        return Ok(());
-    }
-    #[cfg(test)]
-    CERTIFICATE_COMPACTIONS.with(|count| count.set(count.get() + 1));
-    info!("Compacting the certificate map; this can take a while");
-    let timer = std::time::Instant::now();
-    storage.compact_certificate_map()?;
-    info!("Compacted the certificate map in {:.1} s", timer.elapsed().as_secs_f64());
     Ok(())
-}
-
-#[cfg(test)]
-thread_local! {
-    /// The number of compactions the certificate pass has started on this thread.
-    static CERTIFICATE_COMPACTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A trait for block storage.
@@ -508,8 +468,9 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
     type ConfirmedTransactionsMap: for<'a> Map<'a, N::TransactionID, (N::BlockHash, ConfirmedTxType<N>, Vec<FinalizeOperation<N>>)>;
     /// The rejected deployment or execution map.
     type RejectedDeploymentOrExecutionMap: for<'a> Map<'a, Field<N>, Rejected<N>>;
-    /// The block metadata map: block-store state that shares the block store's atomic batches. Values
-    /// are raw bytes so that later keys can hold other types than the watermark's `u32`.
+    /// The block metadata map: block-store state that shares the block store's atomic batches, except
+    /// the compaction keys (see `put_compaction_state`). Values are raw bytes so that later keys can
+    /// hold other types than the watermark's `u32`.
     type BlockMetadataMap: for<'a> Map<'a, BlockMetadataKey, Vec<u8>>;
     /// The transaction storage.
     type TransactionStorage: TransactionStorage<N, TransitionStorage = Self::TransitionStorage>;
@@ -560,6 +521,43 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
     /// without deferred compaction does nothing.
     fn compact_certificate_map(&self) -> Result<()> {
         Ok(())
+    }
+
+    /// Returns `true` if this storage can compact its authority map.
+    fn compacts_authority_map(&self) -> bool {
+        false
+    }
+
+    /// Returns the number of slices to compact the authority map in. See
+    /// `DataMap::compaction_slice_count`.
+    fn authority_compaction_slices(&self) -> Result<usize> {
+        Ok(0)
+    }
+
+    /// Compacts one slice of the authority map. See `DataMap::compact_slice`.
+    fn compact_authority_slice(&self, _i: usize, _slices: usize) -> Result<()> {
+        Ok(())
+    }
+
+    /// Keeps only the certificate rows whose value `retain` accepts and returns the numbers of kept
+    /// and removed rows. Bypasses the atomic batch: only the startup pass calls it, before any insert.
+    fn retain_certificate_indexes(&self, retain: impl Fn(&(u32, u64)) -> bool + Sync) -> Result<(usize, usize)>;
+
+    /// Writes the compaction state `value` under `key` now, outside any atomic batch: a batch in
+    /// progress or paused neither holds the write back nor discards it. Only the compaction thread
+    /// calls it, and only with the compaction keys. Storage that does not compact does nothing.
+    fn put_compaction_state(&self, _key: BlockMetadataKey, _value: Vec<u8>) -> Result<()> {
+        Ok(())
+    }
+
+    /// Returns the number of background jobs of the storage engine that have failed since it opened.
+    fn background_error_count(&self) -> u64 {
+        0
+    }
+
+    /// Returns the error the storage engine's background work is stopped on, if it reports one.
+    fn background_error(&self) -> Option<String> {
+        None
     }
 
     /// Returns the committed authority-pruning watermark `W`: the authority data of every height in
@@ -803,10 +801,12 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         };
 
         // Prepare the rejected transaction IDs and their corresponding unconfirmed transaction IDs.
+        // A rejected signed execution has no rejected object: it keeps its ID, which the confirmed transactions
+        // map indexes.
         let rejected_transaction_ids: Vec<_> = block
             .transactions()
             .iter()
-            .filter(|tx| tx.is_rejected())
+            .filter(|tx| tx.to_rejected().is_some())
             .map(|tx| tx.to_unconfirmed_transaction_id())
             .collect::<Result<Vec<_>>>()?;
 
@@ -869,13 +869,13 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
 
             // Store the aborted transaction IDs.
             self.aborted_transaction_ids_map().insert(block.hash(), block.aborted_transaction_ids().clone())?;
-            for aborted_transaction_id in block.aborted_transaction_ids() {
-                self.rejected_or_aborted_transaction_id_map().insert(*aborted_transaction_id, block.hash())?;
-            }
 
-            // Store the rejected transactions IDs.
-            for rejected_transaction_id in rejected_transaction_ids {
-                self.rejected_or_aborted_transaction_id_map().insert(rejected_transaction_id, block.hash())?;
+            // Index the aborted and the rejected transaction IDs. An ID that a stored block already rejects or
+            // aborts keeps the entry of that block, so the removal of this block leaves it.
+            for transaction_id in block.aborted_transaction_ids().iter().chain(&rejected_transaction_ids) {
+                if !self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)? {
+                    self.rejected_or_aborted_transaction_id_map().insert(*transaction_id, block.hash())?;
+                }
             }
 
             // Store the confirmed transactions.
@@ -923,13 +923,22 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         let aborted_transaction_ids = self.get_block_aborted_transaction_ids(block_hash)?.unwrap_or_default();
 
         // Retrieve the rejected transaction IDs, and the deployment or execution ID.
+        // A rejected signed execution has no rejected object: it keeps its ID, which the confirmed transactions
+        // map indexes.
         let rejected_transaction_ids_and_deployment_or_execution_id = match self.get_block_transactions(block_hash)? {
             Some(transactions) => transactions
                 .iter()
-                .filter(|tx| tx.is_rejected())
+                .filter(|tx| tx.to_rejected().is_some())
                 .map(|tx| Ok((tx.to_unconfirmed_transaction_id()?, tx.to_rejected_id()?)))
                 .collect::<Result<Vec<_>>>()?,
             None => Vec::new(),
+        };
+
+        // Returns `true` if the index of rejected and aborted transaction IDs names this block for the ID. It
+        // names the first stored block that rejects or aborts the ID, which may be an earlier block.
+        let is_indexed_to_this_block = |transaction_id: &N::TransactionID| -> Result<bool> {
+            let indexed = self.rejected_or_aborted_transaction_id_map().get_confirmed(transaction_id)?;
+            Ok(indexed.is_some_and(|indexed_hash| *indexed_hash == *block_hash))
         };
 
         // Determine the certificate IDs to remove.
@@ -989,13 +998,17 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
             // Remove the aborted transaction IDs.
             self.aborted_transaction_ids_map().remove(block_hash)?;
             for aborted_transaction_id in aborted_transaction_ids {
-                self.rejected_or_aborted_transaction_id_map().remove(&aborted_transaction_id)?;
+                if is_indexed_to_this_block(&aborted_transaction_id)? {
+                    self.rejected_or_aborted_transaction_id_map().remove(&aborted_transaction_id)?;
+                }
             }
 
             // Remove the rejected state.
             for (rejected_transaction_id, rejected_id) in rejected_transaction_ids_and_deployment_or_execution_id {
                 // Remove the rejected transaction ID.
-                self.rejected_or_aborted_transaction_id_map().remove(&rejected_transaction_id)?;
+                if is_indexed_to_this_block(&rejected_transaction_id)? {
+                    self.rejected_or_aborted_transaction_id_map().remove(&rejected_transaction_id)?;
+                }
                 // Remove the rejected deployment or execution.
                 if let Some(rejected_id) = rejected_id {
                     self.rejected_deployment_or_execution_map().remove(&rejected_id)?;
@@ -1016,13 +1029,22 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
 
     /// Returns `true` if the given transaction ID exists.
     fn contains_transaction_id(&self, transaction_id: &N::TransactionID) -> Result<bool> {
+        // The transaction store holds every confirmed transaction, a rejected signed execution included,
+        // so the index of rejected and aborted IDs answers for the other IDs.
         Ok(self.transaction_store().contains_transaction_id(transaction_id)?
-            || self.contains_rejected_or_aborted_transaction_id(transaction_id)?)
+            || self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)?)
     }
 
     /// Returns `true` if the given rejected transaction ID or aborted transaction ID exists.
     fn contains_rejected_or_aborted_transaction_id(&self, transaction_id: &N::TransactionID) -> Result<bool> {
-        self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)
+        if self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)? {
+            return Ok(true);
+        }
+        // A rejected signed execution keeps its ID, so the index does not hold it: its confirmed type tells.
+        Ok(matches!(
+            self.confirmed_transactions_map().get_confirmed(transaction_id)?.as_deref(),
+            Some((_, ConfirmedTxType::RejectedSignedExecution(_), _))
+        ))
     }
 
     /// Returns `true` if the given rejected deployment or execution ID.
@@ -1333,10 +1355,16 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
 
     /// Returns the transaction for the given `TransactionID`, or `None` if no transaction of this ID exists.
     fn get_transaction(&self, transaction_id: &N::TransactionID) -> Result<Option<Transaction<N>>> {
+        // Retrieve the transaction that a block confirms under this ID. The transaction store answers before
+        // the index of rejected and aborted IDs: a later block may abort the ID of a confirmed transaction, and
+        // the index then names that block.
+        if let Some(transaction) = self.transaction_store().get_transaction(transaction_id)? {
+            return Ok(Some(transaction));
+        }
         // Check if the transaction was rejected or aborted.
         // Note: We can only retrieve accepted or rejected transactions. We cannot retrieve aborted transactions.
         let Some(block_hash) = self.rejected_or_aborted_transaction_id_map().get_confirmed(transaction_id)? else {
-            return self.transaction_store().get_transaction(transaction_id);
+            return Ok(None);
         };
         let Some(transactions) = self.get_block_transactions(&block_hash)? else {
             bail!("Missing transactions for block '{block_hash}' in block storage")
@@ -1384,44 +1412,42 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
     /// - `Ok(None)` if no such unconfirmed transaction exist
     /// - `Err(_)` if any other error occured (most likely a storage corruption)
     fn get_unconfirmed_transaction(&self, transaction_id: &N::TransactionID) -> Result<Option<Transaction<N>>> {
+        // Retrieve the transaction that a block confirms under this ID. The transaction store answers before
+        // the index of rejected and aborted IDs, as in `get_transaction`.
+        if let Some(txn) = self.transaction_store().get_transaction(transaction_id)? {
+            // If the transaction is a fee transaction, return the original execution/deployment instead.
+            let Transaction::Fee(_, fee) = txn else {
+                return Ok(Some(txn));
+            };
+            // Look up the original transaction in its block.
+            let Some(block_hash) = self.find_block_hash(transaction_id)? else {
+                // This is an error, because a fee transaction must always have an original transaction associated with it.
+                bail!("Transaction {transaction_id} is a fee transaction with no associated block");
+            };
+            return match self.get_block_transactions(&block_hash)? {
+                Some(transactions) => transactions.find_unconfirmed_transaction_for_transition_id(fee.id()),
+                None => bail!(
+                    "Transaction {transaction_id} is associated with block '{block_hash}' but no transacitons entry exists for it"
+                ),
+            };
+        }
+
         // Check if the transaction was rejected or aborted.
         // Note: We can only retrieve accepted or rejected transactions. We cannot retrieve aborted transactions.
-        match self.rejected_or_aborted_transaction_id_map().get_confirmed(transaction_id)? {
-            Some(block_hash) => match self.get_block_transactions(&block_hash)? {
-                Some(transactions) => {
-                    match transactions.find_confirmed_transaction_for_unconfirmed_transaction_id(transaction_id) {
-                        Some(confirmed) => Ok(Some(confirmed.to_unconfirmed_transaction()?)),
-                        None => Ok(None),
-                    }
-                }
-                // This is an error, because there must always be a transactions entry for a known block hash.
-                None => bail!(
-                    "Transaction '{transaction_id}' is associated with a block '{block_hash}', but no transactions entry exists for it"
-                ),
-            },
-            None => {
-                let Some(txn) = self.transaction_store().get_transaction(transaction_id)? else {
-                    return Ok(None);
-                };
-
-                // If the transaction is a fee transaction, return the original execution/deployment instead.
-                if let Transaction::Fee(_, fee) = txn {
-                    // Look up the original transaction in its block.
-                    let Some(block_hash) = self.find_block_hash(transaction_id)? else {
-                        // This is an error, because a fee transaction must always have an original transaction associated with it.
-                        bail!("Transaction {transaction_id} is a fee transaction with no associated block");
-                    };
-
-                    match self.get_block_transactions(&block_hash)? {
-                        Some(transactions) => transactions.find_unconfirmed_transaction_for_transition_id(fee.id()),
-                        None => bail!(
-                            "Transaction {transaction_id} is associated with block '{block_hash}' but no transacitons entry exists for it"
-                        ),
-                    }
-                } else {
-                    Ok(Some(txn))
+        let Some(block_hash) = self.rejected_or_aborted_transaction_id_map().get_confirmed(transaction_id)? else {
+            return Ok(None);
+        };
+        match self.get_block_transactions(&block_hash)? {
+            Some(transactions) => {
+                match transactions.find_confirmed_transaction_for_unconfirmed_transaction_id(transaction_id) {
+                    Some(confirmed) => Ok(Some(confirmed.to_unconfirmed_transaction()?)),
+                    None => Ok(None),
                 }
             }
+            // This is an error, because there must always be a transactions entry for a known block hash.
+            None => bail!(
+                "Transaction '{transaction_id}' is associated with a block '{block_hash}', but no transactions entry exists for it"
+            ),
         }
     }
 
@@ -1501,6 +1527,8 @@ pub struct BlockStore<N: Network, B: BlockStorage<N>> {
     block_cache: Arc<Option<RwLock<BlockCache<N>>>>,
     /// The authority retention window in blocks if this store prunes authority data.
     authority_retention: Option<u32>,
+    /// The state of the background compaction.
+    authority_compaction: Arc<CompactionState>,
 }
 
 impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
@@ -1511,7 +1539,10 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 
     /// Initializes the block storage and its cache. With `authority_retention`, prunes the authority data
     /// older than that many blocks, and keeps pruning as blocks are inserted. A secondary instance does
-    /// not prune: its primary does, and the secondary sees the result when it catches up.
+    /// not prune: its primary does, and the secondary sees the result when it catches up. A pruning
+    /// RocksDB store also compacts its certificate and authority maps on a background thread, each
+    /// time pruning has advanced an interval since the map's last compaction, which
+    /// [`Self::stop_background_work`] stops.
     ///
     /// Whether this store prunes or not, reads report the authorities below its watermark as pruned.
     pub fn open_with_authority_retention<S: Into<StorageMode>>(
@@ -1563,13 +1594,18 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             prune_expired_authorities(&storage, latest_height, retention_blocks).context(AUTHORITY_PRUNING_FAILED)?;
         }
 
-        Ok(Self {
+        let store = Self {
             storage,
             tree: Arc::new(RwLock::new(tree)),
             prepared_block_tree_root: Arc::new(Mutex::new(None)),
             block_cache: Arc::new(Some(block_cache)),
             authority_retention,
-        })
+            authority_compaction: Default::default(),
+        };
+        if let Some(retention_blocks) = store.authority_retention {
+            store.start_due_compaction(retention_blocks)?;
+        }
+        Ok(store)
     }
 
     /// Stores the given block into storage.
@@ -1585,6 +1621,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         self.storage
             .insert(stored_state_root(block.height(), *tree.root()), block, self.authority_retention)
             .or_else(|error| Self::undo_append(&mut tree, error))?;
+        self.compact_if_due(block.height());
         // Add the block to the block cache.
         self.cache_block(block)
     }
@@ -1631,6 +1668,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             return Err(error);
         }
         self.storage.unpause_atomic_writes::<false>().or_else(|error| Self::undo_append(&mut tree, error))?;
+        self.compact_if_due(block.height());
         // Add the block to the block cache.
         self.cache_block(block)
     }
@@ -2206,6 +2244,7 @@ pub(crate) mod test_chain {
                         ratifications.to_ratifications_root().unwrap(),
                         Field::zero(),
                         Field::zero(),
+                        None,
                         Metadata::genesis().unwrap(),
                     )
                     .unwrap()
@@ -2231,6 +2270,7 @@ pub(crate) mod test_chain {
                         Field::from_u32(1),
                         Field::from_u32(1),
                         Field::from_u32(1),
+                        None,
                         metadata,
                     )
                     .unwrap()
@@ -2267,10 +2307,10 @@ mod tests {
     type CurrentNetwork = console::network::MainnetV0;
 
     /// The retention window of the pruning tests: the smallest one allowed.
-    const TEST_RETENTION: u32 = 100;
+    pub(super) const TEST_RETENTION: u32 = 100;
 
     /// Opens a block store that prunes with [`TEST_RETENTION`].
-    fn open_pruning<B: BlockStorage<CurrentNetwork>>(storage: StorageMode) -> BlockStore<CurrentNetwork, B> {
+    pub(super) fn open_pruning<B: BlockStorage<CurrentNetwork>>(storage: StorageMode) -> BlockStore<CurrentNetwork, B> {
         BlockStore::open_with_authority_retention(storage, Some(TEST_RETENTION)).unwrap()
     }
 
@@ -2589,11 +2629,7 @@ mod tests {
             storage.certificate_map().insert(*certificate_id, (quorum_height, 1)).unwrap();
         }
 
-        // More expired indexes than one certificate batch holds, so the pass flushes mid-iteration.
-        let expired_indexes: Vec<Field<CurrentNetwork>> = (0..3 * u32::try_from(CERTIFICATE_PRUNING_BATCH_SIZE)
-            .unwrap())
-            .map(|i| Field::from_u32(1_000_000 + i))
-            .collect();
+        let expired_indexes: Vec<Field<CurrentNetwork>> = (0..9).map(|i| Field::from_u32(1_000_000 + i)).collect();
         for (i, certificate_id) in (1..).zip(&expired_indexes) {
             storage.certificate_map().insert(*certificate_id, (i, 1)).unwrap();
         }
@@ -2661,38 +2697,107 @@ mod tests {
         assert!(error.contains("authority"), "{error}");
     }
 
-    /// Checks that the certificate pass decides to compact after deleting at least the threshold, and
-    /// not below.
-    #[cfg(feature = "rocks")]
-    fn check_certificate_pass_compacts_at_least_threshold<B: BlockStorage<CurrentNetwork>>(storage: B) {
-        let insert_rows = |offset: u32, count: usize| {
-            for i in 0..u32::try_from(count).unwrap() {
-                storage.certificate_map().insert(Field::from_u32(offset + i), (1, 1)).unwrap();
-            }
-        };
-        atomic_batch_scope!(storage, { set_authority_pruned_below(&storage, 2) }).unwrap();
-
-        let compactions = || CERTIFICATE_COMPACTIONS.with(|count| count.get());
-        let before = compactions();
-
-        insert_rows(0, AUTHORITY_PRUNING_COMPACTION_THRESHOLD - 1);
-        prune_certificate_indexes(&storage, 2).unwrap();
-        assert_eq!(compactions(), before);
-
-        insert_rows(1_000, AUTHORITY_PRUNING_COMPACTION_THRESHOLD);
-        prune_certificate_indexes(&storage, 2).unwrap();
-        assert_eq!(compactions(), before + 1);
-        assert_eq!(storage.certificate_map().len_confirmed(), 0);
+    /// The certificate ID of the test row at `height`, spread over the key space so every slice holds
+    /// some rows: its first byte is `height * 37 % 256`.
+    fn test_certificate_id(height: u32) -> Field<CurrentNetwork> {
+        Field::from_u32(height * 256 + (height * 37) % 256)
     }
 
-    /// Ensures the certificate pass compacts only at the threshold with RocksDB storage.
+    /// Runs startup pruning on a chain of `latest_height + 1` heights, with one certificate row per
+    /// height a previous run left (`watermark` and above, and genesis), and checks that only the rows
+    /// of genesis and the retained heights remain, and that a rerun changes nothing.
+    fn check_startup_certificate_pass<B: BlockStorage<CurrentNetwork>>(
+        storage: B,
+        latest_height: u32,
+        watermark: Option<u32>,
+    ) {
+        fill_authorities(&storage, latest_height + 1);
+        for height in (0..=latest_height).filter(|h| !is_pruned_height(watermark.unwrap_or(1), *h)) {
+            storage.certificate_map().insert(test_certificate_id(height), (height, 1)).unwrap();
+        }
+        if let Some(watermark) = watermark {
+            atomic_batch_scope!(storage, { set_authority_pruned_below(&storage, watermark) }).unwrap();
+        }
+
+        prune_expired_authorities(&storage, latest_height, TEST_RETENTION).unwrap();
+        assert_eq!(
+            speculative_authority_pruned_below(&storage).unwrap(),
+            Some(oldest_retained_authority_height(latest_height, TEST_RETENTION))
+        );
+        assert_only_retained_certificates(&storage, latest_height);
+    }
+
+    /// Checks that only the certificate rows of genesis and the retained heights remain, and that a
+    /// rerun of startup pruning leaves them.
+    fn assert_only_retained_certificates<B: BlockStorage<CurrentNetwork>>(storage: &B, latest_height: u32) {
+        let floor = oldest_retained_authority_height(latest_height, TEST_RETENTION);
+        let retained: Vec<u32> = std::iter::once(0).chain(floor..=latest_height).collect();
+        assert_eq!(storage.certificate_map().len_confirmed(), retained.len());
+        for height in &retained {
+            assert_eq!(
+                storage.certificate_map().get_confirmed(&test_certificate_id(*height)).unwrap().as_deref(),
+                Some(&(*height, 1))
+            );
+        }
+        prune_expired_authorities(storage, latest_height, TEST_RETENTION).unwrap();
+        assert_eq!(storage.certificate_map().len_confirmed(), retained.len());
+    }
+
+    /// Ensures the first startup after enabling pruning, which removes most certificate rows, leaves
+    /// the retained ones, with RocksDB storage.
     #[cfg(feature = "rocks")]
     #[test]
-    fn test_certificate_pass_compacts_at_least_threshold_rocksdb() {
+    fn test_startup_certificate_pass_large_prune_rocksdb() {
         let temp_dir = Arc::new(tempfile::tempdir().unwrap());
-        check_certificate_pass_compacts_at_least_threshold(
-            BlockDB::<CurrentNetwork>::open(StorageMode::new_test(Some(temp_dir))).unwrap(),
-        );
+        let storage = BlockDB::<CurrentNetwork>::open(StorageMode::new_test(Some(temp_dir))).unwrap();
+        // Prunes 200 of 300 heights.
+        check_startup_certificate_pass(storage, 3 * TEST_RETENTION, None);
+    }
+
+    /// Ensures a routine startup, which removes a few certificate rows, leaves the retained ones.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_startup_certificate_pass_small_prune_rocksdb() {
+        let temp_dir = Arc::new(tempfile::tempdir().unwrap());
+        let storage = BlockDB::<CurrentNetwork>::open(StorageMode::new_test(Some(temp_dir))).unwrap();
+        // Prunes the 3 heights between the watermark and the floor.
+        let latest_height = 3 * TEST_RETENTION;
+        let floor = oldest_retained_authority_height(latest_height, TEST_RETENTION);
+        check_startup_certificate_pass(storage, latest_height, Some(floor - 3));
+    }
+
+    /// Ensures in-memory storage reaches the same state.
+    #[test]
+    fn test_startup_certificate_pass_memory() {
+        let storage = BlockMemory::<CurrentNetwork>::open(StorageMode::new_test(None)).unwrap();
+        check_startup_certificate_pass(storage, 3 * TEST_RETENTION, None);
+    }
+
+    /// Ensures a startup interrupted after some certificate slices were written finishes the rest
+    /// on the next run without touching the finished ones.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_startup_certificate_pass_resumes_after_interruption_rocksdb() {
+        let temp_dir = Arc::new(tempfile::tempdir().unwrap());
+        let storage = BlockDB::<CurrentNetwork>::open(StorageMode::new_test(Some(temp_dir))).unwrap();
+        let latest_height = 3 * TEST_RETENTION;
+        let floor = oldest_retained_authority_height(latest_height, TEST_RETENTION);
+        fill_authorities(&storage, latest_height + 1);
+        for height in 0..=latest_height {
+            storage.certificate_map().insert(test_certificate_id(height), (height, 1)).unwrap();
+        }
+        // The interrupted run pruned the authorities and wrote the slices of the first half of the keys.
+        atomic_batch_scope!(storage, { set_authority_pruned_below(&storage, floor) }).unwrap();
+        let retain = |index: &(u32, u64)| !is_pruned_height(floor, index.0);
+        let first_half = |height: u32| (height * 37) % 256 < 0x80;
+        let (kept, removed) = storage.certificate_map().retain_range(&[0, 0], Some(&[0x80, 0]), retain).unwrap();
+        assert_eq!(kept, (0..=latest_height).filter(|h| first_half(*h) && !is_pruned_height(floor, *h)).count());
+        assert_eq!(removed, (1..floor).filter(|h| first_half(*h)).count());
+
+        // The next run removes only the rows of the other half.
+        let (_, removed) = storage.retain_certificate_indexes(retain).unwrap();
+        assert_eq!(removed, (1..floor).filter(|h| !first_half(*h)).count());
+        assert_only_retained_certificates(&storage, latest_height);
     }
 
     /// Ensures an interrupted startup resumes from the watermark with in-memory storage.
@@ -2728,10 +2833,12 @@ mod tests {
         assert!(storage.authority_map().contains_key_confirmed(&hash_at(1)).unwrap());
     }
 
-    /// Ensures the watermark keeps its stored key, which existing stores hold.
+    /// Ensures the block metadata keys keep their stored encodings, which existing stores hold.
     #[test]
-    fn test_authority_pruned_key_encoding() {
+    fn test_block_metadata_key_encoding() {
         assert_eq!(bincode::serialize(&BlockMetadataKey::AuthorityPruned).unwrap(), 0u32.to_le_bytes());
+        assert_eq!(bincode::serialize(&BlockMetadataKey::AuthorityCompaction).unwrap(), 1u32.to_le_bytes());
+        assert_eq!(bincode::serialize(&BlockMetadataKey::CertificateCompaction).unwrap(), 2u32.to_le_bytes());
     }
 
     /// Ensures readers see only the committed watermark, not one pending in a batch.
@@ -3243,6 +3350,96 @@ mod tests {
         assert_eq!(txn3, txn4);
     }
 
+    #[test]
+    fn test_rejected_or_aborted_id_keeps_its_first_block() {
+        check_rejected_or_aborted_id_keeps_its_first_block(
+            BlockStore::<CurrentNetwork, BlockMemory<_>>::open(StorageMode::new_test(None)).unwrap(),
+        );
+    }
+
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_rejected_or_aborted_id_keeps_its_first_block_rocksdb() {
+        let temp_dir = Arc::new(tempfile::tempdir().unwrap());
+        check_rejected_or_aborted_id_keeps_its_first_block(
+            BlockStore::<CurrentNetwork, BlockDB<_>>::open(StorageMode::new_test(Some(temp_dir))).unwrap(),
+        );
+    }
+
+    /// One block rejects an execution and aborts another ID, and two later blocks abort both IDs. Each ID
+    /// stays with the first block until that block is removed.
+    fn check_rejected_or_aborted_id_keeps_its_first_block<B: BlockStorage<CurrentNetwork>>(
+        block_store: BlockStore<CurrentNetwork, B>,
+    ) {
+        use snarkvm_console::prelude::Rng;
+
+        let rng = &mut TestRng::default();
+        let genesis = snarkvm_ledger_test_helpers::sample_genesis_block(rng);
+        block_store.insert(&genesis).unwrap();
+
+        let fee = snarkvm_ledger_test_helpers::sample_fee_public_transaction(rng);
+        let rejected = snarkvm_ledger_test_helpers::sample_rejected_execution(rng);
+        let confirmed = ConfirmedTransaction::rejected_execute(0, fee.clone(), rejected, vec![]).unwrap();
+        let unconfirmed = confirmed.to_unconfirmed_transaction().unwrap();
+        let rejected_id = confirmed.to_unconfirmed_transaction_id().unwrap();
+        assert_ne!(rejected_id, fee.id());
+        let aborted_id: Field<CurrentNetwork> = rng.random();
+        let aborted_id: <CurrentNetwork as Network>::TransactionID = aborted_id.into();
+
+        let first =
+            sample_successor_block_with_transactions(&genesis, Transactions::from(&[confirmed]), vec![aborted_id], rng);
+        let both = vec![rejected_id, aborted_id];
+        let second = sample_successor_block_with_transactions(&first, Transactions::from(&[]), both.clone(), rng);
+        let third = sample_successor_block_with_transactions(&second, Transactions::from(&[]), both.clone(), rng);
+
+        // Asserts that both IDs are known, and that the readers answer from the first block.
+        let assert_first_block = || {
+            for id in &both {
+                assert!(block_store.contains_transaction_id(id).unwrap());
+                assert!(block_store.contains_rejected_or_aborted_transaction_id(id).unwrap());
+                assert_eq!(block_store.find_block_hash(id).unwrap(), Some(first.hash()));
+            }
+            assert_eq!(block_store.get_transaction(&rejected_id).unwrap().as_ref(), Some(&fee));
+            assert_eq!(block_store.get_unconfirmed_transaction(&rejected_id).unwrap().as_ref(), Some(&unconfirmed));
+            let error = block_store.get_transaction(&aborted_id).unwrap_err().to_string();
+            assert!(error.contains(&format!("was aborted in block '{}'", first.hash())), "{error}");
+        };
+        // Asserts that no reader knows either ID.
+        let assert_absent = || {
+            for id in &both {
+                assert!(!block_store.contains_transaction_id(id).unwrap());
+                assert!(!block_store.contains_rejected_or_aborted_transaction_id(id).unwrap());
+                assert_eq!(block_store.find_block_hash(id).unwrap(), None);
+                assert_eq!(block_store.get_transaction(id).unwrap(), None);
+                assert_eq!(block_store.get_unconfirmed_transaction(id).unwrap(), None);
+            }
+        };
+
+        // Later blocks that abort the IDs do not take them from the first block.
+        block_store.insert(&first).unwrap();
+        assert_first_block();
+        block_store.insert(&second).unwrap();
+        assert_first_block();
+        block_store.insert(&third).unwrap();
+        assert_first_block();
+
+        // Neither does the removal of those blocks, one at a time.
+        block_store.remove_last_n(1).unwrap();
+        assert_first_block();
+        block_store.remove_last_n(1).unwrap();
+        assert_first_block();
+        block_store.remove_last_n(1).unwrap();
+        assert_absent();
+
+        // The removal of all three blocks in one batch removes both IDs.
+        for block in [&first, &second, &third] {
+            block_store.insert(block).unwrap();
+        }
+        assert_first_block();
+        block_store.remove_last_n(3).unwrap();
+        assert_absent();
+    }
+
     /// The stored genesis state root is the fixed value when `dev_genesis_state_root` is enabled.
     #[cfg(feature = "dev_genesis_state_root")]
     #[test]
@@ -3337,6 +3534,7 @@ mod tests {
             Field::from_u32(1),
             Field::from_u32(1),
             Field::from_u32(1),
+            None,
             metadata,
         )
         .unwrap();

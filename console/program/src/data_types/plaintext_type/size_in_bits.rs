@@ -53,14 +53,33 @@ impl<N: Network> PlaintextType<N> {
         get_struct: &impl Fn(&C, &Identifier<N>) -> Result<StructType<N>>,
         get_external_struct: &impl Fn(&C, &Locator<N>) -> Result<(C, StructType<N>)>,
     ) -> Result<usize> {
-        let mut memoized = HashMap::new();
+        self.size_in_bits_with_context_memoized(
+            context,
+            program_id,
+            get_struct,
+            get_external_struct,
+            &mut HashMap::new(),
+        )
+    }
+
+    /// Returns the encoded bit size, as `size_in_bits_with_context` does, reusing the struct sizes in `memoized`.
+    /// Struct sizes are keyed by their fully qualified name, so one map can serve every type resolved from the
+    /// same set of programs.
+    pub fn size_in_bits_with_context_memoized<C>(
+        &self,
+        context: &C,
+        program_id: &impl Fn(&C) -> ProgramID<N>,
+        get_struct: &impl Fn(&C, &Identifier<N>) -> Result<StructType<N>>,
+        get_external_struct: &impl Fn(&C, &Locator<N>) -> Result<(C, StructType<N>)>,
+        memoized: &mut HashMap<PlaintextType<N>, (usize, usize)>,
+    ) -> Result<usize> {
         let (size, _) = self.size_in_bits_scoped(
             context,
             &|context| Some(program_id(context)),
             get_struct,
             get_external_struct,
             0,
-            &mut memoized,
+            memoized,
         )?;
         Ok(size)
     }
@@ -227,27 +246,53 @@ impl<N: Network> PlaintextType<N> {
         // See `size_in_bits` for why the traversal is memoized; the two size definitions differ, so they must not
         // share a map.
         let mut memoized = HashMap::new();
-        Ok(self.size_in_bits_raw_internal(get_struct, get_external_struct, 0, &mut memoized)?.0)
+        let (size, _) = self.size_in_bits_raw_scoped(
+            &(),
+            &|_| None,
+            &|_, identifier| get_struct(identifier),
+            &|_, locator| Ok(((), get_external_struct(locator)?)),
+            0,
+            &mut memoized,
+        )?;
+        Ok(size)
     }
 
-    // A helper function to determine the `(size, height)` of raw bits of a plaintext type, while tracking the depth.
-    // See `size_in_bits_internal` for how `memoized` is keyed.
-    fn size_in_bits_raw_internal<F0, F1>(
+    /// Returns the number of raw bits, resolving each member in the program that defines its struct.
+    pub fn size_in_bits_raw_with_context<C>(
         &self,
-        get_struct: &F0,
-        get_external_struct: &F1,
+        context: &C,
+        program_id: &impl Fn(&C) -> ProgramID<N>,
+        get_struct: &impl Fn(&C, &Identifier<N>) -> Result<StructType<N>>,
+        get_external_struct: &impl Fn(&C, &Locator<N>) -> Result<(C, StructType<N>)>,
+    ) -> Result<usize> {
+        let mut memoized = HashMap::new();
+        let (size, _) = self.size_in_bits_raw_scoped(
+            context,
+            &|context| Some(program_id(context)),
+            get_struct,
+            get_external_struct,
+            0,
+            &mut memoized,
+        )?;
+        Ok(size)
+    }
+
+    /// Returns the raw size and nesting height. See `size_in_bits_scoped` for how `memoized` is keyed.
+    fn size_in_bits_raw_scoped<C>(
+        &self,
+        context: &C,
+        program_id: &impl Fn(&C) -> Option<ProgramID<N>>,
+        get_struct: &impl Fn(&C, &Identifier<N>) -> Result<StructType<N>>,
+        get_external_struct: &impl Fn(&C, &Locator<N>) -> Result<(C, StructType<N>)>,
         depth: usize,
         memoized: &mut HashMap<PlaintextType<N>, (usize, usize)>,
-    ) -> Result<(usize, usize)>
-    where
-        F0: Fn(&Identifier<N>) -> Result<StructType<N>>,
-        F1: Fn(&Locator<N>) -> Result<StructType<N>>,
-    {
+    ) -> Result<(usize, usize)> {
         // Ensure that the depth is within the maximum limit.
         ensure!(depth <= N::MAX_DATA_DEPTH, "Plaintext depth exceeds maximum limit: {}", N::MAX_DATA_DEPTH);
 
         // Computes the raw `(size, height)` in bits of a resolved struct definition.
-        let compute_struct_size_raw = |struct_: &StructType<N>,
+        let compute_struct_size_raw = |context: &C,
+                                       struct_: &StructType<N>,
                                        memoized: &mut HashMap<PlaintextType<N>, (usize, usize)>|
          -> Result<(usize, usize)> {
             // Add up the sizes of each member.
@@ -257,8 +302,14 @@ impl<N: Network> PlaintextType<N> {
 
             for member_type in struct_.members().values() {
                 // Get the size of the member.
-                let (member_size, subtree_height) =
-                    member_type.size_in_bits_raw_internal(get_struct, get_external_struct, depth + 1, memoized)?;
+                let (member_size, subtree_height) = member_type.size_in_bits_raw_scoped(
+                    context,
+                    program_id,
+                    get_struct,
+                    get_external_struct,
+                    depth + 1,
+                    memoized,
+                )?;
 
                 // Add to the total size, ensuring no overflow occurs.
                 total = total.checked_add(member_size).ok_or(anyhow!("`size_in_bits_raw` overflowed"))?;
@@ -277,13 +328,17 @@ impl<N: Network> PlaintextType<N> {
             PlaintextType::Literal(literal) => Ok((literal.size_in_bits::<N>() as usize, 0)),
             PlaintextType::Struct(identifier) => {
                 // If this struct has already been sized in the current traversal, reuse that result.
-                if let Some(&result) = memoized.get(self) {
+                let key = match program_id(context) {
+                    Some(id) => Self::ExternalStruct(Locator::new(id, *identifier)),
+                    None => Self::Struct(*identifier),
+                };
+                if let Some(&result) = memoized.get(&key) {
                     return memoized_size::<N>(depth, result);
                 }
                 // Look up the struct.
-                let struct_ = get_struct(identifier)?;
-                let result = compute_struct_size_raw(&struct_, memoized)?;
-                memoized.insert(self.clone(), result);
+                let struct_ = get_struct(context, identifier)?;
+                let result = compute_struct_size_raw(context, &struct_, memoized)?;
+                memoized.insert(key, result);
                 Ok(result)
             }
             PlaintextType::ExternalStruct(locator) => {
@@ -292,14 +347,16 @@ impl<N: Network> PlaintextType<N> {
                     return memoized_size::<N>(depth, result);
                 }
                 // Look up the struct.
-                let struct_ = get_external_struct(locator)?;
-                let result = compute_struct_size_raw(&struct_, memoized)?;
+                let (external_context, struct_) = get_external_struct(context, locator)?;
+                let result = compute_struct_size_raw(&external_context, &struct_, memoized)?;
                 memoized.insert(self.clone(), result);
                 Ok(result)
             }
             PlaintextType::Array(array_type) => {
                 // Get the size of the element type.
-                let (element_size, element_height) = array_type.next_element_type().size_in_bits_raw_internal(
+                let (element_size, element_height) = array_type.next_element_type().size_in_bits_raw_scoped(
+                    context,
+                    program_id,
                     get_struct,
                     get_external_struct,
                     depth + 1,

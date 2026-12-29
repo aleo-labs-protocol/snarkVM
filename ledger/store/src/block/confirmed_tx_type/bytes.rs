@@ -32,7 +32,9 @@ impl<N: Network> FromBytes for ConfirmedTxType<N> {
                 u32::read_le(&mut reader)?,
                 Rejected::read_le_with_unchecked(&mut reader, unchecked)?,
             )),
-            4.. => Err(error("Invalid confirmed transaction type variant")),
+            6 => Ok(Self::AcceptedSignedExecution(u32::read_le(&mut reader)?)),
+            7 => Ok(Self::RejectedSignedExecution(u32::read_le(&mut reader)?)),
+            4 | 5 | 8.. => Err(error("Invalid confirmed transaction type variant")),
         }
     }
 
@@ -79,6 +81,18 @@ impl<N: Network> ToBytes for ConfirmedTxType<N> {
                 index.write_le(&mut writer)?;
                 // Write the rejected transaction.
                 rejected.write_le(&mut writer)
+            }
+            Self::AcceptedSignedExecution(index) => {
+                // Write the variant.
+                6u8.write_le(&mut writer)?;
+                // Write the index.
+                index.write_le(&mut writer)
+            }
+            Self::RejectedSignedExecution(index) => {
+                // Write the variant.
+                7u8.write_le(&mut writer)?;
+                // Write the index.
+                index.write_le(&mut writer)
             }
         }
     }

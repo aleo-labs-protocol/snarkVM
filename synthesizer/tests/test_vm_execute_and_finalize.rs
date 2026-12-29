@@ -427,9 +427,11 @@ fn run_test(test: &ProgramTest, genesis: &OnceLock<Genesis>) -> serde_yaml::Mapp
                             ConfirmedTransaction::RejectedExecute(_, _, _, _) => {
                                 "the execution was rejected".to_string()
                             }
-                            ConfirmedTransaction::AcceptedDeploy(_, _, _)
-                            | ConfirmedTransaction::RejectedDeploy(_, _, _, _) => {
-                                unreachable!("unexpected deployment transaction")
+                            ConfirmedTransaction::AcceptedDeploy(..)
+                            | ConfirmedTransaction::RejectedDeploy(..)
+                            | ConfirmedTransaction::AcceptedSignedExecution(..)
+                            | ConfirmedTransaction::RejectedSignedExecution(..) => {
+                                unreachable!("expected an execution outcome")
                             }
                         }),
                     );
@@ -684,6 +686,7 @@ fn construct_next_block<C: ConsensusStorage<CurrentNetwork>, R: Rng + CryptoRng>
         ratifications.to_ratifications_root().unwrap(),
         Field::zero(),
         Field::zero(),
+        None,
         metadata,
     )?;
 

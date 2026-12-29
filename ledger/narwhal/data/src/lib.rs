@@ -15,7 +15,7 @@
 
 extern crate snarkvm_console as console;
 
-use console::prelude::*;
+use console::{algorithms::Sha3_256, prelude::*};
 
 use ::bytes::Bytes;
 
@@ -50,18 +50,21 @@ pub enum Data<T: FromBytes + ToBytes + Send + 'static> {
 }
 
 impl<T: FromBytes + ToBytes + Send + 'static> Data<T> {
+    /// Returns the checksum of the serialized data: the leading bits of its SHA3-256 hash.
+    ///
+    /// The checksum is committed to in batch headers. It must equal `N::hash_sha3_256` over the
+    /// little-endian bits of the serialized bytes; the bytes are hashed directly here, which gives
+    /// the same result for every network that defines `hash_sha3_256` as `Sha3_256`.
     pub fn to_checksum<N: Network>(&self) -> Result<N::TransmissionChecksum> {
-        // Convert to bits.
-        let preimage = match self {
-            Self::Object(object) => object.to_bytes_le()?.to_bits_le(),
-            Self::Buffer(bytes) => bytes.deref().to_bits_le(),
+        // Hash the serialized bytes.
+        let hash = match self {
+            Self::Object(object) => Sha3_256::default().hash_bytes(&object.to_bytes_le()?),
+            Self::Buffer(bytes) => Sha3_256::default().hash_bytes(bytes),
         };
-        // Hash the preimage bits.
-        let hash = N::hash_sha3_256(&preimage)?;
         // Select the number of bits needed to parse the checksum.
         let num_bits = usize::try_from(N::TransmissionChecksum::BITS).map_err(error)?;
         // Return the checksum.
-        N::TransmissionChecksum::from_bits_le(&hash[0..num_bits])
+        N::TransmissionChecksum::from_bits_le(&hash.to_bits_le()[0..num_bits])
     }
 
     pub fn into<T2: From<Data<T>> + From<T> + FromBytes + ToBytes + Send + 'static>(self) -> Data<T2> {
@@ -290,6 +293,59 @@ mod tests {
 
             // Ensure the checksums are equal.
             assert_eq!(checksum_1, checksum_2);
+        }
+    }
+
+    /// The checksum is committed to in batch headers, so it must stay `N::hash_sha3_256` over the
+    /// little-endian bits of the serialized bytes, on every network.
+    fn check_checksum_matches_hash_sha3_256_of_bits<N: Network>() {
+        let rng = &mut TestRng::default();
+
+        let reference = |bytes: &[u8]| -> N::TransmissionChecksum {
+            let hash = N::hash_sha3_256(&bytes.to_bits_le()).unwrap();
+            let num_bits = usize::try_from(N::TransmissionChecksum::BITS).unwrap();
+            N::TransmissionChecksum::from_bits_le(&hash[0..num_bits]).unwrap()
+        };
+
+        let mut lengths: Vec<usize> = (0..=64).collect();
+        lengths.extend((0..32).map(|_| rng.random_range(65..4096)));
+        lengths.push(1024 * 1024);
+
+        for length in lengths {
+            let bytes: Vec<u8> = (0..length).map(|_| rng.random()).collect();
+            // A buffer is hashed as it is, so it need not hold a valid transaction.
+            let data: Data<Transaction<N>> = Data::Buffer(bytes.clone().into());
+            assert_eq!(data.to_checksum::<N>().unwrap(), reference(&bytes), "length {length}");
+        }
+    }
+
+    #[test]
+    fn test_checksum_matches_hash_sha3_256_of_bits() {
+        check_checksum_matches_hash_sha3_256_of_bits::<MainnetV0>();
+        check_checksum_matches_hash_sha3_256_of_bits::<console::network::TestnetV0>();
+    }
+
+    #[test]
+    fn test_transaction_checksum_matches_hash_sha3_256_of_bits() {
+        let rng = &mut TestRng::default();
+
+        let transactions = [
+            snarkvm_ledger_test_helpers::sample_deployment_transaction(2, Uniform::rand(rng), false, true, rng),
+            snarkvm_ledger_test_helpers::sample_execution_transaction_with_fee(true, rng, 0),
+            snarkvm_ledger_test_helpers::sample_fee_private_transaction(rng),
+            snarkvm_ledger_test_helpers::sample_fee_public_transaction(rng),
+        ];
+
+        for transaction in transactions {
+            let bytes = transaction.to_bytes_le().unwrap();
+            let hash = MainnetV0::hash_sha3_256(&bytes.to_bits_le()).unwrap();
+            let num_bits = usize::try_from(<MainnetV0 as Network>::TransmissionChecksum::BITS).unwrap();
+            let expected = <MainnetV0 as Network>::TransmissionChecksum::from_bits_le(&hash[0..num_bits]).unwrap();
+
+            let object: Data<Transaction<MainnetV0>> = Data::Object(transaction);
+            let buffer: Data<Transaction<MainnetV0>> = Data::Buffer(bytes.into());
+            assert_eq!(object.to_checksum::<MainnetV0>().unwrap(), expected);
+            assert_eq!(buffer.to_checksum::<MainnetV0>().unwrap(), expected);
         }
     }
 
