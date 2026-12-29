@@ -44,7 +44,7 @@ use std::collections::{HashMap, HashSet};
 type CurrentNetwork = MainnetV0;
 type CurrentAleo = AleoV0;
 
-/// The consensus version that the tests verify under. No consensus version selects inclusion V2.
+/// The tip is still at V24 when the VM verifies transactions for the first V25 block.
 const CONSENSUS_VERSION: ConsensusVersion = ConsensusVersion::V24;
 /// The Varuna version of `CONSENSUS_VERSION`.
 const VARUNA_VERSION: VarunaVersion = VarunaVersion::V3;

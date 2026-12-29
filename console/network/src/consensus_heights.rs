@@ -105,8 +105,8 @@ pub enum ConsensusVersion {
     ///      Retires the prover puzzle: blocks accept no solutions, and every solution that reaches a
     ///      committed subdag is aborted without being verified.
     ///      Puts the root of the record commitments tree in the block header.
-    ///      Proves and verifies record inclusion with inclusion V2, against a root of the record commitments
-    ///      tree, from the transactions of the first block of this version on.
+    ///      Uses inclusion V2 from the first block of this version. Executions and fees that spend records
+    ///      require a record commitments root. Those without record inputs can also use a global state root.
     ///      Accepts a `credits.aleo/fee_public` transition authorized by the payer's account signature in
     ///      place of a Varuna proof; a proof-authorized one stays valid.
     ///      Activates signed executions.

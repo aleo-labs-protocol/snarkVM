@@ -693,6 +693,17 @@ fn test_signed_execution_expiry_and_state_root() {
     assert!(CurrentNetwork::CONSENSUS_VERSION(env.height()).unwrap() >= ConsensusVersion::V25);
     assert!(knows_roots(&old_root) && !knows_roots(&unknown_root));
 
+    // A commitments anchor alone cannot establish the freshness of a signed header.
+    let store = env.vm.block_store();
+    let anchor = store.current_commitments_root().unwrap();
+    assert!(store.contains_commitments_root(&anchor).unwrap());
+    let mut wrong_root = body(&env, signer, recipient, 1, 10, 8);
+    wrong_root.header.state_root = (*anchor).into();
+    assert!(!store.contains_state_root(&wrong_root.header.state_root).unwrap());
+    let wrong_root = sign(wrong_root, &env.keys[3], rng);
+    assert!(!knows_roots(&wrong_root));
+    assert!(check(&wrong_root, rng).unwrap_err().contains("state root"));
+
     // Another genesis is refused.
     let mut other_genesis = body(&env, signer, recipient, 1, 10, 4);
     other_genesis.header.genesis = Field::<CurrentNetwork>::rand(rng).into();

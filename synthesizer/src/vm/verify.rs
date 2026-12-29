@@ -1304,8 +1304,8 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
 
     /// Returns `true` if an execution or a fee with `transitions` can carry `root` under `inclusion_version`.
     ///
-    /// Under V2, one that spends no record can also carry a global state root: it has no inclusion proof, so no
-    /// proof binds its root. One that spends a record can carry a record commitments root only.
+    /// Throughout V2, an execution or fee without record inputs can use either a known global state root or a
+    /// record commitments anchor. Any record input requires a record commitments anchor.
     fn accepts_root<'a>(
         &self,
         inclusion_version: InclusionVersion,
@@ -1323,10 +1323,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         self.contains_inclusion_root(inclusion_version, root)
     }
 
-    /// Returns `true` if the ledger contains each root that the execution and the fee of `transaction` carry, as
-    /// a root that a transaction for the block after the latest block can carry: a record commitments root that
-    /// is an anchor if that block verifies inclusion V2, and a global state root otherwise. If that block verifies
-    /// inclusion V2, an execution or a fee that spends no record can also carry a global state root.
+    /// Returns `true` if the block store recognizes each root in `transaction` under the next block's rules.
+    /// The execution and fee are checked independently. Under inclusion V2, each needs a commitments
+    /// anchor if it spends a record and can also use a global state root otherwise.
     ///
     /// The header of a signed transaction carries a global state root at every height.
     pub fn contains_transaction_roots(&self, transaction: &Transaction<N>) -> Result<bool> {
@@ -3832,14 +3831,16 @@ mod inclusion_v2_tests {
         Transaction::from_execution(execution, Some(fee))
     }
 
-    /// Returns `transaction`, an execution with a public fee, with `root` in its execution and its fee.
-    fn with_root(
+    /// Returns a transaction with the given execution and fee roots and the original proofs.
+    fn with_roots(
         transaction: &Transaction<CurrentNetwork>,
-        root: <CurrentNetwork as Network>::StateRoot,
+        execution_root: <CurrentNetwork as Network>::StateRoot,
+        fee_root: <CurrentNetwork as Network>::StateRoot,
     ) -> Transaction<CurrentNetwork> {
         let Transaction::Execute(_, _, execution, Some(fee)) = transaction else { panic!("Expected an execution") };
-        let execution = Execution::from(execution.transitions().cloned(), root, execution.proof().cloned()).unwrap();
-        let fee = Fee::from(fee.transition().clone(), root, fee.authorization().clone()).unwrap();
+        let execution =
+            Execution::from(execution.transitions().cloned(), execution_root, execution.proof().cloned()).unwrap();
+        let fee = Fee::from(fee.transition().clone(), fee_root, fee.authorization().clone()).unwrap();
         Transaction::from_execution(execution, Some(fee)).unwrap()
     }
 
@@ -3876,9 +3877,10 @@ mod inclusion_v2_tests {
         assert!(vm.contains_transaction_roots(&transfer).unwrap());
         vm.check_transaction(&transfer, None, rng).unwrap();
         let random_root = <CurrentNetwork as Network>::StateRoot::from(Field::rand(rng));
-        let unknown = with_root(&transfer, random_root);
-        assert!(!vm.contains_transaction_roots(&unknown).unwrap());
-        assert!(vm.check_transaction(&unknown, None, rng).is_err());
+        for unknown in [with_roots(&transfer, random_root, root), with_roots(&transfer, root, random_root)] {
+            assert!(!vm.contains_transaction_roots(&unknown).unwrap());
+            assert!(vm.check_transaction(&unknown, None, rng).is_err());
+        }
         let block = add_block(&vm, &private_key, std::slice::from_ref(&transfer), rng);
         assert_eq!(block.height(), activation_height());
         assert_eq!(block.transactions().len(), 1);
@@ -3887,8 +3889,8 @@ mod inclusion_v2_tests {
     /// Ensures a transaction proven with inclusion V1 for the block before `V25` is rejected from the first `V25` block
     /// on, and a transaction proven with inclusion V2 is rejected below it. From `V25` on, records created before and
     /// after `V25` are spent, two transactions in one block spend records, a private fee spends a record, and a proof
-    /// against an older record commitments root is accepted. A root that is a global state root, or a record
-    /// commitments root that no block ends with, is rejected.
+    /// against an older record commitments root is accepted. A record spend rejects a global state root or a
+    /// record commitments root that no block ends with.
     #[test]
     #[ignore = "slow"]
     fn test_inclusion_v2_boundary_and_roots() {
@@ -3981,19 +3983,48 @@ mod inclusion_v2_tests {
             spend_credits(&vm, &private_key, "transfer_private", &records[3].1, None, None, rng).unwrap();
         let older_root = vm.block_store().current_commitments_root().unwrap();
 
-        // An execution and fee that spend no record have proofs that hold for any root, so only the root check
-        // decides. It accepts a record commitments root and a global state root, and rejects a root that no block
-        // ends with.
+        // A public transfer and its fee can reference different roots. Only the part without a record input
+        // can use the state root.
         let inputs = [address.clone(), Value::from_str("1u64").unwrap()];
         let public_transfer =
             vm.execute(&private_key, ("credits.aleo", "transfer_public"), inputs.iter(), None, 0, None, rng).unwrap();
+        let public_with_private_fee = vm
+            .execute(
+                &private_key,
+                ("credits.aleo", "transfer_public"),
+                inputs.iter(),
+                Some(records[2].1.clone()),
+                0,
+                None,
+                rng,
+            )
+            .unwrap();
+        assert!(public_with_private_fee.fee_transition().unwrap().is_fee_private());
         assert_proves_against_current_root(&vm, &public_transfer);
         vm.check_transaction(&public_transfer, None, rng).unwrap();
         let state_root = vm.block_store().current_state_root();
         assert!(!vm.block_store().contains_commitments_root(&CommitmentsRoot::from(*state_root)).unwrap());
-        vm.check_transaction(&with_root(&public_transfer, state_root), None, rng).unwrap();
-        let random_root = <CurrentNetwork as Network>::StateRoot::from(Field::rand(rng));
-        assert!(vm.check_transaction(&with_root(&public_transfer, random_root), None, rng).is_err());
+        let anchor = public_transfer.execution().unwrap().global_state_root();
+        for mixed in [
+            with_roots(&public_transfer, state_root, anchor),
+            with_roots(&public_transfer, anchor, state_root),
+            with_roots(&transfer, anchor, state_root),
+            with_roots(&public_with_private_fee, state_root, anchor),
+        ] {
+            assert!(vm.contains_transaction_roots(&mixed).unwrap());
+            vm.check_transaction(&mixed, None, rng).unwrap();
+        }
+
+        // A state root is invalid on the side that spends a record, even if the other side has a valid anchor.
+        for invalid in [
+            with_roots(&transfer, state_root, anchor),
+            with_roots(&public_with_private_fee, anchor, state_root),
+            with_roots(&transfer_with_private_fee, anchor, state_root),
+        ] {
+            assert!(!vm.contains_transaction_roots(&invalid).unwrap());
+            assert!(vm.check_transaction(&invalid, None, rng).is_err());
+        }
+
         // The block of the four records holds more than one record commitment, so a tree that ends before the last of
         // them ends at no block.
         let num_leaves = vm.block_store().get_commitment_count(records_block.height()).unwrap().unwrap();
@@ -4016,6 +4047,11 @@ mod inclusion_v2_tests {
         let block = add_block(&vm, &private_key, &[transfer.clone(), transfer_with_private_fee], rng);
         assert_eq!(block.height(), activation_height());
         assert_ne!(vm.block_store().current_commitments_root().unwrap(), older_root);
+
+        // Record-free calls can still use a known state root after the first V25 block.
+        let public_transfer = with_roots(&public_transfer, state_root, state_root);
+        assert!(vm.contains_transaction_roots(&public_transfer).unwrap());
+        vm.check_transaction(&public_transfer, None, rng).unwrap();
 
         // A record created in a `V25` block is spent, and so is a record against the older root.
         let new_records = records_in(transfer.transitions(), &private_key);
