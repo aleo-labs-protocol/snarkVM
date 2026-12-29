@@ -19,6 +19,7 @@ use console::{
 };
 use snarkvm_algorithms::{crypto_hash::Sha256Writer, snark::varuna::VarunaVersion};
 use snarkvm_ledger_block::{Input, Output, Transition};
+use snarkvm_ledger_store::CommitmentsTreeError;
 use snarkvm_synthesizer_process::aleo_protocol_controls::{
     DEPLOYMENT_FREEZE_CONSENSUS_VERSION,
     DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION,
@@ -1333,9 +1334,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     fn contains_inclusion_root(&self, inclusion_version: InclusionVersion, root: &N::StateRoot) -> Result<bool> {
         match inclusion_version {
             InclusionVersion::V0 | InclusionVersion::V1 => self.block_store().contains_state_root(root),
-            InclusionVersion::V2 { .. } => {
-                self.block_store().contains_commitments_root(&CommitmentsRoot::<N>::from(**root))
-            }
+            InclusionVersion::V2 { .. } => self
+                .block_store()
+                .contains_commitments_root(&CommitmentsRoot::<N>::from(**root))
+                .map_err(CommitmentsTreeError::into_anyhow),
         }
     }
 

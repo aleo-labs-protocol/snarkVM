@@ -71,6 +71,7 @@ use snarkvm_ledger_store::{
     BlockAuthority,
     BlockStorage,
     BlockStore,
+    CommitmentsTreeError,
     ConsensusStorage,
     ConsensusStore,
     IncompatibleStore,
@@ -1045,11 +1046,11 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         let store = self.vm.block_store();
         let root = match aleo_secondary_ledger_dir(N::ID, store.storage_mode()) {
             // The tree of a secondary instance stays as it was at the open.
-            Some(_) => store.current_commitments_root().context(
+            Some(_) => store.current_commitments_root().map_err(CommitmentsTreeError::into_anyhow).context(
                 "This secondary instance cannot build the record commitments tree, and must be reopened after its \
                  primary has built it",
             ),
-            None => store.current_commitments_root(),
+            None => store.current_commitments_root().map_err(CommitmentsTreeError::into_anyhow),
         };
         root.map_err(|error| CommitmentsBuildError::NotRunning { error })?;
         signal.ready.store(true, SeqCst);
@@ -1207,6 +1208,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             .vm
             .block_store()
             .commitments_root_after(height, transactions)
+            .map_err(CommitmentsTreeError::into_anyhow)
             .with_context(|| format!("This node cannot compute the commitments root of block {height}"))?;
         Ok(Some(root))
     }
