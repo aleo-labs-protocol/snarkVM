@@ -122,10 +122,13 @@
 //! # The cache file
 //!
 //! A rebuild from the leaf map hashes every leaf and node of the tree again. To save that at the next
-//! open, [`BlockStore::cache_block_tree`] also writes a *ready* tree to the file `commitments_tree` in
-//! the ledger directory, beside the block tree's cache file and independent of it. Only a store over
-//! RocksDB storage, built with the `rocks` feature, keeps the file. A store over other storage, and a
-//! secondary instance, neither read, write nor remove it. The file holds, in this order:
+//! open, [`BlockStore::cache_commitments_tree`] writes a *ready* tree to the file `commitments_tree` in
+//! the ledger directory, beside the block tree's cache file and independent of it. No other call writes
+//! the file: [`BlockStore::cache_block_tree`], which a running node calls for a checkpoint or a backup,
+//! writes the block tree's file alone. A ledger calls both when it is dropped, and a failure of one does
+//! not stop the other. Only a store over RocksDB storage, built with the `rocks` feature, keeps the
+//! file. A store over other storage, and a secondary instance, neither read, write nor remove it. The
+//! file holds, in this order:
 //! - the prefix `aleo.commitments_tree.01`, which names the format;
 //! - the watermark the tree was at: the little-endian height, the byte form of the block hash, and the
 //!   little-endian number of leaves;
@@ -1155,7 +1158,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     /// A file from before is the tree of the watermark it names, and an open loads it only under that
     /// watermark.
     #[cfg(feature = "rocks")]
-    pub(super) fn cache_commitments_tree(&self) -> Result<()> {
+    pub fn cache_commitments_tree(&self) -> Result<()> {
         let Some(path) = commitments_tree_cache_path::<N, B>(&self.storage) else {
             return Ok(());
         };
@@ -4597,6 +4600,13 @@ mod tests {
         aleo_ledger_dir(CurrentNetwork::ID, storage_mode).join("block_tree")
     }
 
+    /// Caches the block tree and the record commitments tree of `store`, as a ledger does when it is dropped.
+    #[cfg(feature = "rocks")]
+    fn cache_trees<B: BlockStorage<CurrentNetwork>>(store: &BlockStore<CurrentNetwork, B>) {
+        store.cache_block_tree().unwrap();
+        store.cache_commitments_tree().unwrap();
+    }
+
     /// Opens the RocksDB store at `storage_mode`, and returns it with the number of trees the open loaded
     /// from the cache file, and the number it rebuilt from the leaf map.
     #[cfg(feature = "rocks")]
@@ -4642,7 +4652,7 @@ mod tests {
             let before = snapshot(&store);
             let tree = nodes(&store);
             assert!(!cache_file(&storage_mode).exists());
-            store.cache_block_tree().unwrap();
+            cache_trees(&store);
             drop(store);
 
             // The file begins with the prefix and the watermark, and ends with the checksum of the rest,
@@ -4687,7 +4697,7 @@ mod tests {
         // Behind: the block tree is cached alone. An open removes a file from before.
         let store = reopen_behind(open_fresh_rocks(), &blocks, &reopen_rocks);
         let storage_mode = store.storage_mode().clone();
-        store.cache_block_tree().unwrap();
+        cache_trees(&store);
         assert!(block_tree_cache_file(&storage_mode).exists());
         assert!(!cache_file(&storage_mode).exists());
         std::fs::write(cache_file(&storage_mode), b"from before").unwrap();
@@ -4696,7 +4706,7 @@ mod tests {
         assert!(!cache_file(&storage_mode).exists());
         // Ready after the steps: both trees are cached.
         catch_up(&store, STEP_HEIGHTS).unwrap();
-        store.cache_block_tree().unwrap();
+        cache_trees(&store);
         assert!(cache_file(&storage_mode).exists());
         drop(store);
         assert_eq!(open_counting(&storage_mode, Some(ANCHOR_HEIGHT)).1, CACHED);
@@ -4708,11 +4718,11 @@ mod tests {
             let (store, storage_mode) = rocks_with(&blocks[..=tip], Some(ANCHOR_HEIGHT));
             store.pause_atomic_writes().unwrap();
             store.insert(&blocks[tip + 1]).unwrap();
-            store.cache_block_tree().unwrap();
+            cache_trees(&store);
             assert!(block_tree_cache_file(&storage_mode).exists());
             assert!(!cache_file(&storage_mode).exists());
             store.unpause_atomic_writes::<false>().unwrap();
-            store.cache_block_tree().unwrap();
+            cache_trees(&store);
             assert!(cache_file(&storage_mode).exists());
             drop(store);
             let (store, loads) = open_counting(&storage_mode, Some(ANCHOR_HEIGHT));
@@ -4747,7 +4757,7 @@ mod tests {
             let case = format!("{} leaves, file from before: {file_from_before}", fork.commitments().count());
             let (store, storage_mode) = rocks_with(&blocks[..=22], Some(ANCHOR_HEIGHT));
             if file_from_before {
-                store.cache_block_tree().unwrap();
+                cache_trees(&store);
             }
             let file = std::fs::read(cache_file(&storage_mode)).ok();
             assert_eq!(file.is_some(), file_from_before);
@@ -4759,7 +4769,7 @@ mod tests {
             store.insert(fork).unwrap();
             assert_eq!(store.current_block_height(), 22);
             assert_eq!(maps(&store.storage).watermark, before.maps.watermark);
-            store.cache_block_tree().unwrap();
+            cache_trees(&store);
             assert_eq!(std::fs::read(cache_file(&storage_mode)).ok(), file, "{case}");
 
             let stored = match batch_written {
@@ -4786,7 +4796,7 @@ mod tests {
         let (store, storage_mode) = rocks_with(&blocks[..=22], Some(ANCHOR_HEIGHT));
         let leaves = leaves_of(&blocks[..=22]);
         store.trees.write().commitments = Some(tree_of(&leaves[..leaves.len() - 1]));
-        store.cache_block_tree().unwrap();
+        cache_trees(&store);
         assert!(block_tree_cache_file(&storage_mode).exists());
         assert!(!cache_file(&storage_mode).exists());
 
@@ -4796,7 +4806,7 @@ mod tests {
         let (store, storage_mode) = rocks_with(&blocks[..=22], Some(ANCHOR_HEIGHT));
         let watermark = maps(&store.storage).watermark.unwrap();
         set_watermark(&store.storage, Some(CommitmentsWatermark { block_hash: same_leaves.hash(), ..watermark }));
-        store.cache_block_tree().unwrap();
+        cache_trees(&store);
         assert!(block_tree_cache_file(&storage_mode).exists());
         assert!(!cache_file(&storage_mode).exists());
     }
@@ -4826,7 +4836,7 @@ mod tests {
             let case = format!("anchor height {anchor_height:?}, file from before: {file_from_before}");
             let (store, storage_mode) = rocks_with(blocks, anchor_height);
             if file_from_before {
-                store.cache_block_tree().unwrap();
+                cache_trees(&store);
             }
             let file = std::fs::read(cache_file(&storage_mode)).ok();
             assert_eq!(file.is_some(), file_from_before);
@@ -4849,7 +4859,7 @@ mod tests {
                 assert_eq!(u64::try_from(tree.number_of_leaves()).unwrap(), watermark.leaves);
             }
             assert_ne!(nodes(&store), tree);
-            store.cache_block_tree().unwrap();
+            cache_trees(&store);
             assert!(block_tree_cache_file(&storage_mode).exists(), "{case}");
             assert_eq!(std::fs::read(cache_file(&storage_mode)).ok(), file, "{case}");
 
@@ -4897,10 +4907,10 @@ mod tests {
         assert_eq!(std::fs::read(cache_file(&storage_mode)).unwrap(), file);
 
         // The store writes neither over the file nor a file of its own.
-        store.cache_block_tree().unwrap();
+        cache_trees(&store);
         assert_eq!(std::fs::read(cache_file(&storage_mode)).unwrap(), file);
         std::fs::remove_file(cache_file(&storage_mode)).unwrap();
-        store.cache_block_tree().unwrap();
+        cache_trees(&store);
         assert!(!cache_file(&storage_mode).exists());
     }
 
@@ -5048,13 +5058,13 @@ mod tests {
         // The store writes no file while its tree has no leaves, at the watermark of the latest block.
         set_watermark(&store.storage, Some(watermark));
         store.trees.write().commitments = Some(empty);
-        store.cache_block_tree().unwrap();
+        cache_trees(&store);
         assert!(block_tree_cache_file(&storage_mode).exists());
         assert!(!path.exists());
 
         // A store without blocks has no watermark: it writes no file, and its open loads no tree.
         let (store, storage_mode) = rocks_with(&[], Some(ANCHOR_HEIGHT));
-        store.cache_block_tree().unwrap();
+        cache_trees(&store);
         drop(store);
         assert!(!cache_file(&storage_mode).exists());
         let (store, loads) = open_counting(&storage_mode, Some(ANCHOR_HEIGHT));
@@ -5097,7 +5107,7 @@ mod tests {
             let has_stored_root = !before.maps.root_map.is_empty();
             let has_header_root = blocks.last().unwrap().header().commitments_root().is_some();
             assert_eq!(has_stored_root, anchor_height.is_some());
-            store.cache_block_tree().unwrap();
+            cache_trees(&store);
             drop(store);
             let valid = std::fs::read(cache_file(&storage_mode)).unwrap();
 
@@ -5152,7 +5162,7 @@ mod tests {
         let (store, storage_mode) = rocks_with(&blocks, None);
         let watermark = maps(&store.storage).watermark.unwrap();
         let path = cache_file(&storage_mode);
-        store.cache_block_tree().unwrap();
+        cache_trees(&store);
         let valid = std::fs::read(&path).unwrap();
         let load = || load_cached_commitments_tree(&store.storage, &path, &watermark);
         assert_eq!(load().unwrap().unwrap().tree(), nodes(&store));
@@ -5184,7 +5194,7 @@ mod tests {
             let (store, storage_mode) = rocks_with(&blocks, anchor_height);
             let watermark = maps(&store.storage).watermark.unwrap();
             let path = cache_file(&storage_mode);
-            store.cache_block_tree().unwrap();
+            cache_trees(&store);
             let valid = std::fs::read(&path).unwrap();
             assert_eq!(with_checksum(valid.clone()), valid);
             let tree = store.trees.read().commitments.clone().unwrap();
@@ -5332,7 +5342,7 @@ mod tests {
             for (name, cached_tip, change, tip, first_open) in cases {
                 let name = format!("{name}, anchor height {anchor_height:?}, stale block tree: {stale_block_tree}");
                 let (store, storage_mode) = rocks_with(&blocks[..=cached_tip], anchor_height);
-                store.cache_block_tree().unwrap();
+                cache_trees(&store);
                 change(&store, &blocks, &fork);
                 let before = snapshot(&store);
                 // The store stops without new files.
@@ -5373,7 +5383,7 @@ mod tests {
         // A file that the store wrote before it removed blocks is its tree again once the same blocks are
         // back: the watermark's block hash fixes every leaf.
         let (store, storage_mode) = rocks_with(&blocks[..=22], Some(ANCHOR_HEIGHT));
-        store.cache_block_tree().unwrap();
+        cache_trees(&store);
         let before = snapshot(&store);
         store.remove_last_n(3).unwrap();
         for block in &blocks[20..=22] {
@@ -5397,7 +5407,7 @@ mod tests {
             let open = |cache: bool| {
                 let (store, storage_mode) = rocks_with(&blocks[..=14], anchor_height);
                 if cache {
-                    store.cache_block_tree().unwrap();
+                    cache_trees(&store);
                 }
                 drop(store);
                 let (store, loads) = open_counting(&storage_mode, anchor_height);
@@ -5449,6 +5459,18 @@ mod tests {
         }
     }
 
+    /// The line an open logs when it loads the block tree from its cache file.
+    #[cfg(feature = "rocks")]
+    const BLOCK_TREE_CACHED: &str = "Loading the cached block tree from";
+
+    /// The line an open logs when the block tree in its cache file fails to load.
+    #[cfg(feature = "rocks")]
+    const BLOCK_TREE_FAILED: &str = "Failed to load the cached block tree";
+
+    /// The line an open logs when it builds the block tree from the stored blocks.
+    #[cfg(feature = "rocks")]
+    const BLOCK_TREE_REBUILT: &str = "Creating the block tree from scratch";
+
     /// Ensures the cache file of each tree is used whatever the state of the other's: a missing file or
     /// one that fails to load makes only its own tree rebuild.
     #[cfg(feature = "rocks")]
@@ -5460,17 +5482,14 @@ mod tests {
         let (store, storage_mode) = rocks_with(&blocks, Some(ANCHOR_HEIGHT));
         let before = snapshot(&store);
         let block_root = store.get_block_tree_root();
-        store.cache_block_tree().unwrap();
+        cache_trees(&store);
         drop(store);
         let (block_path, commitments_path) = (block_tree_cache_file(&storage_mode), cache_file(&storage_mode));
         let block_cache = std::fs::read(&block_path).unwrap();
         let commitments_cache = std::fs::read(&commitments_path).unwrap();
         let garbage = |valid: &[u8], prefix: usize| [&valid[..prefix], &[0xff; 64]].concat();
 
-        // The lines that an open logs for the block tree: one of them per open.
-        const BLOCK_TREE_CACHED: &str = "Loading the cached block tree from";
-        const BLOCK_TREE_FAILED: &str = "Failed to load the cached block tree";
-        const BLOCK_TREE_REBUILT: &str = "Creating the block tree from scratch";
+        // The numbers of the lines that the opens logged for the block tree so far.
         let block_tree_lines = || {
             let counts = std::cell::Cell::new((0, 0, 0));
             logs_assert(|lines: &[&str]| {
@@ -5517,15 +5536,51 @@ mod tests {
             assert_eq!(snapshot(&store), before, "case {case}");
         }
 
-        // A failure to write one file does not stop the write of the other: a directory is in its place.
+        // Each file has its own call, which fails alone: a directory is in the place of the other file.
         let (store, _) = open_counting(&storage_mode, Some(ANCHOR_HEIGHT));
-        for (blocked, written) in [(&block_path, &commitments_path), (&commitments_path, &block_path)] {
+        for blocked in [&block_path, &commitments_path] {
             std::fs::create_dir(blocked).unwrap();
-            assert!(store.cache_block_tree().is_err());
+            assert_eq!(store.cache_block_tree().is_err(), *blocked == block_path);
+            assert_eq!(store.cache_commitments_tree().is_err(), *blocked == commitments_path);
+            let written = if *blocked == block_path { &commitments_path } else { &block_path };
             assert!(written.is_file());
             std::fs::remove_dir(blocked).unwrap();
             std::fs::remove_file(written).unwrap();
         }
+    }
+
+    /// Ensures `cache_block_tree` writes the file of the block tree alone, as the checkpoint of a running
+    /// node needs it, also while the file of the record commitments tree cannot be written: a directory
+    /// is in its place. The next open loads the block tree from its file, and rebuilds the record
+    /// commitments tree from the leaf map.
+    #[cfg(feature = "rocks")]
+    #[test]
+    #[tracing_test::traced_test]
+    fn test_cache_block_tree_writes_the_block_tree_alone() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let (store, storage_mode) = rocks_with(&blocks, Some(ANCHOR_HEIGHT));
+        let before = snapshot(&store);
+        let block_root = store.get_block_tree_root();
+        let (block_path, commitments_path) = (block_tree_cache_file(&storage_mode), cache_file(&storage_mode));
+
+        store.cache_block_tree().unwrap();
+        assert!(block_path.is_file() && !commitments_path.exists());
+        std::fs::remove_file(&block_path).unwrap();
+
+        std::fs::create_dir(&commitments_path).unwrap();
+        store.cache_block_tree().unwrap();
+        assert!(block_path.is_file());
+        assert!(std::fs::read_dir(&commitments_path).unwrap().next().is_none());
+        drop(store);
+
+        let (store, loads) = open_counting(&storage_mode, Some(ANCHOR_HEIGHT));
+        assert!(logs_contain(BLOCK_TREE_CACHED) && !logs_contain(BLOCK_TREE_FAILED));
+        assert!(!block_path.exists());
+        assert_eq!(loads, REBUILT);
+        assert_eq!(store.get_block_tree_root(), block_root);
+        assert_eq!(snapshot(&store), before);
+        assert_tree_holds(&store, &blocks, Some(ANCHOR_HEIGHT));
     }
 
     /// Ensures a secondary instance neither reads nor removes the cache file of its primary, and writes
@@ -5551,7 +5606,7 @@ mod tests {
                 for block in &blocks {
                     store.insert(block).unwrap();
                 }
-                store.cache_block_tree().unwrap();
+                cache_trees(&store);
                 assert!(cache_file(&storage_mode).exists());
                 return;
             }
@@ -5560,7 +5615,7 @@ mod tests {
             let (store, loads) = open_counting(&storage_mode, Some(ANCHOR_HEIGHT));
             assert_eq!(loads, REBUILT);
             assert_tree_holds(&store, &blocks, Some(ANCHOR_HEIGHT));
-            store.cache_block_tree().unwrap();
+            cache_trees(&store);
             return;
         }
 

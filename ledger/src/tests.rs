@@ -1696,9 +1696,9 @@ mod commitments_build {
             .map(|bytes| bytes.to_vec())
     }
 
-    /// Ensures a ledger caches the block tree and the record commitments tree, each in its own file, on
-    /// request and when it is dropped, and that the next load takes both trees from the files, removes
-    /// the files, and starts no build.
+    /// Ensures a ledger caches the block tree alone on request, and the block tree and the record
+    /// commitments tree, each in its own file, when it is dropped, and that the next load takes both trees
+    /// from the files, removes the files, and starts no build.
     #[test]
     fn test_drop_caches_both_trees_and_a_reload_uses_them() -> Result<()> {
         let rng = &mut TestRng::default();
@@ -1709,13 +1709,11 @@ mod commitments_build {
         let files = cache_files(&chain);
         assert!(files.iter().all(|file| !file.exists()));
 
-        // On request.
+        // On request, the block tree alone.
         ledger.cache_block_tree()?;
-        assert!(files.iter().all(|file| file.exists()));
-        for file in &files {
-            std::fs::remove_file(file)?;
-        }
-        // On drop.
+        assert!(files[0].exists() && !files[1].exists());
+        std::fs::remove_file(&files[0])?;
+        // On drop, both trees.
         drop(ledger);
         assert!(files.iter().all(|file| file.exists()));
 
@@ -1746,6 +1744,52 @@ mod commitments_build {
         Ok(())
     }
 
+    /// The line the drop of a ledger logs when it fails to write the cache file of the block tree.
+    const BLOCK_TREE_NOT_CACHED: &str = "Couldn't cache the block tree";
+    /// The line the drop of a ledger logs when it fails to write the cache file of the record commitments tree.
+    const COMMITMENTS_TREE_NOT_CACHED: &str = "Couldn't cache the record commitments tree";
+
+    /// Ensures a drop of the ledger that fails to write the cache file of one tree, as with a directory in
+    /// its place, logs that failure alone and writes the file of the other tree, the same file as without
+    /// the failure. The next load takes that tree from its file and rebuilds the other one, to the same
+    /// trees.
+    #[test]
+    fn test_drop_caches_each_tree_when_the_other_fails() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let tip = FIRST_RECORD_HEIGHT + 2;
+        let (ledger, chain) = sample_chain(tip, &[FIRST_RECORD_HEIGHT, tip], rng);
+        let expected = snapshot(&ledger);
+        let block_root = ledger.vm().block_store().get_block_tree_root();
+        let files = cache_files(&chain);
+        // The files of this state, which the load below removes.
+        drop(ledger);
+        let written = files.clone().map(|file| std::fs::read(file).unwrap());
+        let mut ledger = CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone())?;
+
+        // The file that cannot be written: the record commitments tree's, then the block tree's.
+        for blocked in [1, 0] {
+            assert!(files.iter().all(|file| !file.exists()));
+            std::fs::create_dir(&files[blocked])?;
+            let ((), logged) = with_logs(|| drop(ledger));
+            assert_eq!(logged.contains(BLOCK_TREE_NOT_CACHED), blocked == 0, "{logged}");
+            assert_eq!(logged.contains(COMMITMENTS_TREE_NOT_CACHED), blocked == 1, "{logged}");
+            assert!(std::fs::read_dir(&files[blocked])?.next().is_none());
+            assert_eq!(std::fs::read(&files[1 - blocked])?, written[1 - blocked]);
+
+            let (loaded, logged) = with_logs(|| CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone()));
+            ledger = loaded?;
+            assert_eq!(logged.contains(BLOCK_TREE_CACHED), blocked == 1, "{logged}");
+            assert!(!logged.contains(BLOCK_TREE_CACHE_FAILED), "{logged}");
+            assert_eq!(logged.contains(COMMITMENTS_TREE_CACHED), blocked == 0, "{logged}");
+            assert_eq!(logged.contains(COMMITMENTS_TREE_REBUILT), blocked == 1, "{logged}");
+            assert!(ledger.commitments_build.thread.lock().is_none());
+            assert_eq!(snapshot(&ledger), expected);
+            assert_eq!(ledger.vm().block_store().get_block_tree_root(), block_root);
+            std::fs::remove_dir(&files[blocked])?;
+        }
+        Ok(())
+    }
+
     /// Ensures cache files of both trees from an earlier height, as a ledger has after it cached its trees,
     /// added blocks, and stopped without its drop, do not cost the maps of the record commitments tree.
     /// The load fails on the block tree, as it does without the record commitments tree, and writes nothing
@@ -1758,6 +1802,7 @@ mod commitments_build {
         let (ledger, mut chain) = sample_chain(tip, &[FIRST_RECORD_HEIGHT, tip], rng);
         let files = cache_files(&chain);
         ledger.cache_block_tree()?;
+        ledger.vm().block_store().cache_commitments_tree()?;
         let stale = files.clone().map(|file| std::fs::read(file).unwrap());
         extend(&ledger, &mut chain, tip + 2, &[tip + 1], rng);
         let expected = snapshot(&ledger);
