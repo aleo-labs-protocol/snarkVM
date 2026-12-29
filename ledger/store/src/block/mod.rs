@@ -1670,6 +1670,11 @@ static TREES_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock:
 #[cfg(not(target_family = "wasm"))]
 const TREES_POOL_MAX_THREADS: usize = 16;
 
+/// The stack size of a thread of [`TREES_POOL`]. A thread that waits for its own parallel work runs the work
+/// of other callers on the same stack.
+#[cfg(not(target_family = "wasm"))]
+const TREES_POOL_STACK_SIZE: usize = 8 * 1024 * 1024;
+
 /// Runs `work` in a rayon pool whose threads never take `BlockStore::trees`, and blocks the caller until it
 /// returns. A caller that holds that lock runs its parallel work here.
 ///
@@ -1688,6 +1693,7 @@ fn in_trees_pool<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> 
         None => {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(rayon::current_num_threads().min(TREES_POOL_MAX_THREADS))
+                .stack_size(TREES_POOL_STACK_SIZE)
                 .thread_name(|index| format!("store-trees-{index}"))
                 .build()?;
             // If another caller set the pool first, this one is dropped.
