@@ -442,14 +442,15 @@ enum DataID {
 mod tests {
     use super::*;
 
-    /// Ensures the commitments tree's maps take the IDs after every map that existing stores may hold.
+    /// Ensures the last map that existing stores may hold keeps its ID, and that the commitments tree's maps
+    /// take the IDs after it. A store on disk holds these numbers.
     #[test]
     fn test_commitments_tree_map_ids_are_appended() {
-        let first = DataID::TransactionSignedExecutionMap as u16 + 1;
-        assert_eq!(BlockMap::CommitmentLeaf as u16, first);
-        assert_eq!(BlockMap::CommitmentCount as u16, first + 1);
-        assert_eq!(BlockMap::CommitmentsRoot as u16, first + 2);
-        assert_eq!(BlockMap::ReverseCommitmentsRoot as u16, first + 3);
-        assert_eq!(BlockMap::ReverseCommitmentLeaf as u16, first + 4);
+        assert_eq!(DataID::TransactionSignedExecutionMap as u16, 82);
+        assert_eq!(BlockMap::CommitmentLeaf as u16, 83);
+        assert_eq!(BlockMap::CommitmentCount as u16, 84);
+        assert_eq!(BlockMap::CommitmentsRoot as u16, 85);
+        assert_eq!(BlockMap::ReverseCommitmentsRoot as u16, 86);
+        assert_eq!(BlockMap::ReverseCommitmentLeaf as u16, 87);
     }
 }
