@@ -17,7 +17,7 @@ mod bytes;
 mod serialize;
 mod string;
 
-use crate::{Transaction, Transition};
+use crate::{InclusionRoot, Transaction, Transition};
 use console::{account::Field, network::prelude::*, program::ProgramID};
 use snarkvm_synthesizer_snark::Proof;
 
@@ -27,8 +27,8 @@ use indexmap::IndexMap;
 pub struct Execution<N: Network> {
     /// The transitions.
     transitions: IndexMap<N::TransitionID, Transition<N>>,
-    /// The global state root.
-    global_state_root: N::StateRoot,
+    /// The inclusion root.
+    inclusion_root: InclusionRoot<N>,
     /// The proof.
     proof: Option<Proof<N>>,
 }
@@ -36,17 +36,17 @@ pub struct Execution<N: Network> {
 impl<N: Network> Execution<N> {
     /// Initialize a new `Execution` instance.
     pub fn new() -> Self {
-        Self { transitions: Default::default(), global_state_root: Default::default(), proof: None }
+        Self { transitions: Default::default(), inclusion_root: Default::default(), proof: None }
     }
 
     /// Initializes a new `Execution` instance with the given transitions.
     pub fn from(
         transitions: impl Iterator<Item = Transition<N>>,
-        global_state_root: N::StateRoot,
+        inclusion_root: InclusionRoot<N>,
         proof: Option<Proof<N>>,
     ) -> Result<Self> {
         // Construct the execution.
-        let execution = Self { transitions: transitions.map(|t| (*t.id(), t)).collect(), global_state_root, proof };
+        let execution = Self { transitions: transitions.map(|t| (*t.id(), t)).collect(), inclusion_root, proof };
         // Ensure the transitions are not empty.
         ensure!(!execution.transitions.is_empty(), "Execution cannot initialize from empty list of transitions");
         // Return the new `Execution` instance.
@@ -58,9 +58,9 @@ impl<N: Network> Execution<N> {
         Ok(u64::try_from(self.to_bytes_le()?.len())?)
     }
 
-    /// Returns the global state root.
-    pub const fn global_state_root(&self) -> N::StateRoot {
-        self.global_state_root
+    /// Returns the inclusion root.
+    pub const fn inclusion_root(&self) -> InclusionRoot<N> {
+        self.inclusion_root
     }
 
     /// Returns the proof.

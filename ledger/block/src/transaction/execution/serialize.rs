@@ -20,10 +20,19 @@ impl<N: Network> Serialize for Execution<N> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match serializer.is_human_readable() {
             true => {
+                // Retrieve the global state root.
+                let global_state_root = match &self.inclusion_root {
+                    InclusionRoot::State(global_state_root) => global_state_root,
+                    InclusionRoot::Commitments(..) => {
+                        return Err(ser::Error::custom(
+                            "Cannot serialize an execution that holds a record commitments root",
+                        ));
+                    }
+                };
                 let mut execution = serializer.serialize_struct("Execution", 2 + self.proof.is_some() as usize)?;
                 execution
                     .serialize_field("transitions", &self.transitions.values().collect::<Vec<&Transition<N>>>())?;
-                execution.serialize_field("global_state_root", &self.global_state_root)?;
+                execution.serialize_field("global_state_root", global_state_root)?;
                 if let Some(proof) = &self.proof {
                     execution.serialize_field("proof", proof)?;
                 }
@@ -50,7 +59,8 @@ impl<'de, N: Network> Deserialize<'de> for Execution<N> {
                     serde_json::from_value(execution.get_mut("proof").unwrap_or(&mut serde_json::Value::Null).take())
                         .map_err(de::Error::custom)?;
                 // Recover the execution.
-                Self::from(transitions.into_iter(), global_state_root, proof).map_err(de::Error::custom)
+                Self::from(transitions.into_iter(), InclusionRoot::State(global_state_root), proof)
+                    .map_err(de::Error::custom)
             }
             false => FromBytesDeserializer::<Self>::deserialize_with_size_encoding(deserializer, "execution"),
         }
@@ -60,6 +70,9 @@ impl<'de, N: Network> Deserialize<'de> for Execution<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use console::network::CommitmentsRoot;
+
+    type CurrentNetwork = console::network::MainnetV0;
 
     #[test]
     fn test_serde_json() -> Result<()> {
@@ -96,6 +109,58 @@ mod tests {
         assert_eq!(expected, Execution::read_le(&expected_bytes[..])?);
         assert_eq!(expected, bincode::deserialize(&expected_bytes_with_size_encoding[..])?);
 
+        Ok(())
+    }
+
+    /// The JSON of an execution with a global state root is the members `transitions`, `global_state_root` and
+    /// `proof`, in this order. The global state root is its `sr1…` string.
+    #[test]
+    fn test_serde_json_with_state_root() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let execution = crate::transaction::execution::test_helpers::sample_execution(rng, 0);
+        let InclusionRoot::State(state_root) = execution.inclusion_root() else {
+            bail!("Expected a global state root")
+        };
+        let Some(proof) = execution.proof() else { bail!("Expected a proof") };
+        assert!(state_root.to_string().starts_with("sr1"));
+
+        let expected_string = format!(
+            r#"{{"transitions":{},"global_state_root":"{state_root}","proof":"{proof}"}}"#,
+            serde_json::to_string(&execution.transitions().collect::<Vec<_>>())?,
+        );
+        assert_eq!(serde_json::to_string(&execution)?, expected_string);
+        assert_eq!(execution.to_string(), expected_string);
+        // The JSON reads back as a global state root.
+        assert_eq!(
+            Execution::<CurrentNetwork>::from_str(&expected_string)?.inclusion_root(),
+            InclusionRoot::State(state_root)
+        );
+        Ok(())
+    }
+
+    /// The JSON and the bincode encoding of an execution hold a global state root only, so the serializers and
+    /// `Display` return an error for a record commitments root.
+    #[test]
+    fn test_serde_with_commitments_root_fails() -> Result<()> {
+        use core::fmt::Write;
+
+        let rng = &mut TestRng::default();
+
+        let execution = crate::transaction::execution::test_helpers::sample_execution(rng, 0);
+        let commitments_root = CommitmentsRoot::from(execution.inclusion_root().to_field());
+        let execution = Execution::<CurrentNetwork>::from(
+            execution.transitions().cloned(),
+            InclusionRoot::Commitments(commitments_root),
+            execution.proof().cloned(),
+        )?;
+
+        assert!(serde_json::to_string(&execution).is_err());
+        assert!(serde_json::to_value(&execution).is_err());
+        assert!(bincode::serialize(&execution).is_err());
+        let mut string = String::new();
+        assert!(write!(string, "{execution}").is_err());
+        assert!(string.is_empty());
         Ok(())
     }
 }

@@ -261,16 +261,16 @@ impl<N: Network> Transaction<N> {
         }
     }
 
-    /// Returns the global state roots that the transaction refers to: those of its execution and of its fee, or
-    /// the one in the body of its built-in transaction or signed execution.
-    pub fn global_state_roots(&self) -> impl Iterator<Item = N::StateRoot> + use<N> {
+    /// Returns the roots that the transaction refers to: the inclusion roots of its execution and of its fee, or
+    /// the global state root in the body of its built-in transaction or signed execution.
+    pub fn inclusion_roots(&self) -> impl Iterator<Item = InclusionRoot<N>> + use<N> {
         let roots = match self {
-            Self::Deploy(_, _, _, _, fee) | Self::Fee(_, fee) => [Some(fee.global_state_root()), None],
+            Self::Deploy(_, _, _, _, fee) | Self::Fee(_, fee) => [Some(fee.inclusion_root()), None],
             Self::Execute(_, _, execution, fee) => {
-                [Some(execution.global_state_root()), fee.as_ref().map(Fee::global_state_root)]
+                [Some(execution.inclusion_root()), fee.as_ref().map(Fee::inclusion_root)]
             }
-            Self::Builtin(_, signed) => [Some(signed.body.header.state_root), None],
-            Self::SignedExecution(_, signed) => [Some(signed.body.header.state_root), None],
+            Self::Builtin(_, signed) => [Some(InclusionRoot::State(signed.body.header.state_root)), None],
+            Self::SignedExecution(_, signed) => [Some(InclusionRoot::State(signed.body.header.state_root)), None],
         };
         roots.into_iter().flatten()
     }
@@ -848,16 +848,16 @@ mod tests {
     }
 
     #[test]
-    fn test_global_state_roots() {
+    fn test_inclusion_roots() {
         let rng = &mut TestRng::default();
 
         let builtin = test_helpers::sample_builtin_transaction(rng);
-        let roots: Vec<_> = builtin.global_state_roots().collect();
-        assert_eq!(roots, [builtin.builtin().unwrap().body.header.state_root]);
+        let roots: Vec<_> = builtin.inclusion_roots().collect();
+        assert_eq!(roots, [InclusionRoot::State(builtin.builtin().unwrap().body.header.state_root)]);
 
         let signed_execution = test_helpers::sample_signed_execution_transaction(rng);
-        let roots: Vec<_> = signed_execution.global_state_roots().collect();
-        assert_eq!(roots, [signed_execution.signed_execution().unwrap().body.header.state_root]);
+        let roots: Vec<_> = signed_execution.inclusion_roots().collect();
+        assert_eq!(roots, [InclusionRoot::State(signed_execution.signed_execution().unwrap().body.header.state_root)]);
 
         for transaction in [
             test_helpers::sample_deployment_transaction(1, 0, false, false, rng),
@@ -866,11 +866,61 @@ mod tests {
         ] {
             let expected: Vec<_> = transaction
                 .execution()
-                .map(|execution| execution.global_state_root())
+                .map(|execution| execution.inclusion_root())
                 .into_iter()
-                .chain(transaction.fee_transition().map(|fee| fee.global_state_root()))
+                .chain(transaction.fee_transition().map(|fee| fee.inclusion_root()))
                 .collect();
-            assert_eq!(transaction.global_state_roots().collect::<Vec<_>>(), expected);
+            assert_eq!(transaction.inclusion_roots().collect::<Vec<_>>(), expected);
         }
+    }
+
+    /// The bytes and the JSON of a transaction hold a global state root only, so their writers return an error for
+    /// a transaction whose execution or fee holds a record commitments root. The transaction ID does not cover the
+    /// root, so it is the ID of the transaction with the global state root.
+    #[test]
+    fn test_bytes_and_serde_with_commitments_root_fail() -> Result<()> {
+        use core::fmt::Write;
+
+        let rng = &mut TestRng::default();
+
+        let commitments = |root: InclusionRoot<CurrentNetwork>| InclusionRoot::Commitments(root.to_field().into());
+        let with_commitments_root = |fee: &Fee<CurrentNetwork>| {
+            Fee::from(fee.transition().clone(), commitments(fee.inclusion_root()), fee.authorization().clone())
+        };
+
+        // Each pair is a transaction, and the same transaction with one record commitments root.
+        let mut pairs = Vec::new();
+        let transaction = test_helpers::sample_deployment_transaction(1, 0, false, false, rng);
+        let Transaction::Deploy(_, _, owner, deployment, fee) = &transaction else { bail!("Expected a deployment") };
+        let mutated = Transaction::from_deployment(*owner, (**deployment).clone(), with_commitments_root(fee)?)?;
+        pairs.push((transaction, mutated));
+        let transaction = test_helpers::sample_execution_transaction_with_fee(false, rng, 0);
+        let Transaction::Execute(_, _, execution, Some(fee)) = &transaction else { bail!("Expected an execution") };
+        let mutated = Transaction::from_execution((**execution).clone(), Some(with_commitments_root(fee)?))?;
+        pairs.push((transaction.clone(), mutated));
+        let mutated_execution = Execution::from(
+            execution.transitions().cloned(),
+            commitments(execution.inclusion_root()),
+            execution.proof().cloned(),
+        )?;
+        let mutated = Transaction::from_execution(mutated_execution, Some(fee.clone()))?;
+        pairs.push((transaction, mutated));
+        let transaction = test_helpers::sample_fee_public_transaction(rng);
+        let Transaction::Fee(_, fee) = &transaction else { bail!("Expected a fee") };
+        let mutated = Transaction::from_fee(with_commitments_root(fee)?)?;
+        pairs.push((transaction, mutated));
+
+        for (transaction, mutated) in pairs {
+            assert!(transaction.to_bytes_le().is_ok());
+            assert!(mutated.to_bytes_le().is_err());
+            assert!(serde_json::to_string(&mutated).is_err());
+            assert!(bincode::serialize(&mutated).is_err());
+            let mut string = String::new();
+            assert!(write!(string, "{mutated}").is_err());
+
+            assert_ne!(transaction, mutated);
+            assert_eq!(transaction.id(), mutated.id());
+        }
+        Ok(())
     }
 }
