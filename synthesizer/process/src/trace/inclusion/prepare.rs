@@ -187,6 +187,8 @@ macro_rules! prepare_v2_impl {
                 (root, VecDeque::from(paths))
             }
         };
+        // The paths and the assignments take the root as a field.
+        let commitments_root: Field<N> = *commitments_root;
 
         // Ensure the commitments root is not zero.
         if commitments_root == Field::zero() {

@@ -1195,7 +1195,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// From `ConsensusVersion::V25` on, fails while the record commitments tree of the block store is
     /// behind. The failure says nothing about the block. A caller that took `advance_lock` with
     /// [`Self::lock_advance_for_next_block`] has waited for the tree.
-    fn next_commitments_root(&self, height: u32, transactions: &Transactions<N>) -> Result<Option<Field<N>>> {
+    fn next_commitments_root(&self, height: u32, transactions: &Transactions<N>) -> Result<Option<CommitmentsRoot<N>>> {
         if N::CONSENSUS_VERSION(height)? < ConsensusVersion::V25 {
             return Ok(None);
         }
@@ -1221,7 +1221,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 
     /// Fails if the header of `block` has a commitments root other than `expected`. Passes if either is absent:
     /// [`Self::check_commitments_root_presence`] makes that check.
-    fn check_commitments_root(block: &Block<N>, expected: Option<Field<N>>) -> Result<()> {
+    fn check_commitments_root(block: &Block<N>, expected: Option<CommitmentsRoot<N>>) -> Result<()> {
         match (block.header().commitments_root(), expected) {
             (Some(found), Some(expected)) if found != expected => bail!(
                 "Commitments root is incorrect in block {} (found '{found}', expected '{expected}')",

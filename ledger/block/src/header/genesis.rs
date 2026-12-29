@@ -115,7 +115,7 @@ mod tests {
 
         let header = crate::header::test_helpers::sample_block_header(rng);
         assert!(header.commitments_root().is_none());
-        let commitments_root = Some(Field::rand(rng));
+        let commitments_root = Some(CommitmentsRoot::rand(rng));
         let error = crate::header::test_helpers::with_commitments_root(&header, commitments_root).unwrap_err();
         assert!(format!("{error:#}").contains("Invalid commitments root"), "{error:#}");
     }

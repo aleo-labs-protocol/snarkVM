@@ -83,7 +83,7 @@ fn sample_query(
         .map(|(i, commitment)| Ok((*commitment, tree.prove(leaf_index + i, &leaves[leaf_index + i])?)))
         .collect::<Result<HashMap<_, _>>>()?;
     let query = StaticQuery::new(0, Default::default(), HashMap::new()).with_commitments(
-        *tree.root(),
+        CommitmentsRoot::from(*tree.root()),
         paths,
         upgrade_leaf_index,
     );
@@ -367,9 +367,10 @@ fn test_fee_private_inclusion_v2() -> Result<()> {
 /// Returns a static query that serves only a record commitments root: no commitment path and no upgrade leaf index.
 fn root_only_query(rng: &mut TestRng) -> Result<(StaticQuery<CurrentNetwork>, Field<CurrentNetwork>)> {
     let root = Field::<CurrentNetwork>::rand(rng);
+    let commitments_root = CommitmentsRoot::<CurrentNetwork>::from(root);
     let state_root = <CurrentNetwork as Network>::StateRoot::from(Field::rand(rng));
     let query = StaticQuery::from_str(&format!(
-        r#"{{"state_root": "{state_root}", "height": 0, "commitments_root": "{root}"}}"#
+        r#"{{"state_root": "{state_root}", "height": 0, "commitments_root": "{commitments_root}"}}"#
     ))?;
     assert!(snarkvm_ledger_query::QueryTrait::upgrade_leaf_index(&query).is_err());
     Ok((query, root))
