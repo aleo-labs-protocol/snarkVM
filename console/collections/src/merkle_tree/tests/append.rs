@@ -606,7 +606,7 @@ fn test_append_matches_new() -> Result<()> {
     let new = |n: usize| PoseidonTree::new(&lh, &ph, &leaves[..n]);
 
     for old in 0..=17 {
-        for k in 0..=17 {
+        for k in 0..=23 {
             let mut tree = new(old)?;
             let root = tree.append_root(&leaves[old..old + k])?;
             assert_same(&tree, &new(old)?);
@@ -656,6 +656,31 @@ fn test_append_fills_a_shallow_tree() -> Result<()> {
     }
     assert!(tree.append_root(&leaves[32..33]).is_err());
     assert!(tree.append(&leaves[32..33]).is_err());
+    // A root that needs a deeper tree fails for more than one leaf too, from a tree that is full or not.
+    assert!(tree.append_root(&leaves[32..35]).is_err());
+    for n in [16, 17, 31] {
+        let tree = new(n)?;
+        assert_eq!(tree.append_root(&leaves[n..32])?, *new(32)?.root(), "n={n}");
+        assert!(tree.append_root(&leaves[n..33]).is_err(), "n={n}");
+        assert!(tree.append_root(&leaves[n..40]).is_err(), "n={n}");
+    }
+    Ok(())
+}
+
+/// Ensures the root across a power of two is the root of the larger tree when the new leaves are many enough to
+/// be hashed in parallel, in the old capacity and beyond it, and when the tree grows by several levels.
+#[test]
+fn test_append_root_of_many_leaves_across_a_power_of_two() -> Result<()> {
+    let rng = &mut TestRng::default();
+    let (lh, ph, _) = poseidon_setup(rng)?;
+    let leaves = (0..1100).map(|_| vec![Uniform::rand(rng)]).collect::<Vec<PoseidonLeaf>>();
+    let new = |n: usize| PoseidonTree::new(&lh, &ph, &leaves[..n]);
+
+    for (old, total) in [(300, 1000), (300, 513), (511, 1100), (512, 1024), (512, 1025), (3, 1000), (1, 1100)] {
+        let tree = new(old)?;
+        assert_eq!(tree.append_root(&leaves[old..total])?, *new(total)?.root(), "old={old}, total={total}");
+        assert_same(&tree, &new(old)?);
+    }
     Ok(())
 }
 
