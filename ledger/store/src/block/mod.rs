@@ -1662,6 +1662,53 @@ struct Trees<N: Network> {
     removal_epoch: u64,
 }
 
+/// The rayon pool of [`in_trees_pool`]. Its threads never take `BlockStore::trees`.
+#[cfg(not(target_family = "wasm"))]
+static TREES_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+
+/// The most threads of [`TREES_POOL`]. The pool has no more threads than the rayon pool of its first caller.
+#[cfg(not(target_family = "wasm"))]
+const TREES_POOL_MAX_THREADS: usize = 16;
+
+/// Runs `work` in a rayon pool whose threads never take `BlockStore::trees`, and blocks the caller until it
+/// returns. A caller that holds that lock runs its parallel work here.
+///
+/// Parallel work that such a caller runs in the global pool never returns once every worker of that pool
+/// waits for the lock. A caller that is a worker of another pool waits on a new thread: a worker that waits
+/// in `ThreadPool::install` runs other tasks of its own pool meanwhile, and such a task may take the lock.
+#[cfg(not(target_family = "wasm"))]
+fn in_trees_pool<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+    let is_worker = rayon::current_thread_index().is_some();
+    // The only worker of a pool runs all of `work` itself, and no other task until it returns.
+    if is_worker && rayon::current_num_threads() == 1 {
+        return work();
+    }
+    let pool = match TREES_POOL.get() {
+        Some(pool) => pool,
+        None => {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(rayon::current_num_threads().min(TREES_POOL_MAX_THREADS))
+                .thread_name(|index| format!("store-trees-{index}"))
+                .build()?;
+            // If another caller set the pool first, this one is dropped.
+            TREES_POOL.get_or_init(|| pool)
+        }
+    };
+    match is_worker {
+        false => pool.install(work),
+        true => std::thread::scope(|scope| {
+            let waiter = std::thread::Builder::new().spawn_scoped(scope, || pool.install(work))?;
+            waiter.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        }),
+    }
+}
+
+/// Runs `work` on the calling thread. On wasm, rayon runs parallel work there and cannot build a pool.
+#[cfg(target_family = "wasm")]
+fn in_trees_pool<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+    work()
+}
+
 /// The roots after the block stored by `insert_deferring_block_tree`.
 #[derive(Clone, Copy, Debug)]
 struct PreparedRoots<N: Network> {
@@ -1869,7 +1916,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             match &trees.commitments {
                 Some(tree) => {
                     let leaves = commitment_leaves(block.transactions());
-                    let root = tree.append_root(&leaves)?;
+                    let root = in_trees_pool(|| tree.append_root(&leaves))?;
                     check_header_commitments_root(block.header(), root)?;
                     let update =
                         self.commitments_update(block.height(), tree.number_of_leaves(), leaves.len(), root)?;
@@ -1947,8 +1994,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         }
         let appended = match (&mut trees.commitments, expected.and_then(|roots| roots.commitments)) {
             (None, _) => Ok(()),
-            (Some(tree), Some(root)) => tree.append_if_matches(leaves, &root),
-            (Some(tree), None) => tree.append(leaves),
+            (Some(tree), Some(root)) => in_trees_pool(|| tree.append_if_matches(leaves, &root)),
+            (Some(tree), None) => in_trees_pool(|| tree.append(leaves)),
         };
         if let Err(error) = appended {
             trees.block.remove_last_n(1).with_context(|| format!("Failed to remove the block hash after: {error}"))?;
@@ -1965,7 +2012,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         if let Some(tree) = trees.commitments.as_mut()
             && num_leaves > 0
         {
-            tree.remove_last_n(num_leaves)
+            in_trees_pool(|| tree.remove_last_n(num_leaves))
                 .with_context(|| format!("Failed to remove the record commitments after: {error}"))?;
         }
         Err(error)
@@ -2044,16 +2091,19 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         };
         let start_height = *heights.start();
         // Fetch the block hashes to remove.
-        let hashes = cfg_into_iter!(heights)
-            .map(|height| match self.storage.get_block_hash(height)? {
-                Some(hash) => Ok(hash),
-                None => bail!("Failed to remove last '{n}' blocks: missing block hash for block {height}"),
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let hashes = in_trees_pool(|| {
+            cfg_into_iter!(heights)
+                .map(|height| match self.storage.get_block_hash(height)? {
+                    Some(hash) => Ok(hash),
+                    None => bail!("Failed to remove last '{n}' blocks: missing block hash for block {height}"),
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
 
         // Prepare updated Merkle trees removing the last 'n' block hashes and, unless the record commitments
         // tree is behind, their record commitments. Behind, the removal rolls back only the maps.
-        let updated_tree = trees.block.prepare_remove_last_n(usize::try_from(n)?)?;
+        let block_tree = &trees.block;
+        let updated_tree = in_trees_pool(|| block_tree.prepare_remove_last_n(usize::try_from(n)?))?;
         let updated_commitments = match &trees.commitments {
             Some(tree) => {
                 // The record commitments of the remaining blocks.
@@ -2071,7 +2121,10 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
                 // The tree rejects removing zero leaves.
                 match leaves_to_remove {
                     0 => None,
-                    leaves => Some(tree.prepare_remove_last_n(usize::try_from(leaves)?)?),
+                    leaves => {
+                        let leaves = usize::try_from(leaves)?;
+                        Some(in_trees_pool(|| tree.prepare_remove_last_n(leaves))?)
+                    }
                 }
             }
             None => None,
@@ -2175,19 +2228,10 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         self.storage.catch_up_with_primary()
     }
 
-    /// Serializes and persists the current block tree and, if it is ready, the record commitments tree,
-    /// each in its own cache file. See "The cache file" in the `commitments_tree` module.
+    /// Serializes and persists the current block tree. The record commitments tree has its own cache file,
+    /// which [`Self::cache_commitments_tree`] writes.
     #[cfg(feature = "rocks")]
     pub fn cache_block_tree(&self) -> Result<()> {
-        // The files are independent: a failure to write one does not stop the write of the other.
-        let block_tree = self.write_block_tree_cache();
-        let commitments_tree = self.cache_commitments_tree();
-        block_tree.and(commitments_tree)
-    }
-
-    /// Serializes and persists the current block tree.
-    #[cfg(feature = "rocks")]
-    fn write_block_tree_cache(&self) -> Result<()> {
         // Prepare the path for the target file.
         let Some(path) = block_tree_cache_path::<N, _>(&self.storage) else {
             // The block tree is not cached for this storage.
@@ -2295,8 +2339,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 
     /// Returns the current record commitments root and, for each of `commitments`, its Merkle path to
     /// that root. One read lock covers every path, so a block inserted meanwhile cannot give them
-    /// different roots. Each path reads one leaf index, so the lock is held for a few point reads per
-    /// commitment. Fails if the root is not an anchor, or if a commitment is in no block.
+    /// different roots. The leaf indexes are read before that lock, so the lock is held for the paths
+    /// only. Fails if the root is not an anchor, or if a commitment is in no block.
     ///
     /// Accepts at most [`Self::MAX_COMMITMENT_PATHS`] commitments.
     ///
@@ -2311,6 +2355,38 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
                 found: commitments.len()
             });
         }
+        let (leaf_indexes, removal_epoch) = self.find_commitment_leaf_indexes(commitments)?;
+        self.prove_commitment_paths(commitments, &leaf_indexes, removal_epoch)
+    }
+
+    /// Returns the leaf index of each of `commitments`, `None` for one that no block holds, and
+    /// `Trees::removal_epoch` from before the first read. Holds no lock during the reads.
+    /// Fails with [`CommitmentsTreeError::Behind`] while the record commitments tree is behind.
+    fn find_commitment_leaf_indexes(&self, commitments: &[Field<N>]) -> Result<(Vec<Option<u64>>, u64)> {
+        let removal_epoch = {
+            let trees = self.trees.read();
+            ensure!(trees.commitments.is_some(), CommitmentsTreeError::<N>::Behind);
+            trees.removal_epoch
+        };
+        let leaf_indexes = commitments
+            .iter()
+            .map(|commitment| commitments_tree::find_commitment_leaf_index(&self.storage, commitment))
+            .collect::<Result<Vec<_>>>()?;
+        Ok((leaf_indexes, removal_epoch))
+    }
+
+    /// Returns the current record commitments root and the path of each of `commitments`, from the
+    /// `leaf_indexes` and the `removal_epoch` that [`Self::find_commitment_leaf_indexes`] returned for them.
+    ///
+    /// An insert only adds leaves, so a leaf index from before the lock is still right unless a removal ran
+    /// since. A commitment without a leaf index, and every commitment after a removal, is read again under
+    /// the lock.
+    fn prove_commitment_paths(
+        &self,
+        commitments: &[Field<N>],
+        leaf_indexes: &[Option<u64>],
+        removal_epoch: u64,
+    ) -> Result<(CommitmentsRoot<N>, Vec<CommitmentsPath<N>>)> {
         let trees = self.trees.read();
         let Some(tree) = &trees.commitments else { bail!(CommitmentsTreeError::<N>::Behind) };
         let root = CommitmentsRoot::from(*tree.root());
@@ -2318,10 +2394,16 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         if !self.storage.reverse_commitments_root_map().contains_key_confirmed(&root)? {
             bail!(CommitmentsTreeError::RootNotAnchor { root, anchor_height: self.commitments_anchor_height });
         }
+        let removed = trees.removal_epoch != removal_epoch;
         let paths = commitments
             .iter()
-            .map(|commitment| {
-                let Some(leaf_index) = commitments_tree::find_commitment_leaf_index(&self.storage, commitment)? else {
+            .zip_eq(leaf_indexes)
+            .map(|(commitment, leaf_index)| {
+                let leaf_index = match leaf_index {
+                    Some(leaf_index) if !removed => Some(*leaf_index),
+                    _ => commitments_tree::find_commitment_leaf_index(&self.storage, commitment)?,
+                };
+                let Some(leaf_index) = leaf_index else {
                     bail!(CommitmentsTreeError::CommitmentNotFound { commitment: *commitment });
                 };
                 tree.prove(usize::try_from(leaf_index)?, &commitment.to_bits_le())
@@ -2339,7 +2421,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             "Cannot compute the record commitments root of block {height}: it is not the next block"
         );
         let Some(tree) = &trees.commitments else { bail!(CommitmentsTreeError::<N>::Behind) };
-        tree.append_root(&commitment_leaves(transactions)).map(CommitmentsRoot::from)
+        let leaves = commitment_leaves(transactions);
+        in_trees_pool(|| tree.append_root(&leaves)).map(CommitmentsRoot::from)
     }
 }
 
@@ -2394,12 +2477,16 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 
     /// Returns a state path for the given `commitment`.
     pub fn get_state_path_for_commitment(&self, commitment: &Field<N>) -> Result<StatePath<N>> {
-        self.storage.get_state_path_for_commitment(commitment, &self.trees.read().block)
+        let trees = self.trees.read();
+        let block_tree = &trees.block;
+        in_trees_pool(|| self.storage.get_state_path_for_commitment(commitment, block_tree))
     }
 
     /// Returns a list of state paths for the given list of `commitment`s.
     pub fn get_state_paths_for_commitments(&self, commitments: &[Field<N>]) -> Result<Vec<StatePath<N>>> {
-        self.storage.get_state_paths_for_commitments(commitments, &self.trees.read().block)
+        let trees = self.trees.read();
+        let block_tree = &trees.block;
+        in_trees_pool(|| self.storage.get_state_paths_for_commitments(commitments, block_tree))
     }
 
     /// Returns the previous block hash of the given `block height`.
