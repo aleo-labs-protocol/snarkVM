@@ -1533,6 +1533,103 @@ mod commitments_build {
         Ok(())
     }
 
+    /// Returns a copy of `block`, a quorum block, with `round` in its header and the block hash of that header.
+    fn with_round(block: &Block<CurrentNetwork>, round: u64) -> Result<Block<CurrentNetwork>> {
+        let Authority::Quorum(subdag) = block.authority() else { bail!("The block is not a quorum block") };
+        let header = block.header();
+        let metadata = snarkvm_ledger_block::Metadata::new(
+            header.network(),
+            round,
+            header.height(),
+            header.cumulative_weight(),
+            header.cumulative_proof_target(),
+            header.coinbase_target(),
+            header.proof_target(),
+            header.last_coinbase_target(),
+            header.last_coinbase_timestamp(),
+            header.timestamp(),
+        )?;
+        let header = Header::from(
+            header.previous_state_root(),
+            header.transactions_root(),
+            header.finalize_root(),
+            header.ratifications_root(),
+            header.solutions_root(),
+            header.subdag_root(),
+            header.commitments_root(),
+            metadata,
+        )?;
+        Block::new_quorum(
+            block.previous_hash(),
+            header,
+            subdag.clone(),
+            block.ratifications().clone(),
+            block.solutions().clone(),
+            block.aborted_solution_ids().clone(),
+            block.transactions().clone(),
+            block.aborted_transaction_ids().clone(),
+        )
+    }
+
+    /// Ensures a block at the next height that the content check rejects without the record commitments
+    /// tree gets the error of that check: after a failed build in place of the error of the build, and
+    /// without a wait while the build runs. A block whose header has another root than the root of the tree
+    /// needs the tree, and gets the error of the build.
+    #[test]
+    fn test_invalid_block_is_rejected_without_the_commitments_tree() -> Result<()> {
+        /// Returns the errors of the subDAG check and the content check of `ledger` for each of `blocks`.
+        fn check_errors(ledger: &CurrentLedger, blocks: &[Block<CurrentNetwork>]) -> Vec<String> {
+            let rng = &mut TestRng::default();
+            let check = |block: &Block<CurrentNetwork>| {
+                let pending = ledger.check_block_subdag(block.clone(), &[]).unwrap();
+                format!("{:?}", ledger.check_block_content(pending, rng).unwrap_err())
+            };
+            blocks.iter().map(check).collect()
+        }
+
+        let rng = &mut TestRng::default();
+        let (ledger, chain, block) = sample_failed_build(rng);
+        let v25_height = block.height();
+        let latest_round = ledger.latest_round();
+        let wrong_root = with_commitments_root(&block, Some(CommitmentsRoot::from(Field::from_u64(1))))?;
+        let invalid = [with_commitments_root(&block, None)?, with_round(&block, latest_round)?];
+        let expected = [
+            format!("Other(Commitments root is missing in block {v25_height})"),
+            format!("InvalidRound {{ new: {latest_round}, previous: {latest_round} }}"),
+        ];
+
+        // After the failed build.
+        assert_eq!(check_errors(&ledger, &invalid), expected);
+        let error = ledger.check_next_block(&invalid[0], rng).unwrap_err();
+        assert_eq!(error.to_string(), format!("Commitments root is missing in block {v25_height}"));
+        for block in [&block, &wrong_root] {
+            let error = check_errors(&ledger, std::slice::from_ref(block)).remove(0);
+            assert!(error.starts_with("CommitmentsTreeUnavailable"), "{error}");
+        }
+
+        // While the build runs.
+        let (ledger, gate) = reload_behind(ledger, &chain, true);
+        let found = without_wait(&ledger, {
+            let ledger = ledger.clone();
+            move || check_errors(&ledger, &invalid)
+        });
+        assert_eq!(found, expected);
+        assert_eq!(waits(&ledger), 0);
+
+        // The block with another root waits for the build, which fails again.
+        let check = thread::spawn({
+            let ledger = ledger.clone();
+            move || check_errors(&ledger, &[wrong_root]).remove(0)
+        });
+        wait_until(|| waits(&ledger) == 1 || check.is_finished());
+        assert!(!check.is_finished());
+        gate.unwrap().open();
+        let error = check.join().unwrap();
+        assert!(error.starts_with("CommitmentsTreeUnavailable"), "{error}");
+        assert_eq!(ledger.latest_height(), v25_height - 1);
+        Ok(())
+    }
+
     /// Ensures the thread pauses between its steps while the store holds a block between its insert and its
     /// commit: with the maps at the latest block, no step can make the tree ready before that commit. The tree
     /// is ready after it.
