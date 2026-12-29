@@ -44,7 +44,7 @@ use std::collections::{HashMap, HashSet};
 type CurrentNetwork = MainnetV0;
 type CurrentAleo = AleoV0;
 
-/// The consensus version that the tests verify under. No consensus version selects inclusion V2.
+/// The tip is still at V24 when the VM verifies transactions for the first V25 block.
 const CONSENSUS_VERSION: ConsensusVersion = ConsensusVersion::V24;
 /// The Varuna version of `CONSENSUS_VERSION`.
 const VARUNA_VERSION: VarunaVersion = VarunaVersion::V3;
@@ -552,9 +552,11 @@ function spend: input r0 as coin.record; add r0.amount 0u64 into r1; output r1 a
     )?;
     let (trace, global) = execute(&process, authorization, rng)?;
 
-    // Prove with inclusion V1, against a state path that holds the commitment.
+    // Prove with inclusion V1, against a state path that holds the commitment. The query is at the last height
+    // whose next block is below `ConsensusVersion::V25`.
     let state_path: StatePath<CurrentNetwork> = sample_global_state_path(Some(global[0]), rng)?;
-    let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V24)?;
+    let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?.saturating_sub(2);
+    assert!(!InclusionVersion::is_v2_for_next_block::<CurrentNetwork>(height)?);
     let query = StaticQuery::new(height, state_path.global_state_root(), HashMap::from([(global[0], state_path)]));
     let mut v1_trace = trace.clone();
     v1_trace.prepare(&query)?;

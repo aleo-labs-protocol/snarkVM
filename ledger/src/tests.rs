@@ -32,7 +32,7 @@ use snarkvm_ledger_store::StorageMode;
 use console::{
     account::{Address, PrivateKey, ViewKey},
     network::{MainnetV0, prelude::*},
-    program::{Entry, Identifier, Literal, Plaintext, ProgramID, Value},
+    program::{Entry, Identifier, Literal, Plaintext, ProgramID, Record, Value},
     types::{Field, U16},
 };
 use snarkvm_ledger_authority::Authority;
@@ -51,6 +51,7 @@ use snarkvm_ledger_narwhal::{BatchHeader, Data, Subdag, Transmission, Transmissi
 use snarkvm_ledger_store::ConsensusStore;
 
 use snarkvm_synthesizer::{
+    process::InclusionVersion,
     program::Program,
     vm::{TransactionCacheKey, VM},
 };
@@ -97,7 +98,13 @@ fn create_cache_key(
     }
     let current_block_height = vm.block_store().current_block_height();
     let consensus_version = CurrentNetwork::CONSENSUS_VERSION(current_block_height)?;
-    VM::<CurrentNetwork, LedgerType>::create_cache_key_with_stacks(transaction, &execution_stacks, consensus_version)
+    let is_inclusion_v2 = InclusionVersion::is_v2_for_next_block::<CurrentNetwork>(current_block_height)?;
+    VM::<CurrentNetwork, LedgerType>::create_cache_key_with_stacks(
+        transaction,
+        &execution_stacks,
+        consensus_version,
+        is_inclusion_v2,
+    )
 }
 
 #[test]
@@ -658,6 +665,77 @@ fn test_header_has_the_commitments_root_from_v25() -> Result<()> {
     ledger.check_next_block(&block, rng)?;
     ledger.advance_to_next_block(&block)?;
     assert_eq!(store.current_commitments_root()?, root);
+    Ok(())
+}
+
+/// Ensures a transaction for the last block below `ConsensusVersion::V25` proves inclusion V1 against a global
+/// state root, and a transaction for a block from that version on proves inclusion V2 against a record
+/// commitments root. The first `V25` block aborts the V1 transaction and accepts a V2 transaction that spends a
+/// record from below `V25`. The next block spends a record that the first `V25` block created.
+#[test]
+fn test_inclusion_v2_in_blocks_from_v25() -> Result<()> {
+    let rng = &mut TestRng::default();
+    let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+    let funded_version = CurrentNetwork::CONSENSUS_VERSION(v25_height - 3)?;
+    let crate::test_helpers::TestEnv { ledger, private_key, validators, view_key, address } =
+        crate::test_helpers::sample_funded_test_env(funded_version, rng);
+    assert_eq!(ledger.latest_height(), v25_height - 2);
+    let store = ledger.vm().block_store();
+    let transfer_private = |record: &Record<CurrentNetwork, Plaintext<CurrentNetwork>>, rng: &mut TestRng| {
+        let inputs = [
+            Value::Record(record.clone()),
+            Value::from_str(&address.to_string()).unwrap(),
+            Value::from_str("1u64").unwrap(),
+        ];
+        ledger.vm.execute(&private_key, ("credits.aleo", "transfer_private"), inputs.into_iter(), None, 0, None, rng)
+    };
+    let roots = |transaction: &Transaction<CurrentNetwork>| {
+        (
+            transaction.execution().unwrap().global_state_root(),
+            transaction.fee_transition().unwrap().global_state_root(),
+        )
+    };
+    let records = ledger.find_unspent_credits_records(&view_key)?.into_values().collect::<Vec<_>>();
+    assert_eq!(records.len(), 2);
+
+    // For the last block below `V25`, a transaction proves against a global state root.
+    let v1_transfer = transfer_private(&records[0], rng)?;
+    let (execution_root, fee_root) = roots(&v1_transfer);
+    assert!(store.contains_state_root(&execution_root)? && store.contains_state_root(&fee_root)?);
+    assert!(ledger.contains_transaction_roots(&v1_transfer)?);
+    ledger.check_transaction_basic(&v1_transfer, None, rng)?;
+
+    // For the first `V25` block, that transaction is invalid, and a transaction proves against the record
+    // commitments root after the block below.
+    crate::test_helpers::advance_to_height(&ledger, &validators, v25_height - 1, rng);
+    assert!(ledger.check_transaction_basic(&v1_transfer, None, rng).is_err());
+    assert!(!ledger.contains_transaction_roots(&v1_transfer)?);
+    let root_below = store.current_commitments_root()?;
+    let transfer = transfer_private(&records[1], rng)?;
+    let (execution_root, fee_root) = roots(&transfer);
+    assert_eq!((*execution_root, *fee_root), (*root_below, *root_below));
+    assert!(!store.contains_state_root(&execution_root)?);
+    assert!(ledger.contains_transaction_roots(&transfer)?);
+    ledger.check_transaction_basic(&transfer, None, rng)?;
+
+    // The first `V25` block aborts the V1 transaction and accepts the V2 transaction.
+    let transactions = vec![v1_transfer.clone(), transfer.clone()];
+    let block = prepare_quorum_block(&ledger, &validators, vec![], transactions, rng)?;
+    assert_eq!(block.height(), v25_height);
+    assert_eq!(block.aborted_transaction_ids(), &vec![v1_transfer.id()]);
+    assert_eq!(block.transactions().num_accepted(), 1);
+    ledger.check_next_block(&block, rng)?;
+    ledger.advance_to_next_block(&block)?;
+
+    // The next block spends a record that the first `V25` block created, against the root after that block.
+    let created = ledger.find_unspent_credits_records(&view_key)?;
+    let (_, record) = created.iter().find(|(commitment, _)| transfer.commitments().any(|c| c == *commitment)).unwrap();
+    let transfer = transfer_private(record, rng)?;
+    assert_eq!(*roots(&transfer).0, *store.current_commitments_root()?);
+    let block = prepare_quorum_block(&ledger, &validators, vec![], vec![transfer], rng)?;
+    assert_eq!(block.transactions().num_accepted(), 1);
+    ledger.check_next_block(&block, rng)?;
+    ledger.advance_to_next_block(&block)?;
     Ok(())
 }
 
