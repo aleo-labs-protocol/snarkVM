@@ -29,6 +29,9 @@ use super::{
         CreditsCall,
         assert_block_read_from_storage,
         assert_block_refused,
+        assert_confirmed_behind_forgeries,
+        assert_forgeries_without_a_valid_successor,
+        assert_inactive_with_forgery,
         assert_stored,
         speculate_with_spend_limit,
     },
@@ -1896,6 +1899,71 @@ fn test_protocol_vote_duplicate_candidates_confirm_once() {
     assert_eq!(confirmed_of(&block, &first).transaction(), &first);
     assert_eq!(switch_nonce(&env), 1);
     assert_eq!(env.public_balance(env.address(0)), balance_before - *first.fee_amount().unwrap());
+}
+
+/// A forgery under the ID of a vote, ahead of the vote in a block, does not take the ID: the vote is
+/// accepted. See `assert_confirmed_behind_forgeries`.
+#[test]
+#[ignore = "slow"]
+fn test_protocol_vote_behind_forgeries_under_its_id_is_confirmed() {
+    let rng = &mut TestRng::default();
+    let env = env_at_activation(rng);
+    let vote = submit(&env, &QUORUM, disable(&env), 1, rng);
+    let other = submit(&env, &QUORUM, disable(&env), 2, rng);
+    let balance_before = env.public_balance(env.address(0));
+
+    let block = assert_confirmed_behind_forgeries(&env, &vote, &other, rng);
+    assert_eq!(outcome(&block, &vote), "accepted");
+    assert_eq!(switch_nonce(&env), 1);
+    assert!(env.vm.are_proofs_disabled_at(env.height() + 1).unwrap());
+    assert_eq!(env.public_balance(env.address(0)), balance_before - *vote.fee_amount().unwrap());
+
+    // A vote whose tally fails is rejected and charged behind the forgeries, as it is alone: a disable
+    // changes nothing while proofs are disabled.
+    let rejected = submit(&env, &QUORUM, disable(&env), 3, rng);
+    let other = submit(&env, &QUORUM, disable(&env), 4, rng);
+    let balance_before = env.public_balance(env.address(0));
+    let block = assert_confirmed_behind_forgeries(&env, &rejected, &other, rng);
+    assert_eq!(outcome(&block, &rejected), "rejected");
+    assert_eq!(switch_nonce(&env), 1);
+    assert_eq!(env.public_balance(env.address(0)), balance_before - *rejected.fee_amount().unwrap());
+}
+
+/// Forgeries under the ID of a vote that no valid candidate follows: behind the vote they are
+/// duplicates, and alone they use up the ID. See `assert_forgeries_without_a_valid_successor`. The
+/// submitter then sends the vote again under another salt, which is another ID.
+#[test]
+#[ignore = "slow"]
+fn test_protocol_vote_forgeries_without_a_valid_successor() {
+    let rng = &mut TestRng::default();
+    let env = env_at_activation(rng);
+    let vote = submit(&env, &QUORUM, disable(&env), 1, rng);
+    // An enable on the nonce that the disable leaves.
+    let enable = message(&env, ProofSwitchVote::ACTION_ENABLE, 1, 1_000);
+    let unsent = submit(&env, &QUORUM, enable, 2, rng);
+    let other = submit(&env, &QUORUM, disable(&env), 3, rng);
+
+    assert_forgeries_without_a_valid_successor(&env, &vote, &unsent, &other, "Duplicate built-in transaction ID", rng);
+    assert_eq!(switch_nonce(&env), 1);
+
+    let again = submit(&env, &QUORUM, enable, 4, rng);
+    assert_ne!(again.id(), unsent.id());
+    let block = env.add_block_and_replay(std::slice::from_ref(&again), rng);
+    assert_eq!(outcome(&block, &again), "accepted");
+    assert_eq!(switch_nonce(&env), 2);
+}
+
+/// Before the proof switch version, a vote and a forgery under its ID ahead of it are both aborted
+/// as inactive.
+#[test]
+#[ignore = "slow"]
+fn test_protocol_vote_with_forgery_before_the_version_is_inactive() {
+    let rng = &mut TestRng::default();
+    let env = Env::new(rng);
+    env.advance_to(activation_height() - 2, rng);
+    let vote = submit(&env, &QUORUM, disable(&env), 1, rng);
+    let other = submit(&env, &QUORUM, disable(&env), 2, rng);
+    assert_inactive_with_forgery(&env, &vote, &other, rng);
 }
 
 /// Before the proof switch version, speculation aborts a vote on its own, without the checks at inclusion,
