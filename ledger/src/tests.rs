@@ -1674,10 +1674,26 @@ mod commitments_build {
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
+        // With two dispatchers registered, a callsite that another thread reaches first still logs on this thread.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let result = tracing::subscriber::with_default(subscriber, load);
         // The lock is not poisoned: no holder panics.
         let logged = String::from_utf8_lossy(&lines.0.lock().unwrap()).into_owned();
         (result, logged)
+    }
+
+    /// Ensures [`with_logs`] returns a line that another thread, which has no subscriber, logs first.
+    #[test]
+    fn test_with_logs_returns_a_line_another_thread_logs_first() {
+        fn log() {
+            debug!("A line of two threads");
+        }
+
+        let ((), logged) = with_logs(|| {
+            thread::spawn(log).join().unwrap();
+            log();
+        });
+        assert_eq!(logged.matches("A line of two threads").count(), 1);
     }
 
     /// Returns the paths of the cache files of the block tree and of the record commitments tree of `chain`.
