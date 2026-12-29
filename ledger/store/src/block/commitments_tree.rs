@@ -2040,6 +2040,44 @@ mod tests {
         assert_eq!(store.get_commitment_count(u32::try_from(blocks.len()).unwrap()).unwrap(), None);
     }
 
+    /// Ensures the paths from leaf indexes that were read before the lock are right: after an insert, which
+    /// adds a commitment that had no leaf, and after a removal, which moves a commitment to another leaf.
+    #[test]
+    fn test_commitment_paths_from_leaf_indexes_read_before_an_insert_or_a_removal() {
+        let rng = &mut TestRng::default();
+        let genesis = snarkvm_ledger_test_helpers::sample_genesis_block(rng);
+        let base = u64::try_from(genesis.commitments().count()).unwrap();
+        let (first, moved, late) = (Field::rand(rng), Field::rand(rng), Field::rand(rng));
+        let block = sample_block_with_commitments(&genesis, &[first, moved], rng);
+        let store = open_memory(Some(0));
+        store.insert(&genesis).unwrap();
+        store.insert(&block).unwrap();
+        let check = |commitments: &[Field<CurrentNetwork>], leaf_indexes: &[Option<u64>], epoch, expected: &[u64]| {
+            let (root, paths) = store.prove_commitment_paths(commitments, leaf_indexes, epoch).unwrap();
+            assert_eq!(root, store.current_commitments_root().unwrap());
+            for ((commitment, path), expected) in commitments.iter().zip_eq(&paths).zip_eq(expected) {
+                assert_eq!(*path.leaf_index(), *expected);
+                assert!(CurrentNetwork::verify_merkle_path_bhp(path, &root, &commitment.to_bits_le()));
+            }
+        };
+
+        // An insert after the reads gives `late` a leaf.
+        let commitments = [first, late, moved];
+        let (leaf_indexes, epoch) = store.find_commitment_leaf_indexes(&commitments).unwrap();
+        assert_eq!(leaf_indexes, [Some(base), None, Some(base + 1)]);
+        store.insert(&sample_block_with_commitments(&block, &[late], rng)).unwrap();
+        check(&commitments, &leaf_indexes, epoch, &[base, base + 2, base + 1]);
+
+        // A removal after the reads, and another block, move `moved` and leave `late` without a leaf.
+        let (leaf_indexes, epoch) = store.find_commitment_leaf_indexes(&commitments).unwrap();
+        assert_eq!(leaf_indexes, [Some(base), Some(base + 2), Some(base + 1)]);
+        store.remove_last_n(2).unwrap();
+        store.insert(&sample_block_with_commitments(&genesis, &[first, Field::rand(rng), moved], rng)).unwrap();
+        check(&[first, moved], &[leaf_indexes[0], leaf_indexes[2]], epoch, &[base, base + 2]);
+        let error = store.prove_commitment_paths(&commitments, &leaf_indexes, epoch).unwrap_err();
+        assert_eq!(error.to_string(), format!("Commitment '{late}' does not exist"));
+    }
+
     /// Ensures a record commitment that occurs more than once keeps the leaf index of its first leaf, whether
     /// the maps were written by inserts or by the steps, and after the blocks with its later leaves are
     /// removed.

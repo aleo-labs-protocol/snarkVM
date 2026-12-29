@@ -2287,8 +2287,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 
     /// Returns the current record commitments root and, for each of `commitments`, its Merkle path to
     /// that root. One read lock covers every path, so a block inserted meanwhile cannot give them
-    /// different roots. Each path reads one leaf index, so the lock is held for a few point reads per
-    /// commitment. Fails if the root is not an anchor, or if a commitment is in no block.
+    /// different roots. The leaf indexes are read before that lock, so the lock is held for the paths
+    /// only. Fails if the root is not an anchor, or if a commitment is in no block.
     ///
     /// Accepts at most [`Self::MAX_COMMITMENT_PATHS`] commitments.
     pub fn get_commitment_paths(&self, commitments: &[Field<N>]) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
@@ -2299,6 +2299,38 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
                 commitments.len()
             );
         }
+        let (leaf_indexes, removal_epoch) = self.find_commitment_leaf_indexes(commitments)?;
+        self.prove_commitment_paths(commitments, &leaf_indexes, removal_epoch)
+    }
+
+    /// Returns the leaf index of each of `commitments`, `None` for one that no block holds, and
+    /// `Trees::removal_epoch` from before the first read. Holds no lock during the reads.
+    /// Fails while the record commitments tree is behind.
+    fn find_commitment_leaf_indexes(&self, commitments: &[Field<N>]) -> Result<(Vec<Option<u64>>, u64)> {
+        let removal_epoch = {
+            let trees = self.trees.read();
+            ensure!(trees.commitments.is_some(), "{COMMITMENTS_TREE_BEHIND}");
+            trees.removal_epoch
+        };
+        let leaf_indexes = commitments
+            .iter()
+            .map(|commitment| commitments_tree::find_commitment_leaf_index(&self.storage, commitment))
+            .collect::<Result<Vec<_>>>()?;
+        Ok((leaf_indexes, removal_epoch))
+    }
+
+    /// Returns the current record commitments root and the path of each of `commitments`, from the
+    /// `leaf_indexes` and the `removal_epoch` that [`Self::find_commitment_leaf_indexes`] returned for them.
+    ///
+    /// An insert only adds leaves, so a leaf index from before the lock is still right unless a removal ran
+    /// since. A commitment without a leaf index, and every commitment after a removal, is read again under
+    /// the lock.
+    fn prove_commitment_paths(
+        &self,
+        commitments: &[Field<N>],
+        leaf_indexes: &[Option<u64>],
+        removal_epoch: u64,
+    ) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
         let trees = self.trees.read();
         let Some(tree) = &trees.commitments else { bail!("{COMMITMENTS_TREE_BEHIND}") };
         let root = *tree.root();
@@ -2311,10 +2343,16 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
                 None => bail!("The record commitments root '{root}' is not an anchor: no root is yet"),
             }
         }
+        let removed = trees.removal_epoch != removal_epoch;
         let paths = commitments
             .iter()
-            .map(|commitment| {
-                let Some(leaf_index) = commitments_tree::find_commitment_leaf_index(&self.storage, commitment)? else {
+            .zip_eq(leaf_indexes)
+            .map(|(commitment, leaf_index)| {
+                let leaf_index = match leaf_index {
+                    Some(leaf_index) if !removed => Some(*leaf_index),
+                    _ => commitments_tree::find_commitment_leaf_index(&self.storage, commitment)?,
+                };
+                let Some(leaf_index) = leaf_index else {
                     bail!("Commitment '{commitment}' does not exist");
                 };
                 tree.prove(usize::try_from(leaf_index)?, &commitment.to_bits_le())
