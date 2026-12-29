@@ -82,14 +82,38 @@ pub enum CheckBlockError<N: Network> {
     /// the clock of this node. The checks after [`Block::verify`] did not run.
     #[error("Timestamp is in the future (found '{timestamp}', expected before '{current_timestamp}')")]
     TimestampInFuture { timestamp: i64, current_timestamp: i64 },
+    /// This node cannot check or build the block at `height`, because the record commitments tree of its block
+    /// store stays behind. The error is not a verdict on a block.
+    #[error("This node cannot compute the commitments root of block {height}")]
+    CommitmentsTreeUnavailable {
+        height: u32,
+        #[source]
+        cause: CommitmentsBuildError,
+    },
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
 
+/// Why the record commitments tree of the block store stays behind.
+#[derive(thiserror::Error, Debug)]
+pub enum CommitmentsBuildError {
+    /// The thread that builds the tree ended with `error`, or failed to start. The ledger starts no other thread.
+    #[error("The build of the record commitments tree failed: {error}")]
+    Failed { error: String },
+    /// No thread of this ledger builds the tree, and the block store fails to read the tree with `error`.
+    /// A secondary instance is in this state until it is reopened after its primary has built the tree.
+    #[error(transparent)]
+    NotRunning { error: anyhow::Error },
+}
+
 impl<N: Network> CheckBlockError<N> {
+    /// Returns the error as an `anyhow::Error`. [`Self::CommitmentsTreeUnavailable`] keeps its type, so that
+    /// `downcast_ref::<CheckBlockError<N>>()` returns it. `Other` gives its inner error, and every other variant
+    /// its `Debug` text.
     pub fn into_anyhow(self) -> anyhow::Error {
         match self {
             Self::Other(err) => err,
+            Self::CommitmentsTreeUnavailable { .. } => anyhow::Error::new(self),
             _ => anyhow::anyhow!("{self:?}"),
         }
     }
@@ -118,6 +142,7 @@ impl<N: Network> CheckBlockError<N> {
             | Self::PreviousSolutionNotFound { .. }
             | Self::PreviousTransactionNotFound { .. }
             | Self::TimestampInFuture { .. }
+            | Self::CommitmentsTreeUnavailable { .. }
             | Self::Other(_) => false,
         }
     }
@@ -216,6 +241,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     ///
     /// From `ConsensusVersion::V25` on, the content check first waits until the record commitments tree of
     /// the block store is ready, and fails if the tree stays behind. That failure says nothing about the block.
+    /// It is a [`CheckBlockError::CommitmentsTreeUnavailable`], which `downcast_ref` returns from the error.
     /// The check does not wait for a block that is not at the next height.
     ///
     /// # Panics
@@ -240,8 +266,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// - This check can only succeed for pending blocks that are a direct successor of the latest block in the ledger.
     /// - This function holds `advance_lock` for reading, so the ledger does not advance during its execution.
     /// - From `ConsensusVersion::V25` on, this function first waits until the record commitments tree of the block
-    ///   store is ready, and fails if the tree stays behind. That failure says nothing about the block.
-    ///   It does not wait for a block that is not at the next height.
+    ///   store is ready, and fails with [`CheckBlockError::CommitmentsTreeUnavailable`] if the tree stays behind.
+    ///   That failure says nothing about the block. It does not wait for a block that is not at the next height.
     /// - Even though this function may return `Ok(block)`, advancing the ledger to this block may still fail, if there was an update to the ledger
     ///   *between* calling `check_block_content` and `advance_to_next_block`.
     ///   If your implementation requires atomicity across these two steps, you need to implement your own locking mechanism.

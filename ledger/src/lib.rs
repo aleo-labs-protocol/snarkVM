@@ -42,7 +42,7 @@ pub use helpers::*;
 pub use crate::block::*;
 
 mod check_next_block;
-pub use check_next_block::{CheckBlockError, PendingBlock};
+pub use check_next_block::{CheckBlockError, CommitmentsBuildError, PendingBlock};
 
 mod advance;
 mod check_transaction_basic;
@@ -974,9 +974,8 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// Fails if the tree stays behind: the build failed, or no thread builds the tree.
     ///
     /// The wait takes as long as the build. Call it with no lock of the ledger held.
-    fn wait_for_commitments_tree(&self, height: u32) -> Result<()> {
+    fn wait_for_commitments_tree(&self, height: u32) -> Result<(), CommitmentsBuildError> {
         let signal = &self.commitments_build.signal;
-        let no_root = || format!("This node cannot compute the commitments root of block {height}");
         if *signal.state.lock() == CommitmentsBuildState::Running {
             warn!("Block {height} waits for the build of the record commitments tree");
             let timer = Instant::now();
@@ -993,9 +992,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             return Ok(());
         }
         if let CommitmentsBuildState::Failed(error) = &*signal.state.lock() {
-            return Err(anyhow!("{error}")
-                .context("The build of the record commitments tree failed")
-                .context(no_root()));
+            return Err(CommitmentsBuildError::Failed { error: error.clone() });
         }
         // No thread builds the tree. The tree is ready only if another caller of the steps built it.
         let store = self.vm.block_store();
@@ -1007,7 +1004,7 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
             ),
             None => store.current_commitments_root(),
         };
-        root.with_context(no_root)?;
+        root.map_err(|error| CommitmentsBuildError::NotRunning { error })?;
         signal.ready.store(true, SeqCst);
         Ok(())
     }
@@ -1016,16 +1013,21 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
     /// next block. A check or an advance gives the height of its block, `block_height`.
     ///
     /// If the next block needs the record commitments tree and the tree is behind, this first waits for the
-    /// tree, without the lock. Fails if the tree stays behind. A call with a block at another height than
-    /// the next does not wait.
-    fn lock_advance_for_next_block<G>(&self, block_height: Option<u32>, lock: impl Fn() -> G) -> Result<G> {
+    /// tree, without the lock. Fails with [`CheckBlockError::CommitmentsTreeUnavailable`] if the tree stays
+    /// behind. A call with a block at another height than the next does not wait.
+    fn lock_advance_for_next_block<G>(
+        &self,
+        block_height: Option<u32>,
+        lock: impl Fn() -> G,
+    ) -> Result<G, CheckBlockError<N>> {
         loop {
             let guard = lock();
             let Some(height) = self.next_height_without_commitments_tree(block_height)? else {
                 return Ok(guard);
             };
             drop(guard);
-            self.wait_for_commitments_tree(height)?;
+            self.wait_for_commitments_tree(height)
+                .map_err(|cause| CheckBlockError::CommitmentsTreeUnavailable { height, cause })?;
         }
     }
 }

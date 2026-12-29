@@ -875,7 +875,7 @@ fn test_ready_commitments_tree_starts_no_thread() -> Result<()> {
 #[cfg(feature = "rocks")]
 mod commitments_build {
     use super::*;
-    use crate::{CommitmentsBuildGate, CommitmentsBuildState};
+    use crate::{CheckBlockError, CommitmentsBuildError, CommitmentsBuildGate, CommitmentsBuildState};
 
     use snarkvm_ledger_store::{
         BlockMetadataKey,
@@ -1467,6 +1467,72 @@ mod commitments_build {
         Ok(())
     }
 
+    /// Returns a ledger at the last block below `ConsensusVersion::V25` whose build of the record commitments
+    /// tree has failed, its chain, and a valid next block.
+    fn sample_failed_build(rng: &mut TestRng) -> (CurrentLedger, Chain, Block<CurrentNetwork>) {
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap();
+        let (ledger, chain) = sample_chain(v25_height - 1, &[FIRST_RECORD_HEIGHT], rng);
+        let block = prepare_block(&ledger, &chain.validators, true, rng).unwrap();
+
+        // A record of no block is in the transition store, so the size check of the steps fails.
+        let transaction = sample_transfer_public_to_private(&ledger, &chain.validators[0], rng);
+        let transition = transaction.transitions().find(|transition| transition.commitments().next().is_some());
+        ledger.vm().transition_store().insert(transition.unwrap()).unwrap();
+
+        let (ledger, _) = reload_behind(ledger, &chain, false);
+        wait_for_build(&ledger);
+        assert!(matches!(*ledger.commitments_build.signal.state.lock(), CommitmentsBuildState::Failed(_)));
+        (ledger, chain, block)
+    }
+
+    /// Ensures each function that waits for the record commitments tree gives a valid next block
+    /// `CheckBlockError::CommitmentsTreeUnavailable` with the error of the failed build, that the functions
+    /// that return an `anyhow::Error` keep that type in it, and that the error is no fault of the block.
+    #[test]
+    fn test_failed_commitments_build_is_not_a_block_fault() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let (ledger, chain, block) = sample_failed_build(rng);
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        assert_eq!(block.height(), v25_height);
+
+        let pending = ledger.check_block_subdag(block.clone(), &[]).map_err(|error| error.into_anyhow())?;
+        let content = ledger.check_block_content(pending, rng).unwrap_err();
+        assert!(matches!(content, CheckBlockError::CommitmentsTreeUnavailable { .. }), "{content:?}");
+        let key = chain.validators[0];
+        let beacon = ledger.prepare_advance_to_next_beacon_block(&key, vec![], vec![], vec![], rng).unwrap_err();
+        assert!(matches!(beacon, CheckBlockError::CommitmentsTreeUnavailable { .. }), "{beacon:?}");
+
+        let errors = [
+            content.into_anyhow(),
+            beacon.into_anyhow(),
+            ledger.check_next_block(&block, rng).unwrap_err(),
+            prepare_block(&ledger, &chain.validators, false, rng).unwrap_err(),
+            ledger.advance_to_next_block(&block).unwrap_err(),
+        ];
+        for (call, error) in errors.iter().enumerate() {
+            let Some(typed) = error.downcast_ref::<CheckBlockError<CurrentNetwork>>() else {
+                panic!("Call {call} lost the type of its error: {error:#}")
+            };
+            assert!(!typed.is_block_fault(), "call {call}");
+            let CheckBlockError::CommitmentsTreeUnavailable { height, cause } = typed else {
+                panic!("Call {call}: expected CommitmentsTreeUnavailable, found {typed:?}")
+            };
+            assert_eq!(*height, v25_height, "call {call}");
+            let CommitmentsBuildError::Failed { error: build_error } = cause else {
+                panic!("Call {call}: expected a failed build, found {cause:?}")
+            };
+            let disagree = "The transition store and the blocks disagree on the record commitments";
+            assert!(build_error.contains(disagree), "call {call}: {build_error}");
+            // The error prints its first line, and its chain adds the cause and the error of the build.
+            let no_root = format!("This node cannot compute the commitments root of block {v25_height}");
+            assert_eq!(error.to_string(), no_root, "call {call}");
+            let chain = format!("{no_root}: The build of the record commitments tree failed: {build_error}");
+            assert_eq!(format!("{error:#}"), chain, "call {call}");
+        }
+        assert_eq!((ledger.latest_height(), waits(&ledger)), (v25_height - 1, 0));
+        Ok(())
+    }
+
     /// Ensures the thread pauses between its steps while the store holds a block between its insert and its
     /// commit: with the maps at the latest block, no step can make the tree ready before that commit. The tree
     /// is ready after it.
@@ -1616,6 +1682,14 @@ mod commitments_build {
                 // The error says that this instance does not build the tree, and what to do.
                 assert!(chain.contains("This secondary instance cannot build the record commitments tree"), "{chain}");
                 assert!(chain.contains("must be reopened after its primary has built it"), "{chain}");
+                // The error keeps its type, names no build, and is no fault of the block.
+                let typed = error.downcast_ref::<CheckBlockError<CurrentNetwork>>().expect(&chain);
+                let CheckBlockError::CommitmentsTreeUnavailable { height, cause } = typed else {
+                    panic!("Expected CommitmentsTreeUnavailable, found {typed:?}")
+                };
+                assert_eq!(*height, v25_height);
+                assert!(matches!(cause, CommitmentsBuildError::NotRunning { .. }), "{cause:?}");
+                assert!(!typed.is_block_fault());
             }
             assert_eq!(waits(&ledger), 0);
             assert!(!ledger.commitments_build.signal.ready.load(SeqCst));
