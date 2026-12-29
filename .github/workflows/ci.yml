@@ -384,7 +384,11 @@ jobs:
       # again in test_load_bytes and test_load_bytes_mini of snarkvm-parameters:
       # revert the commits that added the step.
       - name: Generate the inclusion V2 proving key
-        if: matrix.name == 'crates' || matrix.name == 'console' || matrix.name == 'parameters' || matrix.name == 'synthesizer-process' || matrix.name == 'synthesizer-prerelease'
+        if: >-
+          matrix.name == 'crates' || matrix.name == 'console' || matrix.name == 'parameters' ||
+          matrix.name == 'ledger' || matrix.name == 'ledger-rocks' ||
+          matrix.name == 'synthesizer-process' || matrix.name == 'synthesizer-prerelease' ||
+          startsWith(matrix.name, 'synthesizer-test-') || matrix.name == 'synthesizer-rocks'
         run: |
           metadata=parameters/src/mainnet/resources/credits/inclusion_v2.metadata
           checksum=$(sed -n 's/.*"prover_checksum": "\([0-9a-f]*\)".*/\1/p' "$metadata")
