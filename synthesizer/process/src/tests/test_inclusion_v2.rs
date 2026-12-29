@@ -573,3 +573,60 @@ function spend: input r0 as coin.record; add r0.amount 0u64 into r1; output r1 a
     assert!(verify(&process, &execution, InclusionVersion::V1).is_err());
     Ok(())
 }
+
+/// Returns the output of `future`, which must complete without waiting, as a future over a `StaticQuery` does.
+#[cfg(feature = "async")]
+fn poll_ready<F: std::future::Future>(future: F) -> F::Output {
+    use std::task::{Context, Poll, Waker};
+
+    match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => output,
+        Poll::Pending => panic!("Expected a future that completes without waiting"),
+    }
+}
+
+/// `Trace::prepare_async` selects inclusion V2 for the block at `ConsensusVersion::V25`, and not for the block below it.
+#[cfg(feature = "async")]
+#[test]
+fn test_prepare_async_selects_inclusion_v2() -> Result<()> {
+    let rng = &mut TestRng::default();
+    let process = Process::<CurrentNetwork>::load()?;
+    let private_key = PrivateKey::new(rng)?;
+    let inputs = [
+        Value::Record(sample_credits(&private_key, 1_000_000, rng)),
+        Value::from_str(&Address::try_from(&private_key)?.to_string())?,
+        Value::from_str("100u64")?,
+    ];
+    let authorization = process.authorize::<CurrentAleo, _>(
+        &private_key,
+        ProgramID::from_str("credits.aleo")?,
+        Identifier::from_str("transfer_private")?,
+        inputs.iter(),
+        rng,
+    )?;
+    let (mut trace, global) = execute(&process, authorization, rng)?;
+
+    // A query at `height` that serves the commitment path of the record, and no state path.
+    let upgrade_leaf_index = 3;
+    let (query, root) = sample_query(&global, 4, 6, upgrade_leaf_index, rng)?;
+    let (commitments_root, paths) = snarkvm_ledger_query::QueryTrait::get_commitment_paths(&query, &global)?;
+    let query_at = |height| {
+        let paths = global.iter().copied().zip_eq(paths.iter().cloned()).collect();
+        StaticQuery::new(height, Default::default(), HashMap::new()).with_commitments(
+            commitments_root,
+            paths,
+            upgrade_leaf_index,
+        )
+    };
+
+    // For the block below `ConsensusVersion::V25`, the record needs a state path.
+    let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+    let error = poll_ready(trace.clone().prepare_async(&query_at(v25_height - 2))).unwrap_err().to_string();
+    assert!(error.contains("Could not find state path"), "{error}");
+
+    // For the block at `ConsensusVersion::V25`, the execution proves against the commitments root.
+    poll_ready(trace.prepare_async(&query_at(v25_height - 1)))?;
+    let execution = trace.prove_execution::<CurrentAleo, _>("credits.aleo/transfer_private", VARUNA_VERSION, rng)?;
+    assert_eq!(*execution.global_state_root(), root);
+    verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) })
+}
