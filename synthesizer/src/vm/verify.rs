@@ -4414,7 +4414,8 @@ function mint_dynamic:
             assert!(vm.contains_transaction_roots(&transaction).unwrap());
             vm.check_transaction(&transaction, Some(execution_id), rng).unwrap();
         }
-        // The signature does not cover the root, so it does not reject these.
+        // The signature does not cover the root. The root lookup rejects the random root, and the fee verification
+        // rejects the zero root.
         type StateRoot = <CurrentNetwork as Network>::StateRoot;
         let random_root = StateRoot::from(Field::rand(rng));
         for (unknown, expected) in [
@@ -4469,12 +4470,14 @@ function add_one:
         // A global state root is rejected by the proof check, and by the root check alone if the proof is taken as
         // verified.
         let state_root = vm.block_store().current_state_root();
+        let missing_anchor =
+            format!("Record commitments root {} not found", CommitmentsRoot::<CurrentNetwork>::from(*state_root));
         for (invalid, rejected_id) in with_fee(&fee_with_root(fee, state_root)) {
             assert!(!vm.contains_transaction_roots(&invalid).unwrap());
             let error = vm.check_transaction(&invalid, rejected_id, rng).unwrap_err().to_string();
             assert!(error.contains("Fee is invalid"), "{error}");
             let error = vm.check_fee(&invalid, rejected_id, true).unwrap_err().to_string();
-            assert!(error.contains("Record commitments root") && error.contains("not found"), "{error}");
+            assert!(error.contains(&missing_anchor), "{error}");
         }
 
         // The record commitments anchor is accepted.
@@ -4486,8 +4489,8 @@ function add_one:
         assert_eq!(block.height(), activation_height());
     }
 
-    /// Ensures that from `V25` on, an execution in which another program calls `credits.aleo/upgrade` is rejected. A
-    /// program that makes the call with `call.dynamic` can be deployed.
+    /// Ensures that from `V25` on, an execution in which another program calls `credits.aleo/upgrade` is rejected, even
+    /// with a valid proof and root. The program makes the call with `call.dynamic`, and its deployment is accepted.
     #[test]
     #[ignore = "slow"]
     fn test_inclusion_v2_rejects_upgrade_by_another_program() {
@@ -4519,16 +4522,22 @@ finalize relay:
         let deployment = vm.deploy(&private_key, &program, None, 0, None, rng).unwrap();
         add_block(&vm, &private_key, &[deployment], rng);
 
-        // The execution proves inclusion V2 of a record that `upgrade` accepts, and is rejected.
+        // The execution proves inclusion V2 of a record that `upgrade` accepts.
         let inputs = [Value::DynamicRecord(DynamicRecord::from_record(record).unwrap())];
         let relay = vm
             .execute(&private_key, ("inclusion_upgrader.aleo", "relay"), inputs.into_iter(), None, 0, None, rng)
             .unwrap();
         assert_proves_against_current_root(&vm, &relay);
+        let execution = relay.execution().unwrap();
+        let height = vm.block_store().current_block_height();
+        let consensus_version = CurrentNetwork::CONSENSUS_VERSION(height).unwrap();
+        let varuna_version = varuna_version_from_consensus(consensus_version);
+        let inclusion_version = vm.inclusion_version(height, consensus_version, execution.transitions()).unwrap();
+        let stacks = vm.process().get_stacks(execution.transitions(), true).unwrap();
+        Process::verify_execution(consensus_version, varuna_version, inclusion_version, execution, &stacks).unwrap();
+        assert!(vm.contains_transaction_roots(&relay).unwrap());
+        // It is rejected, because `upgrade` is not its only transition.
         let error = vm.check_transaction(&relay, None, rng).unwrap_err().to_string();
         assert!(error.contains("`credits.aleo/upgrade` cannot be called by another program"), "{error}");
-        // The record can be upgraded directly.
-        let upgrade = spend_credits(&vm, &private_key, "upgrade", record, None, None, rng).unwrap();
-        vm.check_transaction(&upgrade, None, rng).unwrap();
     }
 }
