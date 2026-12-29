@@ -1656,7 +1656,7 @@ mod tests {
         program::{Identifier, ProgramID},
         types::Group,
     };
-    use snarkvm_ledger_block::{Execution, Output, Transition};
+    use snarkvm_ledger_block::{Execution, InclusionRoot, Output, Transition};
 
     type Tree = CommitmentsTree<CurrentNetwork>;
 
@@ -1766,8 +1766,8 @@ mod tests {
         fee: Option<snarkvm_ledger_block::Fee<CurrentNetwork>>,
         rng: &mut TestRng,
     ) -> Transaction<CurrentNetwork> {
-        let execution =
-            Execution::from(transitions.into_iter(), Field::<CurrentNetwork>::rand(rng).into(), None).unwrap();
+        let root = InclusionRoot::State(Field::<CurrentNetwork>::rand(rng).into());
+        let execution = Execution::from(transitions.into_iter(), root, None).unwrap();
         Transaction::from_execution(execution, fee).unwrap()
     }
 

@@ -21,7 +21,7 @@ use crate::{
     helpers::{Map, MapRead},
 };
 use console::network::prelude::*;
-use snarkvm_ledger_block::{Execution, Transaction, Transition};
+use snarkvm_ledger_block::{Execution, InclusionRoot, Transaction, Transition};
 use snarkvm_synthesizer_snark::Proof;
 use snarkvm_utilities::StorageMode;
 
@@ -120,6 +120,9 @@ pub trait ExecutionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + S
     }
 
     /// Stores the given `execution transaction` pair into storage.
+    ///
+    /// The inclusion map holds a global state root, so this returns an error for an execution that holds a record
+    /// commitments root.
     fn insert(&self, transaction: &Transaction<N>) -> Result<()> {
         // Ensure the transaction is a execution.
         let (transaction_id, execution, fee) = match transaction {
@@ -137,7 +140,12 @@ pub trait ExecutionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + S
         // Retrieve the transition IDs.
         let transition_ids = execution.transitions().map(Transition::id).copied().collect();
         // Retrieve the global state root.
-        let global_state_root = execution.global_state_root();
+        let global_state_root = match execution.inclusion_root() {
+            InclusionRoot::State(global_state_root) => global_state_root,
+            InclusionRoot::Commitments(..) => {
+                bail!("Cannot store an execution that holds a record commitments root")
+            }
+        };
         // Retrieve the proof.
         let proof = execution.proof().cloned();
 
@@ -238,7 +246,7 @@ pub trait ExecutionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + S
         }
 
         // Return the execution.
-        Ok(Some(Execution::from(transitions.into_iter(), global_state_root, proof)?))
+        Ok(Some(Execution::from(transitions.into_iter(), InclusionRoot::State(global_state_root), proof)?))
     }
 
     /// Returns the transaction for the given `transaction ID`.
@@ -268,7 +276,7 @@ pub trait ExecutionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + S
         }
 
         // Construct the execution.
-        let execution = Execution::from(transitions.into_iter(), global_state_root, proof)?;
+        let execution = Execution::from(transitions.into_iter(), InclusionRoot::State(global_state_root), proof)?;
 
         // Retrieve the fee.
         let fee = match has_fee {
@@ -503,5 +511,90 @@ mod tests {
         // Sample the execution transaction.
         let transaction = snarkvm_ledger_test_helpers::sample_execution_transaction_with_fee(false, rng, 0);
         find_transaction_id(transaction).unwrap();
+    }
+
+    /// Returns `transaction` with a record commitments root in its execution or in its fee, in place of the global
+    /// state root with the same field element.
+    fn with_commitments_root(
+        transaction: &Transaction<CurrentNetwork>,
+        in_execution: bool,
+    ) -> Result<Transaction<CurrentNetwork>> {
+        let Transaction::Execute(_, _, execution, Some(fee)) = transaction else {
+            bail!("Expected an execution with a fee")
+        };
+        let commitments = |root: InclusionRoot<CurrentNetwork>| InclusionRoot::Commitments(root.to_field().into());
+        let (execution_root, fee_root) = match in_execution {
+            true => (commitments(execution.inclusion_root()), fee.inclusion_root()),
+            false => (execution.inclusion_root(), commitments(fee.inclusion_root())),
+        };
+        let execution = Execution::from(execution.transitions().cloned(), execution_root, execution.proof().cloned())?;
+        let fee = snarkvm_ledger_block::Fee::from(fee.transition().clone(), fee_root, fee.authorization().clone())?;
+        Transaction::from_execution(execution, Some(fee))
+    }
+
+    /// Checks that `execution_store` returns an error for `transaction` with a record commitments root in its
+    /// execution or in its fee, and stores no part of it.
+    fn insert_with_commitments_root_fails<E: ExecutionStorage<CurrentNetwork>>(
+        execution_store: &E,
+        transaction: &Transaction<CurrentNetwork>,
+    ) -> Result<()> {
+        for in_execution in [true, false] {
+            let transaction = with_commitments_root(transaction, in_execution)?;
+            let transaction_id = transaction.id();
+
+            assert!(execution_store.insert(&transaction).is_err());
+            assert_eq!(None, execution_store.get_transaction(&transaction_id)?);
+            assert_eq!(None, execution_store.get_execution(&transaction_id)?);
+            assert_eq!(None, execution_store.fee_store().get_fee(&transaction_id)?);
+            for transition_id in transaction.transition_ids() {
+                assert_eq!(None, execution_store.find_transaction_id_from_transition_id(transition_id)?);
+                assert_eq!(None, execution_store.transition_store().get_transition(transition_id)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// The inclusion map and the fee map hold a global state root only.
+    #[test]
+    fn test_insert_with_commitments_root_fails() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        for is_fee_private in [true, false] {
+            let transaction =
+                snarkvm_ledger_test_helpers::sample_execution_transaction_with_fee(is_fee_private, rng, 0);
+
+            let transition_store = TransitionStore::open(StorageMode::Test(None))?;
+            let execution_store = ExecutionMemory::open(FeeStore::open(transition_store)?)?;
+            insert_with_commitments_root_fails(&execution_store, &transaction)?;
+        }
+        Ok(())
+    }
+
+    /// The inclusion map and the fee map hold a global state root only, also in RocksDB.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_insert_with_commitments_root_fails_rocksdb() -> Result<()> {
+        use crate::helpers::rocksdb::{ExecutionDB, FeeDB, TransitionDB};
+        use std::sync::Arc;
+
+        let rng = &mut TestRng::default();
+
+        for is_fee_private in [true, false] {
+            let transaction =
+                snarkvm_ledger_test_helpers::sample_execution_transaction_with_fee(is_fee_private, rng, 0);
+
+            let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir()?)));
+            let open = || -> Result<ExecutionDB<CurrentNetwork>> {
+                let transition_store = TransitionStore::<_, TransitionDB<_>>::open(storage_mode.clone())?;
+                ExecutionDB::open(FeeStore::<_, FeeDB<_>>::open(transition_store)?)
+            };
+            insert_with_commitments_root_fails(&open()?, &transaction)?;
+
+            // The same transaction with its global state roots is stored, and survives a reopen.
+            let transaction_id = transaction.id();
+            open()?.insert(&transaction)?;
+            assert_eq!(Some(transaction), open()?.get_transaction(&transaction_id)?);
+        }
+        Ok(())
     }
 }
