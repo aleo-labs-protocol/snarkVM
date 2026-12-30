@@ -585,7 +585,7 @@ mod tests {
     /// both.
     fn with_each_root_kind(transaction: &Transaction<CurrentNetwork>) -> [Transaction<CurrentNetwork>; 4] {
         [(false, false), (true, false), (false, true), (true, true)].map(|(in_execution, in_fee)| {
-            snarkvm_ledger_test_helpers::execution_transaction_with_commitments_root(transaction, in_execution, in_fee)
+            snarkvm_ledger_test_helpers::execution_transaction_with_flipped_root_kind(transaction, in_execution, in_fee)
         })
     }
 

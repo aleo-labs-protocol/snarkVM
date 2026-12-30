@@ -325,16 +325,13 @@ impl<N: Network> Inclusion<N> {
     /// Returns the inclusion V2 verifier public inputs for the given inclusion root, upgrade leaf index, and
     /// transitions.
     ///
-    /// A record input is proven against a record commitments root, so a global state root is rejected for it.
-    /// Without a record input there is no inclusion proof, and the root is of either kind: the caller checks it
-    /// against the ledger.
+    /// Rejects a global state root if a transition has a record input. Without a record input there is no inclusion
+    /// proof, and the root is of either kind: the caller checks it against the ledger.
     fn prepare_verifier_inputs_v2<'a>(
         inclusion_root: InclusionRoot<N>,
         upgrade_leaf_index: Option<u32>,
         transitions: impl ExactSizeIterator<Item = &'a Transition<N>>,
     ) -> Result<Vec<Vec<N::Field>>> {
-        // The proof takes the root as a field.
-        let commitments_root = inclusion_root.to_field();
         // Initialize the local commitments tree.
         let mut local_commitments_tree = LocalCommitments::<N>::new();
         // Initialize a vector for the batch verifier inputs.
@@ -347,10 +344,9 @@ impl<N: Network> Inclusion<N> {
             let mut upgrade_check = None;
             // Each record input has one proof input. `Transition::serial_numbers` defines the record inputs.
             for serial_number in transition.serial_numbers() {
-                ensure!(
-                    inclusion_root.is_commitments(),
-                    "Inclusion V2 does not take a global state root for a record input"
-                );
+                let InclusionRoot::Commitments(commitments_root) = inclusion_root else {
+                    bail!("Inclusion V2 does not take a global state root for a record input")
+                };
                 // Compute the local commitments root once for the transition.
                 let local_commitments_root = match local_commitments_root {
                     Some(root) => root,
@@ -371,7 +367,7 @@ impl<N: Network> Inclusion<N> {
                 // Add the public inputs to the batch verifier inputs.
                 batch_verifier_inputs.push(vec![
                     N::Field::one(),
-                    *commitments_root,
+                    **commitments_root,
                     *local_commitments_root,
                     **serial_number,
                     *Field::<N>::from_bits_le(&[is_record_leaf_index_reached])?,
@@ -383,8 +379,8 @@ impl<N: Network> Inclusion<N> {
             local_commitments_tree.append_transition(transition);
         }
 
-        // Ensure the commitments root is not zero.
-        if batch_verifier_inputs.is_empty() && commitments_root == Field::zero() {
+        // Ensure the inclusion root is not zero.
+        if batch_verifier_inputs.is_empty() && inclusion_root.is_zero() {
             bail!("Inclusion expected the commitments root to *not* be zero")
         }
 

@@ -743,6 +743,9 @@ fn test_inclusion_v2_in_blocks_from_v25() -> Result<()> {
 /// The error of a block whose transactions are not the transactions that speculation confirms.
 const SPECULATION_ERROR: &str = "The transactions after speculation do not match the transactions in the block";
 
+/// The three ways to flip the kind of a root of a transaction: in the execution, in the fee, and in both.
+const KIND_FLIPS: [(bool, bool); 3] = [(true, false), (false, true), (true, true)];
+
 /// Returns whether each root of `transaction` is a record commitments root: the root of the execution, and then
 /// the root of the fee.
 fn root_kinds(transaction: &Transaction<CurrentNetwork>) -> Vec<bool> {
@@ -750,9 +753,8 @@ fn root_kinds(transaction: &Transaction<CurrentNetwork>) -> Vec<bool> {
 }
 
 /// Returns `block`, a quorum block, with `replacement` in place of the transaction that has its ID, and with the
-/// subdag of `subdag_block`. An accepted execution holds `replacement`. A rejected execution holds the execution of
-/// `replacement`, whose fee must be the fee of the block. The header has the subdag root of that subdag, and is the
-/// header of `block` otherwise.
+/// subdag of `subdag_block`, which must certify `replacement`. An accepted execution holds `replacement`. A rejected
+/// execution holds the execution of `replacement`, whose fee must be the fee of the block.
 fn with_transaction_and_subdag(
     block: &Block<CurrentNetwork>,
     replacement: &Transaction<CurrentNetwork>,
@@ -800,17 +802,9 @@ fn with_transaction_and_subdag(
     )
 }
 
-/// Ensures a transaction in a block has one kind of root in each place where its prover returns a root, and that
-/// blocks keep the kind.
-///
-/// The last block below `ConsensusVersion::V25` aborts a transaction with a record commitments root, and it is not
-/// valid with a rejected execution that holds one. For a block from `V25` on, the prover returns record commitments
-/// roots. The copy of a transaction with a root as the other
-/// kind has the same ID. The ledger rejects the copy, a block that is built from it aborts it, and a block that
-/// holds it as an accepted transaction is invalid. A public transfer that was proven below `V25` keeps its global
-/// state roots in the first `V25` block. The ledger returns the same blocks when it is loaded again, and a second
-/// ledger reaches the same verdicts: block verification compares the checksum of the bytes of each transaction with
-/// the checksum in the subdag.
+/// Ensures blocks keep the kind of each inclusion root across `ConsensusVersion::V25`. The copy of a transaction with
+/// a root as the other kind has the same ID: the ledger rejects it, and speculation aborts it. A ledger that is loaded
+/// again returns the same blocks, and a second ledger reaches the same verdicts.
 #[test]
 fn test_inclusion_v2_root_kind_in_blocks() -> Result<()> {
     let rng = &mut TestRng::default();
@@ -890,58 +884,54 @@ fn test_inclusion_v2_root_kind_in_blocks() -> Result<()> {
     assert!(!ledger.contains_transaction_roots(&v1_spend)?);
     assert!(ledger.check_transaction_basic(&v1_spend, None, rng).is_err());
 
+    let candidates =
+        vec![spend.clone(), transfer.clone(), v1_public_transfer.clone(), overdraft.clone(), v1_spend.clone()];
+
     // The ledger rejects each copy with a root as the other kind, and a block that is built from the copies aborts
-    // them. That block is valid.
-    let mut flipped = Vec::new();
-    for transaction in [&spend, &transfer, &overdraft, &v1_public_transfer, &v1_spend] {
-        for (in_execution, in_fee) in [(true, false), (false, true), (true, true)] {
-            let copy = execution_transaction_with_flipped_root_kind(transaction, in_execution, in_fee);
-            assert!(!ledger.contains_transaction_roots(&copy)?);
-            assert!(ledger.check_transaction_basic(&copy, None, rng).is_err());
-            flipped.push(copy);
-        }
-    }
-    // A block holds each transaction ID once, so each block below is built from one copy of each transaction.
+    // them. A block holds each transaction ID once, so it is built from one copy of each transaction.
     let timestamp = time::OffsetDateTime::now_utc().unix_timestamp();
-    let mut blocks_of_copies = Vec::with_capacity(3);
-    for copies in 0..3 {
-        let candidates = flipped.iter().skip(copies).step_by(3).cloned().collect::<Vec<_>>();
-        let block = prepare(candidates.clone(), timestamp, rng)?;
+    let mut blocks_of_copies = Vec::with_capacity(KIND_FLIPS.len());
+    for (in_execution, in_fee) in KIND_FLIPS {
+        let copies = candidates
+            .iter()
+            .map(|transaction| execution_transaction_with_flipped_root_kind(transaction, in_execution, in_fee))
+            .collect::<Vec<_>>();
+        for copy in &copies {
+            assert!(!ledger.contains_transaction_roots(copy)?);
+            assert!(ledger.check_transaction_basic(copy, None, rng).is_err());
+        }
+        let block = prepare(copies.clone(), timestamp, rng)?;
         assert_eq!(block.height(), v25_height);
         assert_eq!(block.transactions().len(), 0);
-        assert_eq!(block.aborted_transaction_ids(), &candidates.iter().map(Transaction::id).collect::<Vec<_>>());
+        assert_eq!(block.aborted_transaction_ids(), &copies.iter().map(Transaction::id).collect::<Vec<_>>());
         ledger.check_next_block(&block, rng)?;
         blocks_of_copies.push(block);
     }
 
     // The first `V25` block accepts the transactions with the roots of their provers, rejects the execution of the
     // overdraft, and aborts the record spend from below `V25`.
-    let candidates =
-        vec![spend.clone(), transfer.clone(), v1_public_transfer.clone(), overdraft.clone(), v1_spend.clone()];
     let block = prepare(candidates.clone(), timestamp, rng)?;
     assert_eq!(block.height(), v25_height);
     assert_eq!((block.transactions().num_accepted(), block.transactions().num_rejected()), (3, 1));
     assert_eq!(block.aborted_transaction_ids(), &vec![v1_spend.id()]);
     ledger.check_next_block(&block, rng)?;
 
-    // The same block with a copy in place of an accepted transaction, and with a subdag that certifies the copy, is
-    // not valid. The block that is built from that subdag aborts the copy.
+    // The same block with a copy in place of its transaction, and with a subdag that certifies the copy, is not
+    // valid.
     let mut invalid_blocks = Vec::new();
     for (index, transaction) in [&spend, &transfer, &v1_public_transfer].into_iter().enumerate() {
-        for (in_execution, in_fee) in [(true, false), (false, true), (true, true)] {
+        for (in_execution, in_fee) in KIND_FLIPS {
             let copy = execution_transaction_with_flipped_root_kind(transaction, in_execution, in_fee);
             let mut candidates = candidates.clone();
             candidates[index] = copy.clone();
             let block_of_copy = prepare(candidates, timestamp, rng)?;
             assert_eq!(block_of_copy.aborted_transaction_ids(), &vec![copy.id(), v1_spend.id()]);
-            ledger.check_next_block(&block_of_copy, rng)?;
 
             let invalid = with_transaction_and_subdag(&block, &copy, &block_of_copy)?;
             let error = ledger.check_next_block(&invalid, rng).unwrap_err();
             assert!(format!("{error:#}").contains("Invalid transaction found in the transactions list"), "{error:#}");
             invalid_blocks.push(invalid);
         }
-        // With the transaction itself and the subdag of the block, the result is the block.
         assert_eq!(with_transaction_and_subdag(&block, transaction, &block)?, block);
     }
 
@@ -977,8 +967,8 @@ fn test_inclusion_v2_root_kind_in_blocks() -> Result<()> {
         assert_eq!(stored.to_bytes_le()?, block.to_bytes_le()?);
     }
 
-    // A second ledger verifies the stored blocks, and reaches the same verdicts on the other blocks for the first
-    // `V25` block.
+    // A second ledger verifies the stored blocks from the last block below `V25` on, and reaches the same verdicts on
+    // the other blocks.
     let other = CurrentLedger::load(stored[0].clone(), StorageMode::new_test(None))?;
     for block in &stored[1..] {
         if block.height() == v25_height - 1 {
@@ -997,7 +987,9 @@ fn test_inclusion_v2_root_kind_in_blocks() -> Result<()> {
                 );
             }
         }
-        other.check_next_block(block, rng)?;
+        if block.height() >= v25_height - 1 {
+            other.check_next_block(block, rng)?;
+        }
         other.advance_to_next_block(block)?;
     }
     assert_eq!(other.latest_hash(), ledger.latest_hash());

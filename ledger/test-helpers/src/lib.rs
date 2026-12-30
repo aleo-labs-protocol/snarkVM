@@ -374,13 +374,6 @@ pub fn sample_execution(rng: &mut TestRng, index: usize) -> Execution<CurrentNet
     }
 }
 
-/// Returns `execution` with its root as a record commitments root with the same field element, and the original proof.
-#[inline]
-pub fn execution_with_commitments_root(execution: &Execution<CurrentNetwork>) -> Execution<CurrentNetwork> {
-    let root = InclusionRoot::Commitments(execution.inclusion_root().to_field().into());
-    Execution::from(execution.transitions().cloned(), root, execution.proof().cloned()).unwrap()
-}
-
 /// Returns `root` as a root of the other kind, with the same field element.
 #[inline]
 pub fn flip_root_kind(root: InclusionRoot<CurrentNetwork>) -> InclusionRoot<CurrentNetwork> {
@@ -409,14 +402,6 @@ pub fn sample_rejected_execution(rng: &mut TestRng) -> Rejected<CurrentNetwork> 
 }
 
 /********************************************** Fee ***********************************************/
-
-/// Returns `fee` with its root as a record commitments root with the same field element, and the original proof or
-/// signature.
-#[inline]
-pub fn fee_with_commitments_root(fee: &Fee<CurrentNetwork>) -> Fee<CurrentNetwork> {
-    let root = InclusionRoot::Commitments(fee.inclusion_root().to_field().into());
-    Fee::from_unchecked(fee.transition().clone(), root, fee.authorization().clone())
-}
 
 /// Returns `fee` with its root as a root of the other kind with the same field element, and the original proof or
 /// signature.
@@ -734,31 +719,6 @@ fn build_deployment_transaction(
 
     // Construct a deployment transaction.
     Transaction::from_deployment(owner, deployment, fee).unwrap()
-}
-
-/// Returns `transaction` with the root of its execution, of its fee, or of both as a record commitments root with
-/// the same field element, and the original proofs.
-#[inline]
-pub fn execution_transaction_with_commitments_root(
-    transaction: &Transaction<CurrentNetwork>,
-    in_execution: bool,
-    in_fee: bool,
-) -> Transaction<CurrentNetwork> {
-    let Transaction::Execute(_, _, execution, Some(fee)) = transaction else {
-        panic!("Expected an execution with a fee")
-    };
-    let execution = match in_execution {
-        true => crate::execution_with_commitments_root(execution),
-        false => (**execution).clone(),
-    };
-    let fee = match in_fee {
-        true => crate::fee_with_commitments_root(fee),
-        false => fee.clone(),
-    };
-    let with_commitments_root = Transaction::from_execution(execution, Some(fee)).unwrap();
-    // The ID of a transaction does not cover its roots.
-    assert_eq!(with_commitments_root.id(), transaction.id());
-    with_commitments_root
 }
 
 /// Returns `transaction` with the root of its execution, of its fee, or of both as a root of the other kind with the

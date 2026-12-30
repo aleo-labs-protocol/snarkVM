@@ -2900,7 +2900,7 @@ pub(crate) mod test_chain {
     /// field element.
     pub(crate) fn with_commitments_root(rejected: &Rejected<CurrentNetwork>) -> Rejected<CurrentNetwork> {
         let execution = rejected.execution().unwrap();
-        Rejected::new_execution(snarkvm_ledger_test_helpers::execution_with_commitments_root(execution))
+        Rejected::new_execution(snarkvm_ledger_test_helpers::execution_with_flipped_root_kind(execution))
     }
 }
 

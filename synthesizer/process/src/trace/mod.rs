@@ -172,8 +172,7 @@ impl<N: Network> Trace<N> {
     /// block after the latest block of `query`.
     ///
     /// [`InclusionVersion::is_v2_for_next_block`] selects the inclusion version. V2 proves against the record
-    /// commitments root of `query`, and the root is an `InclusionRoot::Commitments`. V0 and V1 prove against the
-    /// global state root of `query`, and the root is an `InclusionRoot::State`.
+    /// commitments root of `query`, and V0 and V1 prove against its global state root.
     pub fn prepare(&mut self, query: &dyn QueryTrait<N>) -> Result<()> {
         // Compute the inclusion and translation assignments.
         let current_block_height = query.current_block_height()?;
@@ -189,8 +188,7 @@ impl<N: Network> Trace<N> {
     /// block after the latest block of `query`.
     ///
     /// [`InclusionVersion::is_v2_for_next_block`] selects the inclusion version. V2 proves against the record
-    /// commitments root of `query`, and the root is an `InclusionRoot::Commitments`. V0 and V1 prove against the
-    /// global state root of `query`, and the root is an `InclusionRoot::State`.
+    /// commitments root of `query`, and V0 and V1 prove against its global state root.
     #[cfg(feature = "async")]
     pub async fn prepare_async(&mut self, query: &dyn QueryTrait<N>) -> Result<()> {
         // Compute the inclusion and translation assignments.
