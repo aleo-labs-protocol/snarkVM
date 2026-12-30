@@ -431,6 +431,10 @@ mod tests {
         // Insert the execution transaction.
         execution_store.insert(&transaction)?;
 
+        // Retrieve the execution.
+        let candidate = execution_store.get_execution(&transaction_id)?;
+        assert_eq!(transaction.execution(), candidate.as_ref());
+
         // Retrieve the execution transaction.
         let candidate = execution_store.get_transaction(&transaction_id)?;
         assert_eq!(Some(transaction), candidate);
