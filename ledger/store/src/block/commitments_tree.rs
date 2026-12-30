@@ -70,8 +70,8 @@
 //! blocks or entries is *ready* too. Otherwise it enters *behind*. If the watermark or the count does not
 //! match, or the tree fails to rebuild or to match, the open first removes the watermark, so that the steps
 //! clear the maps and build them again. A failed read of the latest header or of the count says nothing about
-//! the maps: the open then fails, and writes nothing. A secondary instance writes nothing, does not compare
-//! the count, and its steps fail: it is *ready* only if it opens over checked maps that reach the latest block.
+//! the maps: the open then fails, and writes nothing. A secondary instance writes nothing, and its steps fail:
+//! it is *ready* only if it opens over checked maps that reach the latest block and whose count matches.
 //!
 //! A stored watermark that does not parse, of another length, as one without the byte of the mark, or
 //! with a mark that is neither 0 nor 1, says nothing about the maps. It is no error of the open: the open removes it as a watermark that
@@ -146,9 +146,10 @@
 //! A count map without an entry at that height fails the comparison of the step and of the open in the same way,
 //! but the step's error is then not a [`CommitmentsTreeError`].
 //!
-//! A secondary instance compares nothing. It opens *ready* over the checked maps of its primary, whatever
-//! their count. A network with another inclusion upgrade height, as one with the consensus heights of a test or
-//! a development network, has no index, and its stores compare nothing.
+//! A secondary instance compares at its open too. On a mismatch it logs it, writes nothing and enters *behind*:
+//! it stays so until its primary has built the maps again. A network with another inclusion upgrade height, as
+//! one with the consensus heights of a test or a development network, has no index, and its stores compare
+//! nothing.
 //!
 //! # The cache file
 //!
@@ -906,11 +907,14 @@ fn open_commitments_tree_with_cache<N: Network, B: BlockStorage<N>>(
     // A header that fails to read says nothing about the maps: the open fails, and the watermark stays.
     let header = storage.get_block_header(&watermark.block_hash)?;
     // The checked mark does not say that the maps were compared with this index.
-    if writable
-        && let Some(mismatch) = find_upgrade_leaf_index_mismatch(storage, upgrade_leaf_index, Some(watermark.height))?
-    {
-        warn!("{mismatch}; rebuilding the record commitments tree's maps");
-        remove_commitments_watermark(storage)?;
+    if let Some(mismatch) = find_upgrade_leaf_index_mismatch(storage, upgrade_leaf_index, Some(watermark.height))? {
+        match writable {
+            true => {
+                warn!("{mismatch}; rebuilding the record commitments tree's maps");
+                remove_commitments_watermark(storage)?;
+            }
+            false => warn!("{mismatch}; the record commitments tree stays behind"),
+        }
         return Ok(None);
     }
     let check_header = |tree: CommitmentsTree<N>| {
@@ -4508,14 +4512,15 @@ mod tests {
         assert_eq!(snapshot(&store), before);
     }
 
-    /// Ensures a secondary RocksDB instance compares nothing: over a primary whose count at the inclusion
-    /// upgrade height is not the upgrade leaf index, it opens ready while the primary's watermark is checked,
-    /// and behind once an open of the primary has removed the watermark.
+    /// Ensures a secondary RocksDB instance compares the count at the inclusion upgrade height with the upgrade
+    /// leaf index, and writes nothing: over a primary whose count is not the index, it opens behind and the
+    /// primary's watermark stays checked, so that a secondary without an index still opens ready. It opens
+    /// behind too once an open of the primary has removed the watermark.
     ///
     /// Only one non-test database can be open per process, so each instance runs in its own.
     #[cfg(feature = "rocks")]
     #[test]
-    fn test_secondary_does_not_check_the_upgrade_leaf_index() {
+    fn test_secondary_checks_the_upgrade_leaf_index() {
         use std::{env, path::PathBuf, process::Command};
 
         const ROLE: &str = "UPGRADE_LEAF_INDEX_TEST_ROLE";
@@ -4530,31 +4535,38 @@ mod tests {
             let primary = PathBuf::from(env::var(PRIMARY).unwrap());
             let secondary = role.starts_with("secondary").then(|| PathBuf::from(env::var(SECONDARY).unwrap()));
             let storage_mode = StorageMode::Custom(primary, secondary);
-            let index = index_of(leaves + 1).filter(|_| role != "primary");
+            let index =
+                index_of(leaves + 1).filter(|_| !matches!(role.as_str(), "primary" | "secondary without an index"));
             let store = open_rocks_with_index(&storage_mode, Some(ANCHOR_HEIGHT), index).unwrap();
+            let behind =
+                |watermark_height| CommitmentsTreeProgress { ready: false, watermark_height, tip_height: Some(tip) };
             match role.as_str() {
                 "primary" => drop(filled(store, &blocks)),
                 "secondary" => {
+                    assert_eq!(store.commitments_progress().unwrap(), behind(Some(tip)));
+                    assert!(matches!(store.get_commitment_count(UPGRADE_HEIGHT), Err(CommitmentsTreeError::Behind)));
+                }
+                "secondary without an index" => {
                     assert_tree_holds(&store, &blocks, Some(ANCHOR_HEIGHT));
                     let count = store.get_commitment_count(UPGRADE_HEIGHT).unwrap();
                     assert_eq!(count, Some(u64::try_from(leaves).unwrap()));
                 }
-                _ => {
-                    let progress =
-                        CommitmentsTreeProgress { ready: false, watermark_height: None, tip_height: Some(tip) };
-                    assert_eq!(store.commitments_progress().unwrap(), progress);
-                }
+                _ => assert_eq!(store.commitments_progress().unwrap(), behind(None)),
             }
             return;
         }
 
         let (primary, secondary) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        for role in ["primary", "secondary", "primary with an index", "secondary without a watermark"] {
+        let roles = [
+            "primary",
+            "secondary",
+            "secondary without an index",
+            "primary with an index",
+            "secondary without a watermark",
+        ];
+        for role in roles {
             let output = Command::new(env::current_exe().unwrap())
-                .args([
-                    "block::commitments_tree::tests::test_secondary_does_not_check_the_upgrade_leaf_index",
-                    "--exact",
-                ])
+                .args(["block::commitments_tree::tests::test_secondary_checks_the_upgrade_leaf_index", "--exact"])
                 .env(ROLE, role)
                 .env(PRIMARY, primary.path())
                 .env(SECONDARY, secondary.path())
