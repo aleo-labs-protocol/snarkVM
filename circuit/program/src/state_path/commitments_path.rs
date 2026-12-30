@@ -778,4 +778,36 @@ mod tests {
         assert!(num_cases > 20, "{num_cases}");
         Ok(())
     }
+
+    /// The leaf hash gets the unique bits of the commitment: the variables that `commitment.to_bits_le()` returns
+    /// afterwards, which the serial number gadget reuses.
+    #[test]
+    fn test_leaf_hash_gets_the_unique_bits() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let (path, _) = sample_walk(console::Field::rand(rng), CORNERS, rng)?;
+        let path = CommitmentsPath::<Circuit>::new(Mode::Private, path);
+        let commitment = Field::<Circuit>::new(Mode::Private, console::Field::rand(rng));
+        let leaf_input = std::cell::RefCell::new(vec![]);
+        let hash_leaf = |bits: &[Boolean<Circuit>]| {
+            *leaf_input.borrow_mut() = bits.to_vec();
+            Circuit::hash_bhp1024(bits)
+        };
+        let zero = Field::constant(console::Field::zero());
+        let is_global = Boolean::new(Mode::Private, true);
+        let _ = verify_commitments_path_with_hashes(
+            &path,
+            &zero,
+            &zero,
+            &commitment,
+            &is_global,
+            hash_leaf,
+            Circuit::hash_bhp512,
+        );
+        // The difference of two linear combinations is constant only if they have the same variables.
+        for (leaf_bit, unique_bit) in leaf_input.borrow()[1..].iter().zip_eq(&commitment.to_bits_le()) {
+            assert!((&**leaf_bit - &**unique_bit).is_constant());
+        }
+        Circuit::reset();
+        Ok(())
+    }
 }
