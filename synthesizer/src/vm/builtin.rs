@@ -402,7 +402,8 @@ mod fixtures {
                     self.finalize_builtin(vote, state, committee, Some(balance))?
                 }
                 Transaction::SignedExecution(_, call) => {
-                    let Some(balance) = self.signed_execution_balance_after_fee(call)? else {
+                    let consensus_version = N::CONSENSUS_VERSION(state.block_height())?;
+                    let Some(balance) = self.signed_execution_balance_after_fee(call, consensus_version)? else {
                         return Ok(BuiltinOutcome::UnpayableFee);
                     };
                     self.finalize_signed_execution(&self.process.lock(), call, state, Some(balance))?
