@@ -4720,15 +4720,31 @@ mod inclusion_v2_tests {
             let versions = [
                 vm.inclusion_version(height, consensus_version, &execution.inclusion_root(), execution.transitions()),
                 vm.inclusion_version(height, consensus_version, &fee.inclusion_root(), [fee.transition()]),
-            ];
+            ]
+            .map(Result::unwrap);
             for (version, is_commitments) in versions.into_iter().zip_eq(expected_kinds) {
                 match is_commitments {
-                    true => assert!(matches!(version.unwrap(), InclusionVersion::V2 { upgrade_leaf_index: Some(_) })),
-                    false => assert_eq!(version.unwrap(), InclusionVersion::V1),
+                    true => assert!(matches!(version, InclusionVersion::V2 { upgrade_leaf_index: Some(_) })),
+                    false => assert_eq!(version, InclusionVersion::V1),
                 }
             }
             assert!(vm.contains_transaction_roots(transaction).unwrap());
             vm.check_transaction(transaction, None, rng).unwrap();
+            // The cache key of the fee proof holds the inclusion version of the fee.
+            let execution_id = execution.to_execution_id().unwrap();
+            let (verifying_key, inputs) =
+                vm.process().verify_fee_transition(consensus_version, fee, execution_id).unwrap().unwrap();
+            let fee_key = |inclusion_version| {
+                CurrentVM::create_fee_cache_key(fee, &verifying_key, &inputs, consensus_version, inclusion_version)
+                    .unwrap()
+                    .unwrap()
+            };
+            let other_version = match versions[1] {
+                InclusionVersion::V1 => InclusionVersion::V2 { upgrade_leaf_index: None },
+                _ => InclusionVersion::V1,
+            };
+            assert!(vm.verified_fees.read().contains(&fee_key(versions[1])));
+            assert!(!vm.verified_fees.read().contains(&fee_key(other_version)));
             assert_flipped_root_kinds_are_rejected(&vm, &private_key, transaction, rng);
         }
 
