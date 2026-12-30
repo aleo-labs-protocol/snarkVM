@@ -122,9 +122,10 @@ use rayon::prelude::*;
 
 // The key for the partially-verified transactions cache.
 // The key is a tuple of the transaction ID, a list of `(program checksum, edition, amendment count, consensus version)` for each transition,
-// and whether the transaction is verified with inclusion V2.
+// and whether a record commitments root selects inclusion V2 for the transaction.
 // This is because program upgrades, amendments, consensus version changes and inclusion version changes can change verification behavior.
-// The VM selects inclusion V2 when the next block is at `ConsensusVersion::V25`, so the consensus version of the tip does not cover it.
+// A record commitments root selects inclusion V2 when the next block is at `ConsensusVersion::V25`, so the consensus version of the tip does not cover it.
+// The checksum that the cache stores for the key covers the kind of each root of the transaction.
 pub type TransactionCacheKey<N> = (<N as Network>::TransactionID, Vec<([U8<N>; 32], u16, u64, ConsensusVersion)>, bool);
 
 // The key for the verified-fees cache.

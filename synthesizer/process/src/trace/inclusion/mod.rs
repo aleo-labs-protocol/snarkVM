@@ -73,8 +73,9 @@ pub enum InclusionVersion {
 }
 
 impl InclusionVersion {
-    /// Returns `true` if a transaction for the block after the block at `latest_block_height` proves inclusion with
-    /// V2, against a record commitments root: if that next block is at `ConsensusVersion::V25` or later.
+    /// Returns `true` if the prover of a transaction for the block after the block at `latest_block_height` proves
+    /// inclusion with V2, against a record commitments root: if that next block is at `ConsensusVersion::V25` or
+    /// later. From that block on, an execution or a fee can hold a record commitments root.
     ///
     /// The transactions of the first `V25` block prove against the root after the block below it. V0 and V1 follow
     /// the consensus version of the latest block itself.
