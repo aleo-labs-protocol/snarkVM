@@ -1800,19 +1800,22 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             check_authority_retention_blocks::<N>(retention_blocks)?;
         }
         let storage = B::open(storage)?;
-        Self::from_storage(storage, authority_retention, commitments_anchor_height::<N>()?)
+        let upgrade_leaf_index = find_upgrade_leaf_index(N::ID, N::INCLUSION_UPGRADE_HEIGHT()?);
+        Self::from_storage(storage, authority_retention, commitments_anchor_height::<N>()?, upgrade_leaf_index)
     }
 
     /// Initializes the block store over `storage`, which [`Self::open_with_authority_retention`]
-    /// describes. The record commitments roots from `commitments_anchor_height` on are anchors.
+    /// describes. The record commitments roots from `commitments_anchor_height` on are anchors, and
+    /// `upgrade_leaf_index` is the upgrade leaf index of the network.
     ///
     /// Reads the record commitments tree's watermark, but no block: the record commitments tree opens
-    /// behind if its maps do not reach the latest block or are not checked, and
-    /// [`Self::advance_commitments_tree`] builds and checks them.
+    /// behind if its maps do not reach the latest block, are not checked, or have another count than
+    /// `upgrade_leaf_index` at its height, and [`Self::advance_commitments_tree`] builds and checks them.
     fn from_storage(
         storage: B,
         authority_retention: Option<u32>,
         commitments_anchor_height: Option<u32>,
+        upgrade_leaf_index: Option<UpgradeLeafIndex>,
     ) -> Result<Self> {
         let tree = storage.create_block_tree()?;
         let block_tree_cache_path = block_tree_cache_path::<N, _>(&storage);
@@ -1856,15 +1859,20 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 
         // A secondary instance cannot write, so it leaves maps that do not match the blocks as they are.
         let writable = aleo_secondary_ledger_dir(N::ID, storage.storage_mode()).is_none();
-        let commitments =
-            open_commitments_tree(&storage, cache_end_height.checked_sub(1), commitments_anchor_height, writable)?;
+        let commitments = open_commitments_tree(
+            &storage,
+            cache_end_height.checked_sub(1),
+            commitments_anchor_height,
+            upgrade_leaf_index,
+            writable,
+        )?;
 
         let store = Self {
             storage,
             trees: Arc::new(RwLock::new(Trees { block: tree, commitments, removal_epoch: 0 })),
             prepared_roots: Arc::new(Mutex::new(None)),
             commitments_anchor_height,
-            upgrade_leaf_index: find_upgrade_leaf_index(N::ID, N::INCLUSION_UPGRADE_HEIGHT()?),
+            upgrade_leaf_index,
             commitments_step: Default::default(),
             #[cfg(test)]
             commitments_size_checks: Default::default(),
