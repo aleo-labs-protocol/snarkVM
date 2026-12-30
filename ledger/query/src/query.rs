@@ -383,6 +383,31 @@ mod tests {
         Ok(())
     }
 
+    /// Ensures the async lookups of a block store through a query return the typed cause and the text that the
+    /// sync lookups return.
+    #[cfg(feature = "async")]
+    #[test]
+    fn test_async_block_store_query_keeps_the_cause_of_a_failed_lookup() -> Result<()> {
+        type Cause = CommitmentsTreeError<CurrentNetwork>;
+        let store = BlockStore::<CurrentNetwork, BlockMemory<_>>::open(StorageMode::new_test(None))?;
+        let query = CurrentQuery::from(&store);
+        let commitments = [Field::from_u64(1)];
+
+        tokio::runtime::Builder::new_current_thread().build()?.block_on(async {
+            // A store without blocks holds no block at the inclusion upgrade height.
+            let error = query.upgrade_leaf_index_async().await.unwrap_err();
+            assert!(matches!(error.downcast_ref(), Some(Cause::NoBlockAtUpgradeHeight { .. })), "{error:?}");
+            assert_eq!(error.to_string(), query.upgrade_leaf_index().unwrap_err().to_string());
+
+            // Its root is not an anchor.
+            assert_eq!(query.current_commitments_root_async().await?, store.current_commitments_root()?);
+            let error = query.get_commitment_paths_async(&commitments).await.unwrap_err();
+            assert!(matches!(error.downcast_ref(), Some(Cause::RootNotAnchor { .. })), "{error:?}");
+            assert_eq!(error.to_string(), query.get_commitment_paths(&commitments).unwrap_err().to_string());
+            Ok(())
+        })
+    }
+
     #[test]
     fn test_static_query_parse_invalid() {
         let json = r#"{"invalid_key": "sr1dz06ur5spdgzkguh4pr42mvft6u3nwsg5drh9rdja9v8jpcz3czsls9geg", "height": 14}"#

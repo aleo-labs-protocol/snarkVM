@@ -1917,6 +1917,44 @@ mod commitments_build {
         Ok(())
     }
 
+    /// Ensures the functions of the ledger and the VM that read a record commitments tree that is behind keep
+    /// `CommitmentsTreeError::Behind` in their `anyhow::Error`, that a read which fails for another reason
+    /// gives the error of that reason alone, and that the verification of a transaction names the cause.
+    #[test]
+    fn test_errors_of_a_behind_commitments_tree_through_the_ledger() -> Result<()> {
+        type Cause = CommitmentsTreeError<CurrentNetwork>;
+
+        let rng = &mut TestRng::default();
+        let (ledger, _, block) = sample_failed_build(rng);
+        let height = block.height();
+        let behind = Cause::Behind.to_string();
+
+        let error = ledger.next_commitments_root(height, block.transactions()).unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(Cause::Behind)), "{error:?}");
+        let context = format!("This node cannot compute the commitments root of block {height}");
+        assert_eq!(format!("{error:#}"), format!("{context}: {behind}"));
+
+        // The height after the next one.
+        let height = height + 1;
+        let error = ledger.next_commitments_root(height, block.transactions()).unwrap_err();
+        assert!(error.downcast_ref::<Cause>().is_none(), "{error:?}");
+        let context = format!("This node cannot compute the commitments root of block {height}");
+        let reason = format!("Cannot compute the record commitments root of block {height}: it is not the next block");
+        assert_eq!(format!("{error:#}"), format!("{context}: {reason}"));
+
+        // The roots of the transaction are record commitments roots.
+        let transaction = block.transactions().iter().next().unwrap().transaction();
+        let error = ledger.contains_transaction_roots(transaction).unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(Cause::Behind)), "{error:?}");
+        assert_eq!(format!("{error:#}"), behind);
+        let error = ledger.check_transaction_basic(transaction, None, rng).unwrap_err();
+        assert!(
+            format!("{error:#}").contains(&format!("Fee verification failed - Storage error - {behind}")),
+            "{error:#}"
+        );
+        Ok(())
+    }
+
     /// Returns a copy of `block`, a quorum block, with `round` in its header and the block hash of that header.
     fn with_round(block: &Block<CurrentNetwork>, round: u64) -> Result<Block<CurrentNetwork>> {
         let Authority::Quorum(subdag) = block.authority() else { bail!("The block is not a quorum block") };

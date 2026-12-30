@@ -4112,6 +4112,8 @@ mod tests {
         let error = Cause::from(inner());
         assert!(matches!(error, Cause::Other(_)), "{error:?}");
         assert_eq!(error.to_string(), "Failed to read the storage");
+        // The alternate form prints the whole chain, as it does for an `anyhow::Error`.
+        assert_eq!(format!("{error:#}"), chain);
         let source = std::error::Error::source(&error).unwrap();
         assert_eq!(source.to_string(), "Failed to read the map");
         assert_eq!(source.source().unwrap().to_string(), "The disk failed");
