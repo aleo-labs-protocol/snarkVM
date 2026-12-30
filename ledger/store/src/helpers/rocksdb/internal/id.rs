@@ -98,6 +98,11 @@ pub enum BlockMap {
     ConfirmedTransactions = DataID::BlockConfirmedTransactionsMap as u16,
     RejectedDeploymentOrExecution = DataID::BlockRejectedDeploymentOrExecutionMap as u16,
     Metadata = DataID::BlockMetadataMap as u16,
+    CommitmentLeaf = DataID::BlockCommitmentLeafMap as u16,
+    CommitmentCount = DataID::BlockCommitmentCountMap as u16,
+    CommitmentsRoot = DataID::BlockCommitmentsRootMap as u16,
+    ReverseCommitmentsRoot = DataID::BlockReverseCommitmentsRootMap as u16,
+    ReverseCommitmentLeaf = DataID::BlockReverseCommitmentLeafMap as u16,
 }
 
 /// The RocksDB map prefix for committee-related entries.
@@ -221,7 +226,7 @@ pub enum TransitionOutputMap {
 #[non_exhaustive]
 pub enum TransactionMap {
     ID = DataID::TransactionIDMap as u16,
-    SignedExecution = DataID::TransactionSignedExecutionMap as u16,
+    SignedTransaction = DataID::TransactionSignedTransactionMap as u16,
 }
 
 /// The RocksDB map prefix for transition-related entries.
@@ -411,8 +416,14 @@ enum DataID {
     ProgramKeyHistoryMap,
     ProgramHistoryRangeMap,
 
-    // Signed executions, keyed by transaction ID.
-    TransactionSignedExecutionMap,
+    // Signed transactions (built-in transactions and signed executions), keyed by transaction ID.
+    TransactionSignedTransactionMap,
+    // The record commitments tree.
+    BlockCommitmentLeafMap,
+    BlockCommitmentCountMap,
+    BlockCommitmentsRootMap,
+    BlockReverseCommitmentsRootMap,
+    BlockReverseCommitmentLeafMap,
 
     // Testing
     #[cfg(test)]
@@ -425,4 +436,21 @@ enum DataID {
     Test4,
     #[cfg(test)]
     Test5,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ensures the last map that existing stores may hold keeps its ID, and that the commitments tree's maps
+    /// take the IDs after it. A store on disk holds these numbers.
+    #[test]
+    fn test_commitments_tree_map_ids_are_appended() {
+        assert_eq!(DataID::TransactionSignedTransactionMap as u16, 82);
+        assert_eq!(BlockMap::CommitmentLeaf as u16, 83);
+        assert_eq!(BlockMap::CommitmentCount as u16, 84);
+        assert_eq!(BlockMap::CommitmentsRoot as u16, 85);
+        assert_eq!(BlockMap::ReverseCommitmentsRoot as u16, 86);
+        assert_eq!(BlockMap::ReverseCommitmentLeaf as u16, 87);
+    }
 }

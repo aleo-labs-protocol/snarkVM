@@ -25,15 +25,15 @@ use console::{
 /// The version byte that starts the body of every signed transaction.
 const BODY_VERSION: u8 = 1;
 /// The fixed part of the minimum base fee, in microcredits.
-const OPERATION_COST: u64 = 1_000;
-/// The kind byte of an Aleo account address. It precedes the signer in the body, and it is the tag of
-/// the authorization.
+pub(super) const OPERATION_COST: u64 = 1_000;
+/// The kind byte of an Aleo account address. It precedes the signer in the body and every address in
+/// the payload of a built-in transaction, and it is the tag of the authorization.
 /// Kinds `1` and `2` are reserved for addresses that are not Aleo accounts.
-const LEGACY_SIGNER_KIND: u8 = 0;
+pub(super) const LEGACY_SIGNER_KIND: u8 = 0;
 /// The byte size of an account signature: two scalars and a compute key.
-const LEGACY_SIGNATURE_SIZE: usize = 128;
+pub(super) const LEGACY_SIGNATURE_SIZE: usize = 128;
 /// The byte size of the authorization envelope: the kind byte, the address and the signature.
-const LEGACY_AUTHORIZATION_SIZE: usize = 1 + 32 + LEGACY_SIGNATURE_SIZE;
+pub(super) const LEGACY_AUTHORIZATION_SIZE: usize = 1 + 32 + LEGACY_SIGNATURE_SIZE;
 /// The byte size of the start of a transaction: the version byte, the variant byte and the 32-byte
 /// transaction ID.
 const TRANSACTION_PREFIX_SIZE: usize = 34;

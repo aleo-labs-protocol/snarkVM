@@ -170,6 +170,159 @@ fn transfer(
     sign(body(env, env.address(signer), recipient, amount, 10, salt), &env.keys[signer], rng)
 }
 
+/// The error of a signed transaction whose signature does not verify.
+const BAD_SIGNATURE: &str = "Invalid legacy signed transaction signature";
+/// The error of a signed transaction under an ID that its body does not have.
+const WRONG_ID: &str = "Incorrect signed transaction ID";
+
+/// Returns the body of `transaction` under its ID, with the signature of `other`: a signed
+/// transaction of the same type, with another body. The signature does not verify.
+pub(super) fn with_signature_of(
+    transaction: &Transaction<CurrentNetwork>,
+    other: &Transaction<CurrentNetwork>,
+) -> Transaction<CurrentNetwork> {
+    match (transaction, other) {
+        (Transaction::Builtin(id, signed), Transaction::Builtin(_, other)) => {
+            let mut forged = other.clone();
+            forged.body = signed.body.clone();
+            Transaction::Builtin(*id, forged)
+        }
+        (Transaction::SignedExecution(id, signed), Transaction::SignedExecution(_, other)) => {
+            let mut forged = other.clone();
+            forged.body = signed.body.clone();
+            Transaction::SignedExecution(*id, forged)
+        }
+        _ => panic!("Expected two signed transactions of one type"),
+    }
+}
+
+/// Returns `other`, a signed transaction, under the ID of `transaction`. Its signature verifies.
+fn with_id_of(
+    transaction: &Transaction<CurrentNetwork>,
+    other: &Transaction<CurrentNetwork>,
+) -> Transaction<CurrentNetwork> {
+    match other {
+        Transaction::Builtin(_, signed) => Transaction::Builtin(transaction.id(), signed.clone()),
+        Transaction::SignedExecution(_, signed) => Transaction::SignedExecution(transaction.id(), signed.clone()),
+        _ => panic!("Expected a signed transaction"),
+    }
+}
+
+/// Returns what the block builder does with `candidates` for the env's next block before it
+/// speculates: the candidates that it keeps, and those that it aborts, each with the reason.
+pub(super) fn prepare_candidates(
+    env: &Env,
+    candidates: &[&Transaction<CurrentNetwork>],
+    rng: &mut TestRng,
+) -> (Vec<Transaction<CurrentNetwork>>, Vec<(Transaction<CurrentNetwork>, String)>) {
+    let state = env.next_state();
+    let controls = env.vm.block_controls_at(state.block_height()).unwrap();
+    let (kept, aborted) = env.vm.prepare_for_speculate(candidates, state, controls, rng).unwrap();
+    let aborted = aborted.into_iter().map(|(transaction, reason)| (transaction.clone(), reason)).collect();
+    (kept.into_iter().cloned().collect(), aborted)
+}
+
+/// Builds and adds a block whose candidates are two forgeries under the ID of `transaction`, then
+/// `transaction`, and returns the block. `transaction` is a signed transaction that the env's next
+/// block confirms, and `other` is a signed transaction of the same type with another body.
+///
+/// The first forgery is the body of `transaction` with a signature that does not verify. The second
+/// is `other` under the ID of `transaction`. The builder aborts each before its ID counts for the
+/// block. So `transaction` is confirmed as it is alone, and the block lists the ID once, as
+/// confirmed. A second VM accepts the block.
+pub(super) fn assert_confirmed_behind_forgeries(
+    env: &Env,
+    transaction: &Transaction<CurrentNetwork>,
+    other: &Transaction<CurrentNetwork>,
+    rng: &mut TestRng,
+) -> Block<CurrentNetwork> {
+    let forgeries = [with_signature_of(transaction, other), with_id_of(transaction, other)];
+    for (forged, error) in forgeries.iter().zip_eq([BAD_SIGNATURE, WRONG_ID]) {
+        assert_eq!(forged.id(), transaction.id());
+        assert_ne!(forged, transaction);
+        let refusal = env.vm.check_transaction(forged, None, rng).unwrap_err().to_string();
+        assert!(refusal.contains(error), "{refusal}");
+    }
+
+    let (kept, aborted) = prepare_candidates(env, &[&forgeries[0], &forgeries[1], transaction], rng);
+    assert_eq!(kept, vec![transaction.clone()]);
+    assert_eq!(aborted.len(), 2);
+    for ((candidate, reason), (forged, error)) in
+        aborted.iter().zip_eq(forgeries.iter().zip_eq([BAD_SIGNATURE, WRONG_ID]))
+    {
+        assert_eq!(candidate, forged);
+        assert!(reason.contains(error), "{reason}");
+    }
+
+    let block = env.add_block_and_replay(&[forgeries[0].clone(), forgeries[1].clone(), transaction.clone()], rng);
+    assert_eq!(block.transactions().len(), 1);
+    assert!(block.aborted_transaction_ids().is_empty());
+    assert_eq!(block.transactions().iter().next().unwrap().transaction(), transaction);
+    block
+}
+
+/// Checks the block builder on forgeries that no valid candidate follows, and adds two blocks.
+/// `transaction` is a signed transaction that the env's next block confirms. `unsent` and `other`
+/// are signed transactions of the same type, each with another body.
+///
+/// Behind `transaction`, a forgery under its ID is a duplicate: the block confirms `transaction`
+/// and lists the ID once. Two forgeries under the ID of `unsent`, with no valid candidate, are
+/// aborted, and the block lists the ID once, as aborted. The ID is then in the ledger, so `unsent`
+/// itself is aborted as a duplicate in a later block. A second VM accepts both blocks.
+pub(super) fn assert_forgeries_without_a_valid_successor(
+    env: &Env,
+    transaction: &Transaction<CurrentNetwork>,
+    unsent: &Transaction<CurrentNetwork>,
+    other: &Transaction<CurrentNetwork>,
+    duplicate_error: &str,
+    rng: &mut TestRng,
+) {
+    let forged = with_signature_of(transaction, other);
+    let (kept, aborted) = prepare_candidates(env, &[transaction, &forged], rng);
+    assert_eq!(kept, vec![transaction.clone()]);
+    assert_eq!(aborted, vec![(forged.clone(), duplicate_error.to_string())]);
+    let first = env.add_block_and_replay(&[transaction.clone(), forged], rng);
+    assert_eq!(first.transactions().len(), 1);
+    assert!(first.aborted_transaction_ids().is_empty());
+    assert_eq!(first.transactions().iter().next().unwrap().transaction(), transaction);
+
+    let forgeries = [with_signature_of(unsent, other), with_id_of(unsent, other)];
+    let (kept, aborted) = prepare_candidates(env, &[&forgeries[0], &forgeries[1]], rng);
+    assert!(kept.is_empty());
+    assert_eq!(aborted.len(), 2);
+    let second = env.add_block_and_replay(&forgeries, rng);
+    assert!(second.transactions().is_empty());
+    assert_eq!(second.aborted_transaction_ids(), &vec![unsent.id()]);
+    assert!(env.vm.block_store().contains_transaction_id(&unsent.id()).unwrap());
+
+    let (kept, aborted) = prepare_candidates(env, &[unsent], rng);
+    assert!(kept.is_empty());
+    assert_eq!(aborted, vec![(unsent.clone(), duplicate_error.to_string())]);
+    let (block, _) = env.next_block(std::slice::from_ref(unsent), rng);
+    assert!(block.transactions().is_empty());
+    assert_eq!(block.aborted_transaction_ids(), &vec![unsent.id()]);
+}
+
+/// Checks that the block builder aborts `transaction`, and a forgery under its ID ahead of it, as
+/// inactive in the env's next block, which is before the version of `transaction`. `other` is a
+/// signed transaction of the same type with another body.
+pub(super) fn assert_inactive_with_forgery(
+    env: &Env,
+    transaction: &Transaction<CurrentNetwork>,
+    other: &Transaction<CurrentNetwork>,
+    rng: &mut TestRng,
+) {
+    let forged = with_signature_of(transaction, other);
+    let (kept, aborted) = prepare_candidates(env, &[&forged, transaction], rng);
+    assert!(kept.is_empty());
+    assert_eq!(aborted.len(), 2);
+    assert_eq!((&aborted[0].0, &aborted[1].0), (&forged, transaction));
+    assert!(aborted.iter().all(|(_, reason)| reason.contains("inactive")), "{aborted:?}");
+    let (block, _) = env.next_block(&[forged, transaction.clone()], rng);
+    assert!(block.transactions().is_empty());
+    assert_eq!(block.aborted_transaction_ids(), &vec![transaction.id()]);
+}
+
 pub(super) fn total_fee(transaction: &Transaction<CurrentNetwork>) -> u64 {
     *transaction.fee_amount().unwrap()
 }
@@ -192,7 +345,7 @@ const BLOCK_CACHE_SIZE: u32 = 10;
 
 /// Asserts that block storage returns `transaction`, which `block` confirms, under its ID: alone, in
 /// its confirmed form, and in the transactions of `block`.
-fn assert_stored(env: &Env, block: &Block<CurrentNetwork>, transaction: &Transaction<CurrentNetwork>) {
+pub(super) fn assert_stored(env: &Env, block: &Block<CurrentNetwork>, transaction: &Transaction<CurrentNetwork>) {
     let store = env.vm.block_store();
     let id = transaction.id();
     let confirmed = block.transactions().get(&id).unwrap();
@@ -206,14 +359,14 @@ fn assert_stored(env: &Env, block: &Block<CurrentNetwork>, transaction: &Transac
 }
 
 /// Adds blocks until `get_block` reads `block` from storage, and asserts that it returns `block`.
-fn assert_block_read_from_storage(env: &Env, block: &Block<CurrentNetwork>, rng: &mut TestRng) {
+pub(super) fn assert_block_read_from_storage(env: &Env, block: &Block<CurrentNetwork>, rng: &mut TestRng) {
     env.advance_to(block.height() + BLOCK_CACHE_SIZE + 1, rng);
     assert_eq!(env.vm.block_store().get_block(&block.hash()).unwrap().as_ref(), Some(block));
 }
 
 /// Asserts that a block which lists the given confirmed transactions fails `check_speculate` and
 /// `add_next_block`, and leaves the tip unchanged. Returns the error of each, in that order.
-fn assert_block_refused(
+pub(super) fn assert_block_refused(
     env: &Env,
     confirmed: Vec<ConfirmedTransaction<CurrentNetwork>>,
     rng: &mut TestRng,
@@ -380,6 +533,77 @@ fn test_signed_execution_duplicate_candidates_confirm_once() {
     assert_eq!(block.transactions().len(), 1);
     assert!(block.aborted_transaction_ids().is_empty());
     assert_eq!(env.public_balance(recipient), 1_000);
+}
+
+/// A forgery under the ID of a signed transfer, ahead of the transfer in a block, does not take the
+/// ID: the transfer is accepted. See `assert_confirmed_behind_forgeries`.
+#[test]
+#[ignore = "slow"]
+fn test_signed_execution_behind_forgeries_under_its_id_is_confirmed() {
+    let rng = &mut TestRng::default();
+    let env = env_before_activation(rng);
+    let recipient = fresh_address(rng);
+    let transaction = transfer(&env, 2, recipient, 1_000, 1, rng);
+    let other = transfer(&env, 2, recipient, 2_000, 2, rng);
+    let signer_before = env.public_balance(env.address(2));
+
+    let block = assert_confirmed_behind_forgeries(&env, &transaction, &other, rng);
+    assert_eq!(outcome(&block, &transaction), "accepted");
+    assert_eq!(env.public_balance(recipient), 1_000);
+    assert_eq!(env.public_balance(env.address(2)), signer_before - 1_000 - total_fee(&transaction));
+
+    // A transfer that finalize rejects is rejected and charged behind the forgeries, as it is alone.
+    let overdraft = env.public_balance(env.address(3));
+    let rejected = transfer(&env, 3, recipient, overdraft, 3, rng);
+    let other = transfer(&env, 3, recipient, 1, 4, rng);
+    let block = assert_confirmed_behind_forgeries(&env, &rejected, &other, rng);
+    assert_eq!(outcome(&block, &rejected), "rejected");
+    assert_eq!(env.public_balance(recipient), 1_000);
+    assert_eq!(env.public_balance(env.address(3)), overdraft - total_fee(&rejected));
+}
+
+/// Forgeries under the ID of a signed transfer that no valid candidate follows: behind the transfer
+/// they are duplicates, and alone they use up the ID. See `assert_forgeries_without_a_valid_successor`.
+/// The signer then sends the transfer again under another salt, which is another ID.
+#[test]
+#[ignore = "slow"]
+fn test_signed_execution_forgeries_without_a_valid_successor() {
+    let rng = &mut TestRng::default();
+    let env = env_before_activation(rng);
+    let recipient = fresh_address(rng);
+    let transaction = transfer(&env, 2, recipient, 1_000, 1, rng);
+    let unsent = transfer(&env, 2, recipient, 10, 2, rng);
+    let other = transfer(&env, 2, recipient, 2_000, 3, rng);
+
+    assert_forgeries_without_a_valid_successor(
+        &env,
+        &transaction,
+        &unsent,
+        &other,
+        "Duplicate signed execution ID",
+        rng,
+    );
+    assert_eq!(env.public_balance(recipient), 1_000);
+
+    let again = transfer(&env, 2, recipient, 10, 4, rng);
+    assert_ne!(again.id(), unsent.id());
+    let block = env.add_block_and_replay(std::slice::from_ref(&again), rng);
+    assert_eq!(outcome(&block, &again), "accepted");
+    assert_eq!(env.public_balance(recipient), 1_010);
+}
+
+/// Before the signed execution version, a signed transfer and a forgery under its ID ahead of it
+/// are both aborted as inactive.
+#[test]
+#[ignore = "slow"]
+fn test_signed_execution_with_forgery_before_the_version_is_inactive() {
+    let rng = &mut TestRng::default();
+    let env = Env::new(rng);
+    env.advance_to(activation_height() - 2, rng);
+    let recipient = fresh_address(rng);
+    let transaction = transfer(&env, 2, recipient, 1_000, 1, rng);
+    let other = transfer(&env, 2, recipient, 2_000, 2, rng);
+    assert_inactive_with_forgery(&env, &transaction, &other, rng);
 }
 
 #[test]
@@ -660,6 +884,17 @@ fn test_signed_execution_expiry_and_state_root() {
         env.vm.check_transaction(transaction, None, rng).map_err(|error| error.to_string())
     };
 
+    // One block below `V25`, the lookup of the roots of a transaction looks for the root of the header among the
+    // state roots.
+    let knows_roots =
+        |transaction: &Transaction<CurrentNetwork>| env.vm.contains_transaction_roots(transaction).unwrap();
+    assert!(CurrentNetwork::CONSENSUS_VERSION(env.height()).unwrap() < ConsensusVersion::V25);
+    assert!(CurrentNetwork::CONSENSUS_VERSION(env.height() + 1).unwrap() >= ConsensusVersion::V25);
+    let mut early_unknown_root = body(&env, signer, recipient, 1, 10, 6);
+    early_unknown_root.header.state_root = Field::<CurrentNetwork>::rand(rng).into();
+    assert!(!knows_roots(&sign(early_unknown_root, &env.keys[3], rng)));
+    assert!(knows_roots(&sign(body(&env, signer, recipient, 1, 10, 7), &env.keys[3], rng)));
+
     // A signed execution expires at `expires_at`: the block at that height refuses it.
     let expired = sign(body(&env, signer, recipient, 1, 0, 1), &env.keys[3], rng);
     assert_eq!(expired.signed_execution().unwrap().body.header.expires_at, env.height() + 1);
@@ -678,6 +913,20 @@ fn test_signed_execution_expiry_and_state_root() {
     old_root.header.state_root = env.vm.block_store().get_state_root(0).unwrap().unwrap();
     let old_root = sign(old_root, &env.keys[3], rng);
     check(&old_root, rng).unwrap();
+    // From `V25` on, the lookup of the roots of a transaction looks for that root among the state roots.
+    assert!(CurrentNetwork::CONSENSUS_VERSION(env.height()).unwrap() >= ConsensusVersion::V25);
+    assert!(knows_roots(&old_root) && !knows_roots(&unknown_root));
+
+    // A commitments anchor alone cannot establish the freshness of a signed header.
+    let store = env.vm.block_store();
+    let anchor = store.current_commitments_root().unwrap();
+    assert!(store.contains_commitments_root(&anchor).unwrap());
+    let mut wrong_root = body(&env, signer, recipient, 1, 10, 8);
+    wrong_root.header.state_root = (*anchor).into();
+    assert!(!store.contains_state_root(&wrong_root.header.state_root).unwrap());
+    let wrong_root = sign(wrong_root, &env.keys[3], rng);
+    assert!(!knows_roots(&wrong_root));
+    assert!(check(&wrong_root, rng).unwrap_err().contains("state root"));
 
     // Another genesis is refused.
     let mut other_genesis = body(&env, signer, recipient, 1, 10, 4);
@@ -1031,7 +1280,7 @@ pub(super) fn speculate_with_spend_limit(
             vec![],
             None.into(),
             candidates.to_vec(),
-            false,
+            BlockControls::default(),
         )
         .unwrap();
     (ratifications, confirmed.into_iter().collect(), aborted)

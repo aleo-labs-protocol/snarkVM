@@ -637,6 +637,10 @@ impl<N: Network> Transition<N> {
     }
 
     /// Returns an iterator over the serial numbers, for inputs that are records.
+    ///
+    /// Inclusion V2 verification makes one proof input for each item. The root lookup of the VM requires a record
+    /// commitments anchor if there is an item. Both must use this function, so that they agree on what a record
+    /// input is.
     pub fn serial_numbers(&self) -> impl '_ + Iterator<Item = &Field<N>> {
         self.inputs.iter().flat_map(Input::serial_number)
     }

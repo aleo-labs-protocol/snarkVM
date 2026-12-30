@@ -104,9 +104,14 @@ pub enum ConsensusVersion {
     ///      Increases the maximum number of array elements to 8192.
     ///      Retires the prover puzzle: blocks accept no solutions, and every solution that reaches a
     ///      committed subdag is aborted without being verified.
+    ///      Puts the root of the record commitments tree in the block header.
+    ///      Uses inclusion V2 from the first block of this version. Executions and fees that spend records
+    ///      require a record commitments root. Those without record inputs can also use a global state root.
     ///      Accepts a `credits.aleo/fee_public` transition authorized by the payer's account signature in
     ///      place of a Varuna proof; a proof-authorized one stays valid.
-    ///      Activates signed executions.
+    ///      Activates signed executions, the built-in transaction of the protocol vote, and the proof
+    ///      switch: while `aleo_protocol_controls.aleo/freeze[1u8]` is in force, no Varuna proof is accepted,
+    ///      executions paying a signed fee are rejected with the fee charged, and other executions are aborted.
     V25 = 25,
     /// V26: Activates links between nodes, over which blocks are served (snarkOS message version 37).
     V26 = 26,

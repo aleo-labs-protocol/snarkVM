@@ -58,6 +58,24 @@ impl<N: Network> Serialize for ConfirmedTransaction<N> {
                     object.serialize_field("finalize", finalize_operations)?;
                     object.end()
                 }
+                Self::AcceptedBuiltin(index, transaction, finalize_operations) => {
+                    let mut object = serializer.serialize_struct("ConfirmedTransaction", 5)?;
+                    object.serialize_field("status", "accepted")?;
+                    object.serialize_field("type", "builtin")?;
+                    object.serialize_field("index", index)?;
+                    object.serialize_field("transaction", transaction)?;
+                    object.serialize_field("finalize", finalize_operations)?;
+                    object.end()
+                }
+                Self::RejectedBuiltin(index, transaction, finalize_operations) => {
+                    let mut object = serializer.serialize_struct("ConfirmedTransaction", 5)?;
+                    object.serialize_field("status", "rejected")?;
+                    object.serialize_field("type", "builtin")?;
+                    object.serialize_field("index", index)?;
+                    object.serialize_field("transaction", transaction)?;
+                    object.serialize_field("finalize", finalize_operations)?;
+                    object.end()
+                }
                 Self::AcceptedSignedExecution(index, transaction, finalize_operations) => {
                     let mut object = serializer.serialize_struct("ConfirmedTransaction", 5)?;
                     object.serialize_field("status", "accepted")?;
@@ -128,6 +146,18 @@ impl<'de, N: Network> Deserialize<'de> for ConfirmedTransaction<N> {
                         let finalize: Vec<_> = DeserializeExt::take_from_value::<D>(&mut object, "finalize")?;
                         // Return the rejected execute transaction.
                         Self::rejected_execute(index, transaction, rejected, finalize).map_err(de::Error::custom)
+                    }
+                    (Some("accepted"), Some("builtin")) => {
+                        // Parse the finalize operations.
+                        let finalize: Vec<_> = DeserializeExt::take_from_value::<D>(&mut object, "finalize")?;
+                        // Return the accepted built-in transaction.
+                        Self::accepted_builtin(index, transaction, finalize).map_err(de::Error::custom)
+                    }
+                    (Some("rejected"), Some("builtin")) => {
+                        // Parse the finalize operations.
+                        let finalize: Vec<_> = DeserializeExt::take_from_value::<D>(&mut object, "finalize")?;
+                        // Return the rejected built-in transaction.
+                        Self::rejected_builtin(index, transaction, finalize).map_err(de::Error::custom)
                     }
                     (Some("accepted"), Some("signed_execution")) => {
                         // Parse the finalize operations.

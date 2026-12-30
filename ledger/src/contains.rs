@@ -21,6 +21,15 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
         self.vm.block_store().contains_state_root(state_root)
     }
 
+    /// Returns `true` if the ledger recognizes each root in `transaction` under the next block's rules.
+    ///
+    /// Before inclusion V2, all roots are global state roots. Under V2, the execution and fee are checked
+    /// independently. Each needs a record commitments root if it spends a record and can use either root
+    /// otherwise. A signed transaction header always needs a global state root.
+    pub fn contains_transaction_roots(&self, transaction: &Transaction<N>) -> Result<bool> {
+        self.vm.contains_transaction_roots(transaction)
+    }
+
     /// Returns `true` if the given block height exists.
     pub fn contains_block_height(&self, height: u32) -> Result<bool> {
         self.vm.block_store().contains_block_height(height)

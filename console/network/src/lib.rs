@@ -75,6 +75,7 @@ pub mod prelude {
     #[cfg(feature = "wasm")]
     pub use crate::get_or_init_consensus_version_heights;
     pub use crate::{
+        CommitmentsRoot,
         ConsensusVersion,
         MAINNET_V0_CONSENSUS_VERSION_HEIGHTS,
         MainnetV0,
@@ -112,6 +113,9 @@ pub use snarkvm_console_collections::merkle_tree::MerkleTreeState;
 pub type BHPMerkleTree<N, const DEPTH: u8> = MerkleTree<N, BHP1024<N>, BHP512<N>, DEPTH>;
 /// A helper type for the Poseidon Merkle tree.
 pub type PoseidonMerkleTree<N, const DEPTH: u8> = MerkleTree<N, Poseidon4<N>, Poseidon2<N>, DEPTH>;
+
+/// The root of the record commitments tree.
+pub type CommitmentsRoot<N> = AleoID<Field<N>, { hrp2!("cr") }>;
 
 /// Helper types for the Varuna parameters.
 type Fq<N> = <<N as Environment>::PairingCurve as PairingEngine>::Fq;

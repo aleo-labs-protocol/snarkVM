@@ -58,7 +58,7 @@ fn assert_speculation_aborts(
                 vec![],
                 None.into(),
                 vec![transaction.clone()],
-                deployments_frozen,
+                BlockControls { deployments_frozen, ..Default::default() },
             )
             .unwrap();
         assert!(confirmed.is_empty(), "{case}, deployments_frozen: {deployments_frozen}");

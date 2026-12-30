@@ -320,9 +320,12 @@ jobs:
               nextest run -p snarkvm-ledger-narwhal-data -p snarkvm-ledger-test-helpers -p snarkvm-ledger-puzzle -p snarkvm-ledger-puzzle-epoch -p snarkvm-ledger-query --features snarkvm-ledger-query/async -E package(=snarkvm-ledger-query)
           - name: synthesizer
             runs: nextest run -p snarkvm-synthesizer --lib --bins -j 16
-          # The three lines share one build, and their filters split its tests.
-          # The build turns on `filesystem` for synthesizer-program and
-          # circuit-program. `test-merge (synthesizer-program)` runs the
+          # The first three lines share one build, and their filters split its
+          # tests. The build turns on `filesystem` for synthesizer-program and
+          # circuit-program. The fourth line is a build of its own with `async`,
+          # for the tests of `Trace::prepare_async`. The other lines stay without
+          # `async`, so a test behind `not(feature = "async")` runs there.
+          # `test-merge (synthesizer-program)` runs the
           # synthesizer-program integration tests. `--lib --bins` also applies
           # to synthesizer-process, so an integration test added to it would
           # not run here.
@@ -331,6 +334,7 @@ jobs:
               nextest run -p snarkvm-synthesizer-process -p snarkvm-synthesizer-program -p snarkvm-circuit-program --lib --bins -E package(=snarkvm-synthesizer-process)
               nextest run -p snarkvm-synthesizer-process -p snarkvm-synthesizer-program -p snarkvm-circuit-program --lib --bins -E package(=snarkvm-synthesizer-program)
               nextest run -p snarkvm-synthesizer-process -p snarkvm-synthesizer-program -p snarkvm-circuit-program --lib --bins -E package(=snarkvm-circuit-program)
+              nextest run -p snarkvm-synthesizer-process --features async --lib -E test(/prepare_async/) --no-tests=fail
           # nextest runs no doctests. The `compile_fail` doctests check that
           # outside crates cannot implement the sealed traits. This entry is one
           # workspace build, so it unifies `dev-network`, which no doctest
@@ -376,31 +380,6 @@ jobs:
       - name: Check that the runner has AVX-512 IFMA
         if: matrix.name == 'crates'
         run: grep -qw avx512f /proc/cpuinfo && grep -qw avx512ifma /proc/cpuinfo
-      # TEMPORARY HACK: the parameters server does not host the inclusion V2
-      # proving key yet, so the tests that load it cannot download it. The
-      # loader reads ~/.aleo/resources before it downloads, so this step
-      # generates the key there. Mainnet and testnet share the key. When the key
-      # is hosted, remove this step, and load the inclusion V2 prover and verifier
-      # again in test_load_bytes and test_load_bytes_mini of snarkvm-parameters:
-      # revert the commits that added the step.
-      - name: Generate the inclusion V2 proving key
-        if: matrix.name == 'crates' || matrix.name == 'console' || matrix.name == 'parameters' || matrix.name == 'synthesizer-process' || matrix.name == 'synthesizer-prerelease'
-        run: |
-          metadata=parameters/src/mainnet/resources/credits/inclusion_v2.metadata
-          checksum=$(sed -n 's/.*"prover_checksum": "\([0-9a-f]*\)".*/\1/p' "$metadata")
-          key="inclusion_v2.prover.${checksum:0:7}"
-          resources="$HOME/.aleo/resources"
-          if echo "$checksum  $resources/$key" | sha256sum -c --status 2> /dev/null; then
-            echo "$key is in $resources"
-            exit 0
-          fi
-          # The example writes the key, its metadata and the verifying key to
-          # the working directory.
-          cargo run -p snarkvm-parameters --profile test --features filesystem --example inclusion mainnet v2
-          echo "$checksum  $key" | sha256sum -c
-          mkdir -p "$resources"
-          mv "$key" "$resources/$key"
-          rm inclusion_v2.metadata inclusion_v2.verifier
       # Each line of `runs` is one cargo command, split on whitespace with no
       # quote handling.
       - name: Test

@@ -14,7 +14,7 @@
 // limitations under the License.
 
 use snarkvm_console::{
-    network::Network,
+    network::{CommitmentsRoot, Network},
     prelude::Result,
     program::{CommitmentsPath, StatePath},
     types::Field,
@@ -53,19 +53,19 @@ pub trait QueryTrait<N: Network> {
     async fn current_block_height_async(&self) -> Result<u32>;
 
     /// Returns the current record commitments root.
-    fn current_commitments_root(&self) -> Result<Field<N>> {
+    fn current_commitments_root(&self) -> Result<CommitmentsRoot<N>> {
         bail!("This query does not serve the record commitments tree")
     }
 
     /// Returns the current record commitments root.
     #[cfg(feature = "async")]
-    async fn current_commitments_root_async(&self) -> Result<Field<N>> {
+    async fn current_commitments_root_async(&self) -> Result<CommitmentsRoot<N>> {
         bail!("This query does not serve the record commitments tree")
     }
 
     /// Returns a record commitments root, and the path of each of the given `commitment`s in the record commitments
     /// tree with that root. All paths are against the returned root. For no commitments, the root is the current one.
-    fn get_commitment_paths(&self, _commitments: &[Field<N>]) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
+    fn get_commitment_paths(&self, _commitments: &[Field<N>]) -> Result<(CommitmentsRoot<N>, Vec<CommitmentsPath<N>>)> {
         bail!("This query does not serve the record commitments tree")
     }
 
@@ -75,7 +75,7 @@ pub trait QueryTrait<N: Network> {
     async fn get_commitment_paths_async(
         &self,
         _commitments: &[Field<N>],
-    ) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
+    ) -> Result<(CommitmentsRoot<N>, Vec<CommitmentsPath<N>>)> {
         bail!("This query does not serve the record commitments tree")
     }
 
