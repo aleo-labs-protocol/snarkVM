@@ -19,19 +19,118 @@ use crate::{
     atomic_batch_scope,
     helpers::{Map, MapRead},
 };
-use console::network::prelude::*;
+use console::{network::prelude::*, prelude::ser::SerializeTuple, types::Field};
 use snarkvm_ledger_block::{Fee, FeeAuthorization, InclusionRoot};
 use snarkvm_utilities::StorageMode;
 
 use anyhow::Result;
 use core::marker::PhantomData;
 
+/// Returns the index of the kind of `root` in the tag byte of a row of the inclusion map or of the fee map.
+pub(crate) const fn root_kind<N: Network>(root: &InclusionRoot<N>) -> u8 {
+    match root {
+        InclusionRoot::State(..) => 0,
+        InclusionRoot::Commitments(..) => 1,
+    }
+}
+
+/// Returns the root of the kind with the index `kind` that holds `root`, or `None` for an unknown index.
+pub(crate) fn root_of_kind<N: Network>(kind: u8, root: Field<N>) -> Option<InclusionRoot<N>> {
+    match kind {
+        0 => Some(InclusionRoot::State(root.into())),
+        1 => Some(InclusionRoot::Commitments(root.into())),
+        _ => None,
+    }
+}
+
+/// A row of the fee map: the ID of the fee transition, the inclusion root of the fee, and its authorization.
+///
+/// The row is the transition ID, the field element of the root, a tag byte, and then the proof, or the signature
+/// and `tvk`, of the authorization. The tag is `3 * kind + variant`: `kind` is `0` for a global state root and `1`
+/// for a record commitments root, and `variant` is `0` for no authorization, `1` for a proof and `2` for a
+/// signature.
+///
+/// A row with a global state root has the bincode encoding of `(N::TransitionID, N::StateRoot, FeeAuthorization<N>)`.
+/// A build that knows only that encoding fails on a tag above `2`, so the store stamps the storage version before
+/// it holds a record commitments root: see [`FeeStorage::allow_commitments_roots`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct FeeRow<N: Network>(pub N::TransitionID, pub InclusionRoot<N>, pub FeeAuthorization<N>);
+
+impl<N: Network> FeeRow<N> {
+    /// The number of variants of a fee authorization, each of which has one tag for each kind of root.
+    const NUM_VARIANTS: u8 = 3;
+}
+
+impl<N: Network> Serialize for FeeRow<N> {
+    /// Serializes the row as a tuple without a length.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self(transition_id, inclusion_root, authorization) = self;
+        let (variant, num_elements) = match authorization {
+            FeeAuthorization::None => (0u8, 0),
+            FeeAuthorization::Proof(..) => (1u8, 1),
+            FeeAuthorization::Signature(..) => (2u8, 2),
+        };
+        let mut row = serializer.serialize_tuple(3 + num_elements)?;
+        row.serialize_element(transition_id)?;
+        row.serialize_element(&N::StateRoot::from(inclusion_root.to_field()))?;
+        row.serialize_element(&(root_kind(inclusion_root) * Self::NUM_VARIANTS + variant))?;
+        match authorization {
+            FeeAuthorization::None => {}
+            FeeAuthorization::Proof(proof) => row.serialize_element(proof)?,
+            FeeAuthorization::Signature(signature) => {
+                let (signature, tvk) = signature.as_ref();
+                row.serialize_element(signature)?;
+                row.serialize_element(tvk)?;
+            }
+        }
+        row.end()
+    }
+}
+
+impl<'de, N: Network> Deserialize<'de> for FeeRow<N> {
+    /// Deserializes the row from a tuple without a length.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RowVisitor<N: Network>(PhantomData<N>);
+
+        impl<'de, N: Network> Visitor<'de> for RowVisitor<N> {
+            type Value = FeeRow<N>;
+
+            fn expecting(&self, formatter: &mut Formatter) -> fmt::Result {
+                formatter.write_str("a row of the fee map")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let transition_id =
+                    seq.next_element()?.ok_or_else(|| de::Error::custom("Missing fee transition ID"))?;
+                let root: N::StateRoot =
+                    seq.next_element()?.ok_or_else(|| de::Error::custom("Missing fee inclusion root"))?;
+                let tag: u8 = seq.next_element()?.ok_or_else(|| de::Error::custom("Missing fee row tag"))?;
+                let inclusion_root = root_of_kind(tag / FeeRow::<N>::NUM_VARIANTS, *root)
+                    .ok_or_else(|| de::Error::custom(format!("Invalid fee row tag '{tag}'")))?;
+                let authorization = match tag % FeeRow::<N>::NUM_VARIANTS {
+                    0 => FeeAuthorization::None,
+                    1 => FeeAuthorization::Proof(
+                        seq.next_element()?.ok_or_else(|| de::Error::custom("Missing fee proof"))?,
+                    ),
+                    _ => FeeAuthorization::new_signature(
+                        seq.next_element()?.ok_or_else(|| de::Error::custom("Missing fee signature"))?,
+                        seq.next_element()?.ok_or_else(|| de::Error::custom("Missing fee tvk"))?,
+                    ),
+                };
+                Ok(FeeRow(transition_id, inclusion_root, authorization))
+            }
+        }
+
+        deserializer.deserialize_tuple(5, RowVisitor(PhantomData))
+    }
+}
+
 /// A trait for fee storage.
 ///
 /// This trait is sealed. Only snarkVM implements it.
 pub trait FeeStorage<N: Network>: crate::sealed::Sealed + Clone + Send + Sync {
-    /// The mapping of `transaction ID` to `(fee transition ID, global state root, authorization)`.
-    type FeeMap: for<'a> Map<'a, N::TransactionID, (N::TransitionID, N::StateRoot, FeeAuthorization<N>)>;
+    /// The mapping of `transaction ID` to `(fee transition ID, inclusion root, authorization)`.
+    type FeeMap: for<'a> Map<'a, N::TransactionID, FeeRow<N>>;
     /// The mapping of `fee transition ID` to `transaction ID`.
     type ReverseFeeMap: for<'a> Map<'a, N::TransitionID, N::TransactionID>;
 
@@ -108,26 +207,29 @@ pub trait FeeStorage<N: Network>: crate::sealed::Sealed + Clone + Send + Sync {
         Ok(())
     }
 
-    /// Stores the given `(transaction ID, fee)` pair into storage.
-    ///
-    /// The fee map holds a global state root, so this returns an error for a fee that holds a record commitments
-    /// root.
-    fn insert(&self, transaction_id: N::TransactionID, fee: &Fee<N>) -> Result<()> {
-        // Retrieve the global state root.
-        let global_state_root = match fee.inclusion_root() {
-            InclusionRoot::State(global_state_root) => global_state_root,
-            InclusionRoot::Commitments(..) => bail!("Cannot store a fee that holds a record commitments root"),
-        };
+    /// Marks the storage as one that may hold a fee with a record commitments root, so that builds which
+    /// cannot read the row of such a fee refuse to open it. Storage without a schema version does nothing.
+    fn allow_commitments_roots(&self) -> Result<()> {
+        Ok(())
+    }
 
+    /// Stores the given `(transaction ID, fee)` pair into storage.
+    fn insert(&self, transaction_id: N::TransactionID, fee: &Fee<N>) -> Result<()> {
         // Mark the storage before it holds the first fee that a signature authorizes.
         if fee.authorization().is_signature() {
             self.allow_signed_fees()?;
         }
+        // Mark the storage before it holds the first fee with a record commitments root.
+        if fee.inclusion_root().is_commitments() {
+            self.allow_commitments_roots()?;
+        }
 
         atomic_batch_scope!(self, {
             // Store the fee.
-            self.fee_map()
-                .insert(transaction_id, (*fee.transition_id(), global_state_root, fee.authorization().clone()))?;
+            self.fee_map().insert(
+                transaction_id,
+                FeeRow(*fee.transition_id(), fee.inclusion_root(), fee.authorization().clone()),
+            )?;
             self.reverse_fee_map().insert(*fee.transition_id(), transaction_id)?;
 
             // Store the fee transition.
@@ -140,7 +242,8 @@ pub trait FeeStorage<N: Network>: crate::sealed::Sealed + Clone + Send + Sync {
     /// Removes the fee for the given `transaction ID`.
     fn remove(&self, transaction_id: &N::TransactionID) -> Result<()> {
         // Retrieve the fee transition ID.
-        let Some((transition_id, _, _)) = self.fee_map().get_confirmed(transaction_id)?.map(|x| x.into_owned()) else {
+        let Some(FeeRow(transition_id, _, _)) = self.fee_map().get_confirmed(transaction_id)?.map(|x| x.into_owned())
+        else {
             bail!("Failed to locate the fee transition ID for transaction '{transaction_id}'");
         };
 
@@ -172,16 +275,14 @@ pub trait FeeStorage<N: Network>: crate::sealed::Sealed + Clone + Send + Sync {
     /// Returns the fee for the given `transaction ID`.
     fn get_fee(&self, transaction_id: &N::TransactionID) -> Result<Option<Fee<N>>> {
         // Retrieve the fee transition ID.
-        let Some((fee_transition_id, global_state_root, authorization)) =
+        let Some(FeeRow(fee_transition_id, inclusion_root, authorization)) =
             self.fee_map().get_confirmed(transaction_id)?.map(|x| x.into_owned())
         else {
             return Ok(None);
         };
         // Retrieve the fee transition.
         match self.transition_store().get_transition(&fee_transition_id)? {
-            Some(transition) => {
-                Ok(Some(Fee::from_unchecked(transition, InclusionRoot::State(global_state_root), authorization)))
-            }
+            Some(transition) => Ok(Some(Fee::from_unchecked(transition, inclusion_root, authorization))),
             None => bail!("Failed to locate the fee transition for transaction '{transaction_id}'"),
         }
     }
@@ -445,41 +546,179 @@ mod tests {
         .collect()
     }
 
-    /// Checks that `fee_store` returns an error for `fee` with a record commitments root in place of the global
-    /// state root with the same field element, and stores no part of it.
-    fn insert_with_commitments_root_fails<F: FeeStorage<CurrentNetwork>>(
-        fee_store: &F,
+    /// Returns `fee` with a record commitments root in place of its root, with the same field element.
+    fn with_commitments_root(fee: &Fee<CurrentNetwork>) -> Fee<CurrentNetwork> {
+        let commitments_root = InclusionRoot::Commitments(fee.inclusion_root().to_field().into());
+        Fee::from_unchecked(fee.transition().clone(), commitments_root, fee.authorization().clone())
+    }
+
+    /// Checks that `open` returns a store that holds `fee` after an insert and does not after a removal. Each read is
+    /// from a store that `open` returns anew, and compares the kind of the root.
+    fn insert_get_remove_with<F: FeeStorage<CurrentNetwork>>(
+        open: impl Fn() -> F,
         transaction_id: <CurrentNetwork as Network>::TransactionID,
         fee: &Fee<CurrentNetwork>,
     ) {
-        let commitments_root = InclusionRoot::Commitments(fee.inclusion_root().to_field().into());
-        let fee = Fee::from(fee.transition().clone(), commitments_root, fee.authorization().clone()).unwrap();
+        assert_eq!(None, open().get_fee(&transaction_id).unwrap());
+        open().insert(transaction_id, fee).unwrap();
 
-        assert!(fee_store.insert(transaction_id, &fee).is_err());
+        let fee_store = open();
+        let candidate = fee_store.get_fee(&transaction_id).unwrap().unwrap();
+        assert_eq!(*fee, candidate);
+        assert_eq!(fee.inclusion_root(), candidate.inclusion_root());
+        assert_eq!(Some(*fee.id()), fee_store.get_fee_transition_id(&transaction_id).unwrap());
+        assert_eq!(Some(transaction_id), fee_store.find_transaction_id_from_transition_id(fee.id()).unwrap());
+        drop(fee_store);
+
+        open().remove(&transaction_id).unwrap();
+        let fee_store = open();
         assert_eq!(None, fee_store.get_fee(&transaction_id).unwrap());
         assert_eq!(None, fee_store.get_fee_transition_id(&transaction_id).unwrap());
         assert_eq!(None, fee_store.find_transaction_id_from_transition_id(fee.id()).unwrap());
-        assert_eq!(None, fee_store.transition_store().get_transition(fee.id()).unwrap());
     }
 
-    /// The fee map holds a global state root only.
+    /// The store returns a fee of each kind of authorization with the kind of its root.
     #[test]
-    fn test_insert_with_commitments_root_fails() {
+    fn test_insert_get_remove_with_commitments_root() {
         let rng = &mut TestRng::default();
 
         for (transaction_id, fee) in sample_fees(rng) {
-            let transition_store = TransitionStore::open(StorageMode::Test(None)).unwrap();
-            let fee_store = FeeMemory::open(transition_store).unwrap();
-            insert_with_commitments_root_fails(&fee_store, transaction_id, &fee);
+            for fee in [fee.clone(), with_commitments_root(&fee)] {
+                let transition_store = TransitionStore::open(StorageMode::Test(None)).unwrap();
+                let fee_store = FeeMemory::open(transition_store).unwrap();
+                insert_get_remove_with(|| fee_store.clone(), transaction_id, &fee);
+            }
         }
     }
 
-    /// The fee map holds a global state root only, also in RocksDB.
+    /// The rows of RocksDB hold the kind of the root of a fee of each kind of authorization: the store returns it
+    /// after a reopen.
     #[cfg(feature = "rocks")]
     #[test]
-    fn test_insert_with_commitments_root_fails_rocksdb() {
+    fn test_insert_get_remove_with_commitments_root_rocksdb() {
         use crate::helpers::rocksdb::{FeeDB, TransitionDB};
         use std::sync::Arc;
+
+        let rng = &mut TestRng::default();
+
+        for (transaction_id, fee) in sample_fees(rng) {
+            for fee in [fee.clone(), with_commitments_root(&fee)] {
+                let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir().unwrap())));
+                let open = || {
+                    let transition_store = TransitionStore::<_, TransitionDB<_>>::open(storage_mode.clone()).unwrap();
+                    FeeDB::open(transition_store).unwrap()
+                };
+                insert_get_remove_with(open, transaction_id, &fee);
+            }
+        }
+    }
+
+    /// The row tuple that the fee map held before a row held the kind of the root.
+    type StateRootRow = (
+        <CurrentNetwork as Network>::TransitionID,
+        <CurrentNetwork as Network>::StateRoot,
+        FeeAuthorization<CurrentNetwork>,
+    );
+
+    /// Returns the row tuple of `fee` with its root as a global state root.
+    fn state_root_row(fee: &Fee<CurrentNetwork>) -> StateRootRow {
+        (*fee.transition_id(), fee.inclusion_root().to_field().into(), fee.authorization().clone())
+    }
+
+    /// Returns the row of `fee`.
+    fn fee_row(fee: &Fee<CurrentNetwork>) -> FeeRow<CurrentNetwork> {
+        FeeRow(*fee.transition_id(), fee.inclusion_root(), fee.authorization().clone())
+    }
+
+    /// Returns the offset of the tag byte in the row of `fee`.
+    fn tag_offset(fee: &Fee<CurrentNetwork>) -> usize {
+        let (transition_id, state_root, _) = state_root_row(fee);
+        bincode::serialize(&(transition_id, state_root)).unwrap().len()
+    }
+
+    /// A row with a global state root has the encoding of the row tuple, with the tags `0`, `1` and `2`.
+    #[test]
+    fn test_row_with_state_root_is_the_tuple() {
+        let rng = &mut TestRng::default();
+
+        // The samples are a proof, a proof and a signature; the fee without an authorization has no sample.
+        let mut fees: Vec<_> = sample_fees(rng).into_iter().map(|(_, fee)| fee).collect();
+        let unauthorized =
+            Fee::from_unchecked(fees[1].transition().clone(), fees[1].inclusion_root(), FeeAuthorization::None);
+        fees.push(unauthorized);
+
+        let mut tags = Vec::with_capacity(fees.len());
+        for fee in fees {
+            assert!(!fee.inclusion_root().is_commitments());
+            let tuple_bytes = bincode::serialize(&state_root_row(&fee)).unwrap();
+            let row_bytes = bincode::serialize(&fee_row(&fee)).unwrap();
+            assert_eq!(tuple_bytes, row_bytes);
+            tags.push(row_bytes[tag_offset(&fee)]);
+
+            // Each type reads the bytes of the other.
+            assert!(fee_row(&fee) == bincode::deserialize::<FeeRow<CurrentNetwork>>(&tuple_bytes).unwrap());
+            assert!(state_root_row(&fee) == bincode::deserialize::<StateRootRow>(&row_bytes).unwrap());
+        }
+        assert_eq!(tags, [1, 1, 2, 0]);
+    }
+
+    /// A row with a record commitments root differs from the row with a global state root of the same field element
+    /// in the tag byte alone, which is `3`, `4` or `5`.
+    #[test]
+    fn test_row_with_commitments_root() {
+        let rng = &mut TestRng::default();
+
+        let mut fees: Vec<_> = sample_fees(rng).into_iter().map(|(_, fee)| fee).collect();
+        let unauthorized =
+            Fee::from_unchecked(fees[1].transition().clone(), fees[1].inclusion_root(), FeeAuthorization::None);
+        fees.push(unauthorized);
+
+        let mut tags = Vec::with_capacity(fees.len());
+        for fee in fees {
+            let state_bytes = bincode::serialize(&fee_row(&fee)).unwrap();
+            let commitments_fee = with_commitments_root(&fee);
+            let commitments_bytes = bincode::serialize(&fee_row(&commitments_fee)).unwrap();
+
+            let offset = tag_offset(&fee);
+            let mut expected = state_bytes.clone();
+            expected[offset] += 3;
+            assert_eq!(expected, commitments_bytes);
+            tags.push(commitments_bytes[offset]);
+
+            let candidate = bincode::deserialize::<FeeRow<CurrentNetwork>>(&commitments_bytes).unwrap();
+            assert!(fee_row(&commitments_fee) == candidate);
+            assert!(candidate.1.is_commitments());
+
+            // The row tuple does not read the tag.
+            assert!(bincode::deserialize::<StateRootRow>(&commitments_bytes).is_err());
+        }
+        assert_eq!(tags, [4, 4, 5, 3]);
+    }
+
+    /// A row with a tag above `5` is not a row.
+    #[test]
+    fn test_row_with_unknown_tag_fails() {
+        let rng = &mut TestRng::default();
+
+        for (_, fee) in sample_fees(rng) {
+            let offset = tag_offset(&fee);
+            let mut bytes = bincode::serialize(&fee_row(&fee)).unwrap();
+            for tag in 6..=u8::MAX {
+                bytes[offset] = tag;
+                assert!(bincode::deserialize::<FeeRow<CurrentNetwork>>(&bytes).is_err(), "tag {tag}");
+            }
+        }
+    }
+
+    /// A store reads the rows that the row tuple wrote, and writes rows that the row tuple reads.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_state_root_rows_are_the_tuple_rocksdb() {
+        use crate::helpers::rocksdb::{self, DataMap, Database, FeeDB, MapID, TransitionDB};
+        use std::sync::Arc;
+
+        const ID: u16 = <CurrentNetwork as Network>::ID;
+        type TupleMap = DataMap<<CurrentNetwork as Network>::TransactionID, StateRootRow>;
 
         let rng = &mut TestRng::default();
 
@@ -489,11 +728,24 @@ mod tests {
                 let transition_store = TransitionStore::<_, TransitionDB<_>>::open(storage_mode.clone()).unwrap();
                 FeeDB::open(transition_store).unwrap()
             };
-            insert_with_commitments_root_fails(&open(), transaction_id, &fee);
+            let open_tuple_map = || -> TupleMap {
+                rocksdb::RocksDB::open_map(ID, storage_mode.clone(), MapID::Fee(rocksdb::FeeMap::Fee)).unwrap()
+            };
 
-            // The same fee with its global state root is stored, and survives a reopen.
-            open().insert(transaction_id, &fee).unwrap();
-            assert_eq!(Some(fee), open().get_fee(&transaction_id).unwrap());
+            // The store reads a row that the row tuple wrote.
+            let fee_store = open();
+            fee_store.transition_store().insert(fee.transition()).unwrap();
+            open_tuple_map().insert(transaction_id, state_root_row(&fee)).unwrap();
+            assert_eq!(Some(fee.clone()), fee_store.get_fee(&transaction_id).unwrap());
+            assert_eq!(Some(*fee.id()), fee_store.get_fee_transition_id(&transaction_id).unwrap());
+
+            // The row tuple reads a row that the store wrote.
+            fee_store.remove(&transaction_id).unwrap();
+            assert_eq!(None, fee_store.get_fee(&transaction_id).unwrap());
+            fee_store.insert(transaction_id, &fee).unwrap();
+            drop(fee_store);
+            let candidate = open_tuple_map().get_confirmed(&transaction_id).unwrap().unwrap().into_owned();
+            assert!(state_root_row(&fee) == candidate);
         }
     }
 }

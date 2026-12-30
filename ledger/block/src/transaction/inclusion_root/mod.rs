@@ -40,6 +40,11 @@ impl<N: Network> InclusionRoot<N> {
     pub fn is_zero(&self) -> bool {
         self.to_field().is_zero()
     }
+
+    /// Returns `true` if the root is a record commitments root.
+    pub const fn is_commitments(&self) -> bool {
+        matches!(self, Self::Commitments(..))
+    }
 }
 
 impl<N: Network> InclusionRoot<N> {
@@ -163,6 +168,15 @@ mod tests {
         let field = Field::<CurrentNetwork>::rand(rng);
         assert!(!InclusionRoot::<CurrentNetwork>::State(field.into()).is_zero());
         assert!(!InclusionRoot::<CurrentNetwork>::Commitments(field.into()).is_zero());
+    }
+
+    #[test]
+    fn test_is_commitments() {
+        let rng = &mut TestRng::default();
+
+        let field = Field::<CurrentNetwork>::rand(rng);
+        assert!(!InclusionRoot::<CurrentNetwork>::State(field.into()).is_commitments());
+        assert!(InclusionRoot::<CurrentNetwork>::Commitments(field.into()).is_commitments());
     }
 
     #[test]
