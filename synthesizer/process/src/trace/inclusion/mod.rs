@@ -1741,9 +1741,14 @@ mod tests {
     }
 
     /// Returns the number of groups of variables that differ between two satisfied assignments of the circuit, where
-    /// two variables are in one group if a constraint mentions both. With two groups or more, the values of one group
+    /// two variables are in one group if a constraint binds both. With two groups or more, the values of one group
     /// can be exchanged between the assignments: every constraint then sees only values of one assignment, so the
     /// mixed assignment is satisfied too. A part of the circuit is then not bound to the rest.
+    ///
+    /// A constraint `A * B = C` does not bind a variable whose terms cancel. If no variable of `A` differs, the
+    /// constraint is `a * B - C = 0` for the value `a` of `A`: it is linear in the variables that differ, and a
+    /// variable with the coefficient zero has no effect on it. The same holds for `B`. The last selection of the walk
+    /// is such a constraint: with `is_global` set, the node of the local tree cancels in it.
     fn num_independent_parts(
         first: &InclusionV2Assignment<CurrentNetwork>,
         second: &InclusionV2Assignment<CurrentNetwork>,
@@ -1771,7 +1776,23 @@ mod tests {
         }
         let mut parents = (0..differs.len()).collect::<Vec<_>>();
         for ((a, b), c) in cs.a.iter().zip_eq(&cs.b).zip_eq(&cs.c) {
-            let mut variables = a.iter().chain(b).chain(c).map(|(_, index)| position(index)).filter(|i| differs[*i]);
+            let is_fixed = |row: &[(F, Index)]| row.iter().all(|(_, index)| !differs[position(index)]);
+            // The factors of the terms of `A` and of `B`, if the constraint is linear in the variables that differ.
+            let factors = match (is_fixed(a), is_fixed(b)) {
+                (true, _) => Some((F::zero(), evaluate(a, &public, &private))),
+                (_, true) => Some((evaluate(b, &public, &private), F::zero())),
+                _ => None,
+            };
+            let coefficient = |row: &[(F, Index)], i: usize| {
+                row.iter().filter(|(_, index)| position(index) == i).fold(F::zero(), |sum, (k, _)| sum + *k)
+            };
+            let cancels = |i: usize| {
+                factors.is_some_and(|(of_a, of_b)| {
+                    coefficient(a, i) * of_a + coefficient(b, i) * of_b == coefficient(c, i)
+                })
+            };
+            let mut variables =
+                a.iter().chain(b).chain(c).map(|(_, index)| position(index)).filter(|i| differs[*i] && !cancels(*i));
             if let Some(first) = variables.next() {
                 for variable in variables {
                     let (x, y) = (find(&mut parents, first), find(&mut parents, variable));
@@ -1829,11 +1850,14 @@ mod tests {
             ))
         };
         let (commitment, other_commitment) = (Field::rand(rng), Field::rand(rng));
-        // The node is the left child at some levels, and the right child at others.
-        let leaf_index = 0x0155_5555_5555;
-        let expected = sample(commitment, leaf_index)?;
-        assert_eq!(num_independent_parts(&expected, &sample(other_commitment, leaf_index)?)?, 1, "commitment");
-        assert_eq!(num_independent_parts(&expected, &sample(commitment, leaf_index ^ (1 << 41))?)?, 1, "leaf index");
+        // The two leaf indexes put the node on each side at each level.
+        for leaf_index in [0x0155_5555_5555, 0x02aa_aaaa_aaaa] {
+            let expected = sample(commitment, leaf_index)?;
+            let other = sample(other_commitment, leaf_index)?;
+            assert_eq!(num_independent_parts(&expected, &other)?, 1, "commitment at {leaf_index:#x}");
+            let other = sample(commitment, leaf_index ^ (1 << 41))?;
+            assert_eq!(num_independent_parts(&expected, &other)?, 1, "leaf index {leaf_index:#x}");
+        }
         let (global, local) = sample_global_and_local(rng)?;
         assert_eq!(num_independent_parts(&global, &local)?, 1, "is_global");
         Ok(())
@@ -1875,7 +1899,7 @@ mod tests {
         let is_global = private.iter().zip_eq(&other_private).position(|(value, other)| value != other).unwrap();
         assert!(private[is_global].is_one() && other_private[is_global].is_zero());
         assert!(is_enforced_boolean(&cs, Index::Private(is_global)), "is_global");
-        // The fifth public input is `is_record_leaf_index_reached`.
+        // `Public(0)` is the constant one, so `Public(4)` is the fourth input: `is_record_leaf_index_reached`.
         assert!(is_enforced_boolean(&cs, Index::Public(4)), "is_record_leaf_index_reached");
         Ok(())
     }
@@ -1888,7 +1912,10 @@ mod tests {
         let (assignment, _) = sample_global_v2("credits.aleo", "transfer_private", 9, 5, rng)?;
         let (cs, mut public, mut private) = constraint_system(&assignment)?;
         assert!(cs.is_satisfied(&public, &private));
-        for k in 32..46 {
+        // The modulus minus one has 47 zero low bits. At these positions, a decomposition into all bits of the field,
+        // with its check against the modulus, absorbs `2^k` in one bit. At a higher position the bit also changes the
+        // witnesses of that check, and a search over single bits shows nothing.
+        for k in 32..47 {
             let delta = F::from(1u64 << k);
             public[5] += delta;
             let unsatisfied = |public: &[F], private: &[F]| {
