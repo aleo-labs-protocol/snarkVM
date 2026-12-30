@@ -1158,8 +1158,8 @@ fn test_compare_split() {
     add_and_test_with_costs(&vm, &caller_private_key, Some(&[&static_inputs]), &[static_tx], rng);
 }
 
-// Note: `credits.aleo/upgrade` is a restricted function that cannot be called
-// externally, so we cannot create wrapper programs for it.
+// Note: `credits.aleo/upgrade` has no wrapper program here. A program that makes the call with `call.dynamic`
+// can be deployed, but the VM rejects an execution in which another program calls `credits.aleo/upgrade`.
 
 // =============================================================================
 // Staking Functions
