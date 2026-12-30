@@ -1797,12 +1797,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             .collect();
 
         // Abort duplicate, overspending, invalid, or disallowed transactions before verification.
-        let mut intent_ids = HashSet::new();
         for transaction in transactions.iter() {
-            if transaction.is_signed() && !intent_ids.insert(transaction.id()) {
-                aborted_transactions.push((*transaction, "Duplicate signed transaction ID".to_string()));
-                continue;
-            }
             match self.should_abort_transaction(
                 transaction,
                 &candidate_transaction_details,
