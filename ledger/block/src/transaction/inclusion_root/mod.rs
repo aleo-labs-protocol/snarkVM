@@ -19,7 +19,7 @@ use console::{
 };
 
 /// The root that an execution or a fee holds. Its inclusion proof proves the record inputs against this root.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InclusionRoot<N: Network> {
     /// A global state root.
     State(N::StateRoot),
@@ -115,6 +115,22 @@ mod tests {
         assert_ne!(state, commitments);
         assert_ne!(state, InclusionRoot::State(other_field.into()));
         assert_ne!(commitments, InclusionRoot::Commitments(other_field.into()));
+    }
+
+    /// A set of roots keeps two roots of different kinds apart, also when they hold the same field element.
+    #[test]
+    fn test_hash_set_covers_the_kind() {
+        let rng = &mut TestRng::default();
+
+        let field = Field::<CurrentNetwork>::rand(rng);
+        let state = InclusionRoot::<CurrentNetwork>::State(field.into());
+        let commitments = InclusionRoot::<CurrentNetwork>::Commitments(field.into());
+
+        let roots = std::collections::HashSet::from([state, commitments, state]);
+        assert_eq!(roots.len(), 2);
+        assert!(roots.contains(&state));
+        assert!(roots.contains(&commitments));
+        assert!(!std::collections::HashSet::from([state]).contains(&commitments));
     }
 
     /// A root displays as the root that it holds: `sr1…` for a global state root, `cr1…` for a record commitments
