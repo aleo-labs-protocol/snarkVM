@@ -23,10 +23,6 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 
     /// Returns the status of the roots in `transaction` under the next block's rules, see
     /// [`VM::transaction_roots_status`].
-    ///
-    /// Before inclusion V2, each root must be a global state root. Under V2, the execution and the fee each need a
-    /// record commitments root if they spend a record, and can carry either kind of root otherwise. The header of a
-    /// signed transaction carries a global state root at every height.
     pub fn transaction_roots_status(
         &self,
         transaction: &Transaction<N>,

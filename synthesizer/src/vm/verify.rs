@@ -48,12 +48,11 @@ macro_rules! ensure_is_unique {
     };
 }
 
-/// The answer of [`VM::transaction_roots_status`]: whether each root of a transaction is of a kind that the next
-/// block accepts for its execution or fee, and whether the block store knows it.
+/// The answer of [`VM::transaction_roots_status`], for the block after the latest block.
 ///
-/// The answer is for the block after the latest block, and the kind that a block accepts changes at
-/// `ConsensusVersion::V25`. A record commitments root that arrives one block before the first block that accepts it
-/// is [`Self::WrongKind`] then, and can be [`Self::Known`] one block later.
+/// The kind of root that a block accepts changes at `ConsensusVersion::V25`. A record commitments root that arrives
+/// one block before the first block that accepts it is [`Self::WrongKind`] then, and can be [`Self::Known`] one block
+/// later.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransactionRootsStatus {
     /// Each root is of an accepted kind, and the block store knows it.
@@ -1410,15 +1409,15 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             && self.contains_root(root).map_err(CommitmentsTreeError::into_anyhow)?)
     }
 
-    /// Returns the status of the roots in `transaction` under the next block's rules: the root of its execution and
-    /// the root of its fee, each on its own.
+    /// Returns the status of the roots in `transaction` under the next block's rules.
     ///
-    /// The kind of each root is checked before any lookup, see `Self::accepts_root_kind`. A root of the wrong kind
-    /// gives [`TransactionRootsStatus::WrongKind`], also if another root is unknown or its lookup fails. The lookup
-    /// then stops at the first root that the block store does not know.
+    /// Before inclusion V2, each root must be a global state root. Under V2, the execution and the fee each need a
+    /// record commitments root if they spend a record, and can carry either kind of root otherwise. The header of a
+    /// signed transaction carries a global state root at every height, which is never of the wrong kind.
     ///
-    /// The header of a signed transaction carries a global state root at every height, which is never of the wrong
-    /// kind.
+    /// The kind of each root is checked before any lookup. A root of the wrong kind gives
+    /// [`TransactionRootsStatus::WrongKind`], also if another root is unknown or its lookup fails. The lookup then
+    /// stops at the first root that the block store does not know.
     ///
     /// Fails with [`CommitmentsTreeError::Behind`] if it looks up a record commitments root while the record
     /// commitments tree is behind. Every other failure is a [`CommitmentsTreeError::Other`].
@@ -1426,32 +1425,24 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         &self,
         transaction: &Transaction<N>,
     ) -> Result<TransactionRootsStatus, CommitmentsTreeError<N>> {
-        if let Some(header) = transaction.intent_header() {
-            return match self.contains_root(&InclusionRoot::State(header.state_root))? {
-                true => Ok(TransactionRootsStatus::Known),
-                false => Ok(TransactionRootsStatus::Unknown),
-            };
-        }
         let inclusion_version =
             match InclusionVersion::is_v2_for_next_block::<N>(self.block_store().current_block_height())? {
                 true => InclusionVersion::V2 { upgrade_leaf_index: None },
                 false => InclusionVersion::V1,
             };
-        // The root of the execution and the root of the fee, each with whether its kind is accepted.
-        let execution = transaction.execution().map(|execution| {
-            let root = execution.inclusion_root();
-            (root, Self::accepts_root_kind(inclusion_version, &root, execution.transitions()))
-        });
-        let fee = transaction.fee_transition().map(|fee| {
-            let root = fee.inclusion_root();
-            (root, Self::accepts_root_kind(inclusion_version, &root, [fee.transition()]))
-        });
-        let roots = [execution, fee];
-        if roots.iter().flatten().any(|(_, accepts_kind)| !accepts_kind) {
+        // Check the kind of each root first. A signed transaction has neither an execution nor a fee transition.
+        if let Some(execution) = transaction.execution()
+            && !Self::accepts_root_kind(inclusion_version, &execution.inclusion_root(), execution.transitions())
+        {
             return Ok(TransactionRootsStatus::WrongKind);
         }
-        for (root, _) in roots.iter().flatten() {
-            if !self.contains_root(root)? {
+        if let Some(fee) = transaction.fee_transition()
+            && !Self::accepts_root_kind(inclusion_version, &fee.inclusion_root(), [fee.transition()])
+        {
+            return Ok(TransactionRootsStatus::WrongKind);
+        }
+        for root in transaction.inclusion_roots() {
+            if !self.contains_root(&root)? {
                 return Ok(TransactionRootsStatus::Unknown);
             }
         }
