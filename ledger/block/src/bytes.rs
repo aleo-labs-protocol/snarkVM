@@ -244,6 +244,76 @@ mod tests {
         )
     }
 
+    /// Checks the encodings of the executions and the fees of the shipped genesis block of `N`: the transaction IDs
+    /// are `expected_transaction_ids`, each execution and each fee holds a global state root, and its bytes are a
+    /// run of the shipped bytes that starts with the version byte `1`. If the genesis targets reject the block, as
+    /// under `dev-network`, it checks nothing.
+    fn check_shipped_genesis_executions_and_fees<N: Network>(expected_transaction_ids: &[&str]) -> Result<()> {
+        use crate::{Execution, Fee, InclusionRoot};
+
+        if !crate::test_helpers::has_shipped_genesis_targets::<N>() {
+            return Ok(());
+        }
+        let genesis_bytes = N::genesis_bytes();
+        let block = Block::<N>::read_le(genesis_bytes)?;
+
+        let transaction_ids: Vec<_> = block.transaction_ids().map(|id| id.to_string()).collect();
+        assert_eq!(transaction_ids, expected_transaction_ids);
+
+        // Returns `true` if `bytes` is a run of the shipped bytes.
+        let is_shipped = |bytes: &[u8]| genesis_bytes.windows(bytes.len()).any(|window| window == bytes);
+
+        for transaction in block.transactions().iter() {
+            let Some(execution) = transaction.execution() else { bail!("Expected an execution") };
+            let Some(fee) = transaction.fee_transition() else { bail!("Expected a fee") };
+
+            // The execution.
+            let InclusionRoot::State(state_root) = execution.inclusion_root() else {
+                bail!("Expected a global state root")
+            };
+            let bytes = execution.to_bytes_le()?;
+            assert_eq!(bytes[0], 1u8);
+            assert!(is_shipped(&bytes));
+            let value = serde_json::to_value(execution)?;
+            assert_eq!(value.get("global_state_root"), Some(&serde_json::Value::String(state_root.to_string())));
+            assert!(value.get("commitments_root").is_none());
+            assert_eq!(Execution::<N>::from_str(&execution.to_string())?.to_bytes_le()?, bytes);
+            assert_eq!(bincode::deserialize::<Execution<N>>(&bincode::serialize(execution)?)?.to_bytes_le()?, bytes);
+
+            // The fee.
+            let InclusionRoot::State(state_root) = fee.inclusion_root() else { bail!("Expected a global state root") };
+            let bytes = fee.to_bytes_le()?;
+            assert_eq!(bytes[0], 1u8);
+            assert!(is_shipped(&bytes));
+            let value = serde_json::to_value(&fee)?;
+            assert_eq!(value.get("global_state_root"), Some(&serde_json::Value::String(state_root.to_string())));
+            assert!(value.get("commitments_root").is_none());
+            assert_eq!(Fee::<N>::from_str(&fee.to_string())?.to_bytes_le()?, bytes);
+            assert_eq!(bincode::deserialize::<Fee<N>>(&bincode::serialize(&fee)?)?.to_bytes_le()?, bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_mainnet_genesis_executions_and_fees_are_pinned() -> Result<()> {
+        check_shipped_genesis_executions_and_fees::<console::network::MainnetV0>(&[
+            "at1uushc49p5ldhdqtkuw0gvfzrednnvzd55yrxkx5uqksjj5cqecpscgavk8",
+            "at1qceyjp93pl9tl03tndx267ndmsy467f42yef6777gv4eg7luwv8sqzlmkz",
+            "at1z2ng7vesgdja0yst9psgte8xph697c3qygjk622zpa57lk9epsgqfah9yj",
+            "at188y6vgzm2dhvy6pygcm4huy4rddaxaj5ls3fp4r9gx7vu3uxl5pqv4jdaw",
+        ])
+    }
+
+    #[test]
+    fn test_testnet_genesis_executions_and_fees_are_pinned() -> Result<()> {
+        check_shipped_genesis_executions_and_fees::<console::network::TestnetV0>(&[
+            "at13rluumel7k9cnpaulhj7lwcsc8ntqn7wkv509fye848atczwxgpqqh2p43",
+            "at18mlaen4hqwy5u80d4p5duvu66tdf8lz7etcr22ktttm5mh3kccqs3egnlw",
+            "at15rmcjh39qd8n0af03p3z2zrgppa9lvc9xj3hj8tg4wzsnh5vqqxshwakgg",
+            "at15x4tmqnpu3g3cuwes45u94l7pnypq2zpdagd5cdad3g4w5afguxs7kswl8",
+        ])
+    }
+
     #[test]
     fn test_bincode() -> Result<()> {
         // Load the genesis block.
