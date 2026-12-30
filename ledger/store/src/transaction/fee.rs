@@ -13,7 +13,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{row_tag, split_row_tag};
 use crate::{
     TransitionStorage,
     TransitionStore,
@@ -30,9 +29,8 @@ use core::marker::PhantomData;
 /// A row of the fee map: the ID of the fee transition, the inclusion root of the fee, and its authorization.
 ///
 /// The row is the transition ID, the field element of the root, a tag byte, and then the proof, or the signature
-/// and `tvk`, of the authorization. The tag is `3 * kind + variant`: `kind` is `0` for a global state root and `1`
-/// for a record commitments root, and `variant` is `0` for no authorization, `1` for a proof and `2` for a
-/// signature.
+/// and `tvk`, of the authorization. The tag is one of `fee_row_tag`, and gives the kind of the root and the
+/// variant of the authorization.
 ///
 /// A row with a global state root has the bincode encoding of `(N::TransitionID, N::StateRoot, FeeAuthorization<N>)`.
 /// A build that knows only that encoding fails on a tag above `2`, so the store stamps the storage version before
@@ -40,9 +38,23 @@ use core::marker::PhantomData;
 #[derive(Clone, PartialEq, Eq)]
 pub struct FeeRow<N: Network>(pub N::TransitionID, pub InclusionRoot<N>, pub FeeAuthorization<N>);
 
-impl<N: Network> FeeRow<N> {
-    /// The number of variants of a fee authorization, each of which has one tag for each kind of root.
-    const NUM_VARIANTS: u8 = 3;
+/// The tag bytes of the rows of the fee map.
+///
+/// The fee map stores these tags, so a tag keeps its value and its meaning. A new kind of root or a new variant of
+/// the authorization takes values that no tag has had.
+mod fee_row_tag {
+    /// A global state root and no authorization.
+    pub(super) const STATE_ROOT: u8 = 0;
+    /// A global state root and a proof.
+    pub(super) const STATE_ROOT_WITH_PROOF: u8 = 1;
+    /// A global state root and a signature.
+    pub(super) const STATE_ROOT_WITH_SIGNATURE: u8 = 2;
+    /// A record commitments root and no authorization.
+    pub(super) const COMMITMENTS_ROOT: u8 = 3;
+    /// A record commitments root and a proof.
+    pub(super) const COMMITMENTS_ROOT_WITH_PROOF: u8 = 4;
+    /// A record commitments root and a signature.
+    pub(super) const COMMITMENTS_ROOT_WITH_SIGNATURE: u8 = 5;
 }
 
 impl<N: Network> Serialize for FeeRow<N> {
@@ -50,13 +62,22 @@ impl<N: Network> Serialize for FeeRow<N> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let Self(transition_id, inclusion_root, authorization) = self;
         let root = N::StateRoot::from(inclusion_root.to_field());
-        let tag = |variant| row_tag(inclusion_root, Self::NUM_VARIANTS, variant);
+        let tag = match (inclusion_root, authorization) {
+            (InclusionRoot::State(..), FeeAuthorization::None) => fee_row_tag::STATE_ROOT,
+            (InclusionRoot::State(..), FeeAuthorization::Proof(..)) => fee_row_tag::STATE_ROOT_WITH_PROOF,
+            (InclusionRoot::State(..), FeeAuthorization::Signature(..)) => fee_row_tag::STATE_ROOT_WITH_SIGNATURE,
+            (InclusionRoot::Commitments(..), FeeAuthorization::None) => fee_row_tag::COMMITMENTS_ROOT,
+            (InclusionRoot::Commitments(..), FeeAuthorization::Proof(..)) => fee_row_tag::COMMITMENTS_ROOT_WITH_PROOF,
+            (InclusionRoot::Commitments(..), FeeAuthorization::Signature(..)) => {
+                fee_row_tag::COMMITMENTS_ROOT_WITH_SIGNATURE
+            }
+        };
         match authorization {
-            FeeAuthorization::None => (transition_id, root, tag(0)).serialize(serializer),
-            FeeAuthorization::Proof(proof) => (transition_id, root, tag(1), proof).serialize(serializer),
+            FeeAuthorization::None => (transition_id, root, tag).serialize(serializer),
+            FeeAuthorization::Proof(proof) => (transition_id, root, tag, proof).serialize(serializer),
             FeeAuthorization::Signature(signature) => {
                 let (signature, tvk) = signature.as_ref();
-                (transition_id, root, tag(2), signature, tvk).serialize(serializer)
+                (transition_id, root, tag, signature, tvk).serialize(serializer)
             }
         }
     }
@@ -80,17 +101,30 @@ impl<'de, N: Network> Deserialize<'de> for FeeRow<N> {
                 let root: N::StateRoot =
                     seq.next_element()?.ok_or_else(|| de::Error::custom("Missing fee inclusion root"))?;
                 let tag: u8 = seq.next_element()?.ok_or_else(|| de::Error::custom("Missing fee row tag"))?;
-                let (inclusion_root, variant) = split_row_tag(tag, FeeRow::<N>::NUM_VARIANTS, *root)
-                    .ok_or_else(|| de::Error::custom(format!("Invalid fee row tag '{tag}'")))?;
-                let authorization = match variant {
-                    0 => FeeAuthorization::None,
-                    1 => FeeAuthorization::Proof(
-                        seq.next_element()?.ok_or_else(|| de::Error::custom("Missing fee proof"))?,
-                    ),
-                    _ => FeeAuthorization::new_signature(
-                        seq.next_element()?.ok_or_else(|| de::Error::custom("Missing fee signature"))?,
-                        seq.next_element()?.ok_or_else(|| de::Error::custom("Missing fee tvk"))?,
-                    ),
+                let invalid_tag = || de::Error::custom(format!("Invalid fee row tag '{tag}'"));
+                let inclusion_root = match tag {
+                    fee_row_tag::STATE_ROOT
+                    | fee_row_tag::STATE_ROOT_WITH_PROOF
+                    | fee_row_tag::STATE_ROOT_WITH_SIGNATURE => InclusionRoot::State(root),
+                    fee_row_tag::COMMITMENTS_ROOT
+                    | fee_row_tag::COMMITMENTS_ROOT_WITH_PROOF
+                    | fee_row_tag::COMMITMENTS_ROOT_WITH_SIGNATURE => InclusionRoot::Commitments((*root).into()),
+                    _ => return Err(invalid_tag()),
+                };
+                let authorization = match tag {
+                    fee_row_tag::STATE_ROOT | fee_row_tag::COMMITMENTS_ROOT => FeeAuthorization::None,
+                    fee_row_tag::STATE_ROOT_WITH_PROOF | fee_row_tag::COMMITMENTS_ROOT_WITH_PROOF => {
+                        FeeAuthorization::Proof(
+                            seq.next_element()?.ok_or_else(|| de::Error::custom("Missing fee proof"))?,
+                        )
+                    }
+                    fee_row_tag::STATE_ROOT_WITH_SIGNATURE | fee_row_tag::COMMITMENTS_ROOT_WITH_SIGNATURE => {
+                        FeeAuthorization::new_signature(
+                            seq.next_element()?.ok_or_else(|| de::Error::custom("Missing fee signature"))?,
+                            seq.next_element()?.ok_or_else(|| de::Error::custom("Missing fee tvk"))?,
+                        )
+                    }
+                    _ => return Err(invalid_tag()),
                 };
                 Ok(FeeRow(transition_id, inclusion_root, authorization))
             }
