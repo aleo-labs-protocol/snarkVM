@@ -1388,7 +1388,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             InclusionRoot::Commitments(root) => {
                 return match inclusion_version {
                     InclusionVersion::V0 | InclusionVersion::V1 => Ok(false),
-                    InclusionVersion::V2 { .. } => self.block_store().contains_commitments_root(root),
+                    InclusionVersion::V2 { .. } => {
+                        self.block_store().contains_commitments_root(root).map_err(CommitmentsTreeError::into_anyhow)
+                    }
                 };
             }
         };
