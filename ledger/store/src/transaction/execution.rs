@@ -13,7 +13,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{row_tag, split_row_tag};
 use crate::{
     FeeStorage,
     FeeStore,
@@ -32,8 +31,8 @@ use std::borrow::Cow;
 
 /// A row of the inclusion map: the inclusion root of an execution, and its proof.
 ///
-/// The row is the field element of the root, a tag byte, and then the proof if there is one. The tag is
-/// `2 * kind + has_proof`: `kind` is `0` for a global state root and `1` for a record commitments root.
+/// The row is the field element of the root, a tag byte, and then the proof if there is one. The tag is one of
+/// `inclusion_row_tag`, and gives the kind of the root and whether a proof follows.
 ///
 /// A row with a global state root has the bincode encoding of `(N::StateRoot, Option<Proof<N>>)`. A build that
 /// knows only that encoding fails on a tag above `1`, so the store stamps the storage version before it holds a
@@ -41,9 +40,19 @@ use std::borrow::Cow;
 #[derive(Clone, PartialEq, Eq)]
 pub struct InclusionRow<N: Network>(pub InclusionRoot<N>, pub Option<Proof<N>>);
 
-impl<N: Network> InclusionRow<N> {
-    /// The number of tags of each kind of root: one without a proof, and one with a proof.
-    const NUM_VARIANTS: u8 = 2;
+/// The tag bytes of the rows of the inclusion map.
+///
+/// The inclusion map stores these tags, so a tag keeps its value and its meaning. A new kind of root takes values
+/// that no tag has had.
+mod inclusion_row_tag {
+    /// A global state root and no proof.
+    pub(super) const STATE_ROOT: u8 = 0;
+    /// A global state root and a proof.
+    pub(super) const STATE_ROOT_WITH_PROOF: u8 = 1;
+    /// A record commitments root and no proof.
+    pub(super) const COMMITMENTS_ROOT: u8 = 2;
+    /// A record commitments root and a proof.
+    pub(super) const COMMITMENTS_ROOT_WITH_PROOF: u8 = 3;
 }
 
 impl<N: Network> Serialize for InclusionRow<N> {
@@ -51,10 +60,15 @@ impl<N: Network> Serialize for InclusionRow<N> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let Self(inclusion_root, proof) = self;
         let root = N::StateRoot::from(inclusion_root.to_field());
-        let tag = |variant| row_tag(inclusion_root, Self::NUM_VARIANTS, variant);
+        let tag = match (inclusion_root, proof) {
+            (InclusionRoot::State(..), None) => inclusion_row_tag::STATE_ROOT,
+            (InclusionRoot::State(..), Some(..)) => inclusion_row_tag::STATE_ROOT_WITH_PROOF,
+            (InclusionRoot::Commitments(..), None) => inclusion_row_tag::COMMITMENTS_ROOT,
+            (InclusionRoot::Commitments(..), Some(..)) => inclusion_row_tag::COMMITMENTS_ROOT_WITH_PROOF,
+        };
         match proof {
-            None => (root, tag(0)).serialize(serializer),
-            Some(proof) => (root, tag(1), proof).serialize(serializer),
+            None => (root, tag).serialize(serializer),
+            Some(proof) => (root, tag, proof).serialize(serializer),
         }
     }
 }
@@ -75,11 +89,22 @@ impl<'de, N: Network> Deserialize<'de> for InclusionRow<N> {
                 let root: N::StateRoot =
                     seq.next_element()?.ok_or_else(|| de::Error::custom("Missing execution inclusion root"))?;
                 let tag: u8 = seq.next_element()?.ok_or_else(|| de::Error::custom("Missing inclusion row tag"))?;
-                let (inclusion_root, variant) = split_row_tag(tag, InclusionRow::<N>::NUM_VARIANTS, *root)
-                    .ok_or_else(|| de::Error::custom(format!("Invalid inclusion row tag '{tag}'")))?;
-                let proof = match variant {
-                    0 => None,
-                    _ => Some(seq.next_element()?.ok_or_else(|| de::Error::custom("Missing execution proof"))?),
+                let invalid_tag = || de::Error::custom(format!("Invalid inclusion row tag '{tag}'"));
+                let inclusion_root = match tag {
+                    inclusion_row_tag::STATE_ROOT | inclusion_row_tag::STATE_ROOT_WITH_PROOF => {
+                        InclusionRoot::State(root)
+                    }
+                    inclusion_row_tag::COMMITMENTS_ROOT | inclusion_row_tag::COMMITMENTS_ROOT_WITH_PROOF => {
+                        InclusionRoot::Commitments((*root).into())
+                    }
+                    _ => return Err(invalid_tag()),
+                };
+                let proof = match tag {
+                    inclusion_row_tag::STATE_ROOT | inclusion_row_tag::COMMITMENTS_ROOT => None,
+                    inclusion_row_tag::STATE_ROOT_WITH_PROOF | inclusion_row_tag::COMMITMENTS_ROOT_WITH_PROOF => {
+                        Some(seq.next_element()?.ok_or_else(|| de::Error::custom("Missing execution proof"))?)
+                    }
+                    _ => return Err(invalid_tag()),
                 };
                 Ok(InclusionRow(inclusion_root, proof))
             }
