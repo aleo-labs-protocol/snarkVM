@@ -406,8 +406,6 @@ pub trait Network:
     /// Returns the consensus version which is active at the given height.
     #[allow(non_snake_case)]
     fn CONSENSUS_VERSION(seek_height: u32) -> anyhow::Result<ConsensusVersion> {
-        // The maximum height denotes an unscheduled upgrade, even at the end of the height range.
-        let seek_height = seek_height.min(u32::MAX - 1);
         match Self::CONSENSUS_VERSION_HEIGHTS().binary_search_by(|(_, height)| height.cmp(&seek_height)) {
             // If a consensus version was found at this height, return it.
             Ok(index) => Ok(Self::CONSENSUS_VERSION_HEIGHTS()[index].0),
