@@ -62,7 +62,7 @@ impl<N: Network> Serialize for FeeAuthorization<N> {
     /// Serializes the authorization into string or bytes.
     ///
     /// The byte encoding of the `None` and `Proof` kinds equals that of an `Option<Proof<N>>`: a variant byte,
-    /// then the proof. The fee store wrote that type before the signature kind existed, and reads both.
+    /// then the proof. A row of the fee map with a global state root ends with this byte encoding.
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match serializer.is_human_readable() {
             true => {

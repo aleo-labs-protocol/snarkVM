@@ -309,12 +309,10 @@ mod tests {
     fn test_only_a_commitments_root_stamps_v3() {
         use crate::{
             ExecutionStorage,
-            FeeStorage,
             FeeStore,
             TransitionStore,
             helpers::rocksdb::{ExecutionDB, FeeDB, TransitionDB},
         };
-        use snarkvm_ledger_block::{Execution, Fee, InclusionRoot, Transaction};
         type CurrentNetwork = console::network::MainnetV0;
         const ID: u16 = <CurrentNetwork as console::network::Network>::ID;
 
@@ -323,55 +321,14 @@ mod tests {
         // The ID of a transaction does not cover its roots, so the record commitments roots go into another
         // transaction.
         let other = snarkvm_ledger_test_helpers::sample_execution_transaction_with_fee(true, rng, 1);
-        let Transaction::Execute(_, _, execution, Some(fee)) = &other else {
-            unreachable!("Invalid transaction type - expected an execution with a fee")
+        let with_commitments_root = |in_execution, in_fee| {
+            snarkvm_ledger_test_helpers::execution_transaction_with_commitments_root(&other, in_execution, in_fee)
         };
-        let commitments_root = |root: InclusionRoot<CurrentNetwork>| InclusionRoot::Commitments(root.to_field().into());
-        let commitments_fee = Fee::from_unchecked(
-            fee.transition().clone(),
-            commitments_root(fee.inclusion_root()),
-            fee.authorization().clone(),
-        );
-        let commitments_execution = Execution::from(
-            execution.transitions().cloned(),
-            commitments_root(execution.inclusion_root()),
-            execution.proof().cloned(),
-        )
-        .unwrap();
-        let in_fee = Transaction::from_execution((**execution).clone(), Some(commitments_fee.clone())).unwrap();
-        let in_execution = Transaction::from_execution(commitments_execution, Some(fee.clone())).unwrap();
         assert_ne!(with_state_roots.id(), other.id());
 
-        // The fee store.
-        {
-            let storage = StorageMode::new_test(Some(std::sync::Arc::new(tempfile::tempdir().unwrap())));
-            let open = || {
-                let transition_store =
-                    TransitionStore::<CurrentNetwork, TransitionDB<_>>::open(storage.clone()).unwrap();
-                FeeDB::open(transition_store).unwrap()
-            };
-            let version = || raw_version(&RocksDB::open(ID, storage.clone()).unwrap(), ID);
-            let Transaction::Execute(_, _, _, Some(state_fee)) = &with_state_roots else {
-                unreachable!("Invalid transaction type - expected an execution with a fee")
-            };
-
-            let fee_store = open();
-            fee_store.insert(with_state_roots.id(), state_fee).unwrap();
-            assert_eq!(version(), 0u32.to_le_bytes());
-
-            fee_store.insert(in_fee.id(), &commitments_fee).unwrap();
-            assert_eq!(version(), 3u32.to_le_bytes());
-            drop(fee_store);
-
-            // The stamped store opens again, and holds both fees.
-            let fee_store = open();
-            assert_eq!(version(), 3u32.to_le_bytes());
-            assert_eq!(fee_store.get_fee(&with_state_roots.id()).unwrap().as_ref(), Some(state_fee));
-            assert_eq!(fee_store.get_fee(&in_fee.id()).unwrap(), Some(commitments_fee));
-        }
-
-        // The execution store, for a record commitments root in the fee and for one in the execution.
-        for with_commitments_root in [in_fee, in_execution] {
+        // The fee store stamps the database for the root in the fee, and the execution store for the root in the
+        // execution.
+        for with_commitments_root in [with_commitments_root(false, true), with_commitments_root(true, false)] {
             let storage = StorageMode::new_test(Some(std::sync::Arc::new(tempfile::tempdir().unwrap())));
             let open = || {
                 let transition_store =

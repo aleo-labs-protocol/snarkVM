@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::{row_tag, split_row_tag};
 use crate::{
     FeeStorage,
     FeeStore,
@@ -20,7 +21,7 @@ use crate::{
     atomic_batch_scope,
     helpers::{Map, MapRead},
 };
-use console::{network::prelude::*, prelude::ser::SerializeTuple};
+use console::network::prelude::*;
 use snarkvm_ledger_block::{Execution, InclusionRoot, Transaction, Transition};
 use snarkvm_synthesizer_snark::Proof;
 use snarkvm_utilities::StorageMode;
@@ -49,13 +50,12 @@ impl<N: Network> Serialize for InclusionRow<N> {
     /// Serializes the row as a tuple without a length.
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let Self(inclusion_root, proof) = self;
-        let mut row = serializer.serialize_tuple(2 + proof.is_some() as usize)?;
-        row.serialize_element(&N::StateRoot::from(inclusion_root.to_field()))?;
-        row.serialize_element(&(super::fee::root_kind(inclusion_root) * Self::NUM_VARIANTS + proof.is_some() as u8))?;
-        if let Some(proof) = proof {
-            row.serialize_element(proof)?;
+        let root = N::StateRoot::from(inclusion_root.to_field());
+        let tag = |variant| row_tag(inclusion_root, Self::NUM_VARIANTS, variant);
+        match proof {
+            None => (root, tag(0)).serialize(serializer),
+            Some(proof) => (root, tag(1), proof).serialize(serializer),
         }
-        row.end()
     }
 }
 
@@ -75,9 +75,9 @@ impl<'de, N: Network> Deserialize<'de> for InclusionRow<N> {
                 let root: N::StateRoot =
                     seq.next_element()?.ok_or_else(|| de::Error::custom("Missing execution inclusion root"))?;
                 let tag: u8 = seq.next_element()?.ok_or_else(|| de::Error::custom("Missing inclusion row tag"))?;
-                let inclusion_root = super::fee::root_of_kind(tag / InclusionRow::<N>::NUM_VARIANTS, *root)
+                let (inclusion_root, variant) = split_row_tag(tag, InclusionRow::<N>::NUM_VARIANTS, *root)
                     .ok_or_else(|| de::Error::custom(format!("Invalid inclusion row tag '{tag}'")))?;
-                let proof = match tag % InclusionRow::<N>::NUM_VARIANTS {
+                let proof = match variant {
                     0 => None,
                     _ => Some(seq.next_element()?.ok_or_else(|| de::Error::custom("Missing execution proof"))?),
                 };
@@ -581,32 +581,12 @@ mod tests {
         find_transaction_id(transaction).unwrap();
     }
 
-    /// Returns `transaction` with a record commitments root in its execution or in its fee, in place of the global
-    /// state root with the same field element.
-    fn with_commitments_root(
-        transaction: &Transaction<CurrentNetwork>,
-        in_execution: bool,
-    ) -> Result<Transaction<CurrentNetwork>> {
-        let Transaction::Execute(_, _, execution, Some(fee)) = transaction else {
-            bail!("Expected an execution with a fee")
-        };
-        let commitments = |root: InclusionRoot<CurrentNetwork>| InclusionRoot::Commitments(root.to_field().into());
-        let (execution_root, fee_root) = match in_execution {
-            true => (commitments(execution.inclusion_root()), fee.inclusion_root()),
-            false => (execution.inclusion_root(), commitments(fee.inclusion_root())),
-        };
-        let execution = Execution::from(execution.transitions().cloned(), execution_root, execution.proof().cloned())?;
-        let fee = snarkvm_ledger_block::Fee::from(fee.transition().clone(), fee_root, fee.authorization().clone())?;
-        Transaction::from_execution(execution, Some(fee))
-    }
-
     /// Returns `transaction`, and `transaction` with a record commitments root in its execution, in its fee, and in
     /// both.
-    fn with_each_root_kind(transaction: &Transaction<CurrentNetwork>) -> Result<Vec<Transaction<CurrentNetwork>>> {
-        let in_execution = with_commitments_root(transaction, true)?;
-        let in_fee = with_commitments_root(transaction, false)?;
-        let in_both = with_commitments_root(&in_execution, false)?;
-        Ok(vec![transaction.clone(), in_execution, in_fee, in_both])
+    fn with_each_root_kind(transaction: &Transaction<CurrentNetwork>) -> [Transaction<CurrentNetwork>; 4] {
+        [(false, false), (true, false), (false, true), (true, true)].map(|(in_execution, in_fee)| {
+            snarkvm_ledger_test_helpers::execution_transaction_with_commitments_root(transaction, in_execution, in_fee)
+        })
     }
 
     /// Checks that `open` returns a store that holds `transaction` after an insert and does not after a removal. Each
@@ -652,7 +632,7 @@ mod tests {
         for is_fee_private in [true, false] {
             let transaction =
                 snarkvm_ledger_test_helpers::sample_execution_transaction_with_fee(is_fee_private, rng, 0);
-            for transaction in with_each_root_kind(&transaction)? {
+            for transaction in with_each_root_kind(&transaction) {
                 let transition_store = TransitionStore::open(StorageMode::Test(None))?;
                 let execution_store = ExecutionMemory::open(FeeStore::open(transition_store)?)?;
                 insert_get_remove_with(|| Ok(execution_store.clone()), &transaction)?;
@@ -674,7 +654,7 @@ mod tests {
         for is_fee_private in [true, false] {
             let transaction =
                 snarkvm_ledger_test_helpers::sample_execution_transaction_with_fee(is_fee_private, rng, 0);
-            for transaction in with_each_root_kind(&transaction)? {
+            for transaction in with_each_root_kind(&transaction) {
                 let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir()?)));
                 let open = || -> Result<ExecutionDB<CurrentNetwork>> {
                     let transition_store = TransitionStore::<_, TransitionDB<_>>::open(storage_mode.clone())?;
@@ -686,7 +666,7 @@ mod tests {
         Ok(())
     }
 
-    /// The row tuple that the inclusion map held before a row held the kind of the root.
+    /// The tuple whose encoding a row with a global state root has.
     type StateRootRow = (<CurrentNetwork as Network>::StateRoot, Option<Proof<CurrentNetwork>>);
 
     /// Returns the execution of `transaction`, with and without its proof.

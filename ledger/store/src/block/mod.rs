@@ -2811,7 +2811,7 @@ pub(crate) mod test_chain {
     use super::*;
     use crate::test_helpers::CurrentNetwork;
     use console::account::PrivateKey;
-    use snarkvm_ledger_block::{Execution, InclusionRoot, Metadata};
+    use snarkvm_ledger_block::Metadata;
 
     /// Samples a chain of `num_blocks` blocks with beacon authorities and mock headers.
     pub(crate) fn sample_block_chain(num_blocks: u32, rng: &mut TestRng) -> Vec<Block<CurrentNetwork>> {
@@ -2900,10 +2900,7 @@ pub(crate) mod test_chain {
     /// field element.
     pub(crate) fn with_commitments_root(rejected: &Rejected<CurrentNetwork>) -> Rejected<CurrentNetwork> {
         let execution = rejected.execution().unwrap();
-        let commitments_root = InclusionRoot::Commitments(execution.inclusion_root().to_field().into());
-        Rejected::new_execution(
-            Execution::from(execution.transitions().cloned(), commitments_root, execution.proof().cloned()).unwrap(),
-        )
+        Rejected::new_execution(snarkvm_ledger_test_helpers::execution_with_commitments_root(execution))
     }
 }
 
