@@ -2332,15 +2332,32 @@ finalize verify:
         let (public_fee, private_fee) = (sample_fee_public_hardcoded(rng), sample_fee_private_hardcoded(rng));
         assert!(!spends_record([public_fee.transition()]));
         assert!(spends_record([private_fee.transition()]));
+        // The transition of the private fee, as a transition of a program other than `credits.aleo`.
+        let transition = private_fee.transition();
+        let of_other_program = Transition::new(
+            ProgramID::from_str("testing.aleo").unwrap(),
+            *transition.function_name(),
+            transition.inputs().to_vec(),
+            transition.outputs().to_vec(),
+            *transition.tpk(),
+            *transition.tcm(),
+            *transition.scm(),
+        )
+        .unwrap();
 
         let root = Field::<CurrentNetwork>::rand(rng);
         let (state, commitments) = (InclusionRoot::State(root.into()), InclusionRoot::Commitments(root.into()));
         let accepts = |inclusion_version, root: InclusionRoot<CurrentNetwork>| {
             let without_record = CurrentVM::accepts_root_kind(inclusion_version, &root, [public_fee.transition()]);
             let with_record = CurrentVM::accepts_root_kind(inclusion_version, &root, [private_fee.transition()]);
-            // The record input of a later transition counts too.
-            let transitions = [public_fee.transition(), private_fee.transition()];
-            assert_eq!(CurrentVM::accepts_root_kind(inclusion_version, &root, transitions), with_record);
+            // A record input counts in any transition, and for any program.
+            for transitions in [
+                vec![public_fee.transition(), private_fee.transition()],
+                vec![private_fee.transition(), public_fee.transition()],
+                vec![&of_other_program],
+            ] {
+                assert_eq!(CurrentVM::accepts_root_kind(inclusion_version, &root, transitions), with_record);
+            }
             (without_record, with_record)
         };
         for inclusion_version in [InclusionVersion::V0, InclusionVersion::V1] {
