@@ -44,10 +44,11 @@ pub enum StorageVersion {
     /// write history ranges into the block metadata map.
     V2 = 2,
     /// The fee map may hold a fee that a signature authorizes, and the transaction maps may hold a
-    /// built-in transaction or a signed execution. A database is stamped `V3` before it stores the
-    /// first of any of them. Older builds read the authorization of a fee as an optional proof, and
-    /// would fail on a signature. They do not know the type of a built-in transaction or of a
-    /// signed execution.
+    /// built-in transaction or a signed execution. The fee map and the inclusion map may hold a
+    /// record commitments root. A database is stamped `V3` before it stores the first of any of
+    /// them. Older builds read the authorization of a fee as an optional proof, and would fail on a
+    /// signature. They do not know the type of a built-in transaction or of a signed execution.
+    /// They read the tag of a row with a record commitments root as an unknown variant.
     V3 = 3,
 }
 
@@ -299,6 +300,101 @@ mod tests {
         assert_eq!(version(), 3u32.to_le_bytes());
         assert_eq!(fee_store.get_fee(&proof_id).unwrap(), Some(proof_fee));
         assert_eq!(fee_store.get_fee(&signed_id).unwrap(), Some(signed_fee));
+    }
+
+    /// Ensures a fee store and an execution store are stamped `V3` when they first store a record commitments root,
+    /// and not when they store a global state root.
+    #[test]
+    fn test_only_a_commitments_root_stamps_v3() {
+        use crate::{
+            ExecutionStorage,
+            FeeStorage,
+            FeeStore,
+            TransitionStore,
+            helpers::rocksdb::{ExecutionDB, FeeDB, TransitionDB},
+        };
+        use snarkvm_ledger_block::{Execution, Fee, InclusionRoot, Transaction};
+        type CurrentNetwork = console::network::MainnetV0;
+        const ID: u16 = <CurrentNetwork as console::network::Network>::ID;
+
+        let rng = &mut console::prelude::TestRng::default();
+        let with_state_roots = snarkvm_ledger_test_helpers::sample_execution_transaction_with_fee(false, rng, 0);
+        // The ID of a transaction does not cover its roots, so the record commitments roots go into another
+        // transaction.
+        let other = snarkvm_ledger_test_helpers::sample_execution_transaction_with_fee(true, rng, 1);
+        let Transaction::Execute(_, _, execution, Some(fee)) = &other else {
+            unreachable!("Invalid transaction type - expected an execution with a fee")
+        };
+        let commitments_root = |root: InclusionRoot<CurrentNetwork>| InclusionRoot::Commitments(root.to_field().into());
+        let commitments_fee = Fee::from_unchecked(
+            fee.transition().clone(),
+            commitments_root(fee.inclusion_root()),
+            fee.authorization().clone(),
+        );
+        let commitments_execution = Execution::from(
+            execution.transitions().cloned(),
+            commitments_root(execution.inclusion_root()),
+            execution.proof().cloned(),
+        )
+        .unwrap();
+        let in_fee = Transaction::from_execution((**execution).clone(), Some(commitments_fee.clone())).unwrap();
+        let in_execution = Transaction::from_execution(commitments_execution, Some(fee.clone())).unwrap();
+        assert_ne!(with_state_roots.id(), other.id());
+
+        // The fee store.
+        {
+            let storage = StorageMode::new_test(Some(std::sync::Arc::new(tempfile::tempdir().unwrap())));
+            let open = || {
+                let transition_store =
+                    TransitionStore::<CurrentNetwork, TransitionDB<_>>::open(storage.clone()).unwrap();
+                FeeDB::open(transition_store).unwrap()
+            };
+            let version = || raw_version(&RocksDB::open(ID, storage.clone()).unwrap(), ID);
+            let Transaction::Execute(_, _, _, Some(state_fee)) = &with_state_roots else {
+                unreachable!("Invalid transaction type - expected an execution with a fee")
+            };
+
+            let fee_store = open();
+            fee_store.insert(with_state_roots.id(), state_fee).unwrap();
+            assert_eq!(version(), 0u32.to_le_bytes());
+
+            fee_store.insert(in_fee.id(), &commitments_fee).unwrap();
+            assert_eq!(version(), 3u32.to_le_bytes());
+            drop(fee_store);
+
+            // The stamped store opens again, and holds both fees.
+            let fee_store = open();
+            assert_eq!(version(), 3u32.to_le_bytes());
+            assert_eq!(fee_store.get_fee(&with_state_roots.id()).unwrap().as_ref(), Some(state_fee));
+            assert_eq!(fee_store.get_fee(&in_fee.id()).unwrap(), Some(commitments_fee));
+        }
+
+        // The execution store, for a record commitments root in the fee and for one in the execution.
+        for with_commitments_root in [in_fee, in_execution] {
+            let storage = StorageMode::new_test(Some(std::sync::Arc::new(tempfile::tempdir().unwrap())));
+            let open = || {
+                let transition_store =
+                    TransitionStore::<CurrentNetwork, TransitionDB<_>>::open(storage.clone()).unwrap();
+                ExecutionDB::open(FeeStore::<_, FeeDB<_>>::open(transition_store).unwrap()).unwrap()
+            };
+            let version = || raw_version(&RocksDB::open(ID, storage.clone()).unwrap(), ID);
+
+            let execution_store = open();
+            execution_store.insert(&with_state_roots).unwrap();
+            assert_eq!(version(), 0u32.to_le_bytes());
+
+            execution_store.insert(&with_commitments_root).unwrap();
+            assert_eq!(version(), 3u32.to_le_bytes());
+            drop(execution_store);
+
+            // The stamped store opens again, and holds both transactions.
+            let execution_store = open();
+            assert_eq!(version(), 3u32.to_le_bytes());
+            let candidate = execution_store.get_transaction(&with_state_roots.id()).unwrap();
+            assert_eq!(candidate.as_ref(), Some(&with_state_roots));
+            let candidate = execution_store.get_transaction(&with_commitments_root.id()).unwrap();
+            assert_eq!(candidate, Some(with_commitments_root));
+        }
     }
 
     /// Ensures a transaction store is stamped `V3` when it first stores a built-in transaction.

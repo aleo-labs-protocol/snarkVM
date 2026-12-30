@@ -20,7 +20,7 @@ use crate::{
     atomic_batch_scope,
     helpers::{Map, MapRead},
 };
-use console::network::prelude::*;
+use console::{network::prelude::*, prelude::ser::SerializeTuple};
 use snarkvm_ledger_block::{Execution, InclusionRoot, Transaction, Transition};
 use snarkvm_synthesizer_snark::Proof;
 use snarkvm_utilities::StorageMode;
@@ -28,6 +28,66 @@ use snarkvm_utilities::StorageMode;
 use anyhow::Result;
 use core::marker::PhantomData;
 use std::borrow::Cow;
+
+/// A row of the inclusion map: the inclusion root of an execution, and its proof.
+///
+/// The row is the field element of the root, a tag byte, and then the proof if there is one. The tag is
+/// `2 * kind + has_proof`: `kind` is `0` for a global state root and `1` for a record commitments root.
+///
+/// A row with a global state root has the bincode encoding of `(N::StateRoot, Option<Proof<N>>)`. A build that
+/// knows only that encoding fails on a tag above `1`, so the store stamps the storage version before it holds a
+/// record commitments root: see [`ExecutionStorage::allow_commitments_roots`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct InclusionRow<N: Network>(pub InclusionRoot<N>, pub Option<Proof<N>>);
+
+impl<N: Network> InclusionRow<N> {
+    /// The number of tags of each kind of root: one without a proof, and one with a proof.
+    const NUM_VARIANTS: u8 = 2;
+}
+
+impl<N: Network> Serialize for InclusionRow<N> {
+    /// Serializes the row as a tuple without a length.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self(inclusion_root, proof) = self;
+        let mut row = serializer.serialize_tuple(2 + proof.is_some() as usize)?;
+        row.serialize_element(&N::StateRoot::from(inclusion_root.to_field()))?;
+        row.serialize_element(&(super::fee::root_kind(inclusion_root) * Self::NUM_VARIANTS + proof.is_some() as u8))?;
+        if let Some(proof) = proof {
+            row.serialize_element(proof)?;
+        }
+        row.end()
+    }
+}
+
+impl<'de, N: Network> Deserialize<'de> for InclusionRow<N> {
+    /// Deserializes the row from a tuple without a length.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RowVisitor<N: Network>(PhantomData<N>);
+
+        impl<'de, N: Network> Visitor<'de> for RowVisitor<N> {
+            type Value = InclusionRow<N>;
+
+            fn expecting(&self, formatter: &mut Formatter) -> fmt::Result {
+                formatter.write_str("a row of the inclusion map")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let root: N::StateRoot =
+                    seq.next_element()?.ok_or_else(|| de::Error::custom("Missing execution inclusion root"))?;
+                let tag: u8 = seq.next_element()?.ok_or_else(|| de::Error::custom("Missing inclusion row tag"))?;
+                let inclusion_root = super::fee::root_of_kind(tag / InclusionRow::<N>::NUM_VARIANTS, *root)
+                    .ok_or_else(|| de::Error::custom(format!("Invalid inclusion row tag '{tag}'")))?;
+                let proof = match tag % InclusionRow::<N>::NUM_VARIANTS {
+                    0 => None,
+                    _ => Some(seq.next_element()?.ok_or_else(|| de::Error::custom("Missing execution proof"))?),
+                };
+                Ok(InclusionRow(inclusion_root, proof))
+            }
+        }
+
+        deserializer.deserialize_tuple(3, RowVisitor(PhantomData))
+    }
+}
 
 /// A trait for execution storage.
 ///
@@ -37,8 +97,8 @@ pub trait ExecutionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + S
     type IDMap: for<'a> Map<'a, N::TransactionID, (Vec<N::TransitionID>, bool)>;
     /// The mapping of `transition ID` to `transaction ID`.
     type ReverseIDMap: for<'a> Map<'a, N::TransitionID, N::TransactionID>;
-    /// The mapping of `transaction ID` to `(global state root, (optional) proof)`.
-    type InclusionMap: for<'a> Map<'a, N::TransactionID, (N::StateRoot, Option<Proof<N>>)>;
+    /// The mapping of `transaction ID` to `(inclusion root, (optional) proof)`.
+    type InclusionMap: for<'a> Map<'a, N::TransactionID, InclusionRow<N>>;
     /// The fee storage.
     type FeeStorage: FeeStorage<N>;
 
@@ -119,10 +179,14 @@ pub trait ExecutionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + S
         self.fee_store().finish_atomic()
     }
 
+    /// Marks the storage as one that may hold an execution with a record commitments root, so that builds
+    /// which cannot read the row of such an execution refuse to open it. Storage without a schema version does
+    /// nothing.
+    fn allow_commitments_roots(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Stores the given `execution transaction` pair into storage.
-    ///
-    /// The inclusion map holds a global state root, so this returns an error for an execution that holds a record
-    /// commitments root.
     fn insert(&self, transaction: &Transaction<N>) -> Result<()> {
         // Ensure the transaction is a execution.
         let (transaction_id, execution, fee) = match transaction {
@@ -139,15 +203,15 @@ pub trait ExecutionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + S
         let transitions = execution.transitions();
         // Retrieve the transition IDs.
         let transition_ids = execution.transitions().map(Transition::id).copied().collect();
-        // Retrieve the global state root.
-        let global_state_root = match execution.inclusion_root() {
-            InclusionRoot::State(global_state_root) => global_state_root,
-            InclusionRoot::Commitments(..) => {
-                bail!("Cannot store an execution that holds a record commitments root")
-            }
-        };
+        // Retrieve the inclusion root.
+        let inclusion_root = execution.inclusion_root();
         // Retrieve the proof.
         let proof = execution.proof().cloned();
+
+        // Mark the storage before it holds the first execution with a record commitments root.
+        if inclusion_root.is_commitments() {
+            self.allow_commitments_roots()?;
+        }
 
         atomic_batch_scope!(self, {
             // Store the transition IDs.
@@ -161,8 +225,8 @@ pub trait ExecutionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + S
                 self.transition_store().insert(transition)?;
             }
 
-            // Store the global state root and proof.
-            self.inclusion_map().insert(*transaction_id, (global_state_root, proof))?;
+            // Store the inclusion root and proof.
+            self.inclusion_map().insert(*transaction_id, InclusionRow(inclusion_root, proof))?;
 
             // Store the fee.
             if let Some(fee) = fee {
@@ -194,7 +258,7 @@ pub trait ExecutionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + S
                 self.transition_store().remove(&transition_id)?;
             }
 
-            // Remove the global state root and proof.
+            // Remove the inclusion root and proof.
             self.inclusion_map().remove(transaction_id)?;
 
             // Remove the fee.
@@ -227,8 +291,8 @@ pub trait ExecutionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + S
             return Ok(None);
         };
 
-        // Retrieve the global state root and proof.
-        let Some((global_state_root, proof)) =
+        // Retrieve the inclusion root and proof.
+        let Some(InclusionRow(inclusion_root, proof)) =
             self.inclusion_map().get_confirmed(transaction_id)?.map(|x| x.into_owned())
         else {
             bail!("Failed to get the proof for the transaction '{transaction_id}'");
@@ -246,7 +310,7 @@ pub trait ExecutionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + S
         }
 
         // Return the execution.
-        Ok(Some(Execution::from(transitions.into_iter(), InclusionRoot::State(global_state_root), proof)?))
+        Ok(Some(Execution::from(transitions.into_iter(), inclusion_root, proof)?))
     }
 
     /// Returns the transaction for the given `transaction ID`.
@@ -257,8 +321,8 @@ pub trait ExecutionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + S
             return Ok(None);
         };
 
-        // Retrieve the global state root and proof.
-        let Some((global_state_root, proof)) =
+        // Retrieve the inclusion root and proof.
+        let Some(InclusionRow(inclusion_root, proof)) =
             self.inclusion_map().get_confirmed(transaction_id)?.map(|x| x.into_owned())
         else {
             bail!("Failed to get the proof for the transaction '{transaction_id}'");
@@ -276,7 +340,7 @@ pub trait ExecutionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + S
         }
 
         // Construct the execution.
-        let execution = Execution::from(transitions.into_iter(), InclusionRoot::State(global_state_root), proof)?;
+        let execution = Execution::from(transitions.into_iter(), inclusion_root, proof)?;
 
         // Retrieve the fee.
         let fee = match has_fee {
@@ -536,48 +600,72 @@ mod tests {
         Transaction::from_execution(execution, Some(fee))
     }
 
-    /// Checks that `execution_store` returns an error for `transaction` with a record commitments root in its
-    /// execution or in its fee, and stores no part of it.
-    fn insert_with_commitments_root_fails<E: ExecutionStorage<CurrentNetwork>>(
-        execution_store: &E,
+    /// Returns `transaction`, and `transaction` with a record commitments root in its execution, in its fee, and in
+    /// both.
+    fn with_each_root_kind(transaction: &Transaction<CurrentNetwork>) -> Result<Vec<Transaction<CurrentNetwork>>> {
+        let in_execution = with_commitments_root(transaction, true)?;
+        let in_fee = with_commitments_root(transaction, false)?;
+        let in_both = with_commitments_root(&in_execution, false)?;
+        Ok(vec![transaction.clone(), in_execution, in_fee, in_both])
+    }
+
+    /// Checks that `open` returns a store that holds `transaction` after an insert and does not after a removal. Each
+    /// read is from a store that `open` returns anew, and compares the kind of each root.
+    fn insert_get_remove_with<E: ExecutionStorage<CurrentNetwork>>(
+        open: impl Fn() -> Result<E>,
         transaction: &Transaction<CurrentNetwork>,
     ) -> Result<()> {
-        for in_execution in [true, false] {
-            let transaction = with_commitments_root(transaction, in_execution)?;
-            let transaction_id = transaction.id();
+        let transaction_id = transaction.id();
+        let Transaction::Execute(_, _, execution, Some(fee)) = transaction else {
+            bail!("Expected an execution with a fee")
+        };
 
-            assert!(execution_store.insert(&transaction).is_err());
-            assert_eq!(None, execution_store.get_transaction(&transaction_id)?);
-            assert_eq!(None, execution_store.get_execution(&transaction_id)?);
-            assert_eq!(None, execution_store.fee_store().get_fee(&transaction_id)?);
-            for transition_id in transaction.transition_ids() {
-                assert_eq!(None, execution_store.find_transaction_id_from_transition_id(transition_id)?);
-                assert_eq!(None, execution_store.transition_store().get_transition(transition_id)?);
-            }
-        }
+        assert_eq!(None, open()?.get_transaction(&transaction_id)?);
+        open()?.insert(transaction)?;
+
+        let execution_store = open()?;
+        let Some(candidate) = execution_store.get_transaction(&transaction_id)? else {
+            bail!("Expected a transaction")
+        };
+        assert_eq!(*transaction, candidate);
+        let Some(candidate) = execution_store.get_execution(&transaction_id)? else { bail!("Expected an execution") };
+        assert_eq!(**execution, candidate);
+        assert_eq!(execution.inclusion_root(), candidate.inclusion_root());
+        let Some(candidate) = execution_store.fee_store().get_fee(&transaction_id)? else { bail!("Expected a fee") };
+        assert_eq!(*fee, candidate);
+        assert_eq!(fee.inclusion_root(), candidate.inclusion_root());
+        drop(execution_store);
+
+        open()?.remove(&transaction_id)?;
+        let execution_store = open()?;
+        assert_eq!(None, execution_store.get_transaction(&transaction_id)?);
+        assert_eq!(None, execution_store.get_execution(&transaction_id)?);
+        assert_eq!(None, execution_store.fee_store().get_fee(&transaction_id)?);
         Ok(())
     }
 
-    /// The inclusion map and the fee map hold a global state root only.
+    /// The store returns a transaction with the kind of the root of its execution and of its fee.
     #[test]
-    fn test_insert_with_commitments_root_fails() -> Result<()> {
+    fn test_insert_get_remove_with_commitments_root() -> Result<()> {
         let rng = &mut TestRng::default();
 
         for is_fee_private in [true, false] {
             let transaction =
                 snarkvm_ledger_test_helpers::sample_execution_transaction_with_fee(is_fee_private, rng, 0);
-
-            let transition_store = TransitionStore::open(StorageMode::Test(None))?;
-            let execution_store = ExecutionMemory::open(FeeStore::open(transition_store)?)?;
-            insert_with_commitments_root_fails(&execution_store, &transaction)?;
+            for transaction in with_each_root_kind(&transaction)? {
+                let transition_store = TransitionStore::open(StorageMode::Test(None))?;
+                let execution_store = ExecutionMemory::open(FeeStore::open(transition_store)?)?;
+                insert_get_remove_with(|| Ok(execution_store.clone()), &transaction)?;
+            }
         }
         Ok(())
     }
 
-    /// The inclusion map and the fee map hold a global state root only, also in RocksDB.
+    /// The rows of RocksDB hold the kind of the root of an execution and of a fee: the store returns it after a
+    /// reopen.
     #[cfg(feature = "rocks")]
     #[test]
-    fn test_insert_with_commitments_root_fails_rocksdb() -> Result<()> {
+    fn test_insert_get_remove_with_commitments_root_rocksdb() -> Result<()> {
         use crate::helpers::rocksdb::{ExecutionDB, FeeDB, TransitionDB};
         use std::sync::Arc;
 
@@ -586,19 +674,147 @@ mod tests {
         for is_fee_private in [true, false] {
             let transaction =
                 snarkvm_ledger_test_helpers::sample_execution_transaction_with_fee(is_fee_private, rng, 0);
-
-            let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir()?)));
-            let open = || -> Result<ExecutionDB<CurrentNetwork>> {
-                let transition_store = TransitionStore::<_, TransitionDB<_>>::open(storage_mode.clone())?;
-                ExecutionDB::open(FeeStore::<_, FeeDB<_>>::open(transition_store)?)
-            };
-            insert_with_commitments_root_fails(&open()?, &transaction)?;
-
-            // The same transaction with its global state roots is stored, and survives a reopen.
-            let transaction_id = transaction.id();
-            open()?.insert(&transaction)?;
-            assert_eq!(Some(transaction), open()?.get_transaction(&transaction_id)?);
+            for transaction in with_each_root_kind(&transaction)? {
+                let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir()?)));
+                let open = || -> Result<ExecutionDB<CurrentNetwork>> {
+                    let transition_store = TransitionStore::<_, TransitionDB<_>>::open(storage_mode.clone())?;
+                    ExecutionDB::open(FeeStore::<_, FeeDB<_>>::open(transition_store)?)
+                };
+                insert_get_remove_with(open, &transaction)?;
+            }
         }
+        Ok(())
+    }
+
+    /// The row tuple that the inclusion map held before a row held the kind of the root.
+    type StateRootRow = (<CurrentNetwork as Network>::StateRoot, Option<Proof<CurrentNetwork>>);
+
+    /// Returns the execution of `transaction`, with and without its proof.
+    fn sample_executions(transaction: &Transaction<CurrentNetwork>) -> Result<Vec<Execution<CurrentNetwork>>> {
+        let Transaction::Execute(_, _, execution, _) = transaction else { bail!("Expected an execution") };
+        let without_proof = Execution::from(execution.transitions().cloned(), execution.inclusion_root(), None)?;
+        Ok(vec![without_proof, (**execution).clone()])
+    }
+
+    /// Returns the offset of the tag byte in a row.
+    fn tag_offset(execution: &Execution<CurrentNetwork>) -> usize {
+        let state_root: <CurrentNetwork as Network>::StateRoot = execution.inclusion_root().to_field().into();
+        bincode::serialize(&state_root).unwrap().len()
+    }
+
+    /// A row with a global state root has the encoding of the row tuple, with the tags `0` and `1`.
+    #[test]
+    fn test_row_with_state_root_is_the_tuple() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let transaction = snarkvm_ledger_test_helpers::sample_execution_transaction_with_fee(true, rng, 0);
+        let mut tags = Vec::with_capacity(2);
+        for execution in sample_executions(&transaction)? {
+            assert!(!execution.inclusion_root().is_commitments());
+            let tuple: StateRootRow = (execution.inclusion_root().to_field().into(), execution.proof().cloned());
+            let row = InclusionRow(execution.inclusion_root(), execution.proof().cloned());
+            let tuple_bytes = bincode::serialize(&tuple)?;
+            let row_bytes = bincode::serialize(&row)?;
+            assert_eq!(tuple_bytes, row_bytes);
+            tags.push(row_bytes[tag_offset(&execution)]);
+
+            // Each type reads the bytes of the other.
+            assert!(row == bincode::deserialize::<InclusionRow<CurrentNetwork>>(&tuple_bytes)?);
+            assert!(tuple == bincode::deserialize::<StateRootRow>(&row_bytes)?);
+        }
+        assert_eq!(tags, [0, 1]);
+        Ok(())
+    }
+
+    /// A row with a record commitments root differs from the row with a global state root of the same field element
+    /// in the tag byte alone, which is `2` or `3`.
+    #[test]
+    fn test_row_with_commitments_root() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let transaction = snarkvm_ledger_test_helpers::sample_execution_transaction_with_fee(true, rng, 0);
+        let mut tags = Vec::with_capacity(2);
+        for execution in sample_executions(&transaction)? {
+            let offset = tag_offset(&execution);
+            let commitments_root = InclusionRoot::Commitments(execution.inclusion_root().to_field().into());
+            let state_bytes =
+                bincode::serialize(&InclusionRow(execution.inclusion_root(), execution.proof().cloned()))?;
+            let row = InclusionRow(commitments_root, execution.proof().cloned());
+            let commitments_bytes = bincode::serialize(&row)?;
+
+            let mut expected = state_bytes.clone();
+            expected[offset] += 2;
+            assert_eq!(expected, commitments_bytes);
+            tags.push(commitments_bytes[offset]);
+
+            let candidate = bincode::deserialize::<InclusionRow<CurrentNetwork>>(&commitments_bytes)?;
+            assert!(row == candidate);
+            assert!(candidate.0.is_commitments());
+
+            // The row tuple does not read the tag.
+            assert!(bincode::deserialize::<StateRootRow>(&commitments_bytes).is_err());
+        }
+        assert_eq!(tags, [2, 3]);
+        Ok(())
+    }
+
+    /// A row with a tag above `3` is not a row.
+    #[test]
+    fn test_row_with_unknown_tag_fails() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let transaction = snarkvm_ledger_test_helpers::sample_execution_transaction_with_fee(true, rng, 0);
+        for execution in sample_executions(&transaction)? {
+            let offset = tag_offset(&execution);
+            let mut bytes = bincode::serialize(&InclusionRow(execution.inclusion_root(), execution.proof().cloned()))?;
+            for tag in 4..=u8::MAX {
+                bytes[offset] = tag;
+                assert!(bincode::deserialize::<InclusionRow<CurrentNetwork>>(&bytes).is_err(), "tag {tag}");
+            }
+        }
+        Ok(())
+    }
+
+    /// A store reads the rows that the row tuple wrote, and writes rows that the row tuple reads.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_state_root_rows_are_the_tuple_rocksdb() -> Result<()> {
+        use crate::helpers::rocksdb::{self, DataMap, Database, ExecutionDB, FeeDB, MapID, TransitionDB};
+        use std::sync::Arc;
+
+        const ID: u16 = <CurrentNetwork as Network>::ID;
+        type TupleMap = DataMap<<CurrentNetwork as Network>::TransactionID, StateRootRow>;
+
+        let rng = &mut TestRng::default();
+
+        let transaction = snarkvm_ledger_test_helpers::sample_execution_transaction_with_fee(true, rng, 0);
+        let transaction_id = transaction.id();
+        let Transaction::Execute(_, _, execution, _) = &transaction else { bail!("Expected an execution") };
+        let tuple: StateRootRow = (execution.inclusion_root().to_field().into(), execution.proof().cloned());
+
+        let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir()?)));
+        let open = || -> Result<ExecutionDB<CurrentNetwork>> {
+            let transition_store = TransitionStore::<_, TransitionDB<_>>::open(storage_mode.clone())?;
+            ExecutionDB::open(FeeStore::<_, FeeDB<_>>::open(transition_store)?)
+        };
+        let open_tuple_map = || -> Result<TupleMap> {
+            rocksdb::RocksDB::open_map(ID, storage_mode.clone(), MapID::Execution(rocksdb::ExecutionMap::Inclusion))
+        };
+
+        // The row tuple reads a row that the store wrote.
+        let execution_store = open()?;
+        execution_store.insert(&transaction)?;
+        let tuple_map = open_tuple_map()?;
+        let Some(candidate) = tuple_map.get_confirmed(&transaction_id)? else { bail!("Expected a row") };
+        assert!(tuple == candidate.into_owned());
+
+        // The store reads a row that the row tuple wrote.
+        let other_root: <CurrentNetwork as Network>::StateRoot =
+            console::types::Field::<CurrentNetwork>::rand(rng).into();
+        tuple_map.insert(transaction_id, (other_root, tuple.1.clone()))?;
+        let Some(candidate) = execution_store.get_execution(&transaction_id)? else { bail!("Expected an execution") };
+        assert_eq!(InclusionRoot::State(other_root), candidate.inclusion_root());
+        assert_eq!(execution.proof(), candidate.proof());
         Ok(())
     }
 }
