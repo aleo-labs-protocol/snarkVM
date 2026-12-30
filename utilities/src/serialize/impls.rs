@@ -17,8 +17,6 @@ use std::io::{Read, Write};
 
 use crate::{FromBytes, SerializationError, ToBytes, serialize::traits::*};
 
-use bincode::Options;
-
 use std::{borrow::Cow, collections::BTreeMap, marker::PhantomData, rc::Rc, sync::Arc};
 
 impl Valid for bool {
@@ -47,48 +45,6 @@ impl CanonicalDeserialize for bool {
         _validate: Validate,
     ) -> Result<Self, SerializationError> {
         Ok(bool::read_le(reader)?)
-    }
-}
-
-impl CanonicalSerialize for String {
-    #[inline]
-    fn serialize_with_mode<W: Write>(&self, mut writer: W, _compress: Compress) -> Result<(), SerializationError> {
-        Ok(bincode::serialize_into(&mut writer, self)?)
-    }
-
-    #[inline]
-    fn serialized_size(&self, _compress: Compress) -> usize {
-        self.len() + 8
-    }
-}
-
-impl Valid for String {
-    #[inline]
-    fn check(&self) -> Result<(), SerializationError> {
-        Ok(())
-    }
-
-    #[inline]
-    fn batch_check<'a>(_batch: impl Iterator<Item = &'a Self>) -> Result<(), SerializationError>
-    where
-        Self: 'a,
-    {
-        Ok(())
-    }
-}
-
-impl CanonicalDeserialize for String {
-    #[inline]
-    fn deserialize_with_mode<R: Read>(
-        reader: R,
-        _compress: Compress,
-        _validate: Validate,
-    ) -> Result<Self, SerializationError> {
-        Ok(bincode::DefaultOptions::new()
-            .with_fixint_encoding() // this option is for compatibility with the defaults
-            .allow_trailing_bytes() // so is this
-            .with_limit(10 * 1024)  // a limit to guard against OOMs
-            .deserialize_from(reader)?)
     }
 }
 
@@ -695,13 +651,6 @@ mod test {
     }
 
     #[test]
-    fn test_string() {
-        test_serialize(String::new());
-        test_serialize("asdf".to_owned());
-        test_serialize("Aleo 🦀".to_owned());
-    }
-
-    #[test]
     fn test_vec() {
         test_serialize(vec![1u64, 2, 3, 4, 5]);
         test_serialize(Vec::<u64>::new());
@@ -727,7 +676,7 @@ mod test {
     fn test_tuple() {
         test_serialize((0u8, u64::MAX));
         test_serialize((123u64, 234u32, 999u16));
-        test_serialize((Some(123u64), String::new(), vec![1u16, 2], false));
+        test_serialize((Some(123u64), Vec::<u8>::new(), vec![1u16, 2], false));
     }
 
     #[test]
@@ -750,8 +699,8 @@ mod test {
     fn test_array() {
         test_serialize([0u8; 32]);
         test_serialize([u64::MAX; 32]);
-        let data: [Option<String>; 32] =
-            std::array::from_fn(|index| if index % 2 == 0 { None } else { Some("a".repeat(index)) });
+        let data: [Option<Vec<u8>>; 32] =
+            std::array::from_fn(|index| if index % 2 == 0 { None } else { Some(vec![b'a'; index]) });
         test_serialize(data.clone());
         test_serialize(Some(data.clone()));
         test_serialize(vec![data]);
@@ -760,18 +709,18 @@ mod test {
     #[test]
     fn test_arc() {
         test_serialize(Arc::new(Vec::<u64>::new()));
-        test_serialize(Arc::new(vec![None, Some(String::new()), Some("Aleo 🦀".to_owned())]));
+        test_serialize(Arc::new(vec![None, Some(Vec::new()), Some(b"Aleo".to_vec())]));
     }
 
     #[test]
     fn test_btree_map() {
-        test_serialize(BTreeMap::<u64, String>::new());
-        test_serialize(BTreeMap::from([(2u64, Some("Aleo 🦀".to_owned())), (0, None), (1, Some(String::new()))]));
+        test_serialize(BTreeMap::<u64, Vec<u8>>::new());
+        test_serialize(BTreeMap::from([(2u64, Some(b"Aleo".to_vec())), (0, None), (1, Some(Vec::new()))]));
     }
 
     #[test]
     fn test_serialization_wrappers() -> Result<(), SerializationError> {
-        for data in [Vec::<Option<String>>::new(), vec![None, Some(String::new()), Some("Aleo 🦀".to_owned())]] {
+        for data in [Vec::<Option<Vec<u8>>>::new(), vec![None, Some(Vec::new()), Some(b"Aleo".to_vec())]] {
             let rc = Rc::new(data.clone());
             let slice = data.as_slice();
             for compress in [Compress::No, Compress::Yes] {
@@ -784,14 +733,14 @@ mod test {
                 assert_eq!(rc.serialized_size(compress), serialized.len());
 
                 serialized.clear();
-                <[Option<String>]>::serialize_with_mode(slice, &mut serialized, compress)?;
+                <[Option<Vec<u8>>]>::serialize_with_mode(slice, &mut serialized, compress)?;
                 assert_eq!(serialized, expected);
-                assert_eq!(<[Option<String>]>::serialized_size(slice, compress), serialized.len());
+                assert_eq!(<[Option<Vec<u8>>]>::serialized_size(slice, compress), serialized.len());
 
                 serialized.clear();
-                <&[Option<String>]>::serialize_with_mode(&slice, &mut serialized, compress)?;
+                <&[Option<Vec<u8>>]>::serialize_with_mode(&slice, &mut serialized, compress)?;
                 assert_eq!(serialized, expected);
-                assert_eq!(<&[Option<String>]>::serialized_size(&slice, compress), serialized.len());
+                assert_eq!(<&[Option<Vec<u8>>]>::serialized_size(&slice, compress), serialized.len());
             }
         }
         Ok(())
@@ -799,7 +748,7 @@ mod test {
 
     #[test]
     fn test_cow_serialization() -> Result<(), SerializationError> {
-        for data in [(None, String::new()), (Some(u64::MAX), "Aleo 🦀".to_owned())] {
+        for data in [(None, Vec::<u8>::new()), (Some(u64::MAX), b"Aleo".to_vec())] {
             for compress in [Compress::No, Compress::Yes] {
                 let mut expected = Vec::new();
                 data.serialize_with_mode(&mut expected, compress)?;
