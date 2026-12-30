@@ -282,7 +282,7 @@ pub fn compare_constraints<F: PrimeField>(assignment_1: &Assignment<F>, assignme
             );
             ensure!(
                 lc1.to_terms().len() == lc2.to_terms().len(),
-                "Numbers of terms in constraint {letter}{i} do not match: {} vs. {}",
+                "Number of terms in constraint {letter}{i} do not match: {} vs. {}",
                 lc1.to_terms().len(),
                 lc2.to_terms().len()
             );
@@ -681,6 +681,25 @@ mod tests {
     fn test_unstored_constraints_are_checked() {
         check_unstored_constraints_are_checked::<crate::Circuit>();
         check_unstored_constraints_are_checked::<crate::TestnetCircuit>();
+    }
+
+    /// `compare_constraints` rejects two systems that differ only by the last term of a linear combination.
+    #[test]
+    fn test_compare_constraints_trailing_term() {
+        use crate::{Circuit, Environment, LinearCombination, Mode, compare_constraints};
+
+        let synthesize = |has_trailing_term: bool| {
+            let x = LinearCombination::from(Circuit::new_variable(Mode::Private, Fr::one()));
+            let y = LinearCombination::from(Circuit::new_variable(Mode::Private, Fr::zero()));
+            let a = if has_trailing_term { x.clone() + y } else { x.clone() };
+            assert!(Circuit::enforce(|| (a, Circuit::one(), x)).is_ok());
+            assert!(Circuit::is_satisfied());
+            Circuit::eject_assignment_and_reset()
+        };
+        let (shorter, longer) = (synthesize(false), synthesize(true));
+        assert!(compare_constraints(&shorter, &shorter).is_ok());
+        assert!(compare_constraints(&shorter, &longer).is_err());
+        assert!(compare_constraints(&longer, &shorter).is_err());
     }
 
     /// A circuit, and private variable values that an adversarial prover substitutes into its witness.

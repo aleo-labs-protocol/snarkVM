@@ -42,6 +42,8 @@ pub enum Opcode {
     Is(&'static str),
     /// The opcode is for a literal operation (i.e. `add`).
     Literal(&'static str),
+    /// The opcode is for ML-DSA signature verification (e.g. `mldsa65.verify`).
+    MLDSA(&'static str),
     /// The opcode is for a serialize operation. (i.e. `serialize.bytes.raw`).
     Serialize(&'static str),
     /// The opcode is for signature verification (i.e. `sign.verify`).
@@ -68,6 +70,7 @@ impl Deref for Opcode {
             Opcode::Hash(opcode) => opcode,
             Opcode::Is(opcode) => opcode,
             Opcode::Literal(opcode) => opcode,
+            Opcode::MLDSA(opcode) => opcode,
             Opcode::Serialize(opcode) => opcode,
             Opcode::Sign(opcode) => opcode,
             Opcode::Snark(opcode) => opcode,
@@ -98,6 +101,7 @@ impl Display for Opcode {
             Self::Hash(opcode) => write!(f, "{opcode}"),
             Self::Is(opcode) => write!(f, "{opcode}"),
             Self::Literal(opcode) => write!(f, "{opcode}"),
+            Self::MLDSA(opcode) => write!(f, "{opcode}"),
             Self::Serialize(opcode) => write!(f, "{opcode}"),
             Self::Sign(opcode) => write!(f, "{opcode}"),
             Self::Snark(opcode) => write!(f, "{opcode}"),

@@ -100,6 +100,19 @@ pub enum ConsensusVersion {
     /// V24: Activates the deployment freeze: while `aleo_protocol_controls.aleo/freeze[0u8]` is in force,
     ///      every deployment is rejected with its fee charged, without being verified.
     V24 = 24,
+    /// V25: Introduces the `ecdsa.verify.p521.sha512`, `mldsa65.verify` and `mldsa65.verify.ctx` opcodes.
+    ///      Increases the maximum number of array elements to 8192.
+    ///      Retires the prover puzzle: blocks accept no solutions, and every solution that reaches a
+    ///      committed subdag is aborted without being verified.
+    ///      Puts the root of the record commitments tree in the block header.
+    ///      Uses inclusion V2 from the first block of this version. Executions and fees that spend records
+    ///      require a record commitments root. Those without record inputs can also use a global state root.
+    ///      Accepts a `credits.aleo/fee_public` transition authorized by the payer's account signature in
+    ///      place of a Varuna proof; a proof-authorized one stays valid.
+    ///      Activates signed executions, the built-in transaction of the protocol vote, and the proof
+    ///      switch: while `aleo_protocol_controls.aleo/freeze[1u8]` is in force, no Varuna proof is accepted,
+    ///      executions paying a signed fee are rejected with the fee charged, and other executions are aborted.
+    V25 = 25,
 }
 
 impl ToBytes for ConsensusVersion {
@@ -136,6 +149,7 @@ impl FromBytes for ConsensusVersion {
             22 => Ok(Self::V22),
             23 => Ok(Self::V23),
             24 => Ok(Self::V24),
+            25 => Ok(Self::V25),
             _ => Err(io_error("Invalid consensus version")),
         }
     }
@@ -185,7 +199,9 @@ pub const MAINNET_V0_CONSENSUS_VERSION_HEIGHTS: [(ConsensusVersion, u32); NUM_CO
     (ConsensusVersion::V22, 22_962_000),
     // Target: December 8, 2026 at ~16:00 UTC (8 AM PST)
     (ConsensusVersion::V23, 24_602_000),
-    (ConsensusVersion::V24, u32::MAX),
+    // Target: December 16, 2026 at ~00:00 UTC (December 15 at 4 PM PST)
+    (ConsensusVersion::V24, 24_951_000),
+    (ConsensusVersion::V25, u32::MAX),
 ];
 
 /// The consensus version heights for `TestnetV0`.
@@ -217,6 +233,7 @@ pub const TESTNET_V0_CONSENSUS_VERSION_HEIGHTS: [(ConsensusVersion, u32); NUM_CO
     (ConsensusVersion::V23, 22_079_000),
     // Estimated activation: December 9, 2026 at ~05:08 UTC (December 8 at 9:08 PM PST)
     (ConsensusVersion::V24, 22_366_000),
+    (ConsensusVersion::V25, u32::MAX),
 ];
 
 /// The consensus version heights when the `dev-network` feature is enabled.
@@ -248,6 +265,7 @@ pub const TEST_CONSENSUS_VERSION_HEIGHTS: [(ConsensusVersion, u32); NUM_CONSENSU
     (ConsensusVersion::V22, 25),
     (ConsensusVersion::V23, 26),
     (ConsensusVersion::V24, 27),
+    (ConsensusVersion::V25, 28),
 ];
 
 /// Asserts that the given consensus version heights are well-formed.
@@ -738,6 +756,7 @@ mod tests {
         assert_eq!(varuna_version_from_consensus(ConsensusVersion::V22), VarunaVersion::V3);
         assert_eq!(varuna_version_from_consensus(ConsensusVersion::V23), VarunaVersion::V3);
         assert_eq!(varuna_version_from_consensus(ConsensusVersion::V24), VarunaVersion::V3);
+        assert_eq!(varuna_version_from_consensus(ConsensusVersion::V25), VarunaVersion::V3);
     }
 
     /// Ensure that every published consensus height table is well-formed.

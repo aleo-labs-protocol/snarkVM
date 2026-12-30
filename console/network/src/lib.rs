@@ -75,6 +75,7 @@ pub mod prelude {
     #[cfg(feature = "wasm")]
     pub use crate::get_or_init_consensus_version_heights;
     pub use crate::{
+        CommitmentsRoot,
         ConsensusVersion,
         MAINNET_V0_CONSENSUS_VERSION_HEIGHTS,
         MainnetV0,
@@ -112,6 +113,9 @@ pub use snarkvm_console_collections::merkle_tree::MerkleTreeState;
 pub type BHPMerkleTree<N, const DEPTH: u8> = MerkleTree<N, BHP1024<N>, BHP512<N>, DEPTH>;
 /// A helper type for the Poseidon Merkle tree.
 pub type PoseidonMerkleTree<N, const DEPTH: u8> = MerkleTree<N, Poseidon4<N>, Poseidon2<N>, DEPTH>;
+
+/// The root of the record commitments tree.
+pub type CommitmentsRoot<N> = AleoID<Field<N>, { hrp2!("cr") }>;
 
 /// Helper types for the Varuna parameters.
 type Fq<N> = <<N as Environment>::PairingCurve as PairingEngine>::Fq;
@@ -260,8 +264,12 @@ pub trait Network:
     /// The minimum number of elements in an array.
     const MIN_ARRAY_ELEMENTS: usize = 1; // This ensures the array is not empty.
     ///  A list of (consensus_version, size) pairs indicating the maximum number of elements in an array.
-    const MAX_ARRAY_ELEMENTS: [(ConsensusVersion, usize); 3] =
-        [(ConsensusVersion::V1, 32), (ConsensusVersion::V11, 512), (ConsensusVersion::V14, 2048)];
+    const MAX_ARRAY_ELEMENTS: [(ConsensusVersion, usize); 4] = [
+        (ConsensusVersion::V1, 32),
+        (ConsensusVersion::V11, 512),
+        (ConsensusVersion::V14, 2048),
+        (ConsensusVersion::V25, 8192),
+    ];
 
     /// The minimum number of entries in a record.
     const MIN_RECORD_ENTRIES: usize = 1; // This accounts for 'record.owner'.
@@ -292,6 +300,9 @@ pub trait Network:
     const MAX_INSTRUCTIONS: usize = u16::MAX as usize;
     /// The maximum number of commands in finalize.
     const MAX_COMMANDS: usize = u16::MAX as usize;
+    /// The maximum total declared size, in bits, of the values that one transaction stores in finalize registers,
+    /// from `ConsensusVersion::V25`.
+    const MAX_FINALIZE_REGISTER_BITS: u64 = 4 * 1024 * 1024 * 8;
     /// The maximum number of `call` commands in a finalize body. Matched to
     /// `Transaction::MAX_TRANSITIONS` so view-call arity in a finalize is bounded analogously
     /// to the static-call bound on transition graphs.
@@ -500,12 +511,31 @@ pub trait Network:
     /// Returns the `verifying key` for the inclusion circuit.
     fn inclusion_verifying_key() -> &'static Arc<VarunaVerifyingKey<Self>>;
 
+    #[cfg(not(feature = "wasm"))]
+    /// Returns the `proving key` for the inclusion_v2 circuit.
+    fn inclusion_v2_proving_key() -> &'static Arc<VarunaProvingKey<Self>>;
+
+    #[cfg(feature = "wasm")]
+    /// Returns the `proving key` for the inclusion_v2 circuit.
+    fn inclusion_v2_proving_key(bytes: Option<Vec<u8>>) -> &'static Arc<VarunaProvingKey<Self>>;
+
+    /// Returns the `verifying key` for the inclusion_v2 circuit.
+    fn inclusion_v2_verifying_key() -> &'static Arc<VarunaVerifyingKey<Self>>;
+
     /// Sets the inclusion proving key to the key in `file`, read against `srs` so that it shares its powers. `file`
     /// must be the shipped inclusion proving key file, which this checks by its size and checksum. Call it before
     /// anything proves inclusion. Fails if the key is already set, if `file` is not the shipped file, or if `srs`
     /// does not hold the powers the key needs. A failed load leaves the key unset.
     fn load_inclusion_proving_key(_file: &[u8], _srs: &UniversalParams<Self::PairingCurve>) -> Result<()> {
         bail!("{} cannot load its inclusion proving key against an SRS", Self::NAME)
+    }
+
+    /// Sets the inclusion_v2 proving key to the key in `file`, read against `srs` so that it shares its powers. `file`
+    /// must be the shipped inclusion_v2 proving key file, which this checks by its size and checksum. Call it before
+    /// anything proves inclusion. Fails if the key is already set, if `file` is not the shipped file, or if `srs`
+    /// does not hold the powers the key needs. A failed load leaves the key unset.
+    fn load_inclusion_v2_proving_key(_file: &[u8], _srs: &UniversalParams<Self::PairingCurve>) -> Result<()> {
+        bail!("{} cannot load its inclusion_v2 proving key against an SRS", Self::NAME)
     }
 
     #[cfg(not(feature = "wasm"))]

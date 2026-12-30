@@ -17,7 +17,7 @@
 
 use super::*;
 
-use console::network::varuna_version_from_consensus;
+use console::{network::varuna_version_from_consensus, program::Request};
 use snarkvm_synthesizer_error::*;
 
 impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
@@ -154,6 +154,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     }
 
     /// Returns a new fee for the given authorization.
+    ///
+    /// A `fee_public` authorization is signed from `ConsensusVersion::V25` and proven before; a `fee_private`
+    /// authorization is always proven.
     pub fn execute_fee_authorization<R: Rng + CryptoRng>(
         &self,
         authorization: Authorization<N>,
@@ -254,6 +257,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         authorization.check_valid_records(consensus_version)?;
         // Determine which Varuna version to use.
         let varuna_version = varuna_version_from_consensus(consensus_version);
+        // Retrieve the signed request of a `fee_public` from `ConsensusVersion::V25`, which signs the fee. The
+        // execution below consumes the authorization.
+        let request = match authorization.is_fee_public() && consensus_version >= ConsensusVersion::V25 {
+            true => Some(authorization.peek_next()?),
+            false => None,
+        };
         macro_rules! logic {
             ($process:expr, $network:path, $aleo:path) => {{
                 // Prepare the authorization.
@@ -277,9 +286,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     timing_event!("Check record existence");
                 }
 
-                // Compute the proof and construct the fee.
-                let fee = trace.prove_fee::<$aleo, _>(varuna_version, rng)?;
-                timing_event!("Compute the proof");
+                // Sign the fee, or compute the proof, and construct the fee.
+                let fee = match &request {
+                    Some(request) => trace.sign_fee(cast_ref!((*request) as Request<$network>))?,
+                    None => trace.prove_fee::<$aleo, _>(varuna_version, rng)?,
+                };
+                timing_event!("Authorize the fee");
 
                 // Return the fee.
                 Ok(cast_ref!(fee as Fee<N>).clone())

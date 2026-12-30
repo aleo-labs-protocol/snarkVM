@@ -40,6 +40,7 @@ use console::{
     program::{Identifier, ProgramID, ProgramOwner},
     types::U8,
 };
+use snarkvm_ledger_block::{FeeAuthorization, Transaction};
 use snarkvm_synthesizer_program::Program;
 use snarkvm_synthesizer_snark::{Certificate, Proof, VerifyingKey};
 
@@ -48,6 +49,8 @@ use snarkvm_synthesizer_snark::{Certificate, Proof, VerifyingKey};
 pub struct TransactionDB<N: Network> {
     /// The mapping of `transaction ID` to `transaction type`.
     id_map: DataMap<N::TransactionID, TransactionType>,
+    /// The mapping of `transaction ID` to `signed transaction`.
+    signed_transaction_map: DataMap<N::TransactionID, Transaction<N>>,
     /// The deployment store.
     deployment_store: DeploymentStore<N, DeploymentDB<N>>,
     /// The execution store.
@@ -61,6 +64,7 @@ impl<N: Network> crate::sealed::Sealed for TransactionDB<N> {}
 #[rustfmt::skip]
 impl<N: Network> TransactionStorage<N> for TransactionDB<N> {
     type IDMap = DataMap<N::TransactionID, TransactionType>;
+    type SignedTransactionMap = DataMap<N::TransactionID, Transaction<N>>;
     type DeploymentStorage = DeploymentDB<N>;
     type ExecutionStorage = ExecutionDB<N>;
     type FeeStorage = FeeDB<N>;
@@ -75,12 +79,29 @@ impl<N: Network> TransactionStorage<N> for TransactionDB<N> {
         // Initialize the execution store.
         let execution_store = ExecutionStore::<N, ExecutionDB<N>>::open(fee_store.clone())?;
         // Return the transaction storage.
-        Ok(Self { id_map: rocksdb::RocksDB::open_map(N::ID, execution_store.storage_mode().clone(), MapID::Transaction(TransactionMap::ID))?, deployment_store, execution_store, fee_store })
+        let storage_mode = execution_store.storage_mode().clone();
+        Ok(Self {
+            id_map: rocksdb::RocksDB::open_map(N::ID, storage_mode.clone(), MapID::Transaction(TransactionMap::ID))?,
+            signed_transaction_map: rocksdb::RocksDB::open_map(N::ID, storage_mode, MapID::Transaction(TransactionMap::SignedTransaction))?,
+            deployment_store,
+            execution_store,
+            fee_store,
+        })
     }
 
     /// Returns the ID map.
     fn id_map(&self) -> &Self::IDMap {
         &self.id_map
+    }
+
+    /// Returns the signed transaction map.
+    fn signed_transaction_map(&self) -> &Self::SignedTransactionMap {
+        &self.signed_transaction_map
+    }
+
+    /// Stamps the database with the version that a built-in transaction or a signed execution needs.
+    fn allow_signed_transactions(&self) -> Result<()> {
+        self.signed_transaction_map.raise_storage_version(rocksdb::StorageVersion::V3)
     }
 
     /// Returns the deployment store.
@@ -324,7 +345,7 @@ impl<N: Network> ExecutionStorage<N> for ExecutionDB<N> {
 #[allow(clippy::type_complexity)]
 pub struct FeeDB<N: Network> {
     /// The fee map.
-    fee_map: DataMap<N::TransactionID, (N::TransitionID, N::StateRoot, Option<Proof<N>>)>,
+    fee_map: DataMap<N::TransactionID, (N::TransitionID, N::StateRoot, FeeAuthorization<N>)>,
     /// The reverse fee map.
     reverse_fee_map: DataMap<N::TransitionID, N::TransactionID>,
     /// The transition store.
@@ -335,7 +356,7 @@ impl<N: Network> crate::sealed::Sealed for FeeDB<N> {}
 
 #[rustfmt::skip]
 impl<N: Network> FeeStorage<N> for FeeDB<N> {
-    type FeeMap = DataMap<N::TransactionID, (N::TransitionID, N::StateRoot, Option<Proof<N>>)>;
+    type FeeMap = DataMap<N::TransactionID, (N::TransitionID, N::StateRoot, FeeAuthorization<N>)>;
     type ReverseFeeMap = DataMap<N::TransitionID, N::TransactionID>;
     type TransitionStorage = TransitionDB<N>;
 
@@ -363,5 +384,16 @@ impl<N: Network> FeeStorage<N> for FeeDB<N> {
     /// Returns the transition store.
     fn transition_store(&self) -> &TransitionStore<N, Self::TransitionStorage> {
         &self.transition_store
+    }
+
+    /// Returns the ID of the fee transition of the transaction `transaction_id`, without decoding the
+    /// rest of its row, which holds a proof.
+    fn get_fee_transition_id(&self, transaction_id: &N::TransactionID) -> Result<Option<N::TransitionID>> {
+        self.fee_map.get_confirmed_prefix(transaction_id)
+    }
+
+    /// Stamps the database with the version that a fee authorized by a signature needs.
+    fn allow_signed_fees(&self) -> Result<()> {
+        self.fee_map.raise_storage_version(rocksdb::StorageVersion::V3)
     }
 }

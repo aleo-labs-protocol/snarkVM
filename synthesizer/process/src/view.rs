@@ -27,13 +27,18 @@ use snarkvm_synthesizer_program::{
     StackTrait,
 };
 
+use std::{cell::Cell, rc::Rc};
+
 /// Evaluates a view function against `store`.
+///
+/// The view's stores add to `stored_bits`, the total of the finalize scope that calls it.
 pub(crate) fn evaluate_view_inner<N: Network>(
     state: FinalizeGlobalState,
     store: &dyn FinalizeStoreTrait<N>,
     stack: &Stack<N>,
     view_name: &Identifier<N>,
     inputs: Vec<Value<N>>,
+    stored_bits: &Rc<Cell<u64>>,
 ) -> Result<Vec<Value<N>>> {
     // Resolve the view function in the stack's program.
     let view = stack.program().get_view_ref(view_name)?;
@@ -45,7 +50,7 @@ pub(crate) fn evaluate_view_inner<N: Network>(
     // for `transition_id` and `nonce` — the only consumer (rand.chacha) is rejected by
     // `add_command`, so any future reader of these fields must handle the `None` case
     // explicitly (the trait surface makes this a compile-time obligation).
-    let mut registers = FinalizeRegisters::new(state, None, *view.name(), types, None);
+    let mut registers = FinalizeRegisters::new(state, None, *view.name(), types, None, stored_bits.clone());
 
     // Validate the input arity.
     ensure!(

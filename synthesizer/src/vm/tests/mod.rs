@@ -30,9 +30,17 @@ mod test_v18;
 mod test_v20;
 mod test_v22;
 mod test_v23;
+mod test_v25;
 
 // Tests for the deployment freeze, enforced from `DEPLOYMENT_FREEZE_CONSENSUS_VERSION`.
 mod test_deployment_freeze;
+
+// Tests for signed executions, accepted from `SIGNED_EXECUTION_CONSENSUS_VERSION`.
+mod test_signed_execution;
+mod test_signed_staking;
+
+// Tests for the proof switch, enforced from `PROOF_SWITCH_CONSENSUS_VERSION`.
+mod test_proof_switch;
 
 use super::*;
 use crate::vm::test_helpers::*;

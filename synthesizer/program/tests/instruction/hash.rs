@@ -79,6 +79,10 @@ type CurrentAleo = AleoV0;
 
 const ITERATIONS: usize = 2;
 
+/// The maximum number of bits that the native variants hash in these tests.
+/// At this length, the circuit of `hash.keccak256.native` uses about 9 GB of memory.
+const MAX_NATIVE_INPUT_BITS: usize = 2048;
+
 fn sample_valid_input_types<N: Network, R: CryptoRng + Rng>(
     variant: HashVariant,
     rng: &mut R,
@@ -97,7 +101,7 @@ fn sample_valid_input_types<N: Network, R: CryptoRng + Rng>(
         | HashVariant::HashSha3_384NativeRaw
         | HashVariant::HashSha3_512NativeRaw => (0..10)
             .map(|_| {
-                let length = rng.random_range(1..=(CurrentNetwork::LATEST_MAX_ARRAY_ELEMENTS() / 8)) * 8;
+                let length = rng.random_range(1..=(MAX_NATIVE_INPUT_BITS / 8)) * 8;
                 PlaintextType::Array(
                     ArrayType::new(PlaintextType::Literal(LiteralType::Boolean), vec![U32::new(
                         u32::try_from(length).unwrap(),

@@ -126,6 +126,10 @@ pub trait ExecutionStorage<N: Network>: crate::sealed::Sealed + Clone + Send + S
             Transaction::Deploy(..) => bail!("Attempted to insert a deploy transaction into execution storage."),
             Transaction::Execute(transaction_id, _, execution, fee) => (transaction_id, execution, fee),
             Transaction::Fee(..) => bail!("Attempted to insert a fee transaction into execution storage."),
+            Transaction::Builtin(..) => bail!("Attempted to insert a built-in transaction into execution storage."),
+            Transaction::SignedExecution(..) => {
+                bail!("Attempted to insert a signed execution into execution storage.")
+            }
         };
 
         // Retrieve the transitions.
@@ -383,6 +387,15 @@ impl<N: Network, E: ExecutionStorage<N>> ExecutionStore<N, E> {
     /// Returns an iterator over the execution transaction IDs, for all executions.
     pub(crate) fn execution_transaction_ids(&self) -> impl '_ + Iterator<Item = Cow<'_, N::TransactionID>> {
         self.storage.id_map().keys_confirmed()
+    }
+
+    /// Returns the IDs of the execution transitions of the transaction `transaction_id`, in order, and
+    /// whether it has a fee.
+    pub(crate) fn get_transition_ids(
+        &self,
+        transaction_id: &N::TransactionID,
+    ) -> Result<Option<(Vec<N::TransitionID>, bool)>> {
+        Ok(self.storage.id_map().get_confirmed(transaction_id)?.map(|ids| ids.into_owned()))
     }
 }
 

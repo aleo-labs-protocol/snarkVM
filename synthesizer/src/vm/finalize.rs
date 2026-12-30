@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
+use super::{signed_execution::IntentOutcome, *};
 
 use snarkvm_ledger_committee::{MAX_DELEGATORS, MIN_DELEGATOR_STAKE, MIN_VALIDATOR_SELF_STAKE};
 use snarkvm_ledger_puzzle::SolutionID;
@@ -55,6 +55,9 @@ struct CandidateTransactionDetails<N: Network> {
     /// The combined density (variables and constraints) of the deployments in this block, excluding
     /// frozen deployments.
     block_combined_density: u64,
+    /// The IDs of the signed transactions in this block. A signed transaction keeps its ID when it is
+    /// confirmed.
+    intent_ids: IndexSet<N::TransactionID>,
 }
 
 impl<N: Network> Default for CandidateTransactionDetails<N> {
@@ -72,6 +75,7 @@ impl<N: Network> Default for CandidateTransactionDetails<N> {
             deployment_payers: IndexSet::new(),
             deployments: IndexSet::new(),
             block_combined_density: 0,
+            intent_ids: IndexSet::new(),
         }
     }
 }
@@ -111,6 +115,9 @@ impl<N: Network> CandidateTransactionDetails<N> {
         self.nonces.extend(transaction.nonces().copied());
         self.tpks.extend(transaction.transition_public_keys());
         self.tcms.extend(transaction.transition_commitments().copied());
+        if transaction.intent_header().is_some() {
+            self.intent_ids.insert(transaction.id());
+        }
     }
 }
 
@@ -121,9 +128,76 @@ type ComputeSpend = u64;
 enum ShouldAbortResult {
     Abort(AbortReason),
     Finalize(ComputeSpend),
-    /// The transaction is a deployment frozen by the deployment freeze, and it passed the
-    /// fee-only checks. It is rejected with its fee charged, without being verified.
-    RejectFrozen,
+    /// The transaction is a deployment while deployments are frozen, or an execution while proofs
+    /// are disabled (see [`BlockControls`]), and it passed the fee-only checks. It is rejected with
+    /// its fee charged, without being verified.
+    RejectUnverified,
+}
+
+/// The controls in force in a block that reject a transaction without verifying it. They are read
+/// once per block, from committed state.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct BlockControls {
+    /// Every deployment is frozen: the deployment freeze is in force, or proofs are disabled.
+    pub(crate) deployments_frozen: bool,
+    /// Proofs are disabled: the `varuna` proof system is disabled. Every deployment and every
+    /// execution rests on it, because it is the only proof system.
+    pub(crate) proofs_disabled: bool,
+}
+
+impl BlockControls {
+    /// Returns `true` if the transaction is rejected with its fee charged, without being verified:
+    /// a deployment while deployments are frozen, or an execution while proofs are disabled.
+    fn rejects_unverified<N: Network>(&self, transaction: &Transaction<N>) -> bool {
+        (self.deployments_frozen && transaction.is_deploy()) || (self.proofs_disabled && transaction.is_execute())
+    }
+
+    /// Checks what the block at `block_height` may confirm under these controls. While deployments are
+    /// frozen, it may not accept a deployment. While proofs are disabled, it may not accept an
+    /// execution either, and every rejected deployment or execution must carry a signed fee.
+    fn check_confirmed_transactions<N: Network>(
+        &self,
+        block_height: u32,
+        transactions: &Transactions<N>,
+    ) -> Result<()> {
+        if self.deployments_frozen
+            && let Some(transaction) =
+                transactions.iter().find(|transaction| matches!(transaction, ConfirmedTransaction::AcceptedDeploy(..)))
+        {
+            bail!("Block {block_height} accepts deployment '{}' while deployments are frozen", transaction.id());
+        }
+        if self.proofs_disabled {
+            Self::ensure_no_proof_is_confirmed(block_height, transactions)?;
+        }
+        Ok(())
+    }
+
+    /// Checks the confirmed transactions of a block at `block_height` in which proofs are disabled:
+    /// none is an accepted deployment or execution, and every rejected deployment or execution
+    /// carries a signed fee. So no transaction of the block rests on a proof.
+    pub(super) fn ensure_no_proof_is_confirmed<N: Network>(
+        block_height: u32,
+        transactions: &Transactions<N>,
+    ) -> Result<()> {
+        for transaction in transactions.iter() {
+            match transaction {
+                ConfirmedTransaction::AcceptedDeploy(..) => {
+                    bail!("Block {block_height} accepts deployment '{}' while proofs are disabled", transaction.id())
+                }
+                ConfirmedTransaction::AcceptedExecute(..) => {
+                    bail!("Block {block_height} accepts execution '{}' while proofs are disabled", transaction.id())
+                }
+                ConfirmedTransaction::RejectedDeploy(_, Transaction::Fee(_, fee), ..)
+                | ConfirmedTransaction::RejectedExecute(_, Transaction::Fee(_, fee), ..) => ensure!(
+                    fee.signature().is_some(),
+                    "Block {block_height} rejects '{}' with a fee that is not a signature while proofs are disabled",
+                    transaction.id()
+                ),
+                _ => (),
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
@@ -164,14 +238,17 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // Determine if the vm is currently processing the genesis block.
         let is_genesis =
             self.block_store().find_block_height_from_state_root(self.block_store().current_state_root())?.is_none();
-        // Read the deployment freeze once for this block, from committed state, and pass it to every check.
-        let deployments_frozen = !is_genesis && self.is_deployment_frozen_at(state.block_height())?;
+        // Read the controls once for this block, and pass them to every check. The genesis block has none.
+        let controls = match is_genesis {
+            true => BlockControls::default(),
+            false => self.block_controls_at(state.block_height())?,
+        };
         // If the transactions are not part of the genesis block, ensure each transaction is well-formed and unique. Abort any transactions that are not.
         let (verified_transactions, verification_aborted_transactions) = match is_genesis {
             // If the current state root does not exist in the block store, then the genesis block has not been introduced yet.
             true => (candidate_transactions, vec![]),
             // Verify transactions for all non-genesis cases.
-            false => self.prepare_for_speculate(&candidate_transactions, state, deployments_frozen, rng)?,
+            false => self.prepare_for_speculate(&candidate_transactions, state, controls, rng)?,
         };
 
         // Performs a **dry-run** over the list of ratifications, solutions, and transactions.
@@ -183,7 +260,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 candidate_ratifications,
                 candidate_solutions.clone(),
                 verified_transactions.into_iter().cloned().collect(),
-                deployments_frozen,
+                controls,
             )?;
 
         // Get the aborted transaction ids.
@@ -191,11 +268,28 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let speculation_aborted_transaction_ids = speculation_aborted_transactions.iter().map(|(tx, e)| (tx.id(), e));
         let unordered_aborted_transaction_ids: IndexMap<N::TransactionID, &String> =
             verification_aborted_transaction_ids.chain(speculation_aborted_transaction_ids).collect();
+        let aborted_intent_ids: HashSet<_> = verification_aborted_transactions
+            .iter()
+            .map(|(tx, _)| *tx)
+            .chain(speculation_aborted_transactions.iter().map(|(tx, _)| tx))
+            .filter(|tx| tx.intent_header().is_some())
+            .map(Transaction::id)
+            .collect();
 
+        // A signed transaction keeps its ID when it is confirmed, so a duplicate candidate of a
+        // confirmed signed transaction is dropped rather than listed as aborted: a block may not list an ID twice.
+        let mut listed_intent_ids: HashSet<_> = confirmed_transactions
+            .iter()
+            .filter(|tx| tx.transaction().intent_header().is_some())
+            .map(|tx| tx.id())
+            .collect();
         // Filter and order the aborted transaction ids according to candidate_transactions
         let aborted_transaction_ids: Vec<_> = candidate_transaction_ids
             .into_iter()
             .filter_map(|tx_id| {
+                if aborted_intent_ids.contains(&tx_id) && !listed_intent_ids.insert(tx_id) {
+                    return None;
+                }
                 unordered_aborted_transaction_ids.get(&tx_id).map(|error| {
                     warn!("Speculation safely aborted a transaction - {error} ({tx_id})");
                     tx_id
@@ -234,22 +328,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     ) -> Result<Vec<FinalizeOperation<N>>> {
         let timer = timing_span!("VM::check_speculate").entered();
 
-        // Read the deployment freeze once for this block, from committed state, and pass it to every check.
-        let deployments_frozen = self.is_deployment_frozen_at(state.block_height())?;
-        // While deployments are frozen, a block may not accept a deployment. This is checked before
-        // `check_transactions`, so that a frozen deployment is never verified.
-        // A frozen deployment that is rejected needs no new check here: `check_transactions` verifies only
+        // Read the controls once for this block, and pass them to every check.
+        let controls = self.block_controls_at(state.block_height())?;
+        // Check what the block may confirm under the controls. This runs before `check_transactions`,
+        // so that no frozen deployment, no execution proof and no fee proof is verified.
+        // A rejection under the controls needs no new check here: `check_transactions` verifies only
         // its fee and rejected ID, and `atomic_speculate` below must reproduce the rejection.
-        if deployments_frozen
-            && let Some(transaction) =
-                transactions.iter().find(|transaction| matches!(transaction, ConfirmedTransaction::AcceptedDeploy(..)))
-        {
-            bail!(
-                "Block {} accepts deployment '{}' while deployments are frozen",
-                state.block_height(),
-                transaction.id()
-            );
-        }
+        controls.check_confirmed_transactions(state.block_height(), transactions)?;
 
         // Retrieve the transactions and their rejected IDs.
         let transactions_and_rejected_ids = cfg_iter!(transactions)
@@ -276,7 +361,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 candidate_ratifications,
                 solutions.clone(),
                 candidate_transactions,
-                deployments_frozen,
+                controls,
             )?;
 
         // Ensure the ratifications after speculation match.
@@ -317,6 +402,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         latest_block: &Block<N>,
         latest_block_timestamp: i64,
         latest_state_root: N::StateRoot,
+        expected_commitments_root: Option<CommitmentsRoot<N>>,
         previous_committee_lookback: &Committee<N>,
         committee_lookback: &Committee<N>,
         puzzle: &Puzzle<N>,
@@ -360,6 +446,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             .verify(
                 latest_block,
                 latest_state_root,
+                expected_commitments_root,
                 previous_committee_lookback,
                 committee_lookback,
                 puzzle,
@@ -402,6 +489,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         self.maximum_confirmed_transactions.store(maximum, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Sets a hook that runs once, on the sequential operation thread, when this VM or a clone of it next adds a block.
+    /// The hook runs after the VM inserts the block into the block store, and before it finalizes the block.
+    /// The VM holds the process lock only after the hook returns. So a hook that waits can pause an advance of the ledger.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn set_finalize_entry_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.finalize_entry_hook.lock() = Some(Box::new(hook));
+    }
+
     /// Performs atomic speculation over a list of transactions.
     ///
     /// Returns the ratifications, confirmed transactions, aborted transactions,
@@ -426,7 +521,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         ratifications: Vec<Ratify<N>>,
         solutions: Solutions<N>,
         transactions: Vec<Transaction<N>>,
-        deployments_frozen: bool,
+        controls: BlockControls,
     ) -> Result<(
         Ratifications<N>,
         Vec<ConfirmedTransaction<N>>,
@@ -440,7 +535,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             ratifications,
             solutions,
             transactions,
-            deployments_frozen,
+            controls,
         );
         let Some(SequentialOperationResult::AtomicSpeculate(ret)) = self.run_sequential_operation(sequential_op) else {
             bail!("Already shutting down");
@@ -465,7 +560,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         ratifications: Vec<Ratify<N>>,
         solutions: Solutions<N>,
         transactions: Vec<Transaction<N>>,
-        deployments_frozen: bool,
+        controls: BlockControls,
     ) -> Result<(
         Ratifications<N>,
         Vec<ConfirmedTransaction<N>>,
@@ -580,6 +675,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             let maximum_confirmed_transactions =
                 self.maximum_confirmed_transactions.load(std::sync::atomic::Ordering::Relaxed);
 
+            // The committee that the tallies of the block's protocol votes share.
+            let mut vote_committee = None;
+
             // Finalize the transactions.
             'outer: for transaction in transactions {
                 // Ensure the number of confirmed transactions does not exceed the maximum.
@@ -591,18 +689,22 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     continue 'outer;
                 }
 
+                // The speculative balance of the signer of a built-in transaction or a signed execution
+                // after its fee.
+                let mut intent_balance_after_fee = None;
                 // Determine whether to skip this transaction.
-                let is_frozen_deployment = match self.should_abort_transaction(
+                let is_unverified = match self.should_abort_transaction(
                     &transaction,
                     &candidate_transaction_details,
                     transaction_spend_limit,
                     None,
                     consensus_version,
-                    deployments_frozen,
+                    controls,
                 ) {
-                    // A frozen deployment is rejected below, ahead of `finalize_deployment`.
-                    // It runs no finalize logic besides its fee, so it adds no compute spend.
-                    ShouldAbortResult::RejectFrozen => true,
+                    // A frozen deployment is rejected below, ahead of `finalize_deployment`, and an
+                    // execution while proofs are disabled ahead of `finalize_execution`. Each runs no
+                    // finalize logic besides its fee, so it adds no compute spend.
+                    ShouldAbortResult::RejectUnverified => true,
                     ShouldAbortResult::Abort(abort_reason) => {
                         // Store the aborted transaction.
                         aborted.push((transaction.clone(), abort_reason));
@@ -610,6 +712,31 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         continue 'outer;
                     }
                     ShouldAbortResult::Finalize(compute_spend) => {
+                        // Abort a built-in transaction or a signed execution whose signer cannot pay the fee
+                        // from the speculative balance, before its compute spend is counted. `finalize_builtin`
+                        // or `finalize_signed_execution` debits the fee from this balance.
+                        //
+                        // Hazard: a write to the finalize store between this read and that call would make the
+                        // balance stale.
+                        let balance_and_abort_reason = match &transaction {
+                            Transaction::Builtin(_, signed) => Some((
+                                self.builtin_balance_after_fee(signed),
+                                "Insufficient public balance for the built-in fee",
+                            )),
+                            Transaction::SignedExecution(_, signed) => Some((
+                                self.signed_execution_balance_after_fee(signed),
+                                "Insufficient public balance for the signed execution fee",
+                            )),
+                            Transaction::Deploy(..) | Transaction::Execute(..) | Transaction::Fee(..) => None,
+                        };
+                        if let Some((balance, abort_reason)) = balance_and_abort_reason {
+                            intent_balance_after_fee = balance.map_err(|e| e.to_string())?;
+                            if intent_balance_after_fee.is_none() {
+                                aborted.push((transaction.clone(), abort_reason.to_string()));
+                                // Continue to the next transaction.
+                                continue 'outer;
+                            }
+                        }
                         // If the consensus version is >= V16, ensure that the
                         // transaction is not exceeding block spend limits.
                         //
@@ -672,7 +799,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             };
 
                         // Determine whether the deployment is rejected without running `finalize_deployment`.
-                        let rejected_reason = if is_frozen_deployment {
+                        let rejected_reason = if is_unverified {
                             // A frozen deployment is rejected with its fee charged. It is never verified,
                             // and `finalize_deployment` does not run.
                             // The rejection reason of a frozen deployment is `VM` with its program ID and
@@ -721,20 +848,35 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     // The finalize operation here involves calling 'update_key_value',
                     // and update the respective leaves of the finalize tree.
                     Transaction::Execute(_, _, execution, fee) => {
-                        // Determine if the transaction is safe for execution, and proceed to execute it.
-                        match self
-                            .prepare_for_execution(state, store, execution)
-                            .and_then(|_| process.finalize_execution(state, store, execution, fee.as_ref()))
-                        {
+                        // While proofs are disabled, the execution is rejected with its fee charged. It is
+                        // never verified, and `finalize_execution` does not run. Otherwise, determine if
+                        // the transaction is safe for execution, and proceed to execute it.
+                        let finalized = match is_unverified {
+                            true => match self.disabled_execution_rejection_reason(execution) {
+                                Ok(rejected_reason) => Err(rejected_reason),
+                                Err(error) => {
+                                    // Note: On failure, skip this transaction, and continue speculation.
+                                    aborted.push((transaction.clone(), error.to_string()));
+                                    // Continue to the next transaction.
+                                    continue 'outer;
+                                }
+                            },
+                            false => self
+                                .prepare_for_execution(state, store, execution)
+                                .and_then(|_| process.finalize_execution(state, store, execution, fee.as_ref()))
+                                .map_err(|error| {
+                                    trace!("Failed to finalize execute tx {} - {error}", transaction.id());
+                                    RejectedReason::from_indexed_finalize_error(error)
+                                }),
+                        };
+                        match finalized {
                             // Construct the accepted execute transaction.
                             Ok(finalize) => {
                                 ConfirmedTransaction::accepted_execute(counter, transaction.clone(), finalize)
                                     .map_err(|e| e.to_string())
                             }
                             // Construct the rejected execute transaction.
-                            Err(error) => {
-                                trace!("Failed to finalize execute tx {} - {error}", transaction.id());
-                                let rejected_reason = RejectedReason::from_indexed_finalize_error(error);
+                            Err(rejected_reason) => {
                                 match fee {
                                     // Finalize the fee, to ensure it is valid.
                                     Some(fee) => {
@@ -796,6 +938,42 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             }
                         }
                     }
+                    Transaction::Builtin(_, signed) => {
+                        // Finalize the built-in transaction in a nested checkpoint.
+                        let confirmed = match self
+                            .finalize_builtin(signed, state, &mut vote_committee, intent_balance_after_fee)
+                            .map_err(|e| e.to_string())?
+                        {
+                            IntentOutcome::Accepted(operations) => {
+                                ConfirmedTransaction::accepted_builtin(counter, transaction.clone(), operations)
+                            }
+                            IntentOutcome::Rejected(fee_operation) => {
+                                ConfirmedTransaction::rejected_builtin(counter, transaction.clone(), vec![
+                                    fee_operation,
+                                ])
+                            }
+                        };
+                        confirmed.map_err(|e| e.to_string())
+                    }
+                    Transaction::SignedExecution(_, signed) => {
+                        // Finalize the signed execution in a nested checkpoint.
+                        let confirmed = match self
+                            .finalize_signed_execution(&process, signed, state, intent_balance_after_fee)
+                            .map_err(|e| e.to_string())?
+                        {
+                            IntentOutcome::Accepted(operations) => ConfirmedTransaction::accepted_signed_execution(
+                                counter,
+                                transaction.clone(),
+                                operations,
+                            ),
+                            IntentOutcome::Rejected(fee_operation) => {
+                                ConfirmedTransaction::rejected_signed_execution(counter, transaction.clone(), vec![
+                                    fee_operation,
+                                ])
+                            }
+                        };
+                        confirmed.map_err(|e| e.to_string())
+                    }
                     // There are no finalize operations here.
                     // Note: This will abort the entire atomic batch.
                     Transaction::Fee(..) => Err("Cannot speculate on a fee transaction".to_string()),
@@ -807,7 +985,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     Ok(confirmed_transaction) => {
                         // Track the accepted transaction details. A frozen deployment is recorded from the
                         // deploy transaction, because its confirmed transaction holds only the fee.
-                        if is_frozen_deployment {
+                        if is_unverified && transaction.is_deploy() {
                             candidate_transaction_details.record_frozen_deployment(&transaction);
                         } else {
                             candidate_transaction_details.record_transaction(confirmed_transaction.transaction());
@@ -961,6 +1139,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             defer! {
                 process.revert_stacks();
             }
+
+            // The committee that the tallies of the block's protocol votes share.
+            let mut vote_committee = None;
 
             // Finalize the transactions.
             for (index, transaction) in transactions.iter().enumerate() {
@@ -1119,6 +1300,72 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                         }
                         Ok(())
                     }
+                    ConfirmedTransaction::AcceptedBuiltin(_, Transaction::Builtin(_, signed), finalize) => {
+                        match self
+                            .finalize_builtin(signed, state, &mut vote_committee, None)
+                            .map_err(|e| e.to_string())?
+                        {
+                            // Ensure the finalize operations match the expected.
+                            IntentOutcome::Accepted(operations) if &operations == finalize => Ok(()),
+                            // Note: This will abort the entire atomic batch.
+                            _ => Err("Mismatch in outcome or finalize operations for an accepted built-in".to_string()),
+                        }
+                    }
+                    ConfirmedTransaction::RejectedBuiltin(_, Transaction::Builtin(id, signed), finalize) => {
+                        match self
+                            .finalize_builtin(signed, state, &mut vote_committee, None)
+                            .map_err(|e| e.to_string())?
+                        {
+                            // Ensure the finalize operations match the expected.
+                            IntentOutcome::Rejected(operation) if std::slice::from_ref(&operation) == finalize => {
+                                let reason = self.builtin_rejection_reason(signed).map_err(|e| e.to_string())?;
+                                store
+                                    .insert_rejected_reason(**id, reason)
+                                    .map_err(|_| "Couldn't store the reason behind a rejected built-in".to_string())?;
+                                Ok(())
+                            }
+                            // Note: This will abort the entire atomic batch.
+                            _ => Err("Mismatch in outcome or finalize operations for a rejected built-in".to_string()),
+                        }
+                    }
+                    ConfirmedTransaction::AcceptedSignedExecution(
+                        _,
+                        Transaction::SignedExecution(_, signed),
+                        finalize,
+                    ) => {
+                        match self
+                            .finalize_signed_execution(&process, signed, state, None)
+                            .map_err(|e| e.to_string())?
+                        {
+                            // Ensure the finalize operations match the expected.
+                            IntentOutcome::Accepted(operations) if &operations == finalize => Ok(()),
+                            // Note: This will abort the entire atomic batch.
+                            _ => Err("Mismatch in outcome or finalize operations for an accepted signed execution"
+                                .to_string()),
+                        }
+                    }
+                    ConfirmedTransaction::RejectedSignedExecution(
+                        _,
+                        Transaction::SignedExecution(id, signed),
+                        finalize,
+                    ) => {
+                        match self
+                            .finalize_signed_execution(&process, signed, state, None)
+                            .map_err(|e| e.to_string())?
+                        {
+                            // Ensure the finalize operations match the expected.
+                            IntentOutcome::Rejected(operation) if std::slice::from_ref(&operation) == finalize => {
+                                let reason = self.signed_execution_rejection_reason(signed);
+                                store.insert_rejected_reason(**id, reason).map_err(|_| {
+                                    "Couldn't store the reason behind a rejected signed execution".to_string()
+                                })?;
+                                Ok(())
+                            }
+                            // Note: This will abort the entire atomic batch.
+                            _ => Err("Mismatch in outcome or finalize operations for a rejected signed execution"
+                                .to_string()),
+                        }
+                    }
                     // Note: This will abort the entire atomic batch.
                     _ => return Err("Invalid confirmed transaction type".to_string()),
                 };
@@ -1184,13 +1431,24 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// - The transaction is producing a duplicate transition commitment
     /// - The transaction is another deployment in the block from the same public fee payer.
     /// - The transaction contains a transition that has been deployed or upgraded in this block.
+    /// - The transaction is a built-in transaction before the version of its action.
+    /// - The transaction is a built-in transaction whose ID is already in this block or in the ledger.
+    /// - The transaction is a signed execution before the signed execution version.
+    /// - The transaction is a signed execution of a function that a signed execution may not call, of
+    ///   another edition of its program, or with inputs that the function refuses.
+    /// - The transaction is a signed execution whose ID is already in this block or in the ledger.
     /// - The transaction surpasses the spend limits.
     ///
     /// - Note: If a transaction is a deployment for a program following its deployment or redeployment in this block,
     ///   it is not aborted. Instead, it will be rejected and its fee will be consumed.
-    /// - Note: If `deployments_frozen` is set (the deployment freeze is in force in this block), a deployment that
-    ///   passes the per-block rules and the fee-only checks returns `RejectFrozen`, and one that fails them is aborted.
+    /// - Note: If `controls.deployments_frozen` is set (the deployment freeze is in force in this block), a deployment
+    ///   that passes the per-block rules and the fee-only checks returns `RejectUnverified`, and one that fails them is
+    ///   aborted.
     ///   This happens before the compute-spend check, which would price the deployment and so build its stack.
+    /// - Note: If `controls.proofs_disabled` is set (the `varuna` proof system is disabled in this block), an execution
+    ///   that passes the per-block rules and the fee-only checks returns `RejectUnverified`, and one that fails them is
+    ///   aborted.
+    ///   A frozen deployment must then carry a signed fee, as nothing else can be charged without a proof.
     fn should_abort_transaction(
         &self,
         transaction: &Transaction<N>,
@@ -1198,20 +1456,78 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         transaction_spend_limit: u64,
         block_synthesis_limit: Option<u64>,
         consensus_version: ConsensusVersion,
-        deployments_frozen: bool,
+        controls: BlockControls,
     ) -> ShouldAbortResult {
         // Ensure that the transaction is not a fee transaction.
         if let Transaction::Fee(..) = transaction {
             return ShouldAbortResult::Abort("Fee transactions are not allowed in speculate".to_string());
         }
 
-        // Before the deployment freeze version, abort a transaction that uses the built-in freeze program,
-        // as a node without the program would. `check_transaction` refuses it too, but `check_speculate`
-        // reconstructs a rejected execution or deployment without calling it. Like `check_transaction`,
-        // this uses the version at the current tip.
-        if let Err(error) = N::CONSENSUS_VERSION(self.block_store().current_block_height())
-            .and_then(|tip_version| Self::ensure_protocol_controls_program_is_active(transaction, tip_version))
-        {
+        if let Transaction::Builtin(id, signed) = transaction {
+            // Before the version of its action, abort a built-in transaction. It adds no compute spend.
+            if consensus_version < signed.body.action.consensus_version() {
+                return ShouldAbortResult::Abort(format!(
+                    "Built-in '{}' transactions are inactive",
+                    signed.body.function_name()
+                ));
+            }
+            // Abort a built-in transaction whose body fails the checks that need no ledger state.
+            if let Err(error) = signed.body.validate() {
+                return ShouldAbortResult::Abort(format!("Invalid built-in transaction - {error}"));
+            }
+            // Abort a built-in transaction whose ID is already in this block or in the ledger. It adds no compute
+            // spend. The ID of a built-in does not cover its signature, so one body may have many signed variants.
+            if candidate_transaction_details.intent_ids.contains(id)
+                || self.block_store().contains_transaction_id(id).unwrap_or(true)
+            {
+                return ShouldAbortResult::Abort("Duplicate built-in transaction ID".to_string());
+            }
+        }
+
+        if let Transaction::SignedExecution(id, signed) = transaction {
+            let body = &signed.body;
+            // Abort a signed execution of a function that a signed execution may not call, and one before
+            // the version of its function. It adds no compute spend.
+            let function = match body.call.function() {
+                Ok(function) => function,
+                Err(error) => return ShouldAbortResult::Abort(format!("Invalid signed execution - {error}")),
+            };
+            if consensus_version < function.consensus_version() {
+                return ShouldAbortResult::Abort("Signed executions are inactive".to_string());
+            }
+            // Abort a signed execution whose program was deployed or upgraded in this block, as for the
+            // transitions of an execution.
+            if candidate_transaction_details.deployments.contains(&body.call.program_id) {
+                return ShouldAbortResult::Abort(format!(
+                    "Signed execution calls '{}', which was deployed or upgraded in this block",
+                    body.call.program_id
+                ));
+            }
+            // Abort a signed execution whose body fails the checks that need no ledger state, whose call is
+            // not for the edition of the program, or whose function refuses the call: the inputs do not match
+            // the inputs of the function, or an instruction in the body of the function fails.
+            if let Err(error) = body.validate().and_then(|()| self.evaluate_signed_call(body)) {
+                return ShouldAbortResult::Abort(format!("Invalid signed execution - {error}"));
+            }
+            // Abort a signed execution whose ID is already in this block or in the ledger. It adds no compute
+            // spend. The ID of a signed execution does not cover its signature, so one body may have many signed
+            // variants.
+            if candidate_transaction_details.intent_ids.contains(id)
+                || self.block_store().contains_transaction_id(id).unwrap_or(true)
+            {
+                return ShouldAbortResult::Abort("Duplicate signed execution ID".to_string());
+            }
+        }
+
+        // Abort a transaction that uses a program, syntax or array size that its consensus version does not allow,
+        // as a node without them would. `check_transaction` rejects such a transaction too, but `check_speculate`
+        // reconstructs a rejected execution or deployment without calling it, and a frozen deployment never
+        // reaches it. Like `check_transaction`, this uses the version at the current tip.
+        if let Err(error) = N::CONSENSUS_VERSION(self.block_store().current_block_height()).and_then(|tip_version| {
+            Self::ensure_protocol_controls_program_is_active(transaction, tip_version)?;
+            Self::ensure_deployment_syntax_is_active(transaction, tip_version)?;
+            Self::ensure_transition_arrays_are_active(transaction, tip_version)
+        }) {
             return ShouldAbortResult::Abort(error.to_string());
         }
 
@@ -1361,12 +1677,22 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         }
 
         // If the deployment freeze is in force, a deployment gets only the fee-only checks, and is then rejected.
-        if deployments_frozen && transaction.is_deploy() {
-            return match self.check_frozen_deployment_cheap(transaction, consensus_version) {
-                Ok(()) => ShouldAbortResult::RejectFrozen,
+        if controls.deployments_frozen && transaction.is_deploy() {
+            return match self.check_frozen_deployment_cheap(transaction, consensus_version, controls.proofs_disabled) {
+                Ok(()) => ShouldAbortResult::RejectUnverified,
                 Err(error) => {
                     ShouldAbortResult::Abort(format!("Frozen deployment failed the fee-only checks - {error}"))
                 }
+            };
+        }
+
+        // If the proof switch is in force, an execution gets only the fee-only checks, and is then rejected.
+        if controls.proofs_disabled && transaction.is_execute() {
+            return match self.check_disabled_execution_cheap(transaction, consensus_version) {
+                Ok(()) => ShouldAbortResult::RejectUnverified,
+                Err(error) => ShouldAbortResult::Abort(format!(
+                    "Execution failed the fee-only checks while proofs are disabled - {error}"
+                )),
             };
         }
 
@@ -1416,7 +1742,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         &self,
         transactions: &[&'a Transaction<N>],
         state: FinalizeGlobalState,
-        deployments_frozen: bool,
+        controls: BlockControls,
         rng: &mut R,
     ) -> Result<(Vec<&'a Transaction<N>>, Vec<(&'a Transaction<N>, String)>)> {
         // Construct the list of transactions that need to verified.
@@ -1432,6 +1758,16 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let transaction_spend_limit =
             consensus_config_value_by_version!(N, TRANSACTION_SPEND_LIMIT, consensus_version).unwrap();
 
+        // The IDs that more than one signed candidate has. The ID of a signed transaction does not cover its
+        // signature, and an unchecked read trusts the ID, so a candidate can have the ID of another transaction.
+        let mut intent_ids = HashSet::new();
+        let repeated_intent_ids: HashSet<_> = transactions
+            .iter()
+            .filter(|transaction| transaction.intent_header().is_some())
+            .map(|transaction| transaction.id())
+            .filter(|id| !intent_ids.insert(*id))
+            .collect();
+
         // Abort duplicate, overspending, invalid, or disallowed transactions before verification.
         for transaction in transactions.iter() {
             match self.should_abort_transaction(
@@ -1440,20 +1776,32 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 transaction_spend_limit,
                 state.block_synthesis_limit(),
                 consensus_version,
-                deployments_frozen,
+                controls,
             ) {
                 ShouldAbortResult::Abort(abort_reason) => {
                     // Store the aborted transaction.
                     aborted_transactions.push((*transaction, abort_reason));
                 }
                 // A frozen deployment is tracked as `atomic_speculate` tracks it, so the per-block rules agree.
-                ShouldAbortResult::RejectFrozen => {
+                ShouldAbortResult::RejectUnverified if transaction.is_deploy() => {
                     // Track the frozen deployment details.
                     candidate_transaction_details.record_frozen_deployment(transaction);
                     // Mark the transaction ready to verify.
                     transactions_to_verify.push(transaction);
                 }
-                ShouldAbortResult::Finalize(_) => {
+                // An execution while proofs are disabled is tracked as any execution is.
+                ShouldAbortResult::RejectUnverified | ShouldAbortResult::Finalize(_) => {
+                    // A signed candidate with a repeated ID is tracked only if it is the transaction that the
+                    // ID names, with a signature that verifies. Otherwise it is aborted here, so that it does
+                    // not make a later candidate with the same ID a duplicate. The verification below would
+                    // abort it too, but only after its ID is tracked. That verification checks every candidate
+                    // that is tracked, so a candidate with an ID of its own needs no check here.
+                    if repeated_intent_ids.contains(&transaction.id())
+                        && let Err(error) = Self::check_intent_id_and_signature(transaction)
+                    {
+                        aborted_transactions.push((*transaction, error.to_string()));
+                        continue;
+                    }
                     // Track the accepted transaction details.
                     candidate_transaction_details.record_transaction(transaction);
                     // Mark the transaction ready to verify.
@@ -1462,14 +1810,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             }
         }
 
-        // A frozen deployment gets only the fee check: `Process::verify_deployment` never runs on it.
-        // While deployments are frozen, every deployment that reaches this point is frozen.
-        let is_frozen_deployment = |transaction: &Transaction<N>| deployments_frozen && transaction.is_deploy();
-
         // Separate the transactions into deploys and executions.
         // Frozen deployments are as cheap to check as a fee, so they are batched with the executions.
         let (deployments, executions): (Vec<&Transaction<N>>, Vec<&Transaction<N>>) =
-            transactions_to_verify.into_iter().partition(|tx| tx.is_deploy() && !deployments_frozen);
+            transactions_to_verify.into_iter().partition(|tx| tx.is_deploy() && !controls.deployments_frozen);
         // Chunk the deploys and executions into groups for parallel verification.
         let deployments_for_verification = deployments.chunks(Self::MAX_PARALLEL_DEPLOY_VERIFICATIONS);
         let executions_for_verification = executions.chunks(Self::MAX_PARALLEL_EXECUTE_VERIFICATIONS);
@@ -1480,13 +1824,18 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             // Verify the transactions and collect the error message if there is one.
             let (valid, invalid): (Vec<_>, Vec<_>) =
                 cfg_into_iter!(transactions).zip(rngs).partition_map(|(transaction, mut rng)| {
-                    // Verify the fee of a frozen deployment.
-                    if is_frozen_deployment(transaction) {
-                        return match self.check_frozen_deployment_fee(transaction) {
+                    // A frozen deployment, or an execution while proofs are disabled, gets only the fee
+                    // check: `Process::verify_deployment` and `Process::verify_execution` never run on it.
+                    if controls.rejects_unverified(transaction) {
+                        return match self.check_unverified_fee(transaction) {
                             Ok(()) => Either::Left(*transaction),
-                            Err(e) => {
+                            Err(e) if transaction.is_deploy() => {
                                 Either::Right((*transaction, format!("Frozen deployment failed the fee check - {e}")))
                             }
+                            Err(e) => Either::Right((
+                                *transaction,
+                                format!("Execution failed the fee check while proofs are disabled - {e}"),
+                            )),
                         };
                     }
                     // Verify the transaction.
@@ -1524,13 +1873,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         store: &FinalizeStore<N, C::FinalizeStorage>,
         execution: &Execution<N>,
     ) -> Result<(), IndexedFinalizeError<N, Command<N>>> {
-        // Construct the program ID.
-        let program_id = ProgramID::from_str("credits.aleo")?;
-        // Construct the committee mapping name.
-        let committee_mapping = Identifier::from_str("committee")?;
-        // Construct the bond_validator resource name.
-        let bond_validator = Identifier::from_str("bond_validator")?;
-
         // Check if the execution has any `bond_validator` transitions, and collect
         // the unique validator addresses if so.
         // Note: This does not dedup for existing and new validator addresses.
@@ -1549,7 +1891,26 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             })
             .collect();
 
-        // Check if we need to reject the execution if the number of new validators exceeds the maximum committee size.
+        self.ensure_committee_size_after_bonds(state, store, bond_validator_addresses)
+    }
+
+    /// Ensures that the `credits.aleo/bond_validator` calls of the given validators do not grow the
+    /// committee in the speculative state past the maximum committee size at the block height.
+    /// A validator that is already in the committee does not grow it.
+    pub(super) fn ensure_committee_size_after_bonds(
+        &self,
+        state: FinalizeGlobalState,
+        store: &FinalizeStore<N, C::FinalizeStorage>,
+        bond_validator_addresses: HashSet<Address<N>>,
+    ) -> Result<(), IndexedFinalizeError<N, Command<N>>> {
+        // Construct the program ID.
+        let program_id = ProgramID::from_str("credits.aleo")?;
+        // Construct the committee mapping name.
+        let committee_mapping = Identifier::from_str("committee")?;
+        // Construct the bond_validator resource name.
+        let bond_validator = Identifier::from_str("bond_validator")?;
+
+        // Refuse the calls if the number of new validators exceeds the maximum committee size.
         match bond_validator_addresses.is_empty() {
             false => {
                 // Retrieve the committee members from storage.
@@ -2115,6 +2476,7 @@ finalize transfer_public:
             ratifications.to_ratifications_root().unwrap(),
             Field::zero(),
             Field::zero(),
+            None,
             metadata,
         )?;
 
@@ -2398,7 +2760,7 @@ finalize transfer_public:
                 vec![],
                 None.into(),
                 vec![deployment_transaction],
-                false,
+                BlockControls::default(),
             )
             .unwrap();
         assert_eq!(candidate_transactions.len(), 1);
@@ -2495,7 +2857,7 @@ finalize transfer_public:
                 vec![],
                 None.into(),
                 transactions,
-                false,
+                BlockControls::default(),
             )
             .unwrap();
 
@@ -2620,7 +2982,7 @@ finalize transfer_public:
                 vec![],
                 None.into(),
                 transactions,
-                false,
+                BlockControls::default(),
             )
             .unwrap();
 
@@ -2641,7 +3003,7 @@ finalize transfer_public:
                 vec![],
                 None.into(),
                 transactions,
-                false,
+                BlockControls::default(),
             )
             .unwrap();
 
@@ -3783,7 +4145,7 @@ finalize transfer_public:
                         vec![],
                         None.into(),
                         transactions,
-                        false,
+                        BlockControls::default(),
                     )
                     .unwrap();
 
@@ -3812,7 +4174,7 @@ finalize transfer_public:
                         vec![],
                         None.into(),
                         transactions,
-                        false,
+                        BlockControls::default(),
                     )
                     .unwrap();
 
@@ -3841,7 +4203,7 @@ finalize transfer_public:
                         vec![],
                         None.into(),
                         transactions,
-                        false,
+                        BlockControls::default(),
                     )
                     .unwrap();
 
@@ -3874,7 +4236,7 @@ finalize transfer_public:
                         vec![],
                         None.into(),
                         transactions,
-                        false,
+                        BlockControls::default(),
                     )
                     .unwrap();
 
