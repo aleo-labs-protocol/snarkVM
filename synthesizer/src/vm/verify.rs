@@ -480,6 +480,29 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         Ok(())
     }
 
+    /// Ensures that a transaction carries no short identity that the block at `block_height` may not hold.
+    ///
+    /// The transitions of an execution or a fee never carry a short identity. The program of a deployment carries
+    /// one only outside its proved functions and closures, and only from `IDENTITY_CONSENSUS_VERSION`.
+    ///
+    /// A block stores the program of a rejected deployment and the transitions of a rejected execution, and a node
+    /// on a build that predates short identities cannot decode that block. So `should_abort_transaction` runs this
+    /// for every transaction, including one that is rejected without `check_transaction`.
+    pub(super) fn ensure_identities_are_active(transaction: &Transaction<N>, block_height: u32) -> Result<()> {
+        if let Transaction::Deploy(_, _, _, deployment, _) = transaction {
+            deployment.program().check_identity_literals(N::identities_active(block_height))?;
+        }
+        for transition in transaction.transitions() {
+            ensure!(
+                !transition_contains_identity(transition),
+                "Invalid transaction '{}' - transition '{}' carries a short identity",
+                transaction.id(),
+                transition.id(),
+            );
+        }
+        Ok(())
+    }
+
     /// Ensures that no array type declared in the program of deployment `id` has more than `max_array_elements`.
     fn ensure_program_arrays_fit(id: &N::TransactionID, program: &Program<N>, max_array_elements: usize) -> Result<()> {
         ensure!(
@@ -511,8 +534,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // Get the current block height for consensus version checks.
         let current_block_height = self.block_store().current_block_height();
 
-        Self::check_identity_deployment(transaction, current_block_height.saturating_add(1))?;
         /* Transaction */
+
+        // Ensure that the transaction carries no short identity where the next block may not hold one.
+        Self::ensure_identities_are_active(transaction, current_block_height.saturating_add(1))?;
 
         // Get the maximum transaction size for the current consensus version.
         let max_transaction_size = consensus_config_value!(N, MAX_TRANSACTION_SIZE, current_block_height)
@@ -1465,6 +1490,36 @@ fn root_name(inclusion_version: InclusionVersion) -> &'static str {
     }
 }
 
+/// Returns `true` if a public or constant value of `transition` contains a short identity.
+fn transition_contains_identity<N: Network>(transition: &Transition<N>) -> bool {
+    transition.inputs().iter().any(|input| match input {
+        Input::Constant(_, value) | Input::Public(_, value) => value.as_ref().is_some_and(Plaintext::contains_identity),
+        Input::Private(..)
+        | Input::Record(..)
+        | Input::ExternalRecord(..)
+        | Input::DynamicRecord(..)
+        | Input::RecordWithDynamicID(..)
+        | Input::ExternalRecordWithDynamicID(..) => false,
+    }) || transition.outputs().iter().any(|output| match output {
+        Output::Constant(_, value) | Output::Public(_, value) => {
+            value.as_ref().is_some_and(Plaintext::contains_identity)
+        }
+        Output::Record(_, _, value, _) | Output::RecordWithDynamicID(_, _, value, _, _) => {
+            value.as_ref().is_some_and(|record| {
+                record.data().values().any(|entry| match entry {
+                    Entry::Constant(value) | Entry::Public(value) => value.contains_identity(),
+                    Entry::Private(_) => false,
+                })
+            })
+        }
+        Output::Future(_, value) => value.as_ref().is_some_and(|future| future.contains_identity()),
+        Output::Private(..)
+        | Output::ExternalRecord(..)
+        | Output::DynamicRecord(..)
+        | Output::ExternalRecordWithDynamicID(..) => false,
+    })
+}
+
 /// Returns `true` if a value of `transition` contains an array of more than `max_array_elements` elements.
 fn transition_exceeds_max_array_size<N: Network>(transition: &Transition<N>, max_array_elements: usize) -> bool {
     let plaintext = |plaintext: &Plaintext<N>| plaintext_exceeds_max_array_size(plaintext, max_array_elements);
@@ -1549,7 +1604,7 @@ mod tests {
         assert!(vm.check_fee_internal(&signed, id, false).is_err());
         assert!(vm.check_fee_internal(&signed, id, true).is_err());
         vm.check_fee_internal(&proven, id, false)?;
-        assert!(CurrentNetwork::transaction_fee_version(height - 1)?.prices_identities());
+        assert_eq!(CurrentNetwork::transaction_fee_version(height - 1)?, ConsensusVersion::V24);
         test_helpers::advance_vm_to_height(&mut vm, payer, height, rng);
         for fee in [signed, proven] {
             let replay = Fee::from_bytes_le(&fee.to_bytes_le()?)?;
