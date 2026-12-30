@@ -2456,8 +2456,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     }
 
     /// Returns the record commitments root after a block at `height` with `transactions`, without
-    /// changing the tree. Fails unless `height` is the next height, and with [`CommitmentsTreeError::Behind`]
-    /// while the tree is behind.
+    /// changing the tree. Fails with [`CommitmentsTreeError::Other`] unless `height` is the next height, and
+    /// with [`CommitmentsTreeError::Behind`] while the tree is behind.
     pub fn commitments_root_after(
         &self,
         height: u32,

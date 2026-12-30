@@ -257,8 +257,8 @@ thread_local! {
 const COMMITMENTS_TREE_BEHIND: &str =
     "The record commitments tree is still being built: its maps do not reach the latest block yet";
 
-/// The error of a read of the record commitments tree. A cause in the state of the tree or in the request
-/// has its own variant, and every other failure is [`Self::Other`].
+/// The error of a read of the record commitments tree. Each cause that a caller can act on has its own
+/// variant, and every other failure is [`Self::Other`].
 #[derive(Debug)]
 pub enum CommitmentsTreeError<N: Network> {
     /// The tree is behind: its maps do not reach the latest block yet. The read succeeds once the tree is
@@ -274,8 +274,8 @@ pub enum CommitmentsTreeError<N: Network> {
     /// The store holds no block at `height`, the inclusion upgrade height, so it has no count of the record
     /// commitments up to that block.
     NoBlockAtUpgradeHeight { height: u32 },
-    /// The read failed for another reason, such as a failed read of the storage. The variant has the text
-    /// and the source of its inner error.
+    /// The read failed for another reason, such as a failed read of the storage, or a height that is not the
+    /// next one. The variant has the text and the source of its inner error.
     Other(anyhow::Error),
 }
 
