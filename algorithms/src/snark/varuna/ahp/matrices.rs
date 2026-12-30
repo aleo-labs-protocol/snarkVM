@@ -215,7 +215,7 @@ pub(crate) fn matrix_evals<F: PrimeField>(
 
 // TODO for debugging: add test that checks result of arithmetize_matrix(M).
 /// Contains information about the arithmetization of the matrices
-#[derive(Clone, Debug, CanonicalSerialize, CanonicalDeserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MatrixArithmetization<F: PrimeField> {
     /// LDE of the row indices of M^*.
     // If the k-th non-zero entry in the matrix is in row r_k, `row` sends the

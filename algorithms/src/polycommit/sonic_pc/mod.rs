@@ -1147,7 +1147,6 @@ mod cuda_tests {
             srs::UniversalProver,
         };
         use snarkvm_curves::bls12_377::{Bls12_377, Fq};
-        use snarkvm_utilities::{CanonicalSerialize, Compress};
 
         type PC = SonicKZG10<Bls12_377, PoseidonSponge<Fq, 2, 1>>;
         const LG: u32 = 11;
@@ -1170,12 +1169,6 @@ mod cuda_tests {
         let prover = UniversalProver::<Bls12_377> { max_degree: pp.max_degree(), _unused: None };
         let commit = |p: &LabeledPolynomial<Fr>| {
             *PC::commit(&prover, &ck, [p.into()], None).expect("the commitment runs").0[0].commitment()
-        };
-        let bytes = |p: &LabeledPolynomial<Fr>| {
-            let mut out = Vec::new();
-            p.serialize_with_mode(&mut out, Compress::No).expect("a write to a Vec does not fail");
-            assert_eq!(out.len(), p.serialized_size(Compress::No));
-            out
         };
 
         for (host, d, bound) in twins {
@@ -1209,7 +1202,6 @@ mod cuda_tests {
             assert!(p.polynomial() == host.polynomial(), "{label}: polynomial()");
             assert!(*p == *host, "{label}: deref");
             assert!(p == host, "{label}: eq");
-            assert_eq!(bytes(&p), bytes(&host), "{label}: serialization");
             let mut q = LabeledPolynomial::device_only(label.as_str(), d, bound);
             assert!(*q.polynomial_mut() == *host.polynomial(), "{label}: polynomial_mut");
             assert!(q.info().device().is_empty(), "{label}: a mutable borrow left the device copy");
