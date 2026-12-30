@@ -2239,33 +2239,6 @@ finalize verify:
         assert_eq!(block.transactions().num_accepted(), 1);
     }
 
-    /// Each inclusion version accepts a root of its own kind alone. V0 and V1 accept a known global state root, and no
-    /// record commitments root. V2 accepts no global state root, also when the block store holds it. The VM is at
-    /// genesis, below the anchor height, so its record commitments root is not an anchor.
-    #[test]
-    fn test_accepts_root_takes_the_kind_of_the_inclusion_version() {
-        let vm = crate::vm::test_helpers::sample_vm_with_genesis_block();
-        let block_store = vm.block_store();
-        let state_root = block_store.current_state_root();
-        let commitments_root = block_store.current_commitments_root().unwrap();
-        assert!(block_store.contains_state_root(&state_root).unwrap());
-        assert!(!block_store.contains_commitments_root(&commitments_root).unwrap());
-        let state_root = InclusionRoot::State(state_root);
-        let commitments_root = InclusionRoot::Commitments(commitments_root);
-        let v2 = InclusionVersion::V2 { upgrade_leaf_index: None };
-
-        for inclusion_version in [InclusionVersion::V0, InclusionVersion::V1] {
-            assert!(vm.accepts_root(inclusion_version, &state_root).unwrap());
-            assert!(!vm.accepts_root(inclusion_version, &commitments_root).unwrap());
-        }
-        assert!(!vm.accepts_root(v2, &state_root).unwrap());
-        assert!(!vm.accepts_root(v2, &commitments_root).unwrap());
-
-        // A global state root that the block store does not hold is not accepted.
-        let unknown = InclusionRoot::State(Field::<CurrentNetwork>::from_u64(1).into());
-        assert!(!vm.accepts_root(InclusionVersion::V1, &unknown).unwrap());
-    }
-
     /// The gate on the kind of a root opens for the block after the tip: with the tip one block below `V25`, a
     /// record commitments root is allowed in an execution, in its fee, in the fee of a deployment and in a fee
     /// transaction. A global state root is allowed at every height.
@@ -4709,6 +4682,28 @@ mod inclusion_v2_tests {
         add_block(&vm, &private_key, &[new_transfer, later_transfer], rng);
     }
 
+    /// Ensures each inclusion version accepts a known root of its own kind alone: V0 and V1 a global state root, and V2
+    /// a record commitments anchor. The block store holds both roots.
+    #[test]
+    fn test_accepts_root_takes_the_kind_of_the_inclusion_version() {
+        let rng = &mut TestRng::default();
+        let vm = test_helpers::sample_vm_at_height(activation_height() - 1, rng);
+        let (state_root, anchor) = (current_state_root(&vm), current_anchor(&vm));
+
+        for inclusion_version in [InclusionVersion::V0, InclusionVersion::V1] {
+            assert!(vm.accepts_root(inclusion_version, &state_root).unwrap());
+            assert!(!vm.accepts_root(inclusion_version, &anchor).unwrap());
+        }
+        let v2 = InclusionVersion::V2 { upgrade_leaf_index: None };
+        assert!(vm.accepts_root(v2, &anchor).unwrap());
+        assert!(!vm.accepts_root(v2, &state_root).unwrap());
+
+        // A root that the block store does not hold is rejected as either kind.
+        let unknown = Field::<CurrentNetwork>::rand(rng);
+        assert!(!vm.accepts_root(InclusionVersion::V1, &InclusionRoot::State(unknown.into())).unwrap());
+        assert!(!vm.accepts_root(v2, &InclusionRoot::Commitments(unknown.into())).unwrap());
+    }
+
     /// Ensures that from `V25` on, the kind of the root of an execution or of a fee selects its inclusion version: a
     /// global state root selects inclusion V1, and a record commitments root selects inclusion V2. A record spend and
     /// a private fee that are proven with inclusion V1 are valid, with each other and with one that is proven with
@@ -4743,7 +4738,9 @@ mod inclusion_v2_tests {
         for (transaction, expected_kinds) in transactions.iter().zip_eq(expected_kinds) {
             assert_eq!(kinds(transaction), expected_kinds);
             // The kind of each root selects its inclusion version.
-            let Transaction::Execute(_, _, execution, Some(fee)) = transaction else { panic!("Expected an execution") };
+            let Transaction::Execute(_, execution_id, execution, Some(fee)) = transaction else {
+                panic!("Expected an execution")
+            };
             let versions = [
                 vm.inclusion_version(height, consensus_version, &execution.inclusion_root(), execution.transitions()),
                 vm.inclusion_version(height, consensus_version, &fee.inclusion_root(), [fee.transition()]),
@@ -4758,9 +4755,8 @@ mod inclusion_v2_tests {
             assert!(vm.contains_transaction_roots(transaction).unwrap());
             vm.check_transaction(transaction, None, rng).unwrap();
             // The cache key of the fee proof holds the inclusion version of the fee.
-            let execution_id = execution.to_execution_id().unwrap();
             let (verifying_key, inputs) =
-                vm.process().verify_fee_transition(consensus_version, fee, execution_id).unwrap().unwrap();
+                vm.process().verify_fee_transition(consensus_version, fee, *execution_id).unwrap().unwrap();
             let fee_key = |inclusion_version| {
                 CurrentVM::create_fee_cache_key(fee, &verifying_key, &inputs, consensus_version, inclusion_version)
                     .unwrap()
