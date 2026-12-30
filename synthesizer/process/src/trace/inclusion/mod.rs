@@ -73,8 +73,9 @@ pub enum InclusionVersion {
 }
 
 impl InclusionVersion {
-    /// Returns `true` if a transaction for the block after the block at `latest_block_height` proves inclusion with
-    /// V2, against a record commitments root: if that next block is at `ConsensusVersion::V25` or later.
+    /// Returns `true` if the prover of a transaction for the block after the block at `latest_block_height` proves
+    /// inclusion with V2, against a record commitments root: if that next block is at `ConsensusVersion::V25` or
+    /// later. From that block on, an execution or a fee can hold a record commitments root.
     ///
     /// The transactions of the first `V25` block prove against the root after the block below it. V0 and V1 follow
     /// the consensus version of the latest block itself.
@@ -256,7 +257,7 @@ impl<N: Network> Inclusion<N> {
     ) -> Result<Vec<Vec<N::Field>>> {
         // Inclusion V2 proves inclusion in the record commitments tree.
         if let InclusionVersion::V2 { upgrade_leaf_index } = inclusion_version {
-            return Self::prepare_verifier_inputs_v2(inclusion_root.to_field(), upgrade_leaf_index, transitions);
+            return Self::prepare_verifier_inputs_v2(inclusion_root, upgrade_leaf_index, transitions);
         }
         // Inclusion V0 and V1 prove inclusion under a global state root.
         ensure!(!inclusion_root.is_commitments(), "Inclusion V0 and V1 do not take a record commitments root");
@@ -322,10 +323,13 @@ impl<N: Network> Inclusion<N> {
         Ok(batch_verifier_inputs)
     }
 
-    /// Returns the inclusion V2 verifier public inputs for the given commitments root, upgrade leaf index, and
+    /// Returns the inclusion V2 verifier public inputs for the given inclusion root, upgrade leaf index, and
     /// transitions.
+    ///
+    /// Rejects a global state root if a transition has a record input. Without a record input there is no inclusion
+    /// proof, and the root is of either kind: the caller checks it against the ledger.
     fn prepare_verifier_inputs_v2<'a>(
-        commitments_root: Field<N>,
+        inclusion_root: InclusionRoot<N>,
         upgrade_leaf_index: Option<u32>,
         transitions: impl ExactSizeIterator<Item = &'a Transition<N>>,
     ) -> Result<Vec<Vec<N::Field>>> {
@@ -341,6 +345,9 @@ impl<N: Network> Inclusion<N> {
             let mut upgrade_check = None;
             // Each record input has one proof input. `Transition::serial_numbers` defines the record inputs.
             for serial_number in transition.serial_numbers() {
+                let InclusionRoot::Commitments(commitments_root) = inclusion_root else {
+                    bail!("Inclusion V2 does not take a global state root for a record input")
+                };
                 // Compute the local commitments root once for the transition.
                 let local_commitments_root = match local_commitments_root {
                     Some(root) => root,
@@ -361,7 +368,7 @@ impl<N: Network> Inclusion<N> {
                 // Add the public inputs to the batch verifier inputs.
                 batch_verifier_inputs.push(vec![
                     N::Field::one(),
-                    *commitments_root,
+                    **commitments_root,
                     *local_commitments_root,
                     **serial_number,
                     *Field::<N>::from_bits_le(&[is_record_leaf_index_reached])?,
@@ -373,8 +380,8 @@ impl<N: Network> Inclusion<N> {
             local_commitments_tree.append_transition(transition);
         }
 
-        // Ensure the commitments root is not zero.
-        if batch_verifier_inputs.is_empty() && commitments_root == Field::zero() {
+        // Ensure the inclusion root is not zero.
+        if batch_verifier_inputs.is_empty() && inclusion_root.is_zero() {
             bail!("Inclusion expected the commitments root to *not* be zero")
         }
 
@@ -807,7 +814,7 @@ mod tests {
             Field::rand(rng),
         );
         let verifier_inputs = Inclusion::prepare_verifier_inputs(
-            InclusionRoot::State(root.into()),
+            InclusionRoot::Commitments(root.into()),
             InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) },
             [transition].iter(),
         )?
@@ -1481,7 +1488,7 @@ mod tests {
                 let spend = sample_transition(vec![Input::Record(serial_number, Field::rand(rng))], vec![], rng);
                 let transitions = earlier.iter().chain([&spend]).collect::<Vec<_>>();
                 let verifier_inputs = Inclusion::prepare_verifier_inputs(
-                    InclusionRoot::State(commitments_root.into()),
+                    InclusionRoot::Commitments(commitments_root.into()),
                     InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) },
                     transitions.into_iter(),
                 )?;
@@ -1548,7 +1555,7 @@ mod tests {
         };
         let inputs = |transition: &Transition<CurrentNetwork>, upgrade_leaf_index| {
             Inclusion::prepare_verifier_inputs(
-                InclusionRoot::State(root.into()),
+                InclusionRoot::Commitments(root.into()),
                 InclusionVersion::V2 { upgrade_leaf_index },
                 [transition].into_iter(),
             )
@@ -1572,28 +1579,36 @@ mod tests {
         Ok(())
     }
 
-    /// The verifier takes a record commitments root for inclusion V2 alone, with the inputs of the global state root
-    /// with the same field element.
+    /// The verifier inputs take the kind of root of their inclusion version. Inclusion V0 and V1 take a global state
+    /// root. Inclusion V2 takes a record commitments root for a record input, and either kind of root without one.
     #[test]
-    fn test_commitments_root_kind_is_a_root_of_inclusion_v2_alone() -> Result<()> {
+    fn test_verifier_inputs_take_the_kind_of_root_of_the_inclusion_version() -> Result<()> {
         let rng = &mut TestRng::default();
         let root = Field::<CurrentNetwork>::rand(rng);
+        let (state_root, commitments_root) =
+            (InclusionRoot::State(root.into()), InclusionRoot::Commitments(root.into()));
         let public = sample_transition(vec![Input::Public(Field::rand(rng), None)], vec![], rng);
         let record = sample_transition(vec![Input::Record(Field::rand(rng), Field::rand(rng))], vec![], rng);
-        for transition in [&public, &record] {
+        // The record input of a later transition counts too.
+        let nested = [public.clone(), record.clone()];
+        for (transitions, spends_record) in [(&[public][..], false), (&[record][..], true), (&nested[..], true)] {
             let inputs = |inclusion_root, inclusion_version| {
-                Inclusion::prepare_verifier_inputs(inclusion_root, inclusion_version, [transition].into_iter())
+                Inclusion::prepare_verifier_inputs(inclusion_root, inclusion_version, transitions.iter())
             };
             for inclusion_version in [InclusionVersion::V0, InclusionVersion::V1] {
-                inputs(InclusionRoot::State(root.into()), inclusion_version)?;
-                let error = inputs(InclusionRoot::Commitments(root.into()), inclusion_version).unwrap_err();
+                assert_eq!(inputs(state_root, inclusion_version)?.len(), usize::from(spends_record));
+                let error = inputs(commitments_root, inclusion_version).unwrap_err();
                 assert!(error.to_string().contains("do not take a record commitments root"), "{error}");
             }
             let inclusion_version = InclusionVersion::V2 { upgrade_leaf_index: Some(7) };
-            assert_eq!(
-                inputs(InclusionRoot::Commitments(root.into()), inclusion_version)?,
-                inputs(InclusionRoot::State(root.into()), inclusion_version)?
-            );
+            assert_eq!(inputs(commitments_root, inclusion_version)?.len(), usize::from(spends_record));
+            match spends_record {
+                true => {
+                    let error = inputs(state_root, inclusion_version).unwrap_err();
+                    assert!(error.to_string().contains("does not take a global state root"), "{error}");
+                }
+                false => assert!(inputs(state_root, inclusion_version)?.is_empty()),
+            }
         }
         Ok(())
     }
@@ -1605,16 +1620,17 @@ mod tests {
         let rng = &mut TestRng::default();
         let public = sample_transition(vec![Input::Public(Field::rand(rng), None)], vec![], rng);
         let record = sample_transition(vec![Input::Record(Field::rand(rng), Field::rand(rng))], vec![], rng);
-        for (inclusion_version, root_name) in [
-            (InclusionVersion::V1, "global state root"),
-            (InclusionVersion::V2 { upgrade_leaf_index: Some(7) }, "commitments root"),
+        let zero = Field::<CurrentNetwork>::zero();
+        for (inclusion_version, zero_root, root_name) in [
+            (InclusionVersion::V1, InclusionRoot::State(zero.into()), "global state root"),
+            (
+                InclusionVersion::V2 { upgrade_leaf_index: Some(7) },
+                InclusionRoot::Commitments(zero.into()),
+                "commitments root",
+            ),
         ] {
             let inputs = |transition: &Transition<CurrentNetwork>| {
-                Inclusion::prepare_verifier_inputs(
-                    InclusionRoot::State(Field::<CurrentNetwork>::zero().into()),
-                    inclusion_version,
-                    [transition].into_iter(),
-                )
+                Inclusion::prepare_verifier_inputs(zero_root, inclusion_version, [transition].into_iter())
             };
             let error = inputs(&public).unwrap_err();
             assert!(error.to_string().contains(root_name), "{error}");
@@ -1622,34 +1638,67 @@ mod tests {
             assert_eq!(verifier_inputs.len(), 1, "{inclusion_version:?}");
             assert!(verifier_inputs[0][1].is_zero(), "{inclusion_version:?}");
         }
+        // Without a record input, inclusion V2 rejects a zero global state root too.
+        let error = Inclusion::prepare_verifier_inputs(
+            InclusionRoot::State(zero.into()),
+            InclusionVersion::V2 { upgrade_leaf_index: Some(7) },
+            [&public].into_iter(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("to *not* be zero"), "{error}");
         Ok(())
     }
 
-    /// The prover rejects inclusion assignments of more than one version.
+    /// The prover rejects inclusion assignments of more than one version. The versions are compared before the root, so
+    /// this is also the error if the first assignment proves against the root and the second takes the other kind.
     #[test]
     fn test_prover_rejects_mixed_inclusion_versions() -> Result<()> {
         let rng = &mut TestRng::default();
         let commitment = Field::rand(rng);
         let (gamma, serial_number) = sample_serial_number(commitment, rng)?;
         let state_path = sample_global_state_path::<CurrentNetwork>(Some(commitment), rng)?;
-        let global_state_root = state_path.global_state_root();
+        let global_state_root = InclusionRoot::State(state_path.global_state_root());
         let local_state_root = Field::<CurrentNetwork>::rand(rng).into();
-        let v0 =
-            InclusionV0Assignment::new(state_path.clone(), commitment, gamma, serial_number, local_state_root, true);
-        let v1 =
-            InclusionAssignment::new(state_path, commitment, gamma, serial_number, true, 0, local_state_root, true);
-        let error = crate::Trace::<CurrentNetwork>::prove_batch::<AleoV0, _>(
-            "mixed_versions",
-            snarkvm_algorithms::snark::varuna::VarunaVersion::V3,
-            vec![],
-            &[],
-            &[InclusionAssignmentWrapper::V0(v0), InclusionAssignmentWrapper::V1(v1)],
-            InclusionRoot::State(global_state_root),
-            rng,
-        )
-        .map(|_| ())
-        .unwrap_err();
-        assert!(error.to_string().contains("Inclusion version expected to be the same"), "{error}");
+        let v0 = InclusionAssignmentWrapper::V0(InclusionV0Assignment::new(
+            state_path.clone(),
+            commitment,
+            gamma,
+            serial_number,
+            local_state_root,
+            true,
+        ));
+        let v1 = InclusionAssignmentWrapper::V1(InclusionAssignment::new(
+            state_path,
+            commitment,
+            gamma,
+            serial_number,
+            true,
+            0,
+            local_state_root,
+            true,
+        ));
+        let v2 = sample_v2_assignment(3, 1, true, rng)?;
+        let commitments_root = InclusionRoot::Commitments(v2.commitments_root().into());
+        let v2 = InclusionAssignmentWrapper::V2(v2);
+
+        for (assignments, inclusion_root) in [
+            ([v0, v1.clone()], global_state_root),
+            ([v1.clone(), v2.clone()], global_state_root),
+            ([v2, v1], commitments_root),
+        ] {
+            let error = crate::Trace::<CurrentNetwork>::prove_batch::<AleoV0, _>(
+                "mixed_versions",
+                snarkvm_algorithms::snark::varuna::VarunaVersion::V3,
+                vec![],
+                &[],
+                &assignments,
+                inclusion_root,
+                rng,
+            )
+            .map(|_| ())
+            .unwrap_err();
+            assert!(error.to_string().contains("Inclusion version expected to be the same"), "{error}");
+        }
         Ok(())
     }
 
@@ -1688,7 +1737,7 @@ mod tests {
             let first = transition(first_function, global_serial_number, vec![output], rng);
             let second = transition(second_function, local_serial_number, vec![], rng);
             let verifier_inputs = Inclusion::prepare_verifier_inputs(
-                InclusionRoot::State(root.into()),
+                InclusionRoot::Commitments(root.into()),
                 InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) },
                 [&first, &second].into_iter(),
             )?;
@@ -1791,7 +1840,7 @@ mod tests {
 
         let commitments_root = Field::<CurrentNetwork>::rand(rng);
         let verifier_inputs = Inclusion::prepare_verifier_inputs(
-            InclusionRoot::State(commitments_root.into()),
+            InclusionRoot::Commitments(commitments_root.into()),
             InclusionVersion::V2 { upgrade_leaf_index: Some(7) },
             transitions.iter(),
         )?;
@@ -2038,23 +2087,65 @@ mod tests {
         Ok(())
     }
 
-    /// The prover rejects an inclusion V2 assignment whose commitments root is not the root that the proof carries.
+    /// The prover rejects an inclusion V2 assignment whose commitments root is not the root that the proof carries,
+    /// and a root of the wrong kind with the field element of the assignment: a global state root for inclusion V2,
+    /// and a record commitments root for inclusion V0 and V1.
     #[test]
-    fn test_prover_rejects_another_root() -> Result<()> {
+    fn test_prover_rejects_another_root_and_the_wrong_kind_of_root() -> Result<()> {
         let rng = &mut TestRng::default();
-        let assignment = InclusionAssignmentWrapper::V2(sample_v2_assignment(3, 1, true, rng)?);
-        let error = crate::Trace::<CurrentNetwork>::prove_batch::<AleoV0, _>(
-            "another_root",
-            snarkvm_algorithms::snark::varuna::VarunaVersion::V3,
-            vec![],
-            &[],
-            &[assignment],
-            InclusionRoot::State(Field::<CurrentNetwork>::rand(rng).into()),
-            rng,
-        )
-        .map(|_| ())
-        .unwrap_err();
-        assert!(error.to_string().contains("to be the same across iterations"), "{error}");
+        let prove = |assignment: InclusionAssignmentWrapper<CurrentNetwork>, inclusion_root, rng: &mut TestRng| {
+            crate::Trace::<CurrentNetwork>::prove_batch::<AleoV0, _>(
+                "another_root",
+                snarkvm_algorithms::snark::varuna::VarunaVersion::V3,
+                vec![],
+                &[],
+                &[assignment],
+                inclusion_root,
+                rng,
+            )
+            .map(|_| ())
+        };
+        let same_root = "to be the same across iterations";
+
+        let v2 = sample_v2_assignment(3, 1, true, rng)?;
+        let root = v2.commitments_root();
+        let v2 = InclusionAssignmentWrapper::V2(v2);
+        let other_root = InclusionRoot::Commitments(Field::<CurrentNetwork>::rand(rng).into());
+        for wrong_root in [other_root, InclusionRoot::State(root.into())] {
+            let error = prove(v2.clone(), wrong_root, rng).unwrap_err();
+            assert!(error.to_string().contains(same_root), "{wrong_root:?}: {error}");
+        }
+
+        let commitment = Field::rand(rng);
+        let (gamma, serial_number) = sample_serial_number(commitment, rng)?;
+        let state_path: StatePath<CurrentNetwork> = sample_global_state_path(Some(commitment), rng)?;
+        let root = *state_path.global_state_root();
+        let local_state_root = Field::<CurrentNetwork>::rand(rng).into();
+        let v0 = InclusionAssignmentWrapper::V0(InclusionV0Assignment::new(
+            state_path.clone(),
+            commitment,
+            gamma,
+            serial_number,
+            local_state_root,
+            true,
+        ));
+        let v1 = InclusionAssignmentWrapper::V1(InclusionAssignment::new(
+            state_path,
+            commitment,
+            gamma,
+            serial_number,
+            true,
+            0,
+            local_state_root,
+            true,
+        ));
+        let other_root = InclusionRoot::State(Field::<CurrentNetwork>::rand(rng).into());
+        for assignment in [v0, v1] {
+            for wrong_root in [other_root, InclusionRoot::Commitments(root.into())] {
+                let error = prove(assignment.clone(), wrong_root, rng).unwrap_err();
+                assert!(error.to_string().contains(same_root), "{wrong_root:?}: {error}");
+            }
+        }
         Ok(())
     }
 

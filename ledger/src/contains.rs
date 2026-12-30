@@ -23,9 +23,9 @@ impl<N: Network, C: ConsensusStorage<N>> Ledger<N, C> {
 
     /// Returns `true` if the ledger recognizes each root in `transaction` under the next block's rules.
     ///
-    /// Before inclusion V2, all roots are global state roots. Under V2, the execution and fee are checked
-    /// independently. Each needs a record commitments root if it spends a record and can use either root
-    /// otherwise. A signed transaction header always needs a global state root.
+    /// Before inclusion V2, all roots are global state roots. From the first block of inclusion V2, the execution
+    /// and fee are checked independently, and each can hold a global state root or a record commitments root. Each
+    /// root is looked up as its kind alone. A signed transaction header always needs a global state root.
     pub fn contains_transaction_roots(&self, transaction: &Transaction<N>) -> Result<bool> {
         self.vm.contains_transaction_roots(transaction)
     }

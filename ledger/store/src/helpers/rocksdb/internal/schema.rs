@@ -322,7 +322,7 @@ mod tests {
         // transaction.
         let other = snarkvm_ledger_test_helpers::sample_execution_transaction_with_fee(true, rng, 1);
         let with_commitments_root = |in_execution, in_fee| {
-            snarkvm_ledger_test_helpers::execution_transaction_with_commitments_root(&other, in_execution, in_fee)
+            snarkvm_ledger_test_helpers::execution_transaction_with_flipped_root_kind(&other, in_execution, in_fee)
         };
         assert_ne!(with_state_roots.id(), other.id());
 

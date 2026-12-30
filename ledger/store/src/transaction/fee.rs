@@ -586,7 +586,7 @@ mod tests {
         let rng = &mut TestRng::default();
 
         for (transaction_id, fee) in sample_fees(rng) {
-            for fee in [fee.clone(), snarkvm_ledger_test_helpers::fee_with_commitments_root(&fee)] {
+            for fee in [fee.clone(), snarkvm_ledger_test_helpers::fee_with_flipped_root_kind(&fee)] {
                 let transition_store = TransitionStore::open(StorageMode::Test(None)).unwrap();
                 let fee_store = FeeMemory::open(transition_store).unwrap();
                 insert_get_remove_with(|| fee_store.clone(), transaction_id, &fee);
@@ -605,7 +605,7 @@ mod tests {
         let rng = &mut TestRng::default();
 
         for (transaction_id, fee) in sample_fees(rng) {
-            for fee in [fee.clone(), snarkvm_ledger_test_helpers::fee_with_commitments_root(&fee)] {
+            for fee in [fee.clone(), snarkvm_ledger_test_helpers::fee_with_flipped_root_kind(&fee)] {
                 let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir().unwrap())));
                 let open = || {
                     let transition_store = TransitionStore::<_, TransitionDB<_>>::open(storage_mode.clone()).unwrap();
@@ -677,7 +677,7 @@ mod tests {
         let mut tags = Vec::with_capacity(fees.len());
         for fee in fees {
             let state_bytes = bincode::serialize(&fee_row(&fee)).unwrap();
-            let commitments_fee = snarkvm_ledger_test_helpers::fee_with_commitments_root(&fee);
+            let commitments_fee = snarkvm_ledger_test_helpers::fee_with_flipped_root_kind(&fee);
             let commitments_bytes = bincode::serialize(&fee_row(&commitments_fee)).unwrap();
 
             let offset = tag_offset(&fee);
