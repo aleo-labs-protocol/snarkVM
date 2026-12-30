@@ -1062,8 +1062,10 @@ fn test_upgrade_leaf_index_from_block_store() -> Result<()> {
 
     crate::test_helpers::advance_to_height(&ledger, &validators, height - 1, rng);
     let error = Query::upgrade_leaf_index_from_block_store(store).unwrap_err();
-    let cause = CommitmentsTreeError::<CurrentNetwork>::NoBlockAtUpgradeHeight { height };
-    assert_eq!(error.downcast_ref(), Some(&cause));
+    assert!(
+        matches!(error, CommitmentsTreeError::NoBlockAtUpgradeHeight { height: found } if found == height),
+        "{error:?}"
+    );
 
     crate::test_helpers::advance_to_height(&ledger, &validators, height, rng);
     let upgrade_leaf_index = Query::upgrade_leaf_index_from_block_store(store)?;
@@ -1984,8 +1986,9 @@ mod commitments_build {
         Ok(())
     }
 
-    /// Ensures the lookups of the record commitments tree of a block store whose build failed, from the
-    /// store and through a query, fail with `CommitmentsTreeError::Behind`.
+    /// Ensures the lookups of the record commitments tree of a block store whose build failed fail with
+    /// `CommitmentsTreeError::Behind`: as the error of the store, and through a query as an `anyhow::Error`
+    /// of that type.
     #[test]
     fn test_lookups_after_a_failed_commitments_build_are_behind() -> Result<()> {
         use crate::query::{Query, QueryTrait};
@@ -1998,15 +2001,60 @@ mod commitments_build {
         let errors = [
             store.current_commitments_root().err(),
             store.get_commitment_paths(&[commitment]).err(),
+            Query::upgrade_leaf_index_from_block_store(store).err(),
+        ];
+        for (lookup, error) in errors.into_iter().enumerate() {
+            let Some(error) = error else { panic!("Lookup {lookup} of the store succeeded") };
+            assert!(matches!(error, CommitmentsTreeError::Behind), "lookup {lookup} of the store: {error:?}");
+        }
+        let errors = [
             query.current_commitments_root().err(),
             query.get_commitment_paths(&[commitment]).err(),
             query.upgrade_leaf_index().err(),
         ];
         for (lookup, error) in errors.into_iter().enumerate() {
-            let Some(error) = error else { panic!("Lookup {lookup} succeeded") };
+            let Some(error) = error else { panic!("Lookup {lookup} of the query succeeded") };
             let cause = error.downcast_ref::<CommitmentsTreeError<CurrentNetwork>>();
-            assert_eq!(cause, Some(&CommitmentsTreeError::Behind), "lookup {lookup}: {error:#}");
+            assert!(matches!(cause, Some(CommitmentsTreeError::Behind)), "lookup {lookup} of the query: {error:#}");
         }
+        Ok(())
+    }
+
+    /// Ensures the functions of the ledger and the VM that read a record commitments tree that is behind keep
+    /// `CommitmentsTreeError::Behind` in their `anyhow::Error`, that a read which fails for another reason
+    /// gives the error of that reason alone, and that the verification of a transaction names the cause.
+    #[test]
+    fn test_errors_of_a_behind_commitments_tree_through_the_ledger() -> Result<()> {
+        type Cause = CommitmentsTreeError<CurrentNetwork>;
+
+        let rng = &mut TestRng::default();
+        let (ledger, _, block) = sample_failed_build(rng);
+        let height = block.height();
+        let behind = Cause::Behind.to_string();
+
+        let error = ledger.next_commitments_root(height, block.transactions()).unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(Cause::Behind)), "{error:?}");
+        let context = format!("This node cannot compute the commitments root of block {height}");
+        assert_eq!(format!("{error:#}"), format!("{context}: {behind}"));
+
+        // The height after the next one.
+        let height = height + 1;
+        let error = ledger.next_commitments_root(height, block.transactions()).unwrap_err();
+        assert!(error.downcast_ref::<Cause>().is_none(), "{error:?}");
+        let context = format!("This node cannot compute the commitments root of block {height}");
+        let reason = format!("Cannot compute the record commitments root of block {height}: it is not the next block");
+        assert_eq!(format!("{error:#}"), format!("{context}: {reason}"));
+
+        // The roots of the transaction are record commitments roots.
+        let transaction = block.transactions().iter().next().unwrap().transaction();
+        let error = ledger.contains_transaction_roots(transaction).unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(Cause::Behind)), "{error:?}");
+        assert_eq!(format!("{error:#}"), behind);
+        let error = ledger.check_transaction_basic(transaction, None, rng).unwrap_err();
+        assert!(
+            format!("{error:#}").contains(&format!("Fee verification failed - Storage error - {behind}")),
+            "{error:#}"
+        );
         Ok(())
     }
 
@@ -2265,7 +2313,8 @@ mod commitments_build {
                 let CommitmentsBuildError::NotRunning { error: store_error } = cause else {
                     panic!("Expected NotRunning, found {cause:?}")
                 };
-                assert_eq!(store_error.downcast_ref(), Some(&CommitmentsTreeError::<CurrentNetwork>::Behind));
+                let store_cause = store_error.downcast_ref::<CommitmentsTreeError<CurrentNetwork>>();
+                assert!(matches!(store_cause, Some(CommitmentsTreeError::Behind)), "{store_error:#}");
                 assert!(!typed.is_block_fault());
             }
             assert_eq!(waits(&ledger), 0);

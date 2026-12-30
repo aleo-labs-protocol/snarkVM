@@ -1625,6 +1625,34 @@ mod tests {
         Ok(())
     }
 
+    /// The prover rejects inclusion assignments of more than one version.
+    #[test]
+    fn test_prover_rejects_mixed_inclusion_versions() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let commitment = Field::rand(rng);
+        let (gamma, serial_number) = sample_serial_number(commitment, rng)?;
+        let state_path = sample_global_state_path::<CurrentNetwork>(Some(commitment), rng)?;
+        let global_state_root = state_path.global_state_root();
+        let local_state_root = Field::<CurrentNetwork>::rand(rng).into();
+        let v0 =
+            InclusionV0Assignment::new(state_path.clone(), commitment, gamma, serial_number, local_state_root, true);
+        let v1 =
+            InclusionAssignment::new(state_path, commitment, gamma, serial_number, true, 0, local_state_root, true);
+        let error = crate::Trace::<CurrentNetwork>::prove_batch::<AleoV0, _>(
+            "mixed_versions",
+            snarkvm_algorithms::snark::varuna::VarunaVersion::V3,
+            vec![],
+            &[],
+            &[InclusionAssignmentWrapper::V0(v0), InclusionAssignmentWrapper::V1(v1)],
+            InclusionRoot::State(global_state_root),
+            rng,
+        )
+        .map(|_| ())
+        .unwrap_err();
+        assert!(error.to_string().contains("Inclusion version expected to be the same"), "{error}");
+        Ok(())
+    }
+
     /// In an execution of a `credits.aleo` and a `token.aleo` transition, in either order, each record input takes the
     /// upgrade check and the local commitments root of its own transition. The first transition spends a global
     /// record, and the second the record output by the first. The circuit accepts each record with those inputs.
