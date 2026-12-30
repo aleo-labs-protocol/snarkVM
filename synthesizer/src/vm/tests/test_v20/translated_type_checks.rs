@@ -113,7 +113,7 @@ fn forge_and_check(
     forge(&mut transitions);
 
     // Prove against the VM's current state root so the execution proof is otherwise well-formed.
-    let global_state_root = vm.block_store().current_state_root();
+    let global_state_root = InclusionRoot::State(vm.block_store().current_state_root());
     let proving_tasks = trace.transition_tasks().values().cloned().collect::<Vec<_>>();
     let (_root, proof) = Trace::<CurrentNetwork>::prove_batch::<CurrentAleo, _>(
         &locator,
