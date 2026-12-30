@@ -113,7 +113,7 @@ fn forge_and_check(
     forge(&mut transitions);
 
     // Prove against the VM's current state root so the execution proof is otherwise well-formed.
-    let global_state_root = vm.block_store().current_state_root();
+    let inclusion_root = InclusionRoot::State(vm.block_store().current_state_root());
     let proving_tasks = trace.transition_tasks().values().cloned().collect::<Vec<_>>();
     let (_root, proof) = Trace::<CurrentNetwork>::prove_batch::<CurrentAleo, _>(
         &locator,
@@ -121,13 +121,13 @@ fn forge_and_check(
         proving_tasks,
         &[],
         &[],
-        global_state_root,
+        inclusion_root,
         rng,
     )
     .unwrap();
 
     // Assemble the forged transaction with a valid public fee.
-    let execution = Execution::from(transitions.into_iter(), global_state_root, Some(proof)).unwrap();
+    let execution = Execution::from(transitions.into_iter(), inclusion_root, Some(proof)).unwrap();
     let execution_id = execution.to_execution_id().unwrap();
     let (base_fee, _) = execution_cost(vm.process(), &execution, ConsensusVersion::V20).unwrap();
     let fee_authorization = vm.authorize_fee_public(caller_private_key, base_fee, 0, execution_id, rng).unwrap();

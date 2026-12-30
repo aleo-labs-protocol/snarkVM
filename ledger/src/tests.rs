@@ -41,6 +41,7 @@ use snarkvm_ledger_block::{
     ConfirmedTransaction,
     Execution,
     Header,
+    InclusionRoot,
     Ratifications,
     Ratify,
     Rejected,
@@ -689,10 +690,14 @@ fn test_inclusion_v2_in_blocks_from_v25() -> Result<()> {
         ];
         ledger.vm.execute(&private_key, ("credits.aleo", "transfer_private"), inputs.into_iter(), None, 0, None, rng)
     };
+    let state_root = |root| match root {
+        InclusionRoot::State(root) => root,
+        InclusionRoot::Commitments(root) => panic!("Expected a global state root, found '{root}'"),
+    };
     let roots = |transaction: &Transaction<CurrentNetwork>| {
         (
-            transaction.execution().unwrap().global_state_root(),
-            transaction.fee_transition().unwrap().global_state_root(),
+            state_root(transaction.execution().unwrap().inclusion_root()),
+            state_root(transaction.fee_transition().unwrap().inclusion_root()),
         )
     };
     let records = ledger.find_unspent_credits_records(&view_key)?.into_values().collect::<Vec<_>>();
@@ -3426,7 +3431,7 @@ finalize foo:
     // Create a mutated execution.
     let mutated_execution = Execution::from(
         mutated_transitions,
-        execution_to_mutate.global_state_root(),
+        execution_to_mutate.inclusion_root(),
         execution_to_mutate.proof().cloned(),
     )
     .unwrap();

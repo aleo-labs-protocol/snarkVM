@@ -20,7 +20,7 @@ use crate::{
     helpers::{Map, MapRead},
 };
 use console::network::prelude::*;
-use snarkvm_ledger_block::{Fee, FeeAuthorization};
+use snarkvm_ledger_block::{Fee, FeeAuthorization, InclusionRoot};
 use snarkvm_utilities::StorageMode;
 
 use anyhow::Result;
@@ -109,7 +109,16 @@ pub trait FeeStorage<N: Network>: crate::sealed::Sealed + Clone + Send + Sync {
     }
 
     /// Stores the given `(transaction ID, fee)` pair into storage.
+    ///
+    /// The fee map holds a global state root, so this returns an error for a fee that holds a record commitments
+    /// root.
     fn insert(&self, transaction_id: N::TransactionID, fee: &Fee<N>) -> Result<()> {
+        // Retrieve the global state root.
+        let global_state_root = match fee.inclusion_root() {
+            InclusionRoot::State(global_state_root) => global_state_root,
+            InclusionRoot::Commitments(..) => bail!("Cannot store a fee that holds a record commitments root"),
+        };
+
         // Mark the storage before it holds the first fee that a signature authorizes.
         if fee.authorization().is_signature() {
             self.allow_signed_fees()?;
@@ -118,7 +127,7 @@ pub trait FeeStorage<N: Network>: crate::sealed::Sealed + Clone + Send + Sync {
         atomic_batch_scope!(self, {
             // Store the fee.
             self.fee_map()
-                .insert(transaction_id, (*fee.transition_id(), fee.global_state_root(), fee.authorization().clone()))?;
+                .insert(transaction_id, (*fee.transition_id(), global_state_root, fee.authorization().clone()))?;
             self.reverse_fee_map().insert(*fee.transition_id(), transaction_id)?;
 
             // Store the fee transition.
@@ -170,7 +179,9 @@ pub trait FeeStorage<N: Network>: crate::sealed::Sealed + Clone + Send + Sync {
         };
         // Retrieve the fee transition.
         match self.transition_store().get_transition(&fee_transition_id)? {
-            Some(transition) => Ok(Some(Fee::from_unchecked(transition, global_state_root, authorization))),
+            Some(transition) => {
+                Ok(Some(Fee::from_unchecked(transition, InclusionRoot::State(global_state_root), authorization)))
+            }
             None => bail!("Failed to locate the fee transition for transaction '{transaction_id}'"),
         }
     }
@@ -282,6 +293,8 @@ mod tests {
     use super::*;
     use crate::helpers::memory::FeeMemory;
     use snarkvm_ledger_block::Transaction;
+
+    type CurrentNetwork = console::network::MainnetV0;
 
     #[test]
     #[ignore]
@@ -414,6 +427,73 @@ mod tests {
             // Ensure the transaction ID is not found.
             let candidate = fee_store.find_transaction_id_from_transition_id(fee_transition_id).unwrap();
             assert_eq!(None, candidate);
+        }
+    }
+
+    /// Returns the sample fee of each kind, with the ID of its fee transaction.
+    fn sample_fees(rng: &mut TestRng) -> Vec<(<CurrentNetwork as Network>::TransactionID, Fee<CurrentNetwork>)> {
+        [
+            snarkvm_ledger_test_helpers::sample_fee_private_transaction(rng),
+            snarkvm_ledger_test_helpers::sample_fee_public_transaction(rng),
+            snarkvm_ledger_test_helpers::sample_fee_public_signature_transaction(rng),
+        ]
+        .into_iter()
+        .map(|transaction| match transaction {
+            Transaction::Fee(id, fee) => (id, fee),
+            _ => unreachable!("Invalid transaction type - expected a fee transaction"),
+        })
+        .collect()
+    }
+
+    /// Checks that `fee_store` returns an error for `fee` with a record commitments root in place of the global
+    /// state root with the same field element, and stores no part of it.
+    fn insert_with_commitments_root_fails<F: FeeStorage<CurrentNetwork>>(
+        fee_store: &F,
+        transaction_id: <CurrentNetwork as Network>::TransactionID,
+        fee: &Fee<CurrentNetwork>,
+    ) {
+        let commitments_root = InclusionRoot::Commitments(fee.inclusion_root().to_field().into());
+        let fee = Fee::from(fee.transition().clone(), commitments_root, fee.authorization().clone()).unwrap();
+
+        assert!(fee_store.insert(transaction_id, &fee).is_err());
+        assert_eq!(None, fee_store.get_fee(&transaction_id).unwrap());
+        assert_eq!(None, fee_store.get_fee_transition_id(&transaction_id).unwrap());
+        assert_eq!(None, fee_store.find_transaction_id_from_transition_id(fee.id()).unwrap());
+        assert_eq!(None, fee_store.transition_store().get_transition(fee.id()).unwrap());
+    }
+
+    /// The fee map holds a global state root only.
+    #[test]
+    fn test_insert_with_commitments_root_fails() {
+        let rng = &mut TestRng::default();
+
+        for (transaction_id, fee) in sample_fees(rng) {
+            let transition_store = TransitionStore::open(StorageMode::Test(None)).unwrap();
+            let fee_store = FeeMemory::open(transition_store).unwrap();
+            insert_with_commitments_root_fails(&fee_store, transaction_id, &fee);
+        }
+    }
+
+    /// The fee map holds a global state root only, also in RocksDB.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_insert_with_commitments_root_fails_rocksdb() {
+        use crate::helpers::rocksdb::{FeeDB, TransitionDB};
+        use std::sync::Arc;
+
+        let rng = &mut TestRng::default();
+
+        for (transaction_id, fee) in sample_fees(rng) {
+            let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir().unwrap())));
+            let open = || {
+                let transition_store = TransitionStore::<_, TransitionDB<_>>::open(storage_mode.clone()).unwrap();
+                FeeDB::open(transition_store).unwrap()
+            };
+            insert_with_commitments_root_fails(&open(), transaction_id, &fee);
+
+            // The same fee with its global state root is stored, and survives a reopen.
+            open().insert(transaction_id, &fee).unwrap();
+            assert_eq!(Some(fee), open().get_fee(&transaction_id).unwrap());
         }
     }
 }

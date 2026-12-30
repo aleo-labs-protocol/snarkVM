@@ -47,7 +47,7 @@ use console::{
     },
     types::{Field, Group},
 };
-use snarkvm_ledger_block::{Transaction, Transition};
+use snarkvm_ledger_block::{InclusionRoot, Transaction, Transition};
 use snarkvm_ledger_query::QueryTrait;
 
 use std::{
@@ -248,15 +248,15 @@ fn empty_local_commitments_root<N: Network>() -> Result<Field<N>> {
 }
 
 impl<N: Network> Inclusion<N> {
-    /// Returns the verifier public inputs for the given global state root, inclusion version, and transitions.
+    /// Returns the verifier public inputs for the given inclusion root, inclusion version, and transitions.
     pub fn prepare_verifier_inputs<'a>(
-        global_state_root: N::StateRoot,
+        inclusion_root: InclusionRoot<N>,
         inclusion_version: InclusionVersion,
         transitions: impl ExactSizeIterator<Item = &'a Transition<N>>,
     ) -> Result<Vec<Vec<N::Field>>> {
         // Inclusion V2 proves inclusion in the record commitments tree.
         if let InclusionVersion::V2 { upgrade_leaf_index } = inclusion_version {
-            return Self::prepare_verifier_inputs_v2(global_state_root, upgrade_leaf_index, transitions);
+            return Self::prepare_verifier_inputs_v2(inclusion_root.to_field(), upgrade_leaf_index, transitions);
         }
 
         // Determine the number of transitions.
@@ -287,7 +287,7 @@ impl<N: Network> Inclusion<N> {
                 if let Some(serial_number) = input.serial_number() {
                     // Add the public inputs to the batch verifier inputs.
                     let mut verifier_inputs =
-                        vec![N::Field::one(), **global_state_root, *local_state_root, **serial_number];
+                        vec![N::Field::one(), *inclusion_root.to_field(), *local_state_root, **serial_number];
                     // Add the additional inputs depending on the inclusion version.
                     match inclusion_version {
                         InclusionVersion::V0 => {}
@@ -312,8 +312,8 @@ impl<N: Network> Inclusion<N> {
             }
         }
 
-        // Ensure the global state root is not zero.
-        if batch_verifier_inputs.is_empty() && *global_state_root == Field::zero() {
+        // Ensure the inclusion root is not zero.
+        if batch_verifier_inputs.is_empty() && inclusion_root.is_zero() {
             bail!("Inclusion expected the global state root in the execution to *not* be zero")
         }
 
@@ -323,7 +323,7 @@ impl<N: Network> Inclusion<N> {
     /// Returns the inclusion V2 verifier public inputs for the given commitments root, upgrade leaf index, and
     /// transitions.
     fn prepare_verifier_inputs_v2<'a>(
-        commitments_root: N::StateRoot,
+        commitments_root: Field<N>,
         upgrade_leaf_index: Option<u32>,
         transitions: impl ExactSizeIterator<Item = &'a Transition<N>>,
     ) -> Result<Vec<Vec<N::Field>>> {
@@ -359,7 +359,7 @@ impl<N: Network> Inclusion<N> {
                 // Add the public inputs to the batch verifier inputs.
                 batch_verifier_inputs.push(vec![
                     N::Field::one(),
-                    **commitments_root,
+                    *commitments_root,
                     *local_commitments_root,
                     **serial_number,
                     *Field::<N>::from_bits_le(&[is_record_leaf_index_reached])?,
@@ -372,7 +372,7 @@ impl<N: Network> Inclusion<N> {
         }
 
         // Ensure the commitments root is not zero.
-        if batch_verifier_inputs.is_empty() && *commitments_root == Field::zero() {
+        if batch_verifier_inputs.is_empty() && commitments_root == Field::zero() {
             bail!("Inclusion expected the commitments root to *not* be zero")
         }
 
@@ -498,7 +498,7 @@ mod tests {
             Field::rand(rng),
         );
         let verifier_inputs = Inclusion::prepare_verifier_inputs(
-            state_path.global_state_root(),
+            InclusionRoot::State(state_path.global_state_root()),
             InclusionVersion::V1,
             [transition].iter(),
         )?
@@ -805,7 +805,7 @@ mod tests {
             Field::rand(rng),
         );
         let verifier_inputs = Inclusion::prepare_verifier_inputs(
-            root.into(),
+            InclusionRoot::State(root.into()),
             InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) },
             [transition].iter(),
         )?
@@ -1479,7 +1479,7 @@ mod tests {
                 let spend = sample_transition(vec![Input::Record(serial_number, Field::rand(rng))], vec![], rng);
                 let transitions = earlier.iter().chain([&spend]).collect::<Vec<_>>();
                 let verifier_inputs = Inclusion::prepare_verifier_inputs(
-                    commitments_root.into(),
+                    InclusionRoot::State(commitments_root.into()),
                     InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) },
                     transitions.into_iter(),
                 )?;
@@ -1546,7 +1546,7 @@ mod tests {
         };
         let inputs = |transition: &Transition<CurrentNetwork>, upgrade_leaf_index| {
             Inclusion::prepare_verifier_inputs(
-                root.into(),
+                InclusionRoot::State(root.into()),
                 InclusionVersion::V2 { upgrade_leaf_index },
                 [transition].into_iter(),
             )
@@ -1583,7 +1583,7 @@ mod tests {
         ] {
             let inputs = |transition: &Transition<CurrentNetwork>| {
                 Inclusion::prepare_verifier_inputs(
-                    Field::<CurrentNetwork>::zero().into(),
+                    InclusionRoot::State(Field::<CurrentNetwork>::zero().into()),
                     inclusion_version,
                     [transition].into_iter(),
                 )
@@ -1616,7 +1616,7 @@ mod tests {
             vec![],
             &[],
             &[InclusionAssignmentWrapper::V0(v0), InclusionAssignmentWrapper::V1(v1)],
-            global_state_root,
+            InclusionRoot::State(global_state_root),
             rng,
         )
         .map(|_| ())
@@ -1660,7 +1660,7 @@ mod tests {
             let first = transition(first_function, global_serial_number, vec![output], rng);
             let second = transition(second_function, local_serial_number, vec![], rng);
             let verifier_inputs = Inclusion::prepare_verifier_inputs(
-                root.into(),
+                InclusionRoot::State(root.into()),
                 InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) },
                 [&first, &second].into_iter(),
             )?;
@@ -1763,7 +1763,7 @@ mod tests {
 
         let commitments_root = Field::<CurrentNetwork>::rand(rng);
         let verifier_inputs = Inclusion::prepare_verifier_inputs(
-            commitments_root.into(),
+            InclusionRoot::State(commitments_root.into()),
             InclusionVersion::V2 { upgrade_leaf_index: Some(7) },
             transitions.iter(),
         )?;
@@ -2002,7 +2002,7 @@ mod tests {
             vec![],
             &[],
             &[],
-            Field::<CurrentNetwork>::zero().into(),
+            InclusionRoot::default(),
             rng,
         )
         .unwrap_err();
@@ -2021,7 +2021,7 @@ mod tests {
             vec![],
             &[],
             &[assignment],
-            Field::<CurrentNetwork>::rand(rng).into(),
+            InclusionRoot::State(Field::<CurrentNetwork>::rand(rng).into()),
             rng,
         )
         .map(|_| ())
@@ -2178,7 +2178,7 @@ mod tests {
 
         let rng = &mut TestRng::default();
         let inclusion_version = InclusionVersion::V2 { upgrade_leaf_index: Some(7) };
-        let zero_root = <CurrentNetwork as Network>::StateRoot::from(Field::zero());
+        let zero_root = InclusionRoot::default();
         let transition = sample_transition(vec![Input::Record(Field::rand(rng), Field::rand(rng))], vec![], rng);
 
         let execution = Execution::from([transition.clone()].into_iter(), zero_root, None)?;

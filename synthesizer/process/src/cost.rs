@@ -25,7 +25,7 @@ use console::{
 };
 use indexmap::IndexMap;
 use snarkvm_algorithms::snark::varuna::VarunaVersion;
-use snarkvm_ledger_block::{BuiltinAction, Deployment, Execution, SignedFunction, Transaction};
+use snarkvm_ledger_block::{BuiltinAction, Deployment, Execution, InclusionRoot, SignedFunction, Transaction};
 use snarkvm_synthesizer_program::{
     CallDynamic,
     CastType,
@@ -107,7 +107,7 @@ pub fn execution_cost_for_authorization<N: Network>(
     // Reconstruct an Execution from the Authorization. Note that the StateRoot
     // does not affect the fee (it has constant size).
     let reconstructed_execution =
-        Execution::from(authorization.transitions().values().cloned(), N::StateRoot::default(), None)?;
+        Execution::from(authorization.transitions().values().cloned(), InclusionRoot::default(), None)?;
 
     // Compute the size of the proof that will result from proving the
     // Authorization. The first step is to compute the Varuna batch sizes. The
@@ -1911,7 +1911,9 @@ finalize verify:
             rng.random(),
         )
         .unwrap();
-        let execution = Execution::from([transition].into_iter(), Field::<MainnetV0>::rand(rng).into(), None).unwrap();
+        let execution =
+            Execution::from([transition].into_iter(), InclusionRoot::State(Field::<MainnetV0>::rand(rng).into()), None)
+                .unwrap();
         let (_, (_, finalize_cost)) = execution_cost(process, &execution, consensus_version).unwrap();
         finalize_cost
     }

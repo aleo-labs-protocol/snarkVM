@@ -17,7 +17,7 @@ mod bytes;
 mod serialize;
 mod string;
 
-use crate::{Input, Output, Transition};
+use crate::{InclusionRoot, Input, Output, Transition};
 use console::{
     account::Signature,
     network::prelude::*,
@@ -70,17 +70,17 @@ impl<N: Network> FeeAuthorization<N> {
 pub struct Fee<N: Network> {
     /// The transition.
     transition: Transition<N>,
-    /// The global state root.
-    global_state_root: N::StateRoot,
+    /// The inclusion root.
+    inclusion_root: InclusionRoot<N>,
     /// The authorization.
     authorization: FeeAuthorization<N>,
 }
 
 impl<N: Network> Fee<N> {
-    /// Initializes a new `Fee` instance with the given transition, global state root, and authorization.
+    /// Initializes a new `Fee` instance with the given transition, inclusion root, and authorization.
     pub fn from(
         transition: Transition<N>,
-        global_state_root: N::StateRoot,
+        inclusion_root: InclusionRoot<N>,
         authorization: FeeAuthorization<N>,
     ) -> Result<Self> {
         // Ensure the transition is correct for a fee function.
@@ -90,16 +90,16 @@ impl<N: Network> Fee<N> {
             !(transition.is_fee_private() && authorization.is_signature()),
             "A 'fee_private' transition cannot be authorized by a signature"
         );
-        Ok(Self::from_unchecked(transition, global_state_root, authorization))
+        Ok(Self::from_unchecked(transition, inclusion_root, authorization))
     }
 
-    /// Initializes a new `Fee` instance with the given transition, global state root, and authorization.
+    /// Initializes a new `Fee` instance with the given transition, inclusion root, and authorization.
     pub const fn from_unchecked(
         transition: Transition<N>,
-        global_state_root: N::StateRoot,
+        inclusion_root: InclusionRoot<N>,
         authorization: FeeAuthorization<N>,
     ) -> Self {
-        Self { transition, global_state_root, authorization }
+        Self { transition, inclusion_root, authorization }
     }
 }
 
@@ -227,9 +227,9 @@ impl<N: Network> Fee<N> {
         self.transition
     }
 
-    /// Returns the global state root.
-    pub const fn global_state_root(&self) -> N::StateRoot {
-        self.global_state_root
+    /// Returns the inclusion root.
+    pub const fn inclusion_root(&self) -> InclusionRoot<N> {
+        self.inclusion_root
     }
 
     /// Returns the authorization.
@@ -508,7 +508,7 @@ mod tests {
 
         let result = Fee::<CurrentNetwork>::from(
             private_fee.transition().clone(),
-            private_fee.global_state_root(),
+            private_fee.inclusion_root(),
             signature_fee.authorization().clone(),
         );
         assert_eq!(result.unwrap_err().to_string(), "A 'fee_private' transition cannot be authorized by a signature");

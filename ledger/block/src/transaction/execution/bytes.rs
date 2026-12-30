@@ -53,7 +53,8 @@ impl<N: Network> FromBytes for Execution<N> {
             _ => return Err(error(format!("Invalid proof variant '{proof_variant}'"))),
         };
         // Return the new `Execution` instance.
-        Self::from(transitions.into_iter(), global_state_root, proof).map_err(|e| error(e.to_string()))
+        Self::from(transitions.into_iter(), InclusionRoot::State(global_state_root), proof)
+            .map_err(|e| error(e.to_string()))
     }
 
     /// Reads the execution from a buffer.
@@ -70,6 +71,13 @@ impl<N: Network> FromBytes for Execution<N> {
 impl<N: Network> ToBytes for Execution<N> {
     /// Writes the execution to a buffer.
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
+        // Retrieve the global state root.
+        let global_state_root = match &self.inclusion_root {
+            InclusionRoot::State(global_state_root) => global_state_root,
+            InclusionRoot::Commitments(..) => {
+                return Err(error("Cannot write an execution that holds a record commitments root"));
+            }
+        };
         // Write the version.
         1u8.write_le(&mut writer)?;
         // Write the number of transitions.
@@ -79,7 +87,7 @@ impl<N: Network> ToBytes for Execution<N> {
             transition.write_le(&mut writer)?;
         }
         // Write the global state root.
-        self.global_state_root.write_le(&mut writer)?;
+        global_state_root.write_le(&mut writer)?;
         // Write the proof.
         match self.proof {
             None => 0u8.write_le(&mut writer)?,
@@ -95,6 +103,9 @@ impl<N: Network> ToBytes for Execution<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use console::network::CommitmentsRoot;
+
+    type CurrentNetwork = console::network::MainnetV0;
 
     #[test]
     fn test_bytes() -> Result<()> {
@@ -107,6 +118,61 @@ mod tests {
         let expected_bytes = expected.to_bytes_le()?;
         assert_eq!(expected, Execution::read_le(&expected_bytes[..])?);
         assert_eq!(expected, Execution::read_le_unchecked(&expected_bytes[..])?);
+        Ok(())
+    }
+
+    /// An execution with a global state root is the version byte `1`, the number of transitions, the transitions,
+    /// the 32 bytes of the global state root, the proof variant byte, and the proof.
+    #[test]
+    fn test_bytes_with_state_root() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let execution = crate::transaction::execution::test_helpers::sample_execution(rng, 0);
+        let InclusionRoot::State(state_root) = execution.inclusion_root() else {
+            bail!("Expected a global state root")
+        };
+        let Some(proof) = execution.proof() else { bail!("Expected a proof") };
+
+        let mut expected_bytes = vec![1u8, u8::try_from(execution.len())?];
+        for transition in execution.transitions() {
+            transition.write_le(&mut expected_bytes)?;
+        }
+        let root_bytes = state_root.to_bytes_le()?;
+        assert_eq!(root_bytes.len(), 32);
+        assert_eq!(root_bytes, execution.inclusion_root().to_field().to_bytes_le()?);
+        expected_bytes.extend_from_slice(&root_bytes);
+        expected_bytes.push(1u8);
+        proof.write_le(&mut expected_bytes)?;
+
+        let bytes = execution.to_bytes_le()?;
+        assert_eq!(bytes, expected_bytes);
+        // The bytes read back as a global state root.
+        assert_eq!(
+            Execution::<CurrentNetwork>::read_le(&bytes[..])?.inclusion_root(),
+            InclusionRoot::State(state_root)
+        );
+        Ok(())
+    }
+
+    /// The bytes of an execution hold a global state root only, so the writer returns an error for a record
+    /// commitments root, and writes nothing.
+    #[test]
+    fn test_bytes_with_commitments_root_fails() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let execution = crate::transaction::execution::test_helpers::sample_execution(rng, 0);
+        let commitments_root = CommitmentsRoot::from(execution.inclusion_root().to_field());
+        let execution = Execution::<CurrentNetwork>::from(
+            execution.transitions().cloned(),
+            InclusionRoot::Commitments(commitments_root),
+            execution.proof().cloned(),
+        )?;
+
+        let mut bytes = Vec::new();
+        assert!(execution.write_le(&mut bytes).is_err());
+        assert!(bytes.is_empty());
+        assert!(execution.to_bytes_le().is_err());
+        assert!(execution.size_in_bytes().is_err());
         Ok(())
     }
 }
