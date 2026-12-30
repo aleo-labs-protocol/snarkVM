@@ -318,7 +318,7 @@ impl<N: Network> Process<N> {
         let timer = timing_span!("Process::verify_fee_public_signature").entered();
 
         // The global state root is not zero, as the verifier of a fee proof requires.
-        ensure!(fee.global_state_root() != N::StateRoot::default(), "The fee global state root must not be zero");
+        ensure!(!fee.inclusion_root().is_zero(), "The fee global state root must not be zero");
 
         // Verify the inputs and the output. This recomputes the input IDs and the output ID from the plaintexts.
         let function_id = Self::check_fee_public_structure(fee)?;
@@ -385,7 +385,7 @@ mod tests {
         program::InputID,
         types::{Group, Scalar},
     };
-    use snarkvm_ledger_block::Transaction;
+    use snarkvm_ledger_block::{InclusionRoot, Transaction};
     use snarkvm_ledger_query::Query;
     use snarkvm_ledger_store::{BlockStore, StorageMode, helpers::memory::BlockMemory};
 
@@ -639,7 +639,7 @@ mod tests {
     ) -> Fee<MainnetV0> {
         let transition =
             Transition::new(*fee.program_id(), *fee.function_name(), inputs, outputs, tpk, *fee.tcm(), scm).unwrap();
-        Fee::from_unchecked(transition, fee.global_state_root(), fee.authorization().clone())
+        Fee::from_unchecked(transition, fee.inclusion_root(), fee.authorization().clone())
     }
 
     /// A signed `fee_public` verifies natively from V25, and a proof `fee_public` verifies before and from V25.
@@ -687,7 +687,7 @@ mod tests {
         // The constructor refuses the kind.
         let result = Fee::from(
             private_fee.transition().clone(),
-            private_fee.global_state_root(),
+            private_fee.inclusion_root(),
             signature_fee.authorization().clone(),
         );
         assert!(result.is_err());
@@ -695,7 +695,7 @@ mod tests {
         // The verifier refuses the kind.
         let fee = Fee::from_unchecked(
             private_fee.transition().clone(),
-            private_fee.global_state_root(),
+            private_fee.inclusion_root(),
             signature_fee.authorization().clone(),
         );
         let error = verify_at(&process, ConsensusVersion::V25, &fee).unwrap_err();
@@ -821,14 +821,14 @@ mod tests {
         let Some((signature, tvk)) = fee.signature() else { bail!("Expected a signature") };
         let tampered = Fee::from_unchecked(
             fee.transition().clone(),
-            fee.global_state_root(),
+            fee.inclusion_root(),
             FeeAuthorization::new_signature(*signature, *tvk + Field::one()),
         );
         let error = verify_at(&process, ConsensusVersion::V25, &tampered).unwrap_err();
         assert_eq!(error.to_string(), "The fee transition commitment does not match the signature");
 
         // A zero global state root is refused.
-        assert_ne!(fee.global_state_root(), Default::default());
+        assert_ne!(fee.inclusion_root(), Default::default());
         let tampered = Fee::from_unchecked(fee.transition().clone(), Default::default(), fee.authorization().clone());
         let error = verify_at(&process, ConsensusVersion::V25, &tampered).unwrap_err();
         assert_eq!(error.to_string(), "The fee global state root must not be zero");
@@ -837,12 +837,12 @@ mod tests {
         let other = snarkvm_ledger_test_helpers::sample_fee_public_signature(Field::rand(rng), rng);
         assert_ne!(other.transition().id(), fee.transition().id());
         let tampered =
-            Fee::from_unchecked(fee.transition().clone(), fee.global_state_root(), other.authorization().clone());
+            Fee::from_unchecked(fee.transition().clone(), fee.inclusion_root(), other.authorization().clone());
         let error = verify_at(&process, ConsensusVersion::V25, &tampered).unwrap_err();
         assert_eq!(error.to_string(), "The fee transition commitment does not match the signature");
 
         // A signed `fee_public` without its authorization is a proofless fee.
-        let tampered = Fee::from_unchecked(fee.transition().clone(), fee.global_state_root(), FeeAuthorization::None);
+        let tampered = Fee::from_unchecked(fee.transition().clone(), fee.inclusion_root(), FeeAuthorization::None);
         assert!(verify_at(&process, ConsensusVersion::V25, &tampered).is_err());
         Ok(())
     }
@@ -899,7 +899,7 @@ mod tests {
             let transition = Transition::new(program_id, function_name, inputs, outputs, self.tpk, self.tcm, self.scm)?;
             Ok(Fee::from_unchecked(
                 transition,
-                nonzero_state_root(),
+                InclusionRoot::State(nonzero_state_root()),
                 FeeAuthorization::new_signature(self.signature, self.tvk),
             ))
         }
@@ -938,7 +938,7 @@ mod tests {
             // The native check accepts the transition of the circuit with the signature and `tvk` of the request.
             let fee = Fee::from(
                 transition.clone(),
-                nonzero_state_root(),
+                InclusionRoot::State(nonzero_state_root()),
                 FeeAuthorization::new_signature(*request.signature(), *request.tvk()),
             )?;
             verify_at(&process, ConsensusVersion::V25, &fee)?;

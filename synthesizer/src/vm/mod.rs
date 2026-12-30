@@ -59,6 +59,7 @@ use snarkvm_ledger_block::{
     Execution,
     Fee,
     Header,
+    InclusionRoot,
     Output,
     Ratifications,
     Ratify,
@@ -2954,7 +2955,8 @@ finalize transfer_public_to_private:
         )
         .unwrap();
         let proof = Proof::<CurrentNetwork>::from_str(execution.get("proof").unwrap().as_str().unwrap()).unwrap();
-        let new_execution = Execution::from(new_transitions.into_iter(), global_state_root, Some(proof)).unwrap();
+        let new_execution =
+            Execution::from(new_transitions.into_iter(), InclusionRoot::State(global_state_root), Some(proof)).unwrap();
         let authorization = vm
             .authorize_fee_public(&caller_private_key, 10_000_000, 0, new_execution.to_execution_id().unwrap(), rng)
             .unwrap();
@@ -3075,7 +3077,9 @@ finalize transfer_public_to_private:
         // Get the proof.
         let proof = Proof::<CurrentNetwork>::from_str(fee.get("proof").unwrap().as_str().unwrap()).unwrap();
         // Construct the new fee.
-        let fee = Fee::from(transition, global_state_root, FeeAuthorization::Proof(Box::new(proof))).unwrap();
+        let fee =
+            Fee::from(transition, InclusionRoot::State(global_state_root), FeeAuthorization::Proof(Box::new(proof)))
+                .unwrap();
 
         // Construct the new transaction.
         let new_transaction = Transaction::from_execution(execution, Some(fee)).unwrap();
@@ -3215,7 +3219,8 @@ function add_thrice:
         )
         .unwrap();
         let proof = Proof::<CurrentNetwork>::from_str(execution.get("proof").unwrap().as_str().unwrap()).unwrap();
-        let new_execution = Execution::from(new_transitions.into_iter(), global_state_root, Some(proof)).unwrap();
+        let new_execution =
+            Execution::from(new_transitions.into_iter(), InclusionRoot::State(global_state_root), Some(proof)).unwrap();
         let authorization = vm
             .authorize_fee_public(&caller_private_key, 10_000_000, 0, new_execution.to_execution_id().unwrap(), rng)
             .unwrap();
