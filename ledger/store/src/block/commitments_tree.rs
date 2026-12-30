@@ -146,10 +146,11 @@
 //! A count map without an entry at that height fails the comparison of the step and of the open in the same way,
 //! but the step's error is then not a [`CommitmentsTreeError`].
 //!
-//! A secondary instance compares at its open too. On a mismatch it logs it, writes nothing and enters *behind*:
-//! it stays so until its primary has built the maps again. A network with another inclusion upgrade height, as
-//! one with the consensus heights of a test or a development network, has no index, and its stores compare
-//! nothing.
+//! A secondary instance compares at its open too. It logs a mismatch, writes nothing and enters *behind*. It
+//! stays so until it is opened again after its primary has built the maps again. It does not compare a count
+//! that it reads after `catch_up_with_primary`: one that opens *ready* below the inclusion upgrade height
+//! compares nothing. A network with another inclusion upgrade height, as one with the consensus heights of a
+//! test or a development network, has no index, and its stores compare nothing.
 //!
 //! # The cache file
 //!
@@ -806,7 +807,8 @@ pub(super) fn find_commitment_leaf_index<N: Network, B: BlockStorage<N>>(
 /// does not match its stored root or the commitments root in the latest header, a `writable` store removes
 /// the watermark, so that the steps clear the maps and build them again. It does the same if the tree would
 /// be ready, but covers the inclusion upgrade height with another count than `upgrade_leaf_index`, or with
-/// none. If the watermark is checked and below the latest block, a `writable` store removes its mark.
+/// none. A store that is not `writable` returns `None` in each of these cases, and writes nothing. If the
+/// watermark is checked and below the latest block, a `writable` store removes its mark.
 ///
 /// Fails, and writes nothing, if the read of the latest header or of that count fails. A header the storage
 /// does not hold counts as one with another commitments root.
@@ -4514,8 +4516,8 @@ mod tests {
 
     /// Ensures a secondary RocksDB instance compares the count at the inclusion upgrade height with the upgrade
     /// leaf index, and writes nothing: over a primary whose count is not the index, it opens behind and the
-    /// primary's watermark stays checked, so that a secondary without an index still opens ready. It opens
-    /// behind too once an open of the primary has removed the watermark.
+    /// primary's watermark stays checked, so that a secondary with the count as its index, or without an index,
+    /// still opens ready. It opens behind too once an open of the primary has removed the watermark.
     ///
     /// Only one non-test database can be open per process, so each instance runs in its own.
     #[cfg(feature = "rocks")]
@@ -4535,8 +4537,11 @@ mod tests {
             let primary = PathBuf::from(env::var(PRIMARY).unwrap());
             let secondary = role.starts_with("secondary").then(|| PathBuf::from(env::var(SECONDARY).unwrap()));
             let storage_mode = StorageMode::Custom(primary, secondary);
-            let index =
-                index_of(leaves + 1).filter(|_| !matches!(role.as_str(), "primary" | "secondary without an index"));
+            let index = match role.as_str() {
+                "primary" | "secondary without an index" => None,
+                "secondary with the count as its index" => index_of(leaves),
+                _ => index_of(leaves + 1),
+            };
             let store = open_rocks_with_index(&storage_mode, Some(ANCHOR_HEIGHT), index).unwrap();
             let behind =
                 |watermark_height| CommitmentsTreeProgress { ready: false, watermark_height, tip_height: Some(tip) };
@@ -4546,7 +4551,7 @@ mod tests {
                     assert_eq!(store.commitments_progress().unwrap(), behind(Some(tip)));
                     assert!(matches!(store.get_commitment_count(UPGRADE_HEIGHT), Err(CommitmentsTreeError::Behind)));
                 }
-                "secondary without an index" => {
+                "secondary with the count as its index" | "secondary without an index" => {
                     assert_tree_holds(&store, &blocks, Some(ANCHOR_HEIGHT));
                     let count = store.get_commitment_count(UPGRADE_HEIGHT).unwrap();
                     assert_eq!(count, Some(u64::try_from(leaves).unwrap()));
@@ -4560,6 +4565,7 @@ mod tests {
         let roles = [
             "primary",
             "secondary",
+            "secondary with the count as its index",
             "secondary without an index",
             "primary with an index",
             "secondary without a watermark",
