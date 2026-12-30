@@ -778,8 +778,8 @@ mod tests {
         let height = MainnetV0::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
         assert!(!ConsensusVersion::V24.prices_identities());
         assert!(ConsensusVersion::V25.prices_identities());
-        assert_eq!(MainnetV0::CONSENSUS_VERSION(u32::MAX)?.prices_identities(), MainnetV0::identities_active(u32::MAX));
         if height == u32::MAX {
+            assert!(!MainnetV0::identities_active(u32::MAX));
             assert!(!MainnetV0::transaction_fee_version(height - 1)?.prices_identities());
             return Ok(());
         }

@@ -715,12 +715,6 @@ finalize run:
         let v25 = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap();
         let mut registers = registers_at(v25, 0);
         registers.store(&stack, &Register::Locator(0), array.clone()).unwrap();
-        if v25 == u32::MAX {
-            // An unscheduled upgrade stays inactive even at the maximum height.
-            assert!(CurrentNetwork::CONSENSUS_VERSION(v25).unwrap() < ConsensusVersion::V25);
-            assert_eq!(registers.stored_bits().get(), 0);
-            return;
-        }
         assert_eq!(registers.stored_bits().get(), array_bits);
         registers.store(&stack, &Register::Locator(1), boolean.clone()).unwrap();
         assert_eq!(registers.stored_bits().get(), array_bits + boolean_bits);

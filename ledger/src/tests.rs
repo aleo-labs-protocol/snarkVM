@@ -53,7 +53,7 @@ use snarkvm_ledger_store::ConsensusStore;
 use snarkvm_ledger_test_helpers::execution_transaction_with_flipped_root_kind;
 
 use snarkvm_synthesizer::{
-    process::InclusionVersion,
+    process::{InclusionVersion, execution_cost_for_authorization},
     program::Program,
     vm::{TransactionCacheKey, VM},
 };
@@ -847,9 +847,17 @@ fn test_inclusion_v2_root_kind_in_blocks() -> Result<()> {
     assert!(!ledger.contains_transaction_roots(&early)?);
     assert!(ledger.check_transaction_basic(&early, None, rng).is_err());
     // Two transactions that stay in the memory pool until the first `V25` block: a record spend and a public
-    // transfer.
-    let v1_spend = execute("transfer_private", private_inputs(1)?, rng)?;
-    let v1_public_transfer = execute("transfer_public", public_inputs.clone(), rng)?;
+    // transfer. Each pays the base fee of `V25`, because the block that includes it sets the price.
+    let execute_at_v25_price = |function: &str, inputs: Vec<Value<CurrentNetwork>>, rng: &mut TestRng| {
+        let authorization = ledger.vm.authorize(&private_key, "credits.aleo", function, inputs, rng)?;
+        let (base_fee, _) =
+            execution_cost_for_authorization(ledger.vm.process(), &authorization, ConsensusVersion::V25)?;
+        let execution_id = authorization.to_execution_id()?;
+        let fee = ledger.vm.authorize_fee_public(&private_key, base_fee, 0, execution_id, rng)?;
+        ledger.vm.execute_authorization(authorization, Some(fee), None, rng)
+    };
+    let v1_spend = execute_at_v25_price("transfer_private", private_inputs(1)?, rng)?;
+    let v1_public_transfer = execute_at_v25_price("transfer_public", public_inputs.clone(), rng)?;
     for transaction in [&v1_spend, &v1_public_transfer] {
         assert_eq!(root_kinds(transaction), [false, false]);
         ledger.check_transaction_basic(transaction, None, rng)?;
