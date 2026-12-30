@@ -1349,32 +1349,47 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         }
     }
 
-    /// Returns `true` if an execution or a fee with `transitions` can carry `root` under `inclusion_version`.
+    /// Returns `true` if an execution or a fee with `transitions` can carry a root of the kind of `root` under
+    /// `inclusion_version`. Reads no storage.
     ///
-    /// `root` is looked up as its kind alone. V0 and V1 accept a known global state root. V2 accepts a record
-    /// commitments anchor, and also a known global state root if no transition has a record input.
-    /// `Transition::serial_numbers` defines a record input here and in the proof inputs of inclusion V2.
+    /// V0 and V1 take a global state root. V2 takes a record commitments root, and also a global state root if no
+    /// transition has a record input. `Transition::serial_numbers` defines a record input here and in the proof
+    /// inputs of inclusion V2.
     ///
-    /// No consensus version ends the use of a global state root. A consensus version that ends it must gate the
-    /// lookup of the state root below.
+    /// No consensus version ends the use of a global state root. A consensus version that ends it must reject the
+    /// kind here.
+    fn accepts_root_kind<'a>(
+        inclusion_version: InclusionVersion,
+        root: &InclusionRoot<N>,
+        transitions: impl IntoIterator<Item = &'a Transition<N>>,
+    ) -> bool {
+        match (inclusion_version, root) {
+            (InclusionVersion::V0 | InclusionVersion::V1, InclusionRoot::State(_)) => true,
+            (InclusionVersion::V0 | InclusionVersion::V1, InclusionRoot::Commitments(_)) => false,
+            (InclusionVersion::V2 { .. }, InclusionRoot::State(_)) => !spends_record(transitions),
+            (InclusionVersion::V2 { .. }, InclusionRoot::Commitments(_)) => true,
+        }
+    }
+
+    /// Returns `true` if the block store knows `root`, looked up as its kind alone: a global state root of a
+    /// block, or a record commitments anchor.
+    fn contains_root(&self, root: &InclusionRoot<N>) -> Result<bool, CommitmentsTreeError<N>> {
+        match root {
+            InclusionRoot::State(root) => Ok(self.block_store().contains_state_root(root)?),
+            InclusionRoot::Commitments(root) => self.block_store().contains_commitments_root(root),
+        }
+    }
+
+    /// Returns `true` if an execution or a fee with `transitions` can carry `root` under `inclusion_version`: the
+    /// kind of `root` is accepted, see `Self::accepts_root_kind`, and the block store knows `root`.
     fn accepts_root<'a>(
         &self,
         inclusion_version: InclusionVersion,
         root: &InclusionRoot<N>,
         transitions: impl IntoIterator<Item = &'a Transition<N>>,
     ) -> Result<bool> {
-        match (inclusion_version, root) {
-            (InclusionVersion::V0 | InclusionVersion::V1, InclusionRoot::State(root)) => {
-                self.block_store().contains_state_root(root)
-            }
-            (InclusionVersion::V0 | InclusionVersion::V1, InclusionRoot::Commitments(_)) => Ok(false),
-            (InclusionVersion::V2 { .. }, InclusionRoot::State(root)) => {
-                Ok(!spends_record(transitions) && self.block_store().contains_state_root(root)?)
-            }
-            (InclusionVersion::V2 { .. }, InclusionRoot::Commitments(root)) => {
-                self.block_store().contains_commitments_root(root).map_err(CommitmentsTreeError::into_anyhow)
-            }
-        }
+        Ok(Self::accepts_root_kind(inclusion_version, root, transitions)
+            && self.contains_root(root).map_err(CommitmentsTreeError::into_anyhow)?)
     }
 
     /// Returns `true` if the block store recognizes each root in `transaction` under the next block's rules.
@@ -2270,6 +2285,42 @@ finalize verify:
                 let result = CurrentVM::ensure_commitments_roots_are_active(transaction, tip_height);
                 assert_eq!(result.is_ok(), tip_height >= v25_height - 1, "tip {tip_height}: {result:?}");
             }
+        }
+    }
+
+    /// The kind of root that each inclusion version takes: V0 and V1 a global state root, V2 a record commitments
+    /// root, and also a global state root if no transition has a record input.
+    #[test]
+    fn test_accepts_root_kind() {
+        type CurrentVM = VM<CurrentNetwork, crate::vm::test_helpers::LedgerType>;
+
+        let rng = &mut TestRng::default();
+        let transaction = crate::vm::test_helpers::sample_execution_transaction_with_private_fee(rng);
+        let Transaction::Execute(_, _, execution, Some(fee)) = &transaction else {
+            panic!("Expected an execution with a fee")
+        };
+        // The execution has no record input, and the fee has one.
+        assert!(!spends_record(execution.transitions()));
+        assert!(spends_record([fee.transition()]));
+
+        let root = Field::<CurrentNetwork>::rand(rng);
+        let (state, commitments) = (InclusionRoot::State(root.into()), InclusionRoot::Commitments(root.into()));
+        let accepts = |inclusion_version, root: InclusionRoot<CurrentNetwork>| {
+            let without_record = CurrentVM::accepts_root_kind(inclusion_version, &root, execution.transitions());
+            let with_record = CurrentVM::accepts_root_kind(inclusion_version, &root, [fee.transition()]);
+            // The record input of a later transition counts too.
+            let transitions = execution.transitions().chain([fee.transition()]);
+            assert_eq!(CurrentVM::accepts_root_kind(inclusion_version, &root, transitions), with_record);
+            (without_record, with_record)
+        };
+        for inclusion_version in [InclusionVersion::V0, InclusionVersion::V1] {
+            assert_eq!(accepts(inclusion_version, state), (true, true));
+            assert_eq!(accepts(inclusion_version, commitments), (false, false));
+        }
+        for upgrade_leaf_index in [None, Some(7)] {
+            let inclusion_version = InclusionVersion::V2 { upgrade_leaf_index };
+            assert_eq!(accepts(inclusion_version, state), (true, false));
+            assert_eq!(accepts(inclusion_version, commitments), (true, true));
         }
     }
 
