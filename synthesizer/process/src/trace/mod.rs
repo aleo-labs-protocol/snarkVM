@@ -28,7 +28,7 @@ use console::{
     program::{InputID, Locator, Request},
 };
 use snarkvm_algorithms::snark::varuna::VarunaVersion;
-use snarkvm_ledger_block::{Execution, Fee, FeeAuthorization, Transition};
+use snarkvm_ledger_block::{Execution, Fee, FeeAuthorization, InclusionRoot, Transition};
 use snarkvm_ledger_query::QueryTrait;
 use snarkvm_synthesizer_snark::{Proof, ProvingKey, VerifyingKey};
 
@@ -55,8 +55,8 @@ pub struct Trace<N: Network> {
     inclusion_assignments: OnceLock<Vec<InclusionAssignmentWrapper<N>>>,
     /// A tracker for the translation assignments, each paired with its translation index.
     translation_assignments: OnceLock<Vec<(ProvingKey<N>, Vec<(TranslationAssignment<N>, u16)>)>>,
-    /// The global state root for V0 and V1, or the record commitments root for V2.
-    global_state_root: OnceLock<N::StateRoot>,
+    /// The inclusion root: the global state root for V0 and V1, or the record commitments root for V2.
+    inclusion_root: OnceLock<InclusionRoot<N>>,
 }
 
 impl<N: Network> Trace<N> {
@@ -71,7 +71,7 @@ impl<N: Network> Trace<N> {
             call_graph: HashMap::new(),
             inclusion_assignments: OnceLock::new(),
             translation_assignments: OnceLock::new(),
-            global_state_root: OnceLock::new(),
+            inclusion_root: OnceLock::new(),
         }
     }
 
@@ -106,10 +106,10 @@ impl<N: Network> Trace<N> {
         translations: Vec<(TranslationAssignment<N>, ProvingKey<N>)>,
         metrics: CallMetrics<N>,
     ) -> Result<()> {
-        // Ensure the inclusion assignments and global state root have not been set.
+        // Ensure the inclusion assignments and inclusion root have not been set.
         ensure!(self.inclusion_assignments.get().is_none());
         ensure!(self.translation_assignments.get().is_none());
-        ensure!(self.global_state_root.get().is_none());
+        ensure!(self.inclusion_root.get().is_none());
 
         // Insert the transition into the inclusion and, if applicable, translation tasks.
         self.inclusion_tasks.insert_transition(input_ids, transition)?;
@@ -172,8 +172,7 @@ impl<N: Network> Trace<N> {
     /// block after the latest block of `query`.
     ///
     /// [`InclusionVersion::is_v2_for_next_block`] selects the inclusion version. V2 proves against the record
-    /// commitments root of `query`, which takes the place of the global state root. V0 and V1 prove against the
-    /// global state root of `query`.
+    /// commitments root of `query`, and V0 and V1 prove against its global state root.
     pub fn prepare(&mut self, query: &dyn QueryTrait<N>) -> Result<()> {
         // Compute the inclusion and translation assignments.
         let current_block_height = query.current_block_height()?;
@@ -189,8 +188,7 @@ impl<N: Network> Trace<N> {
     /// block after the latest block of `query`.
     ///
     /// [`InclusionVersion::is_v2_for_next_block`] selects the inclusion version. V2 proves against the record
-    /// commitments root of `query`, which takes the place of the global state root. V0 and V1 prove against the
-    /// global state root of `query`.
+    /// commitments root of `query`, and V0 and V1 prove against its global state root.
     #[cfg(feature = "async")]
     pub async fn prepare_async(&mut self, query: &dyn QueryTrait<N>) -> Result<()> {
         // Compute the inclusion and translation assignments.
@@ -204,7 +202,7 @@ impl<N: Network> Trace<N> {
     }
 
     /// Prepares the inclusion V2 assignments, translation assignments, and record commitments root for the current
-    /// transition(s). The record commitments root takes the place of the global state root.
+    /// transition(s). The root is an `InclusionRoot::Commitments`, also without a record input.
     pub fn prepare_v2(&mut self, query: &dyn QueryTrait<N>) -> Result<()> {
         // Compute the inclusion and translation assignments.
         let (inclusion_assignments, commitments_root) = self.inclusion_tasks.prepare_v2(&self.transitions, query)?;
@@ -213,7 +211,7 @@ impl<N: Network> Trace<N> {
     }
 
     /// Prepares the inclusion V2 assignments, translation assignments, and record commitments root for the current
-    /// transition(s). The record commitments root takes the place of the global state root.
+    /// transition(s). The root is an `InclusionRoot::Commitments`, also without a record input.
     #[cfg(feature = "async")]
     pub async fn prepare_v2_async(&mut self, query: &dyn QueryTrait<N>) -> Result<()> {
         // Compute the inclusion and translation assignments.
@@ -223,12 +221,12 @@ impl<N: Network> Trace<N> {
         self.set_prepared(inclusion_assignments, translation_assignments, commitments_root)
     }
 
-    /// Stores the inclusion assignments, translation assignments, and global state root.
+    /// Stores the inclusion assignments, translation assignments, and inclusion root.
     fn set_prepared(
         &mut self,
         inclusion_assignments: Vec<InclusionAssignmentWrapper<N>>,
         translation_assignments: Vec<(ProvingKey<N>, Vec<(TranslationAssignment<N>, u16)>)>,
-        global_state_root: N::StateRoot,
+        inclusion_root: InclusionRoot<N>,
     ) -> Result<()> {
         self.inclusion_assignments
             .set(inclusion_assignments)
@@ -236,11 +234,11 @@ impl<N: Network> Trace<N> {
         self.translation_assignments
             .set(translation_assignments)
             .map_err(|_| anyhow!("Failed to set translation assignments"))?;
-        self.global_state_root.set(global_state_root).map_err(|_| anyhow!("Failed to set global state root"))?;
+        self.inclusion_root.set(inclusion_root).map_err(|_| anyhow!("Failed to set global state root"))?;
         Ok(())
     }
 
-    /// Returns a new execution with a proof, for the current inclusion assignments and global state root.
+    /// Returns a new execution with a proof, for the current inclusion assignments and inclusion root.
     pub fn prove_execution<A: circuit::Aleo<Network = N>, R: Rng + CryptoRng>(
         &self,
         locator: &str,
@@ -257,9 +255,8 @@ impl<N: Network> Trace<N> {
         // Retrieve the inclusion assignments.
         let inclusion_assignments =
             self.inclusion_assignments.get().ok_or_else(|| anyhow!("Inclusion assignments have not been set"))?;
-        // Retrieve the global state root.
-        let global_state_root =
-            self.global_state_root.get().ok_or_else(|| anyhow!("Global state root has not been set"))?;
+        // Retrieve the inclusion root.
+        let inclusion_root = self.inclusion_root.get().ok_or_else(|| anyhow!("Global state root has not been set"))?;
         // Retrieve the translation assignments.
         let translation_assignments =
             self.translation_assignments.get().ok_or_else(|| anyhow!("Translation assignments have not been set"))?;
@@ -268,20 +265,20 @@ impl<N: Network> Trace<N> {
         proving_tasks.extend(self.transition_tasks.values().cloned());
 
         // Compute the proof.
-        let (global_state_root, proof) = Self::prove_batch::<A, R>(
+        let (inclusion_root, proof) = Self::prove_batch::<A, R>(
             locator,
             varuna_version,
             proving_tasks,
             translation_assignments,
             inclusion_assignments,
-            *global_state_root,
+            *inclusion_root,
             rng,
         )?;
         // Return the execution.
-        Execution::from(self.transitions.iter().cloned(), global_state_root, Some(proof))
+        Execution::from(self.transitions.iter().cloned(), inclusion_root, Some(proof))
     }
 
-    /// Returns a new fee with a proof, for the current inclusion assignment and global state root.
+    /// Returns a new fee with a proof, for the current inclusion assignment and inclusion root.
     pub fn prove_fee<A: circuit::Aleo<Network = N>, R: Rng + CryptoRng>(
         &self,
         varuna_version: VarunaVersion,
@@ -299,9 +296,8 @@ impl<N: Network> Trace<N> {
             true => ensure!(inclusion_assignments.is_empty(), "Expected 0 inclusion assignments for proving the fee"),
             false => ensure!(inclusion_assignments.len() == 1, "Expected 1 inclusion assignment for proving the fee"),
         }
-        // Retrieve the global state root.
-        let global_state_root =
-            self.global_state_root.get().ok_or_else(|| anyhow!("Global state root has not been set"))?;
+        // Retrieve the inclusion root.
+        let inclusion_root = self.inclusion_root.get().ok_or_else(|| anyhow!("Global state root has not been set"))?;
         // Retrieve the fee transition.
         let fee_transition = &self.transitions[0];
         // Construct the proving tasks with enough capacity for the transition tasks and optional inclusion.
@@ -310,28 +306,27 @@ impl<N: Network> Trace<N> {
         // Set the translation assignments to an empty vector, not applicable to fee transitions.
         let translation_assignments = vec![];
         // Compute the proof.
-        let (global_state_root, proof) = Self::prove_batch::<A, R>(
+        let (inclusion_root, proof) = Self::prove_batch::<A, R>(
             "credits.aleo/fee (private or public)",
             varuna_version,
             proving_tasks,
             &translation_assignments,
             inclusion_assignments,
-            *global_state_root,
+            *inclusion_root,
             rng,
         )?;
         // Return the fee.
-        Ok(Fee::from_unchecked(fee_transition.clone(), global_state_root, FeeAuthorization::Proof(Box::new(proof))))
+        Ok(Fee::from_unchecked(fee_transition.clone(), inclusion_root, FeeAuthorization::Proof(Box::new(proof))))
     }
 
-    /// Returns a new public fee authorized by the signature of `request`, for the current global state root.
+    /// Returns a new public fee authorized by the signature of `request`, for the current inclusion root.
     ///
     /// `request` is the signed request that produced the fee transition of this trace. No proof is computed.
     pub fn sign_fee(&self, request: &Request<N>) -> Result<Fee<N>> {
         // Ensure this is a public fee.
         ensure!(self.is_fee_public(), "The trace cannot call 'sign_fee' for a transition other than 'fee_public'");
-        // Retrieve the global state root.
-        let global_state_root =
-            self.global_state_root.get().ok_or_else(|| anyhow!("Global state root has not been set"))?;
+        // Retrieve the inclusion root.
+        let inclusion_root = self.inclusion_root.get().ok_or_else(|| anyhow!("Global state root has not been set"))?;
         // Retrieve the fee transition.
         let fee_transition = &self.transitions[0];
         // Ensure the request produced the fee transition.
@@ -342,14 +337,14 @@ impl<N: Network> Trace<N> {
         // Return the fee.
         Fee::from(
             fee_transition.clone(),
-            *global_state_root,
+            *inclusion_root,
             FeeAuthorization::new_signature(*request.signature(), *request.tvk()),
         )
     }
 
     /// Checks the execution proof. The caller must check the execution root against the ledger.
-    /// Under V2, an execution with record inputs requires a record commitments anchor.
-    /// An execution without record inputs can also use a known global state root.
+    /// Under V2, an execution with record inputs requires a record commitments anchor, and this rejects a global
+    /// state root for it. An execution without record inputs can also use a known global state root.
     pub fn verify_execution_proof(
         locator: &str,
         varuna_version: VarunaVersion,
@@ -360,10 +355,10 @@ impl<N: Network> Trace<N> {
         if cfg!(all(feature = "dev_skip_checks", feature = "dev-network")) {
             return Ok(());
         }
-        // Retrieve the global state root.
-        let global_state_root = execution.global_state_root();
-        // Ensure the global state root is not zero.
-        if global_state_root == N::StateRoot::default() {
+        // Retrieve the inclusion root.
+        let inclusion_root = execution.inclusion_root();
+        // Ensure the inclusion root is not zero.
+        if inclusion_root.is_zero() {
             bail!("Inclusion expected the global state root in the execution to *not* be zero")
         }
         // Retrieve the proof.
@@ -374,7 +369,7 @@ impl<N: Network> Trace<N> {
             varuna_version,
             inclusion_version,
             verifier_inputs,
-            global_state_root,
+            inclusion_root,
             execution.transitions(),
             proof,
         ) {
@@ -384,7 +379,8 @@ impl<N: Network> Trace<N> {
     }
 
     /// Checks the fee proof. The caller must check the fee root against the ledger independently of the execution.
-    /// Under V2, a private fee requires a record commitments anchor. A public fee can also use a known state root.
+    /// Under V2, a private fee requires a record commitments anchor, and this rejects a global state root for it.
+    /// A public fee can also use a known state root.
     pub fn verify_fee_proof(
         varuna_version: VarunaVersion,
         inclusion_version: InclusionVersion,
@@ -394,10 +390,10 @@ impl<N: Network> Trace<N> {
         if cfg!(all(feature = "dev_skip_checks", feature = "dev-network")) {
             return Ok(());
         }
-        // Retrieve the global state root.
-        let global_state_root = fee.global_state_root();
-        // Ensure the global state root is not zero.
-        if global_state_root == N::StateRoot::default() {
+        // Retrieve the inclusion root.
+        let inclusion_root = fee.inclusion_root();
+        // Ensure the inclusion root is not zero.
+        if inclusion_root.is_zero() {
             bail!("Inclusion expected the global state root in the fee to *not* be zero")
         }
         // Retrieve the proof.
@@ -408,7 +404,7 @@ impl<N: Network> Trace<N> {
             varuna_version,
             inclusion_version,
             vec![verifier_inputs],
-            global_state_root,
+            inclusion_root,
             [fee.transition()].into_iter(),
             proof,
         ) {
@@ -419,7 +415,10 @@ impl<N: Network> Trace<N> {
 }
 
 impl<N: Network> Trace<N> {
-    /// Returns the global state root and proof for the given assignments.
+    /// Returns the inclusion root and proof for the given assignments.
+    ///
+    /// Each assignment must prove against `inclusion_root`, of the kind of its inclusion version: a global state
+    /// root for V0 and V1, and a record commitments root for V2.
     ///
     /// It is public for other snarkVM crates, but it is not part of the API, and semver does not cover it.
     #[doc(hidden)]
@@ -429,11 +428,11 @@ impl<N: Network> Trace<N> {
         mut proving_tasks: Vec<(ProvingKey<N>, Vec<Assignment<N::Field>>)>,
         translation_assignments: &[(ProvingKey<N>, Vec<(TranslationAssignment<N>, u16)>)],
         inclusion_assignments: &[InclusionAssignmentWrapper<N>],
-        global_state_root: N::StateRoot,
+        inclusion_root: InclusionRoot<N>,
         rng: &mut R,
-    ) -> Result<(N::StateRoot, Proof<N>)> {
+    ) -> Result<(InclusionRoot<N>, Proof<N>)> {
         // Consensus requires a known root even when there are no inclusion assignments.
-        if global_state_root == N::StateRoot::default() {
+        if inclusion_root.is_zero() {
             bail!("Inclusion expected the global state root in the execution to *not* be zero")
         }
 
@@ -445,29 +444,29 @@ impl<N: Network> Trace<N> {
             // Ensure the inclusion version is the same across iterations.
             match &mut inclusion_version {
                 None => inclusion_version = Some(assignment),
-                Some(expected) if std::mem::discriminant(expected) == std::mem::discriminant(&assignment) => {}
+                Some(expected) if std::mem::discriminant(*expected) == std::mem::discriminant(assignment) => {}
                 Some(_) => bail!("Inclusion version expected to be the same across iterations."),
             }
             // Add the assignment to the assignments.
             let assignment = match assignment {
                 InclusionAssignmentWrapper::V0(assignment_v0) => {
                     // Ensure the global state root is the same across iterations.
-                    if global_state_root != assignment_v0.state_path.global_state_root() {
+                    if inclusion_root != InclusionRoot::State(assignment_v0.state_path.global_state_root()) {
                         bail!("Inclusion expected the global state root to be the same across iterations")
                     }
                     assignment_v0.to_circuit_assignment_with_mode::<A>(SynthesisMode::WithoutStoredConstraints)?
                 }
                 InclusionAssignmentWrapper::V1(assignment_v1) => {
                     // Ensure the global state root is the same across iterations.
-                    if global_state_root != assignment_v1.state_path.global_state_root() {
+                    if inclusion_root != InclusionRoot::State(assignment_v1.state_path.global_state_root()) {
                         bail!("Inclusion expected the global state root to be the same across iterations")
                     }
                     assignment_v1.to_circuit_assignment_with_mode::<A>(SynthesisMode::WithoutStoredConstraints)?
                 }
                 InclusionAssignmentWrapper::V2(assignment_v2) => {
-                    // Ensure the record commitments root, in place of the global state root, is the same across iterations.
-                    if *global_state_root != assignment_v2.commitments_root() {
-                        bail!("Inclusion expected the global state root to be the same across iterations")
+                    // Ensure the record commitments root is the same across iterations.
+                    if inclusion_root != InclusionRoot::Commitments(assignment_v2.commitments_root().into()) {
+                        bail!("Inclusion expected the record commitments root to be the same across iterations")
                     }
                     assignment_v2.to_circuit_assignment::<A>()?
                 }
@@ -529,8 +528,8 @@ impl<N: Network> Trace<N> {
 
         // Compute the proof.
         let proof = ProvingKey::prove_batch(locator, varuna_version, &proving_tasks, rng)?;
-        // Return the global state root and proof.
-        Ok((global_state_root, proof))
+        // Return the inclusion root and proof.
+        Ok((inclusion_root, proof))
     }
 
     /// Checks the proof for the given inputs. The caller must check root membership in the ledger separately.
@@ -539,13 +538,13 @@ impl<N: Network> Trace<N> {
         varuna_version: VarunaVersion,
         inclusion_version: InclusionVersion,
         mut verifier_inputs: Vec<(VerifyingKey<N>, Vec<Vec<N::Field>>)>,
-        global_state_root: N::StateRoot,
+        inclusion_root: InclusionRoot<N>,
         transitions: impl ExactSizeIterator<Item = &'a Transition<N>> + Clone,
         proof: &Proof<N>,
     ) -> Result<()> {
         // Construct the batch of inclusion verifier inputs.
         let batch_inclusion_inputs =
-            Inclusion::prepare_verifier_inputs(global_state_root, inclusion_version, transitions.clone())?;
+            Inclusion::prepare_verifier_inputs(inclusion_root, inclusion_version, transitions.clone())?;
 
         let expected_incl = Authorization::number_of_input_records(transitions);
         let actual_incl = batch_inclusion_inputs.len();

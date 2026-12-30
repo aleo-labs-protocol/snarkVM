@@ -45,9 +45,6 @@ workspace = true
 [dependencies.anyhow]
 workspace = true
 
-[dependencies.bincode]
-workspace = true
-
 [dependencies.indexmap]
 workspace = true
 features = [ "serde", "rayon" ]
@@ -71,6 +68,9 @@ features = [ "preserve_order" ]
 [dev-dependencies.snarkvm-console]
 workspace = true
 features = [ "default", "test-helpers" ]
+
+[dev-dependencies.bincode]
+workspace = true
 
 [dev-dependencies.criterion]
 workspace = true

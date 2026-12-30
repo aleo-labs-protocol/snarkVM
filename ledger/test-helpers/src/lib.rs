@@ -40,6 +40,7 @@ use snarkvm_ledger_block::{
     Deployment,
     Execution,
     Fee,
+    InclusionRoot,
     Input,
     Output,
     ProofSwitchVote,
@@ -373,6 +374,23 @@ pub fn sample_execution(rng: &mut TestRng, index: usize) -> Execution<CurrentNet
     }
 }
 
+/// Returns `root` as a root of the other kind, with the same field element.
+#[inline]
+pub fn flip_root_kind(root: InclusionRoot<CurrentNetwork>) -> InclusionRoot<CurrentNetwork> {
+    match root {
+        InclusionRoot::State(root) => InclusionRoot::Commitments((*root).into()),
+        InclusionRoot::Commitments(root) => InclusionRoot::State((*root).into()),
+    }
+}
+
+/// Returns `execution` with its root as a root of the other kind with the same field element, and the original
+/// proof.
+#[inline]
+pub fn execution_with_flipped_root_kind(execution: &Execution<CurrentNetwork>) -> Execution<CurrentNetwork> {
+    let root = flip_root_kind(execution.inclusion_root());
+    Execution::from(execution.transitions().cloned(), root, execution.proof().cloned()).unwrap()
+}
+
 /// Samples a rejected execution.
 #[inline]
 pub fn sample_rejected_execution(rng: &mut TestRng) -> Rejected<CurrentNetwork> {
@@ -384,6 +402,13 @@ pub fn sample_rejected_execution(rng: &mut TestRng) -> Rejected<CurrentNetwork> 
 }
 
 /********************************************** Fee ***********************************************/
+
+/// Returns `fee` with its root as a root of the other kind with the same field element, and the original proof or
+/// signature.
+#[inline]
+pub fn fee_with_flipped_root_kind(fee: &Fee<CurrentNetwork>) -> Fee<CurrentNetwork> {
+    Fee::from_unchecked(fee.transition().clone(), flip_root_kind(fee.inclusion_root()), fee.authorization().clone())
+}
 
 /// Returns a private fee for a fixed ID.
 ///
@@ -694,6 +719,31 @@ fn build_deployment_transaction(
 
     // Construct a deployment transaction.
     Transaction::from_deployment(owner, deployment, fee).unwrap()
+}
+
+/// Returns `transaction` with the root of its execution, of its fee, or of both as a root of the other kind with the
+/// same field element, and the original proofs.
+#[inline]
+pub fn execution_transaction_with_flipped_root_kind(
+    transaction: &Transaction<CurrentNetwork>,
+    in_execution: bool,
+    in_fee: bool,
+) -> Transaction<CurrentNetwork> {
+    let Transaction::Execute(_, _, execution, Some(fee)) = transaction else {
+        panic!("Expected an execution with a fee")
+    };
+    let execution = match in_execution {
+        true => crate::execution_with_flipped_root_kind(execution),
+        false => (**execution).clone(),
+    };
+    let fee = match in_fee {
+        true => crate::fee_with_flipped_root_kind(fee),
+        false => fee.clone(),
+    };
+    let flipped = Transaction::from_execution(execution, Some(fee)).unwrap();
+    // The ID of a transaction does not cover its roots.
+    assert_eq!(flipped.id(), transaction.id());
+    flipped
 }
 
 /// Returns an execution transaction with a private or public fee.

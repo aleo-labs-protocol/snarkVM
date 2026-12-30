@@ -18,8 +18,10 @@ use crate::{
     DeploymentStore,
     ExecutionStorage,
     ExecutionStore,
+    FeeRow,
     FeeStorage,
     FeeStore,
+    InclusionRow,
     TransactionStorage,
     TransactionType,
     TransitionStore,
@@ -30,9 +32,9 @@ use console::{
     program::{Identifier, ProgramID, ProgramOwner},
     types::U8,
 };
-use snarkvm_ledger_block::{FeeAuthorization, Transaction};
+use snarkvm_ledger_block::Transaction;
 use snarkvm_synthesizer_program::Program;
-use snarkvm_synthesizer_snark::{Certificate, Proof, VerifyingKey};
+use snarkvm_synthesizer_snark::{Certificate, VerifyingKey};
 
 /// An in-memory transaction storage.
 #[derive(Clone)]
@@ -269,7 +271,7 @@ pub struct ExecutionMemory<N: Network> {
     /// The reverse ID map.
     reverse_id_map: MemoryMap<N::TransitionID, N::TransactionID>,
     /// The inclusion map.
-    inclusion_map: MemoryMap<N::TransactionID, (N::StateRoot, Option<Proof<N>>)>,
+    inclusion_map: MemoryMap<N::TransactionID, InclusionRow<N>>,
     /// The fee store.
     fee_store: FeeStore<N, FeeMemory<N>>,
 }
@@ -280,7 +282,7 @@ impl<N: Network> crate::sealed::Sealed for ExecutionMemory<N> {}
 impl<N: Network> ExecutionStorage<N> for ExecutionMemory<N> {
     type IDMap = MemoryMap<N::TransactionID, (Vec<N::TransitionID>, bool)>;
     type ReverseIDMap = MemoryMap<N::TransitionID, N::TransactionID>;
-    type InclusionMap = MemoryMap<N::TransactionID, (N::StateRoot, Option<Proof<N>>)>;
+    type InclusionMap = MemoryMap<N::TransactionID, InclusionRow<N>>;
     type FeeStorage = FeeMemory<N>;
 
     /// Initializes the execution storage.
@@ -316,10 +318,9 @@ impl<N: Network> ExecutionStorage<N> for ExecutionMemory<N> {
 
 /// An in-memory fee storage.
 #[derive(Clone)]
-#[allow(clippy::type_complexity)]
 pub struct FeeMemory<N: Network> {
     /// The fee map.
-    fee_map: MemoryMap<N::TransactionID, (N::TransitionID, N::StateRoot, FeeAuthorization<N>)>,
+    fee_map: MemoryMap<N::TransactionID, FeeRow<N>>,
     /// The reverse fee map.
     reverse_fee_map: MemoryMap<N::TransitionID, N::TransactionID>,
     /// The transition store.
@@ -330,7 +331,7 @@ impl<N: Network> crate::sealed::Sealed for FeeMemory<N> {}
 
 #[rustfmt::skip]
 impl<N: Network> FeeStorage<N> for FeeMemory<N> {
-    type FeeMap = MemoryMap<N::TransactionID, (N::TransitionID, N::StateRoot, FeeAuthorization<N>)>;
+    type FeeMap = MemoryMap<N::TransactionID, FeeRow<N>>;
     type ReverseFeeMap = MemoryMap<N::TransitionID, N::TransactionID>;
     type TransitionStorage = TransitionMemory<N>;
 
