@@ -2220,6 +2220,43 @@ mod commitments_build {
         Ok(())
     }
 
+    /// Ensures the lookup of the roots of a transaction checks the kind of each root before it reads the record
+    /// commitments tree. While the tree is behind, a root of the wrong kind is the answer, also if the lookup of
+    /// another root would fail, and the lookup stops at a global state root that the ledger does not know.
+    #[test]
+    fn test_root_kind_is_checked_before_a_behind_commitments_tree_is_read() -> Result<()> {
+        use snarkvm_ledger_test_helpers::{fee_with_flipped_root_kind, sample_fee_private_hardcoded};
+
+        let rng = &mut TestRng::default();
+        let (ledger, _, block) = sample_failed_build(rng);
+        assert!(InclusionVersion::is_v2_for_next_block::<CurrentNetwork>(ledger.latest_height())?);
+        let is_behind = |transaction: &Transaction<CurrentNetwork>| {
+            matches!(ledger.transaction_roots_status(transaction), Err(CommitmentsTreeError::Behind))
+        };
+
+        // Neither the execution nor the fee spends a record, and each holds a record commitments root.
+        let transaction = block.transactions().iter().next().unwrap().transaction();
+        assert_eq!(root_kinds(transaction), [true, true]);
+        assert!(transaction.transitions().all(|transition| transition.serial_numbers().next().is_none()));
+        assert!(is_behind(transaction));
+
+        // A private fee spends a record. With a record commitments root in it, the lookup reads the tree.
+        let execution = transaction.execution().unwrap().clone();
+        let private_fee = sample_fee_private_hardcoded(rng);
+        assert!(private_fee.is_fee_private() && !private_fee.inclusion_root().is_commitments());
+        let with_anchor = fee_with_flipped_root_kind(&private_fee);
+        assert!(is_behind(&Transaction::from_execution(execution.clone(), Some(with_anchor))?));
+        // With a global state root in it, the answer is the wrong kind, and no lookup reads the tree.
+        let wrong_kind = Transaction::from_execution(execution, Some(private_fee))?;
+        assert_eq!(ledger.transaction_roots_status(&wrong_kind)?, TransactionRootsStatus::WrongKind);
+
+        // The root of the execution as a global state root is the right kind, and the ledger does not know it.
+        // The lookup stops there, before the record commitments root of the fee.
+        let unknown = execution_transaction_with_flipped_root_kind(transaction, true, false);
+        assert_eq!(ledger.transaction_roots_status(&unknown)?, TransactionRootsStatus::Unknown);
+        Ok(())
+    }
+
     /// Returns a copy of `block`, a quorum block, with `round` in its header and the block hash of that header.
     fn with_round(block: &Block<CurrentNetwork>, round: u64) -> Result<Block<CurrentNetwork>> {
         let Authority::Quorum(subdag) = block.authority() else { bail!("The block is not a quorum block") };

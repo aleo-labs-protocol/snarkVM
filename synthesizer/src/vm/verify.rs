@@ -2292,6 +2292,76 @@ finalize verify:
         assert_eq!(block.transactions().num_accepted(), 1);
     }
 
+    /// Before inclusion V2, the lookup of the roots of a transaction answers `Known` if each root is a known global
+    /// state root, `Unknown` if one is not known, and `WrongKind` if one is a record commitments root, also if the
+    /// other root is unknown. A record input does not change the answer, and the root of a signed transaction is
+    /// never of the wrong kind.
+    #[test]
+    fn test_transaction_roots_status_before_inclusion_v2() {
+        use TransactionRootsStatus::{Known, Unknown, WrongKind};
+        use snarkvm_ledger_test_helpers::{
+            flip_root_kind,
+            sample_builtin_transaction,
+            sample_builtin_transaction_of,
+            sample_signed_execution_transaction_of,
+            sample_transfer_public_call,
+        };
+
+        let rng = &mut TestRng::default();
+        let vm = sample_vm_with_empty_caches();
+        let store = vm.block_store();
+        assert!(!InclusionVersion::is_v2_for_next_block::<CurrentNetwork>(store.current_block_height()).unwrap());
+        let status = |transaction: &Transaction<CurrentNetwork>| vm.transaction_roots_status(transaction).unwrap();
+
+        // The execution has no record input, and the fee has one.
+        let transaction = crate::vm::test_helpers::sample_execution_transaction_with_private_fee(rng);
+        let Transaction::Execute(_, _, execution, Some(fee)) = &transaction else {
+            panic!("Expected an execution with a fee")
+        };
+        assert!(!spends_record(execution.transitions()) && spends_record([fee.transition()]));
+        let execution_with = |root| Execution::from(execution.transitions().cloned(), root, None).unwrap();
+        let fee_with = |root| Fee::from_unchecked(fee.transition().clone(), root, fee.authorization().clone());
+        let with_roots = |execution_root, fee_root| {
+            Transaction::from_execution(execution_with(execution_root), Some(fee_with(fee_root))).unwrap()
+        };
+
+        // A known global state root, an unknown one, and each as a record commitments root.
+        let known = InclusionRoot::State(store.current_state_root());
+        let unknown = InclusionRoot::State(Field::<CurrentNetwork>::rand(rng).into());
+        let (known_as_anchor, unknown_as_anchor) = (flip_root_kind(known), flip_root_kind(unknown));
+
+        assert_eq!(status(&transaction), Known);
+        assert_eq!(status(&with_roots(known, known)), Known);
+        for (execution_root, fee_root) in [(unknown, known), (known, unknown), (unknown, unknown)] {
+            assert_eq!(status(&with_roots(execution_root, fee_root)), Unknown);
+        }
+        for anchor in [known_as_anchor, unknown_as_anchor] {
+            for other in [known, unknown, anchor] {
+                assert_eq!(status(&with_roots(anchor, other)), WrongKind);
+                assert_eq!(status(&with_roots(other, anchor)), WrongKind);
+            }
+        }
+
+        // An execution without a fee, and a fee transaction.
+        for (root, expected) in
+            [(known, Known), (unknown, Unknown), (known_as_anchor, WrongKind), (unknown_as_anchor, WrongKind)]
+        {
+            assert_eq!(status(&Transaction::from_execution(execution_with(root), None).unwrap()), expected);
+            assert_eq!(status(&Transaction::from_fee(fee_with(root)).unwrap()), expected);
+        }
+
+        // A signed transaction holds the root of its header as a global state root.
+        let genesis = store.get_block_hash(0).unwrap().unwrap();
+        let call = sample_transfer_public_call(Address::rand(rng), 1);
+        let action = sample_builtin_transaction(rng).builtin().unwrap().body.action.clone();
+        for (root, expected) in [(known, Known), (unknown, Unknown)] {
+            let InclusionRoot::State(root) = root else { panic!("Expected a global state root") };
+            let signed_execution = sample_signed_execution_transaction_of(genesis, root, call.clone(), rng);
+            assert_eq!(status(&signed_execution), expected);
+            assert_eq!(status(&sample_builtin_transaction_of(genesis, root, action.clone(), rng)), expected);
+        }
+    }
+
     /// The gate on the kind of a root opens for the block after the tip: with the tip one block below `V25`, a
     /// record commitments root is allowed in an execution, in its fee, in the fee of a deployment and in a fee
     /// transaction. A global state root is allowed at every height.
@@ -4402,6 +4472,135 @@ mod inclusion_v2_tests {
         }
         let block = add_block(&vm, &private_key, std::slice::from_ref(&new_transfer), rng);
         assert_eq!(block.height(), activation_height() + 1);
+    }
+
+    /// Ensures the lookup of the roots of a transaction answers for the block after the tip, on both sides of `V25`:
+    /// for an execution and a fee with and without a record input, for a known and an unknown root of each kind, and
+    /// for a signed transaction. A root of the wrong kind wins over an unknown root, and an unknown root over a known
+    /// one. The lookup reads no proof, so each transaction holds roots that its proofs do not cover.
+    #[test]
+    #[ignore = "slow"]
+    fn test_inclusion_v2_transaction_roots_status() {
+        use TransactionRootsStatus::{Known, Unknown, WrongKind};
+        use snarkvm_ledger_test_helpers::{
+            sample_builtin_transaction,
+            sample_builtin_transaction_of,
+            sample_signed_execution_transaction_of,
+            sample_transfer_public_call,
+        };
+
+        let rng = &mut TestRng::default();
+        let (mut vm, _) = test_helpers::sample_vm_past_v8();
+        let private_key = test_helpers::sample_genesis_private_key();
+        test_helpers::advance_vm_to_height(&mut vm, private_key, activation_height() - 2, rng);
+        let status = |transaction: &Transaction<CurrentNetwork>| vm.transaction_roots_status(transaction).unwrap();
+
+        // An execution and a fee without a record input, and an execution and a fee with one.
+        let public_transfer = test_helpers::sample_execution_transaction_with_public_fee(rng);
+        let split = test_helpers::sample_execution_transaction_without_fee(rng);
+        let deployment = test_helpers::sample_deployment_transaction(rng);
+        let Transaction::Deploy(_, _, owner, deployment, private_fee) = &deployment else {
+            panic!("Expected a deployment")
+        };
+        let executions = [public_transfer.execution().unwrap(), split.execution().unwrap()];
+        let fees = [&public_transfer.fee_transition().unwrap(), private_fee];
+        for (index, has_record_input) in [false, true].into_iter().enumerate() {
+            assert_eq!(spends_record(executions[index].transitions()), has_record_input);
+            assert_eq!(spends_record([fees[index].transition()]), has_record_input);
+        }
+        let execution_with = |execution: &Execution<CurrentNetwork>, root| {
+            Execution::from(execution.transitions().cloned(), root, execution.proof().cloned()).unwrap()
+        };
+
+        // Ensures the status of each transaction that holds roots of `roots`. `statuses` holds the status of each
+        // root alone: in an execution or a fee without a record input, and in one with a record input.
+        let check = |roots: [InclusionRoot<CurrentNetwork>; 4], statuses: [[TransactionRootsStatus; 4]; 2]| {
+            for (execution, execution_statuses) in executions.into_iter().zip_eq(statuses) {
+                for (execution_root, execution_status) in roots.into_iter().zip_eq(execution_statuses) {
+                    let execution = execution_with(execution, execution_root);
+                    // An execution without a fee.
+                    let transaction = Transaction::from_execution(execution.clone(), None).unwrap();
+                    assert_eq!(status(&transaction), execution_status, "{execution_root:?}");
+                    // An execution with a fee.
+                    for (fee, fee_statuses) in fees.into_iter().zip_eq(statuses) {
+                        for (fee_root, fee_status) in roots.into_iter().zip_eq(fee_statuses) {
+                            let expected = match (execution_status, fee_status) {
+                                (WrongKind, _) | (_, WrongKind) => WrongKind,
+                                (Unknown, _) | (_, Unknown) => Unknown,
+                                (Known, Known) => Known,
+                            };
+                            let fee = fee_with_root(fee, fee_root);
+                            let transaction = Transaction::from_execution(execution.clone(), Some(fee)).unwrap();
+                            assert_eq!(status(&transaction), expected, "{execution_root:?}, {fee_root:?}");
+                        }
+                    }
+                }
+            }
+            // A fee transaction, and a deployment.
+            for (fee, fee_statuses) in fees.into_iter().zip_eq(statuses) {
+                for (fee_root, fee_status) in roots.into_iter().zip_eq(fee_statuses) {
+                    let fee = fee_with_root(fee, fee_root);
+                    assert_eq!(status(&Transaction::from_fee(fee.clone()).unwrap()), fee_status, "{fee_root:?}");
+                    let transaction = Transaction::from_deployment(*owner, (**deployment).clone(), fee).unwrap();
+                    assert_eq!(status(&transaction), fee_status, "{fee_root:?}");
+                }
+            }
+        };
+        // Ensures a signed transaction holds the root of its header as a global state root: the latest global
+        // state root is known, and a random root and the latest record commitments root are not.
+        let check_signed = |rng: &mut TestRng| {
+            let genesis = vm.block_store().get_block_hash(0).unwrap().unwrap();
+            let call = sample_transfer_public_call(Address::rand(rng), 1);
+            let action = sample_builtin_transaction(rng).builtin().unwrap().body.action.clone();
+            let random_root = Field::<CurrentNetwork>::rand(rng).into();
+            let anchor_as_state_root = expect_state_root(flip_root_kind(current_anchor(&vm)));
+            for (root, expected) in [
+                (expect_state_root(current_state_root(&vm)), Known),
+                (random_root, Unknown),
+                (anchor_as_state_root, Unknown),
+            ] {
+                let signed_execution = sample_signed_execution_transaction_of(genesis, root, call.clone(), rng);
+                assert_eq!(status(&signed_execution), expected);
+                assert_eq!(status(&sample_builtin_transaction_of(genesis, root, action.clone(), rng)), expected);
+            }
+        };
+        // Returns the latest global state root, the latest record commitments root, and a random root of each kind.
+        let sample_roots = |rng: &mut TestRng| {
+            let random_root = InclusionRoot::State(Field::<CurrentNetwork>::rand(rng).into());
+            [current_state_root(&vm), current_anchor(&vm), random_root, flip_root_kind(random_root)]
+        };
+
+        // The next block is below `V25`. A global state root is the right kind, and a record commitments root is
+        // the wrong kind, with and without a record input.
+        assert!(!InclusionVersion::is_v2_for_next_block::<CurrentNetwork>(activation_height() - 2).unwrap());
+        let roots = sample_roots(rng);
+        let below_v25 = [Known, WrongKind, Unknown, WrongKind];
+        check(roots, [below_v25, below_v25]);
+        check_signed(rng);
+        // A public transfer with the latest record commitments root is one block early, and a record spend with the
+        // latest global state root is in time.
+        let [state_root, anchor, ..] = roots;
+        let early = with_roots(&public_transfer, anchor, anchor);
+        let fee = fee_with_root(fees[0], state_root);
+        let in_time = Transaction::from_execution(execution_with(executions[1], state_root), Some(fee)).unwrap();
+        assert_eq!((status(&early), status(&in_time)), (WrongKind, Known));
+
+        // The next block is the first `V25` block, and then the one after it. A record commitments root is the right
+        // kind. A global state root is the right kind without a record input, and the wrong kind with one.
+        for height in [activation_height(), activation_height() + 1] {
+            add_block(&vm, &private_key, &[], rng);
+            assert_eq!(vm.block_store().current_block_height() + 1, height);
+            assert!(InclusionVersion::is_v2_for_next_block::<CurrentNetwork>(height - 1).unwrap());
+            // The same two transactions: the roots of the first are the right kind now, and the block store still
+            // knows the root of the second, which is the wrong kind now.
+            assert_eq!(current_anchor(&vm), anchor);
+            assert!(vm.block_store().contains_state_root(&expect_state_root(state_root)).unwrap());
+            assert_eq!((status(&early), status(&in_time)), (Known, WrongKind));
+
+            let from_v25 = [[Known, Known, Unknown, Unknown], [WrongKind, Known, WrongKind, Unknown]];
+            check(sample_roots(rng), from_v25);
+            check_signed(rng);
+        }
     }
 
     /// Ensures a transaction that spends no record and was proven below `V25` is accepted in the first `V25` block
