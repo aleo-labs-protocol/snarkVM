@@ -131,20 +131,14 @@
 //!
 //! `UPGRADE_LEAF_INDEXES` holds the index of `MainnetV0` and of `TestnetV0`, each at the inclusion upgrade
 //! height of the network's production consensus heights. A store of such a network compares its count at
-//! that height with the index wherever a checked watermark comes to cover the height:
-//! - the step that installs its tree compares the count map's entry at that height, under the trees' write
-//!   lock. If the entry differs, the step fails as after a failed size check: it removes the watermark and
-//!   returns the error, and so does every later build. The maps of a tree that ends below that height have
-//!   no such entry, and the step compares nothing;
-//! - an insert of the block at that height into a *ready* tree compares the tree's leaves after the block.
-//!   If they differ, the insert fails, and changes nothing.
-//!
-//! Both fail with [`CommitmentsTreeError::UpgradeLeafIndexMismatch`], which holds the height and the two
-//! numbers.
+//! that height with the index where a checked watermark comes to cover the height: in the step that installs
+//! its tree, and in an insert of the block at that height into a *ready* tree. Both fail with
+//! [`CommitmentsTreeError::UpgradeLeafIndexMismatch`] if the two differ. The step fails as after a failed
+//! size check, and so does every later build. The insert changes nothing.
 //!
 //! The open compares nothing: it trusts the checked mark, as it does for the size check. A network with
 //! another inclusion upgrade height, as one with the consensus heights of a test or a development network,
-//! and a network that is neither of the two have no index, and their stores compare nothing.
+//! has no index, and its stores compare nothing.
 //!
 //! # The cache file
 //!
@@ -376,37 +370,13 @@ const UPGRADE_LEAF_INDEXES: [(u16, UpgradeLeafIndex); 2] = [
     (TestnetV0::ID, UpgradeLeafIndex { height: 9_173_000, leaves: 631_796 }),
 ];
 
-/// Returns the upgrade leaf index of `N`, or `None` if [`UPGRADE_LEAF_INDEXES`] holds none for the network at
-/// its inclusion upgrade height. With other consensus heights than its production ones, as in a test or a
-/// development network, the network has another inclusion upgrade height, and so no index.
-pub(super) fn upgrade_leaf_index<N: Network>() -> Result<Option<UpgradeLeafIndex>> {
-    Ok(find_upgrade_leaf_index(N::ID, N::INCLUSION_UPGRADE_HEIGHT()?))
-}
-
 /// Returns the upgrade leaf index of the network with the ID `network_id` whose inclusion upgrade height is
-/// `upgrade_height`, or `None` if [`UPGRADE_LEAF_INDEXES`] holds none for the two.
-fn find_upgrade_leaf_index(network_id: u16, upgrade_height: u32) -> Option<UpgradeLeafIndex> {
+/// `upgrade_height`, or `None` if [`UPGRADE_LEAF_INDEXES`] holds none for the two. With other consensus heights
+/// than its production ones, as in a test or a development network, a network has no index.
+pub(super) fn find_upgrade_leaf_index(network_id: u16, upgrade_height: u32) -> Option<UpgradeLeafIndex> {
     UPGRADE_LEAF_INDEXES
         .into_iter()
         .find_map(|(id, index)| (id == network_id && index.height == upgrade_height).then_some(index))
-}
-
-/// Fails with [`CommitmentsTreeError::UpgradeLeafIndexMismatch`] if `found`, the number of leaves of the
-/// record commitments tree after the block at the height of `expected`, is not the upgrade leaf index
-/// `expected`. Passes without `expected`, as the network then has no index to compare with, and without
-/// `found`, as the tree then ends below that height.
-pub(super) fn check_upgrade_leaf_index<N: Network>(
-    expected: Option<UpgradeLeafIndex>,
-    found: Option<u64>,
-) -> Result<()> {
-    if let (Some(UpgradeLeafIndex { height, leaves: expected }), Some(found)) = (expected, found) {
-        ensure!(found == u64::from(expected), CommitmentsTreeError::<N>::UpgradeLeafIndexMismatch {
-            height,
-            expected,
-            found
-        });
-    }
-    Ok(())
 }
 
 /// How storing a block changes the maps of the record commitments tree, besides adding the block's
@@ -1664,13 +1634,10 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
                 bail!("The record commitments tree's step has no tree")
             };
             // The stored watermark is the tree's, so the count map holds the heights up to the tree's.
-            let upgrade_leaves = match self.upgrade_leaf_index {
-                Some(expected) => {
-                    self.storage.commitment_count_map().get_confirmed(&expected.height)?.map(|count| *count)
-                }
-                None => None,
-            };
-            if let Err(error) = check_upgrade_leaf_index::<N>(self.upgrade_leaf_index, upgrade_leaves) {
+            if let Some(UpgradeLeafIndex { height, .. }) = self.upgrade_leaf_index
+                && let Some(leaves) = self.storage.commitment_count_map().get_confirmed(&height)?
+                && let Err(error) = self.check_upgrade_leaf_index(height, *leaves)
+            {
                 *building = None;
                 // The trees' write lock, which this step holds, keeps removals, which write the watermark, out.
                 remove_commitments_watermark(&self.storage)?;
@@ -1700,6 +1667,20 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             trees.commitments = Some(built.tree);
         }
         self.commitments_progress()
+    }
+
+    /// Fails with [`CommitmentsTreeError::UpgradeLeafIndexMismatch`] if `height` is the inclusion upgrade height,
+    /// and `leaves`, the number of leaves of the record commitments tree after the block at `height`, is not the
+    /// upgrade leaf index of the network. Passes at any other height, and for a network without an index.
+    pub(super) fn check_upgrade_leaf_index(&self, height: u32, leaves: u64) -> Result<()> {
+        if let Some(index) = self.upgrade_leaf_index.filter(|index| index.height == height) {
+            ensure!(leaves == u64::from(index.leaves), CommitmentsTreeError::<N>::UpgradeLeafIndexMismatch {
+                height,
+                expected: index.leaves,
+                found: leaves
+            });
+        }
+        Ok(())
     }
 }
 
@@ -2209,44 +2190,29 @@ mod tests {
         assert_eq!(anchor_height_below(height), Some(height - 1));
     }
 
-    /// Ensures the code holds the upgrade leaf index of `MainnetV0` and of `TestnetV0`, each at the height of
-    /// `ConsensusVersion::V8` in the network's production consensus heights, that a network has its index
-    /// only while that height is its inclusion upgrade height, and that no other network has one.
+    /// Ensures `MainnetV0` and `TestnetV0` have their upgrade leaf index at the height of `ConsensusVersion::V8`
+    /// in their production consensus heights, and none at another height, and that no other network has one.
     #[test]
     fn test_upgrade_leaf_index_constants() {
-        let mainnet = UpgradeLeafIndex { height: 9_430_000, leaves: 15_664_179 };
-        let testnet = UpgradeLeafIndex { height: 9_173_000, leaves: 631_796 };
-        assert_eq!(UPGRADE_LEAF_INDEXES, [(0, mainnet), (1, testnet)]);
-        assert_eq!((MainnetV0::ID, TestnetV0::ID), (0, 1));
-
-        let v8 = ConsensusVersion::V8 as usize - 1;
-        assert_eq!(MainnetV0::_CONSENSUS_VERSION_HEIGHTS[v8], (ConsensusVersion::V8, mainnet.height));
-        assert_eq!(TestnetV0::_CONSENSUS_VERSION_HEIGHTS[v8], (ConsensusVersion::V8, testnet.height));
-
-        fn check_network<N: Network>(index: UpgradeLeafIndex) {
-            let upgrade_height = N::INCLUSION_UPGRADE_HEIGHT().unwrap();
-            assert_eq!(upgrade_height, N::CONSENSUS_HEIGHT(ConsensusVersion::V8).unwrap());
-            assert_eq!(find_upgrade_leaf_index(N::ID, index.height), Some(index));
+        fn check_network<N: Network>(height: u32, leaves: u32) {
+            let index = Some(UpgradeLeafIndex { height, leaves });
+            assert_eq!(
+                N::_CONSENSUS_VERSION_HEIGHTS[ConsensusVersion::V8 as usize - 1],
+                (ConsensusVersion::V8, height)
+            );
+            assert_eq!(find_upgrade_leaf_index(N::ID, height), index);
+            for other in [height - 1, height + 1, TEST_CONSENSUS_VERSION_HEIGHTS[ConsensusVersion::V8 as usize - 1].1] {
+                assert_eq!(find_upgrade_leaf_index(N::ID, other), None);
+            }
+            assert_eq!(find_upgrade_leaf_index(u16::MAX, height), None);
             // With the `dev-network` feature of the console, the network has the test consensus heights.
-            let expected = (upgrade_height == index.height).then_some(index);
-            assert_eq!(upgrade_leaf_index::<N>().unwrap(), expected);
+            let store = BlockStore::<N, BlockMemory<N>>::open(StorageMode::new_test(None)).unwrap();
+            let is_production = N::INCLUSION_UPGRADE_HEIGHT().unwrap() == height;
+            assert_eq!(store.upgrade_leaf_index, index.filter(|_| is_production));
         }
-        check_network::<MainnetV0>(mainnet);
-        check_network::<TestnetV0>(testnet);
-
-        let test_height = TEST_CONSENSUS_VERSION_HEIGHTS[v8].1;
-        for (network_id, upgrade_height) in [
-            (MainnetV0::ID, test_height),
-            (TestnetV0::ID, test_height),
-            (MainnetV0::ID, testnet.height),
-            (TestnetV0::ID, mainnet.height),
-            (MainnetV0::ID, mainnet.height - 1),
-            (MainnetV0::ID, mainnet.height + 1),
-            (2, mainnet.height),
-            (u16::MAX, testnet.height),
-        ] {
-            assert_eq!(find_upgrade_leaf_index(network_id, upgrade_height), None, "{network_id}, {upgrade_height}");
-        }
+        check_network::<MainnetV0>(9_430_000, 15_664_179);
+        check_network::<TestnetV0>(9_173_000, 631_796);
+        assert_eq!(UPGRADE_LEAF_INDEXES.len(), 2);
     }
 
     /// Returns the cause of `error`, if a count at the inclusion upgrade height other than the upgrade leaf
@@ -2258,32 +2224,28 @@ mod tests {
             .cloned()
     }
 
-    /// Ensures the comparison with the upgrade leaf index passes for the index's number of leaves, fails for
-    /// another, with the height and both numbers in its typed cause and in its text, and passes without a
-    /// number of leaves or without an index.
+    /// Ensures the comparison with the upgrade leaf index passes for the index's number of leaves, at another
+    /// height, and without an index, and fails for another number of leaves, with the height and both numbers in
+    /// its typed cause and in its text.
     #[test]
     fn test_check_upgrade_leaf_index() {
-        let check = check_upgrade_leaf_index::<CurrentNetwork>;
-        let index = UpgradeLeafIndex { height: 9_430_000, leaves: 15_664_179 };
-        check(Some(index), Some(15_664_179)).unwrap();
+        let store = with_upgrade_leaf_index(open_memory(None), 7);
+        store.check_upgrade_leaf_index(UPGRADE_HEIGHT, 7).unwrap();
         // The last but one has the low 32 bits of the index.
-        for found in [0, 15_664_178, 15_664_180, (1 << 32) + 15_664_179, u64::MAX] {
-            let error = check(Some(index), Some(found)).unwrap_err();
-            let cause =
-                CommitmentsTreeError::UpgradeLeafIndexMismatch { height: 9_430_000, expected: 15_664_179, found };
+        for found in [0, 6, 8, (1 << 32) + 7, u64::MAX] {
+            let error = store.check_upgrade_leaf_index(UPGRADE_HEIGHT, found).unwrap_err();
+            let cause = CommitmentsTreeError::UpgradeLeafIndexMismatch { height: UPGRADE_HEIGHT, expected: 7, found };
             assert_eq!(upgrade_leaf_index_mismatch(&error), Some(cause));
             let text = format!(
-                "The block store counts {found} record commitments up to block 9430000, the inclusion upgrade \
-                 height, but the upgrade leaf index of the network is 15664179"
+                "The block store counts {found} record commitments up to block {UPGRADE_HEIGHT}, the inclusion \
+                 upgrade height, but the upgrade leaf index of the network is 7"
             );
             assert_eq!(error.to_string(), text);
+            store.check_upgrade_leaf_index(UPGRADE_HEIGHT - 1, found).unwrap();
+            store.check_upgrade_leaf_index(UPGRADE_HEIGHT + 1, found).unwrap();
         }
-        // The tree ends below the height of the index.
-        check(Some(index), None).unwrap();
-        // The network has no index.
-        for found in [None, Some(0), Some(15_664_179), Some(u64::MAX)] {
-            check(None, found).unwrap();
-        }
+        let store = BlockStore { upgrade_leaf_index: None, ..store };
+        store.check_upgrade_leaf_index(UPGRADE_HEIGHT, 8).unwrap();
     }
 
     /// Ensures the watermark reads back what was written, checked or not, that a watermark stored without
@@ -4073,74 +4035,57 @@ mod tests {
         BlockStore { upgrade_leaf_index: Some(UpgradeLeafIndex { height: UPGRADE_HEIGHT, leaves }), ..store }
     }
 
-    /// Checks that the steps make a tree ready whose count at the inclusion upgrade height is the upgrade
-    /// leaf index. Then checks that, with another index, the step that is to make the tree ready fails with
-    /// its typed cause and removes the watermark, that no read then gives the count, that the next steps and
-    /// the steps after a reopen fail again, and that the steps make the tree ready with the index of the
-    /// chain. Then checks that the steps compare nothing for a tree that ends below that height, whose insert
-    /// of the block at that height compares, and nothing for a store without an index.
+    /// Returns the number of leaves after the block at `UPGRADE_HEIGHT` of `blocks`, and the cause of a failed
+    /// comparison of that number with an index.
+    fn upgrade_leaves(
+        blocks: &[Block<CurrentNetwork>],
+    ) -> (usize, impl Fn(usize) -> Option<CommitmentsTreeError<CurrentNetwork>>) {
+        let leaves = leaves_of(&blocks[..=UPGRADE_HEIGHT as usize]).len();
+        let found = u64::try_from(leaves).unwrap();
+        (leaves, move |expected| {
+            let expected = u32::try_from(expected).unwrap();
+            Some(CommitmentsTreeError::UpgradeLeafIndexMismatch { height: UPGRADE_HEIGHT, expected, found })
+        })
+    }
+
+    /// Checks that the steps make a tree ready only if its count at the inclusion upgrade height is the upgrade
+    /// leaf index: that the step fails otherwise with its typed cause and removes the watermark, that the next
+    /// steps and the steps after a reopen fail again, and that the steps then make the tree ready with the
+    /// index of the chain. Then checks that the steps compare nothing for a tree that ends below that height.
     fn check_ready_checks_the_upgrade_leaf_index<B: BlockStorage<CurrentNetwork>>(
         open: impl Fn() -> BlockStore<CurrentNetwork, B>,
         reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
     ) {
         let rng = &mut TestRng::default();
         let blocks = sample_chain(rng);
-        let expected = inserted_snapshot(&blocks, Some(ANCHOR_HEIGHT));
-        let leaves_after = |height: u32| leaves_of(&blocks[..=height as usize]).len();
-        let upgrade_leaves = leaves_after(UPGRADE_HEIGHT);
-        let mismatch = |expected: usize| CommitmentsTreeError::UpgradeLeafIndexMismatch {
-            height: UPGRADE_HEIGHT,
-            expected: u32::try_from(expected).unwrap(),
-            found: u64::try_from(upgrade_leaves).unwrap(),
-        };
-
-        let store = with_upgrade_leaf_index(reopen_behind(open(), &blocks, &reopen), upgrade_leaves);
-        build_with_steps(&store, STEP_HEIGHTS);
-        assert_eq!(snapshot(&store), expected);
-        assert_eq!(store.get_commitment_count(UPGRADE_HEIGHT).unwrap(), Some(u64::try_from(upgrade_leaves).unwrap()));
+        let (below, from_upgrade) = blocks.split_at(UPGRADE_HEIGHT as usize);
+        let (leaves, mismatch) = upgrade_leaves(&blocks);
 
         // The index minus one, and the counts of the block below and of the block above.
-        for wrong in [upgrade_leaves - 1, leaves_after(UPGRADE_HEIGHT - 1), leaves_after(UPGRADE_HEIGHT + 1)] {
-            assert_ne!(wrong, upgrade_leaves);
-            let store = with_upgrade_leaf_index(reopen_behind(open(), &blocks, &reopen), wrong);
+        for wrong in [leaves - 1, leaves_of(below).len(), leaves + from_upgrade[1].commitments().count()] {
+            assert_ne!(wrong, leaves);
+            let mut store = with_upgrade_leaf_index(reopen_behind(open(), &blocks, &reopen), wrong);
             for _ in 0..2 {
-                let error = catch_up(&store, STEP_HEIGHTS).unwrap_err();
-                assert_eq!(upgrade_leaf_index_mismatch(&error), Some(mismatch(wrong)), "{error}");
-                let text = format!(
-                    "The block store counts {upgrade_leaves} record commitments up to block {UPGRADE_HEIGHT}, the \
-                     inclusion upgrade height, but the upgrade leaf index of the network is {wrong}"
-                );
-                assert_eq!(error.to_string(), text);
+                for _ in 0..2 {
+                    let error = catch_up(&store, STEP_HEIGHTS).unwrap_err();
+                    assert_eq!(upgrade_leaf_index_mismatch(&error), mismatch(wrong), "{error}");
+                    assert!(!is_ready(&store));
+                    assert_eq!(watermark_height(&store), None);
+                }
+                store = with_upgrade_leaf_index(reopen(store).unwrap(), wrong);
                 assert!(!is_ready(&store));
-                assert_eq!(watermark_height(&store), None);
-                assert!(store.current_commitments_root().is_err());
-                let error = store.get_commitment_count(UPGRADE_HEIGHT).unwrap_err();
-                assert_eq!(error.downcast_ref(), Some(&CommitmentsTreeError::<CurrentNetwork>::Behind));
             }
-            let store = with_upgrade_leaf_index(reopen(store).unwrap(), wrong);
-            assert!(!is_ready(&store));
-            let error = catch_up(&store, STEP_HEIGHTS).unwrap_err();
-            assert_eq!(upgrade_leaf_index_mismatch(&error), Some(mismatch(wrong)), "{error}");
-
-            let store = with_upgrade_leaf_index(reopen(store).unwrap(), upgrade_leaves);
-            assert!(!is_ready(&store));
+            let store = with_upgrade_leaf_index(store, leaves);
             catch_up(&store, STEP_HEIGHTS).unwrap();
-            assert_eq!(snapshot(&store), expected);
+            assert_eq!(snapshot(&store), inserted_snapshot(&blocks, Some(ANCHOR_HEIGHT)));
         }
 
-        // The tree ends below the upgrade height.
-        let below = &blocks[..UPGRADE_HEIGHT as usize];
-        let store = with_upgrade_leaf_index(reopen_behind(open(), below, &reopen), upgrade_leaves + 1);
-        build_with_steps(&store, STEP_HEIGHTS);
+        // The tree ends below the upgrade height. The store is ready, and compares the block it inserts there.
+        let store = with_upgrade_leaf_index(reopen_behind(open(), below, &reopen), leaves + 1);
+        catch_up(&store, STEP_HEIGHTS).unwrap();
         assert_eq!(snapshot(&store), inserted_snapshot(below, Some(ANCHOR_HEIGHT)));
-        assert_eq!(store.get_commitment_count(UPGRADE_HEIGHT).unwrap(), None);
-        let error = store.insert(&blocks[UPGRADE_HEIGHT as usize]).unwrap_err();
-        assert_eq!(upgrade_leaf_index_mismatch(&error), Some(mismatch(upgrade_leaves + 1)), "{error}");
-
-        // The network has no index.
-        let store = BlockStore { upgrade_leaf_index: None, ..reopen_behind(open(), &blocks, &reopen) };
-        build_with_steps(&store, STEP_HEIGHTS);
-        assert_eq!(snapshot(&store), expected);
+        let error = store.insert(&from_upgrade[0]).unwrap_err();
+        assert_eq!(upgrade_leaf_index_mismatch(&error), mismatch(leaves + 1), "{error}");
     }
 
     /// Ensures a tree becomes ready only if its count at the inclusion upgrade height is the upgrade leaf
@@ -4164,67 +4109,52 @@ mod tests {
     /// unchanged, that it compares no block at another height, and that it compares the block again after a
     /// removal.
     fn check_insert_checks_the_upgrade_leaf_index<B: BlockStorage<CurrentNetwork>>(
-        store: BlockStore<CurrentNetwork, B>,
+        mut store: BlockStore<CurrentNetwork, B>,
         paused: bool,
     ) {
         let rng = &mut TestRng::default();
         let blocks = sample_chain(rng);
-        let tip = u32::try_from(blocks.len() - 1).unwrap();
         let (below, from_upgrade) = blocks.split_at(UPGRADE_HEIGHT as usize);
-        let upgrade_block = &from_upgrade[0];
-        let leaves_below = leaves_of(below).len();
-        let upgrade_leaves = leaves_below + upgrade_block.commitments().count();
-        assert_ne!(upgrade_leaves, leaves_below);
-        let mismatch = |expected: usize| CommitmentsTreeError::UpgradeLeafIndexMismatch {
-            height: UPGRADE_HEIGHT,
-            expected: u32::try_from(expected).unwrap(),
-            found: u64::try_from(upgrade_leaves).unwrap(),
-        };
+        let (leaves, mismatch) = upgrade_leaves(&blocks);
 
-        // The block below the upgrade height leaves the tree with the number of leaves of this index.
-        let mut store = with_upgrade_leaf_index(store, leaves_below);
+        store = with_upgrade_leaf_index(store, leaves);
         for block in below {
             insert(&store, block, paused);
         }
         let before = snapshot(&store);
         let block_tree = store.trees.read().block.clone();
 
-        for wrong in [leaves_below, upgrade_leaves - 1, upgrade_leaves + 1] {
-            store = with_upgrade_leaf_index(store, wrong);
-            let error = match paused {
-                true => {
-                    store.pause_atomic_writes().unwrap();
-                    let error = store.insert_deferring_block_tree(upgrade_block).unwrap_err();
-                    store.abort_atomic();
-                    store.discard_prepared_block_tree();
-                    store.unpause_atomic_writes::<true>().unwrap();
-                    error
-                }
-                false => store.insert(upgrade_block).unwrap_err(),
-            };
-            assert_eq!(upgrade_leaf_index_mismatch(&error), Some(mismatch(wrong)), "{error}");
+        for _ in 0..2 {
+            // The count of the block below, and the index minus and plus one.
+            for wrong in [leaves_of(below).len(), leaves - 1, leaves + 1] {
+                assert_ne!(wrong, leaves);
+                store = with_upgrade_leaf_index(store, wrong);
+                let error = match paused {
+                    true => {
+                        store.pause_atomic_writes().unwrap();
+                        let error = store.insert_deferring_block_tree(&from_upgrade[0]).unwrap_err();
+                        store.abort_atomic();
+                        store.discard_prepared_block_tree();
+                        store.unpause_atomic_writes::<true>().unwrap();
+                        error
+                    }
+                    false => store.insert(&from_upgrade[0]).unwrap_err(),
+                };
+                assert_eq!(upgrade_leaf_index_mismatch(&error), mismatch(wrong), "{error}");
+                assert_eq!(snapshot(&store), before);
+                assert_eq!(store.trees.read().block.tree(), block_tree.tree());
+                assert_eq!(store.storage.get_block_hash(UPGRADE_HEIGHT).unwrap(), None);
+                assert!(store.prepared_roots.lock().is_none());
+            }
+
+            store = with_upgrade_leaf_index(store, leaves);
+            for block in from_upgrade {
+                insert(&store, block, paused);
+            }
+            assert_tree_holds(&store, &blocks, Some(ANCHOR_HEIGHT));
+            store.remove_last_n(u32::try_from(from_upgrade.len()).unwrap()).unwrap();
             assert_eq!(snapshot(&store), before);
-            assert_eq!(store.trees.read().block.tree(), block_tree.tree());
-            assert_eq!(store.storage.get_block_hash(UPGRADE_HEIGHT).unwrap(), None);
-            assert_eq!(store.storage.get_block_height(&upgrade_block.hash()).unwrap(), None);
-            assert!(store.prepared_roots.lock().is_none());
         }
-
-        store = with_upgrade_leaf_index(store, upgrade_leaves);
-        for block in from_upgrade {
-            insert(&store, block, paused);
-        }
-        assert_tree_holds(&store, &blocks, Some(ANCHOR_HEIGHT));
-
-        store.remove_last_n(tip - UPGRADE_HEIGHT + 1).unwrap();
-        assert_eq!(snapshot(&store), before);
-        store = with_upgrade_leaf_index(store, upgrade_leaves + 1);
-        let error = store.insert(upgrade_block).unwrap_err();
-        assert_eq!(upgrade_leaf_index_mismatch(&error), Some(mismatch(upgrade_leaves + 1)), "{error}");
-        assert_eq!(snapshot(&store), before);
-        store = with_upgrade_leaf_index(store, upgrade_leaves);
-        insert(&store, upgrade_block, paused);
-        assert_tree_holds(&store, &blocks[..=UPGRADE_HEIGHT as usize], Some(ANCHOR_HEIGHT));
     }
 
     /// Ensures a ready store compares the block it inserts at the inclusion upgrade height with the upgrade

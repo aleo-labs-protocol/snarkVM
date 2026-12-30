@@ -26,12 +26,11 @@ use commitments_tree::{
     BuildingTree,
     UpgradeLeafIndex,
     check_header_commitments_root,
-    check_upgrade_leaf_index,
     commitment_leaves,
+    find_upgrade_leaf_index,
     insert_block_commitments,
     open_commitments_tree,
     remove_block_commitments,
-    upgrade_leaf_index,
 };
 pub use commitments_tree::{
     CommitmentsTreeError,
@@ -1760,7 +1759,7 @@ pub struct BlockStore<N: Network, B: BlockStorage<N>> {
     prepared_roots: Arc<Mutex<Option<PreparedRoots<N>>>>,
     /// The first height whose record commitments root is an anchor, see [`commitments_anchor_height`].
     commitments_anchor_height: Option<u32>,
-    /// The upgrade leaf index of the network, or `None` if it has none, see `commitments_tree::upgrade_leaf_index`.
+    /// The upgrade leaf index of the network, or `None` if it has none, see [`find_upgrade_leaf_index`].
     upgrade_leaf_index: Option<UpgradeLeafIndex>,
     /// The record commitments tree that `advance_commitments_tree` builds while the tree is behind. The lock
     /// lets one step run at a time.
@@ -1865,7 +1864,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             trees: Arc::new(RwLock::new(Trees { block: tree, commitments, removal_epoch: 0 })),
             prepared_roots: Arc::new(Mutex::new(None)),
             commitments_anchor_height,
-            upgrade_leaf_index: upgrade_leaf_index::<N>()?,
+            upgrade_leaf_index: find_upgrade_leaf_index(N::ID, N::INCLUSION_UPGRADE_HEIGHT()?),
             commitments_step: Default::default(),
             #[cfg(test)]
             commitments_size_checks: Default::default(),
@@ -1901,15 +1900,10 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         let leaves_before = trees.commitments.as_ref().map(|tree| tree.number_of_leaves());
         // Append the block hash and record commitments to the trees in place.
         Self::append(&mut trees, block, &leaves, None)?;
-        // Check the header's commitments root against the tree, removing the appended leaves again if it differs.
-        if let Some(root) = trees.commitments.as_ref().map(|tree| *tree.root())
-            && let Err(error) = check_header_commitments_root(block.header(), root)
-        {
-            return Self::undo_append(&mut trees, leaves.len(), error);
-        }
-        // Check the tree's leaves against the upgrade leaf index, removing the appended leaves again if they differ.
-        if let Some(leaves_after) = trees.commitments.as_ref().map(|tree| tree.number_of_leaves())
-            && let Err(error) = self.check_upgrade_leaf_index_after(block.height(), leaves_after)
+        // Check the tree after the block, removing the appended leaves again if the check fails.
+        if let Some((root, leaves_after)) =
+            trees.commitments.as_ref().map(|tree| (*tree.root(), tree.number_of_leaves()))
+            && let Err(error) = self.check_commitments_after(block.header(), root, leaves_after)
         {
             return Self::undo_append(&mut trees, leaves.len(), error);
         }
@@ -1934,8 +1928,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     }
 
     /// Stores `block` and retains the block tree root and the record commitments root that contain it.
-    /// Fails as [`Self::insert`] does for a header with another commitments root, and for a block at the
-    /// inclusion upgrade height that leaves the tree with another number of leaves than the upgrade leaf index.
+    /// Fails as [`Self::insert`] does for a header with another commitments root, and for a number of leaves other
+    /// than the upgrade leaf index.
     ///
     /// The live trees are unchanged, and `insert` and `remove_last_n` fail until the roots are
     /// installed or dropped. `commit_paused_writes_and_publish_block_tree` appends
@@ -1956,8 +1950,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
                 Some(tree) => {
                     let leaves = commitment_leaves(block.transactions());
                     let root = in_trees_pool(|| tree.append_root(&leaves))?;
-                    check_header_commitments_root(block.header(), root)?;
-                    self.check_upgrade_leaf_index_after(block.height(), tree.number_of_leaves() + leaves.len())?;
+                    self.check_commitments_after(block.header(), root, tree.number_of_leaves() + leaves.len())?;
                     let update =
                         self.commitments_update(block.height(), tree.number_of_leaves(), leaves.len(), root)?;
                     (PreparedRoots { block: block_root, commitments: Some(root) }, Some(update))
@@ -2058,15 +2051,12 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         Err(error)
     }
 
-    /// Fails with [`CommitmentsTreeError::UpgradeLeafIndexMismatch`] if the block at `height`, after which the
-    /// record commitments tree has `leaves` leaves, is at the inclusion upgrade height, and `leaves` is not the
-    /// upgrade leaf index of the network.
-    fn check_upgrade_leaf_index_after(&self, height: u32, leaves: usize) -> Result<()> {
-        let found = match self.upgrade_leaf_index {
-            Some(expected) if expected.height == height => Some(u64::try_from(leaves)?),
-            _ => None,
-        };
-        check_upgrade_leaf_index::<N>(self.upgrade_leaf_index, found)
+    /// Checks the record commitments tree after the block with `header`, where it has `root` and `leaves` leaves:
+    /// the root against the header's, and, at the inclusion upgrade height, the leaves against the upgrade leaf
+    /// index of the network.
+    fn check_commitments_after(&self, header: &Header<N>, root: Field<N>, leaves: usize) -> Result<()> {
+        check_header_commitments_root(header, root)?;
+        self.check_upgrade_leaf_index(header.height(), u64::try_from(leaves)?)
     }
 
     /// Ensures `block` is the next block for `trees`.
