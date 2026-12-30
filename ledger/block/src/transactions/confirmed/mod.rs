@@ -608,6 +608,29 @@ pub mod test_helpers {
         ConfirmedTransaction::rejected_execute(index, fee_transaction, rejected, vec![]).unwrap()
     }
 
+    /// Returns `transaction` with a record commitments root in place of the root of its execution and of its fee,
+    /// and of the execution that it rejects.
+    pub(crate) fn with_commitments_roots(
+        transaction: &ConfirmedTransaction<CurrentNetwork>,
+    ) -> ConfirmedTransaction<CurrentNetwork> {
+        use crate::transaction::test_helpers::{execution_with_commitments_root, fee_with_commitments_root};
+
+        // The parts of each transaction below are the parts of a valid transaction, so `unwrap` does not panic.
+        match transaction {
+            ConfirmedTransaction::AcceptedExecute(index, Transaction::Execute(_, _, execution, fee), operations) => {
+                let fee = fee.as_ref().map(fee_with_commitments_root);
+                let transaction = Transaction::from_execution(execution_with_commitments_root(execution), fee).unwrap();
+                ConfirmedTransaction::accepted_execute(*index, transaction, operations.clone()).unwrap()
+            }
+            ConfirmedTransaction::RejectedExecute(index, Transaction::Fee(_, fee), rejected, operations) => {
+                let transaction = Transaction::from_fee(fee_with_commitments_root(fee)).unwrap();
+                let rejected = Rejected::new_execution(execution_with_commitments_root(rejected.execution().unwrap()));
+                ConfirmedTransaction::rejected_execute(*index, transaction, rejected, operations.clone()).unwrap()
+            }
+            _ => panic!("Expected an accepted or a rejected execution"),
+        }
+    }
+
     /// Samples an accepted built-in transaction at the given index, with `num_operations` key-value writes.
     pub(crate) fn sample_accepted_builtin(
         index: u32,
@@ -688,6 +711,10 @@ pub mod test_helpers {
             sample_rejected_execute(Uniform::rand(rng), true, rng),
             sample_rejected_execute(Uniform::rand(rng), false, rng),
             sample_rejected_execute(Uniform::rand(rng), false, rng),
+            with_commitments_roots(&sample_accepted_execute(1, true, rng)),
+            with_commitments_roots(&sample_accepted_execute(1, false, rng)),
+            with_commitments_roots(&sample_rejected_execute(3, true, rng)),
+            with_commitments_roots(&sample_rejected_execute(3, false, rng)),
         ]
     }
 }

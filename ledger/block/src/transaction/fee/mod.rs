@@ -270,6 +270,12 @@ pub mod test_helpers {
     type CurrentNetwork = console::network::MainnetV0;
     type CurrentAleo = snarkvm_circuit::network::AleoV0;
 
+    /// Returns `fee` with a record commitments root in place of its root, with the same field element.
+    pub(crate) fn with_commitments_root(fee: &Fee<CurrentNetwork>) -> Fee<CurrentNetwork> {
+        let root = InclusionRoot::Commitments(fee.inclusion_root().to_field().into());
+        Fee::from_unchecked(fee.transition().clone(), root, fee.authorization().clone())
+    }
+
     /// Returns a private fee for a fixed ID.
     ///
     /// Every call returns the same fee. It does not depend on `_rng`, and `_rng` is not advanced.

@@ -163,4 +163,11 @@ pub mod test_helpers {
             panic!("Index {index} exceeded the number of executions in the genesis block")
         }
     }
+
+    /// Returns `execution` with a record commitments root in place of its root, with the same field element.
+    pub(crate) fn with_commitments_root(execution: &Execution<CurrentNetwork>) -> Execution<CurrentNetwork> {
+        let root = InclusionRoot::Commitments(execution.inclusion_root().to_field().into());
+        // The execution has a transition, so `unwrap` does not panic.
+        Execution::from(execution.transitions().cloned(), root, execution.proof().cloned()).unwrap()
+    }
 }
