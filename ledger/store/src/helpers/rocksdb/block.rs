@@ -358,6 +358,12 @@ impl<N: Network> BlockStorage<N> for BlockDB<N> {
         self.id_map().raise_storage_version(internal::StorageVersion::V1)
     }
 
+    /// Stamps the database with the version that a rejected execution with a record commitments root needs.
+    fn allow_commitments_roots(&self) -> Result<()> {
+        // Any map can be used to retrieve the common RocksDB instance.
+        self.id_map().raise_storage_version(internal::StorageVersion::V3)
+    }
+
     /// Creates the block tree based on the contents of the storage.
     fn create_block_tree(&self) -> Result<BlockTree<N>> {
         fn construct_from_scratch<N: Network>(storage: &BlockDB<N>) -> Result<BlockTree<N>> {

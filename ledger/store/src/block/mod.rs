@@ -702,6 +702,13 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         Ok(())
     }
 
+    /// Marks the storage as one that may hold a rejected execution with a record commitments root, so that
+    /// builds which cannot read such an execution refuse to open it. Storage without a schema version does
+    /// nothing.
+    fn allow_commitments_roots(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Starts an atomic batch write operation.
     fn start_atomic(&self) {
         self.state_root_map().start_atomic();
@@ -951,6 +958,17 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
             .filter(|tx| tx.to_rejected().is_some())
             .map(|tx| tx.to_unconfirmed_transaction_id())
             .collect::<Result<Vec<_>>>()?;
+
+        // Mark the storage before it holds the first rejected execution with a record commitments root. The
+        // fee of such an execution may hold a global state root, and then the transaction store does not mark it.
+        let rejects_commitments_root = block.transactions().iter().any(|tx| {
+            tx.to_rejected()
+                .and_then(Rejected::execution)
+                .is_some_and(|execution| execution.inclusion_root().is_commitments())
+        });
+        if rejects_commitments_root {
+            self.allow_commitments_roots()?;
+        }
 
         atomic_batch_scope!(self, {
             // Prune from the watermark through the height that expires with this block: one height, unless
@@ -2889,6 +2907,27 @@ pub(crate) mod test_chain {
             })
             .collect()
     }
+
+    /// Samples a block after `previous` that rejects `rejected` and confirms `fee`, and returns it with the ID
+    /// of the rejected transaction. The block is not a valid successor.
+    pub(crate) fn sample_block_with_rejected_execution(
+        previous: &Block<CurrentNetwork>,
+        fee: Transaction<CurrentNetwork>,
+        rejected: Rejected<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> (Block<CurrentNetwork>, <CurrentNetwork as Network>::TransactionID) {
+        let rejected_id = rejected.to_unconfirmed_id(&fee.fee_transition()).unwrap().into();
+        let confirmed = ConfirmedTransaction::rejected_execute(0, fee, rejected, vec![]).unwrap();
+        let transactions = Transactions::from_iter([confirmed]);
+        (super::tests::sample_successor_block_with_transactions(previous, transactions, vec![], rng), rejected_id)
+    }
+
+    /// Returns `rejected` with a record commitments root in place of the root of its execution, with the same
+    /// field element.
+    pub(crate) fn with_commitments_root(rejected: &Rejected<CurrentNetwork>) -> Rejected<CurrentNetwork> {
+        let execution = rejected.execution().unwrap();
+        Rejected::new_execution(snarkvm_ledger_test_helpers::execution_with_commitments_root(execution))
+    }
 }
 
 #[cfg(test)]
@@ -3948,6 +3987,53 @@ mod tests {
         assert!(matches!(txn3, Transaction::Fee(..)));
         assert_ne!(txn1, txn3);
         assert_eq!(txn3, txn4);
+    }
+
+    #[test]
+    fn test_rejected_execution_keeps_its_commitments_root() {
+        let block_store = BlockStore::<CurrentNetwork, BlockMemory<_>>::open(StorageMode::new_test(None)).unwrap();
+        check_rejected_execution_keeps_its_commitments_root(|| block_store.clone());
+    }
+
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_rejected_execution_keeps_its_commitments_root_rocksdb() {
+        let storage = StorageMode::new_test(Some(Arc::new(tempfile::tempdir().unwrap())));
+        check_rejected_execution_keeps_its_commitments_root(|| {
+            BlockStore::<CurrentNetwork, BlockDB<_>>::open(storage.clone()).unwrap()
+        });
+    }
+
+    /// A block rejects an execution that holds a record commitments root, with a fee that holds a global state
+    /// root. Each read is from a store that `open` returns anew, and returns the root with its kind.
+    fn check_rejected_execution_keeps_its_commitments_root<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+    ) {
+        use super::test_chain::{sample_block_with_rejected_execution, with_commitments_root};
+
+        let rng = &mut TestRng::default();
+        let genesis = snarkvm_ledger_test_helpers::sample_genesis_block(rng);
+        open().insert(&genesis).unwrap();
+
+        let fee = snarkvm_ledger_test_helpers::sample_fee_public_transaction(rng);
+        let rejected = with_commitments_root(&snarkvm_ledger_test_helpers::sample_rejected_execution(rng));
+        let (block, rejected_id) = sample_block_with_rejected_execution(&genesis, fee.clone(), rejected.clone(), rng);
+        assert!(!fee.fee_transition().unwrap().inclusion_root().is_commitments());
+        open().insert(&block).unwrap();
+
+        let block_store = open();
+        let unconfirmed = block_store.get_unconfirmed_transaction(&rejected_id).unwrap().unwrap();
+        assert!(unconfirmed.execution().unwrap().inclusion_root().is_commitments());
+        assert_eq!(unconfirmed.execution(), rejected.execution());
+        let confirmed = block_store.get_confirmed_transaction(&fee.id()).unwrap().unwrap();
+        assert_eq!(confirmed.to_rejected(), Some(&rejected));
+        assert_eq!(block_store.storage.get_block(&block.hash()).unwrap(), Some(block.clone()));
+        let transactions = block_store.get_block_transactions(&block.hash()).unwrap().unwrap();
+        assert_eq!(transactions.to_bytes_le().unwrap(), block.transactions().to_bytes_le().unwrap());
+        drop(block_store);
+
+        open().remove_last_n(1).unwrap();
+        assert_eq!(open().get_unconfirmed_transaction(&rejected_id).unwrap(), None);
     }
 
     #[test]

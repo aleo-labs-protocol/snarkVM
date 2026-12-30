@@ -258,6 +258,8 @@ impl<N: Network> Inclusion<N> {
         if let InclusionVersion::V2 { upgrade_leaf_index } = inclusion_version {
             return Self::prepare_verifier_inputs_v2(inclusion_root.to_field(), upgrade_leaf_index, transitions);
         }
+        // Inclusion V0 and V1 prove inclusion under a global state root.
+        ensure!(!inclusion_root.is_commitments(), "Inclusion V0 and V1 do not take a record commitments root");
 
         // Determine the number of transitions.
         let num_transitions = transitions.len();
@@ -1567,6 +1569,32 @@ mod tests {
         let verifier_inputs = inputs(&token_record, None)?;
         assert_eq!(verifier_inputs.len(), 1);
         assert_eq!(verifier_inputs[0][5], *Field::<CurrentNetwork>::from_u32(0));
+        Ok(())
+    }
+
+    /// The verifier takes a record commitments root for inclusion V2 alone, with the inputs of the global state root
+    /// with the same field element.
+    #[test]
+    fn test_commitments_root_kind_is_a_root_of_inclusion_v2_alone() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let root = Field::<CurrentNetwork>::rand(rng);
+        let public = sample_transition(vec![Input::Public(Field::rand(rng), None)], vec![], rng);
+        let record = sample_transition(vec![Input::Record(Field::rand(rng), Field::rand(rng))], vec![], rng);
+        for transition in [&public, &record] {
+            let inputs = |inclusion_root, inclusion_version| {
+                Inclusion::prepare_verifier_inputs(inclusion_root, inclusion_version, [transition].into_iter())
+            };
+            for inclusion_version in [InclusionVersion::V0, InclusionVersion::V1] {
+                inputs(InclusionRoot::State(root.into()), inclusion_version)?;
+                let error = inputs(InclusionRoot::Commitments(root.into()), inclusion_version).unwrap_err();
+                assert!(error.to_string().contains("do not take a record commitments root"), "{error}");
+            }
+            let inclusion_version = InclusionVersion::V2 { upgrade_leaf_index: Some(7) };
+            assert_eq!(
+                inputs(InclusionRoot::Commitments(root.into()), inclusion_version)?,
+                inputs(InclusionRoot::State(root.into()), inclusion_version)?
+            );
+        }
         Ok(())
     }
 
