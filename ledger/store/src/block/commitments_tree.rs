@@ -287,11 +287,10 @@ thread_local! {
 const COMMITMENTS_TREE_BEHIND: &str =
     "The record commitments tree is still being built: its maps do not reach the latest block yet";
 
-/// The cause of a failed read of the record commitments tree, or of a step or an insert that finds another
-/// count at the inclusion upgrade height than the upgrade leaf index. The function returns it as its
-/// `anyhow::Error`, from which `downcast_ref` returns it, also under added context. A function that fails for
-/// another reason, such as a failed read of the storage, returns an error of another type.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The error of a read of the record commitments tree, or of the comparison of its count at the inclusion
+/// upgrade height with the upgrade leaf index. Each cause that a caller can act on has its own variant, and
+/// every other failure is [`Self::Other`].
+#[derive(Debug)]
 pub enum CommitmentsTreeError<N: Network> {
     /// The tree is behind: its maps do not reach the latest block yet. The read succeeds once the tree is
     /// ready.
@@ -307,11 +306,29 @@ pub enum CommitmentsTreeError<N: Network> {
     /// commitments up to that block.
     NoBlockAtUpgradeHeight { height: u32 },
     /// The store counts `found` record commitments in the blocks up to `height`, the inclusion upgrade height,
-    /// and the upgrade leaf index of the network is `expected`. [`BlockStore::advance_commitments_tree`]
-    /// returns it from the step that is to make the tree ready, and an insert into a ready tree returns it
-    /// for the block at `height`. The open of a store does not return it, but logs it and leaves the tree
-    /// behind.
+    /// and the upgrade leaf index of the network is `expected`. No read returns it.
+    /// [`BlockStore::advance_commitments_tree`] returns it from the step that is to make the tree ready, and an
+    /// insert into a ready tree returns it for the block at `height`: each as an `anyhow::Error`, from which
+    /// `downcast_ref` returns it, also under added context. The open of a store does not return it, but logs
+    /// it and leaves the tree behind.
     UpgradeLeafIndexMismatch { height: u32, expected: u32, found: u64 },
+    /// The read failed for another reason, such as a failed read of the storage, or a height that is not the
+    /// next one. The variant has the text and the source of its inner error.
+    Other(anyhow::Error),
+}
+
+impl<N: Network> CommitmentsTreeError<N> {
+    /// Returns the error as an `anyhow::Error`. [`Self::Other`] gives its inner error. Every other variant
+    /// keeps its type, so that `downcast_ref::<CommitmentsTreeError<N>>()` returns it.
+    ///
+    /// The `?` operator in a function that returns `anyhow::Result` does not call this function: it keeps
+    /// [`Self::Other`] around the inner error, and `downcast_ref` then finds no type of that error.
+    pub fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Other(error) => error,
+            _ => anyhow::Error::new(self),
+        }
+    }
 }
 
 impl<N: Network> Display for CommitmentsTreeError<N> {
@@ -337,11 +354,25 @@ impl<N: Network> Display for CommitmentsTreeError<N> {
                 "The block store counts {found} record commitments up to block {height}, the inclusion upgrade \
                  height, but the upgrade leaf index of the network is {expected}"
             ),
+            Self::Other(error) => Display::fmt(error, f),
         }
     }
 }
 
-impl<N: Network> std::error::Error for CommitmentsTreeError<N> {}
+impl<N: Network> std::error::Error for CommitmentsTreeError<N> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Other(error) => error.source(),
+            _ => None,
+        }
+    }
+}
+
+impl<N: Network> From<anyhow::Error> for CommitmentsTreeError<N> {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Other(error)
+    }
+}
 
 /// Returns the first height whose record commitments root is an anchor, or `None` if no root is an anchor.
 ///
@@ -2288,15 +2319,6 @@ mod tests {
         assert_eq!(UPGRADE_LEAF_INDEXES.len(), 2);
     }
 
-    /// Returns the cause of `error`, if a count at the inclusion upgrade height other than the upgrade leaf
-    /// index caused it.
-    fn upgrade_leaf_index_mismatch(error: &anyhow::Error) -> Option<CommitmentsTreeError<CurrentNetwork>> {
-        error
-            .downcast_ref()
-            .filter(|cause| matches!(cause, CommitmentsTreeError::UpgradeLeafIndexMismatch { .. }))
-            .cloned()
-    }
-
     /// Ensures the comparison with the upgrade leaf index passes for the index's number of leaves, at another
     /// height, and without an index, and fails for another number of leaves, with the height and both numbers in
     /// its typed cause and in its text.
@@ -2307,8 +2329,7 @@ mod tests {
         // The last but one has the low 32 bits of the index.
         for found in [0, 6, 8, (1 << 32) + 7, u64::MAX] {
             let error = store.check_upgrade_leaf_index(UPGRADE_HEIGHT, found).unwrap_err();
-            let cause = CommitmentsTreeError::UpgradeLeafIndexMismatch { height: UPGRADE_HEIGHT, expected: 7, found };
-            assert_eq!(upgrade_leaf_index_mismatch(&error), Some(cause));
+            assert!(is_upgrade_leaf_index_mismatch(error.downcast_ref(), 7, found), "{error:?}");
             let text = format!(
                 "The block store counts {found} record commitments up to block {UPGRADE_HEIGHT}, the inclusion \
                  upgrade height, but the upgrade leaf index of the network is 7"
@@ -3192,12 +3213,13 @@ mod tests {
                 store.find_commitment_leaf_index(&leaf).err(),
                 store.get_commitment_paths(&[leaf]).err(),
                 store.commitments_root_after(tip + 1, next.transactions()).err(),
-                store.advance_commitments_tree(STEP_HEIGHTS).err(),
             ];
             for (call, error) in errors.into_iter().enumerate() {
                 let Some(error) = error else { panic!("Call {call} succeeded") };
-                assert!(error.to_string().contains(COMMITMENTS_TREE_BEHIND), "call {call}: {error}");
+                assert!(matches!(error, CommitmentsTreeError::Behind), "call {call}: {error}");
             }
+            let error = store.advance_commitments_tree(STEP_HEIGHTS).unwrap_err();
+            assert!(error.to_string().contains(COMMITMENTS_TREE_BEHIND), "{error}");
             assert!(store.insert(&next).is_err());
             assert!(store.insert_deferring_block_tree(&next).is_err());
             assert!(store.remove_last_n(1).is_err());
@@ -4129,16 +4151,27 @@ mod tests {
         BlockStore { upgrade_leaf_index: index_of(leaves), ..store }
     }
 
-    /// Returns the number of leaves after the block at `UPGRADE_HEIGHT` of `blocks`, and the cause of a failed
-    /// comparison of that number with an index.
-    fn upgrade_leaves(
-        blocks: &[Block<CurrentNetwork>],
-    ) -> (usize, impl Fn(usize) -> Option<CommitmentsTreeError<CurrentNetwork>>) {
+    /// Returns `true` if `cause` is the mismatch of the count `leaves` at `UPGRADE_HEIGHT` with the upgrade leaf
+    /// index `index`.
+    fn is_upgrade_leaf_index_mismatch(
+        cause: Option<&CommitmentsTreeError<CurrentNetwork>>,
+        index: u32,
+        leaves: u64,
+    ) -> bool {
+        matches!(
+            cause,
+            Some(CommitmentsTreeError::UpgradeLeafIndexMismatch { height, expected, found })
+                if (*height, *expected, *found) == (UPGRADE_HEIGHT, index, leaves)
+        )
+    }
+
+    /// Returns the number of leaves after the block at `UPGRADE_HEIGHT` of `blocks`, and a function that returns
+    /// `true` if the cause of an error is the mismatch of that number with an index.
+    fn upgrade_leaves(blocks: &[Block<CurrentNetwork>]) -> (usize, impl Fn(&anyhow::Error, usize) -> bool) {
         let leaves = leaves_of(&blocks[..=UPGRADE_HEIGHT as usize]).len();
         let found = u64::try_from(leaves).unwrap();
-        (leaves, move |expected| {
-            let expected = u32::try_from(expected).unwrap();
-            Some(CommitmentsTreeError::UpgradeLeafIndexMismatch { height: UPGRADE_HEIGHT, expected, found })
+        (leaves, move |error, index| {
+            is_upgrade_leaf_index_mismatch(error.downcast_ref(), u32::try_from(index).unwrap(), found)
         })
     }
 
@@ -4154,7 +4187,7 @@ mod tests {
         let rng = &mut TestRng::default();
         let blocks = sample_chain(rng);
         let (below, from_upgrade) = blocks.split_at(UPGRADE_HEIGHT as usize);
-        let (leaves, mismatch) = upgrade_leaves(&blocks);
+        let (leaves, is_mismatch) = upgrade_leaves(&blocks);
 
         // The index minus one, and the counts of the block below and of the block above.
         for wrong in [leaves - 1, leaves_of(below).len(), leaves + from_upgrade[1].commitments().count()] {
@@ -4163,7 +4196,7 @@ mod tests {
             for _ in 0..2 {
                 for _ in 0..2 {
                     let error = catch_up(&store, STEP_HEIGHTS).unwrap_err();
-                    assert_eq!(upgrade_leaf_index_mismatch(&error), mismatch(wrong), "{error}");
+                    assert!(is_mismatch(&error, wrong), "{error:?}");
                     assert!(error.to_string().contains("The watermark was removed"), "{error}");
                     assert!(!is_ready(&store));
                     assert_eq!(watermark_height(&store), None);
@@ -4182,7 +4215,7 @@ mod tests {
         let up_to_upgrade = &blocks[..=UPGRADE_HEIGHT as usize];
         let store = with_upgrade_leaf_index(reopen_behind(open(), up_to_upgrade, &reopen), leaves + 1);
         let error = catch_up(&store, STEP_HEIGHTS).unwrap_err();
-        assert_eq!(upgrade_leaf_index_mismatch(&error), mismatch(leaves + 1), "{error}");
+        assert!(is_mismatch(&error, leaves + 1), "{error:?}");
 
         // The maps hold no count at the upgrade height. The next steps build it again.
         let store = with_upgrade_leaf_index(open(), leaves);
@@ -4204,7 +4237,7 @@ mod tests {
         catch_up(&store, STEP_HEIGHTS).unwrap();
         assert_eq!(snapshot(&store), inserted_snapshot(below, Some(ANCHOR_HEIGHT)));
         let error = store.insert(&from_upgrade[0]).unwrap_err();
-        assert_eq!(upgrade_leaf_index_mismatch(&error), mismatch(leaves + 1), "{error}");
+        assert!(is_mismatch(&error, leaves + 1), "{error:?}");
     }
 
     /// Ensures a tree becomes ready only if its count at the inclusion upgrade height is the upgrade leaf
@@ -4234,7 +4267,7 @@ mod tests {
         let rng = &mut TestRng::default();
         let blocks = sample_chain(rng);
         let (below, from_upgrade) = blocks.split_at(UPGRADE_HEIGHT as usize);
-        let (leaves, mismatch) = upgrade_leaves(&blocks);
+        let (leaves, is_mismatch) = upgrade_leaves(&blocks);
 
         store = with_upgrade_leaf_index(store, leaves);
         for block in below {
@@ -4259,7 +4292,7 @@ mod tests {
                     }
                     false => store.insert(&from_upgrade[0]).unwrap_err(),
                 };
-                assert_eq!(upgrade_leaf_index_mismatch(&error), mismatch(wrong), "{error}");
+                assert!(is_mismatch(&error, wrong), "{error:?}");
                 assert_eq!(snapshot(&store), before);
                 assert_eq!(store.trees.read().block.tree(), block_tree.tree());
                 assert_eq!(store.storage.get_block_hash(UPGRADE_HEIGHT).unwrap(), None);
@@ -4321,7 +4354,7 @@ mod tests {
         let rng = &mut TestRng::default();
         let blocks = sample_chain(rng);
         let below = &blocks[..UPGRADE_HEIGHT as usize];
-        let (leaves, mismatch) = upgrade_leaves(&blocks);
+        let (leaves, is_mismatch) = upgrade_leaves(&blocks);
         let expected = inserted_snapshot(&blocks, Some(ANCHOR_HEIGHT));
         // Reopens a ready store, and checks that it is ready over the same maps without a step.
         let reopen_ready = |store: BlockStore<CurrentNetwork, B>, index| {
@@ -4355,7 +4388,7 @@ mod tests {
             let mut store = reopen_mismatch(filled(open(), &blocks), index_of(wrong));
             for _ in 0..2 {
                 let error = catch_up(&store, STEP_HEIGHTS).unwrap_err();
-                assert_eq!(upgrade_leaf_index_mismatch(&error), mismatch(wrong), "{error}");
+                assert!(is_mismatch(&error, wrong), "{error:?}");
                 assert_eq!((is_ready(&store), watermark_height(&store)), (false, None));
                 store = reopen(store, index_of(wrong)).unwrap();
                 assert_eq!((is_ready(&store), watermark_height(&store)), (false, None));
@@ -4387,7 +4420,7 @@ mod tests {
         // The tree ends below the upgrade height. The store compares the block it inserts there.
         let store = reopen_ready(filled(open(), below), index_of(leaves + 1));
         let error = store.insert(&blocks[UPGRADE_HEIGHT as usize]).unwrap_err();
-        assert_eq!(upgrade_leaf_index_mismatch(&error), mismatch(leaves + 1), "{error}");
+        assert!(is_mismatch(&error, leaves + 1), "{error:?}");
 
         // The watermark is not checked. The open leaves it, and the step that is to make the tree ready compares.
         let store = filled(open(), &blocks);
@@ -4397,7 +4430,7 @@ mod tests {
         assert!(!is_ready(&store));
         assert_eq!(maps(&store.storage), unchecked);
         let error = store.advance_commitments_tree(1).unwrap_err();
-        assert_eq!(upgrade_leaf_index_mismatch(&error), mismatch(leaves + 1), "{error}");
+        assert!(is_mismatch(&error, leaves + 1), "{error:?}");
     }
 
     /// Ensures a store opens ready only if its count at the inclusion upgrade height is the upgrade leaf index,
@@ -4625,14 +4658,14 @@ mod tests {
         }
     }
 
-    /// Checks the typed cause of each failed read of the record commitments tree, and its text: a root that
-    /// is not an anchor, a commitment of no block, too many commitments, and a tree that is behind.
+    /// Checks the typed error of each failed read of the record commitments tree, and its text: a root that
+    /// is not an anchor, a commitment of no block, too many commitments, a tree that is behind, and a failure
+    /// with another cause.
     fn check_causes_of_failed_reads<B: BlockStorage<CurrentNetwork>>(
         open: impl Fn(Option<u32>) -> BlockStore<CurrentNetwork, B>,
         reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
     ) {
         type Cause = CommitmentsTreeError<CurrentNetwork>;
-        let cause = |error: &anyhow::Error| error.downcast_ref::<Cause>().cloned();
 
         let rng = &mut TestRng::default();
         let blocks = sample_chain(rng);
@@ -4651,7 +4684,7 @@ mod tests {
             let root = store.current_commitments_root().unwrap();
             // The root is checked before the commitments.
             let error = store.get_commitment_paths(&[leaves[0], unknown]).unwrap_err();
-            assert_eq!(cause(&error), Some(Cause::RootNotAnchor { root, anchor_height }));
+            assert!(matches!(error, Cause::RootNotAnchor { .. }), "{error:?}");
             assert_eq!(error.to_string(), format!("The record commitments root '{root}' is not an anchor: {since}"));
         }
 
@@ -4662,26 +4695,36 @@ mod tests {
 
         // A commitment of no block, after one of a block.
         let error = store.get_commitment_paths(&[leaves[0], unknown]).unwrap_err();
-        assert_eq!(cause(&error), Some(Cause::CommitmentNotFound { commitment: unknown }));
+        assert!(matches!(error, Cause::CommitmentNotFound { .. }), "{error:?}");
         assert_eq!(error.to_string(), format!("Commitment '{unknown}' does not exist"));
-        // The cause stays under added context.
+        // As an `anyhow::Error`, the error keeps its type and its text, also under added context.
+        let error = error.into_anyhow();
+        assert_eq!(error.to_string(), format!("Commitment '{unknown}' does not exist"));
         let error = error.context("Failed to get the commitment paths").context("Failed to serve the request");
-        assert_eq!(cause(&error), Some(Cause::CommitmentNotFound { commitment: unknown }));
+        let cause = error.downcast_ref::<Cause>();
+        assert!(matches!(cause, Some(Cause::CommitmentNotFound { commitment }) if *commitment == unknown), "{error:?}");
 
         // Too many commitments.
         let max = BlockStore::<CurrentNetwork, B>::MAX_COMMITMENT_PATHS;
         let too_many = vec![unknown; max + 1];
+        let too_many_text = format!("Too many commitments provided: expected at most {max}, got {}", max + 1);
         let error = store.get_commitment_paths(&too_many).unwrap_err();
-        assert_eq!(cause(&error), Some(Cause::TooManyCommitments { max, found: max + 1 }));
-        let text = format!("Too many commitments provided: expected at most {max}, got {}", max + 1);
-        assert_eq!(error.to_string(), text);
+        assert!(matches!(error, Cause::TooManyCommitments { .. }), "{error:?}");
+        assert_eq!(error.to_string(), too_many_text);
+
+        // A failure with another cause: a height that is not the next one.
+        let next = sample_block(&blocks[tip as usize], &[1], rng);
+        let not_next_text =
+            format!("Cannot compute the record commitments root of block {}: it is not the next block", tip + 2);
+        let error = store.commitments_root_after(tip + 2, next.transactions()).unwrap_err();
+        assert!(matches!(error, Cause::Other(_)), "{error:?}");
+        assert_eq!(error.to_string(), not_next_text);
 
         // Every read of a tree that is behind.
         clear_commitments_maps(&store.storage);
         let store = reopen(store).unwrap();
         assert!(!is_ready(&store));
         let root = CommitmentsRoot::rand(rng);
-        let next = sample_block(&blocks[tip as usize], &[1], rng);
         let errors = [
             store.current_commitments_root().err(),
             store.contains_commitments_root(&root).err(),
@@ -4694,12 +4737,55 @@ mod tests {
         ];
         for (read, error) in errors.into_iter().enumerate() {
             let Some(error) = error else { panic!("Read {read} succeeded") };
-            assert_eq!(cause(&error), Some(Cause::Behind), "read {read}: {error}");
+            assert!(matches!(error, Cause::Behind), "read {read}: {error:?}");
             assert_eq!(error.to_string(), COMMITMENTS_TREE_BEHIND, "read {read}");
         }
         // The number of commitments is checked before the tree.
         let error = store.get_commitment_paths(&too_many).unwrap_err();
-        assert_eq!(cause(&error), Some(Cause::TooManyCommitments { max, found: max + 1 }));
+        assert!(matches!(error, Cause::TooManyCommitments { .. }), "{error:?}");
+        assert_eq!(error.to_string(), too_many_text);
+        // The height is checked before the tree.
+        let error = store.commitments_root_after(tip + 2, next.transactions()).unwrap_err();
+        assert!(matches!(error, Cause::Other(_)), "{error:?}");
+        assert_eq!(error.to_string(), not_next_text);
+    }
+
+    /// Ensures `CommitmentsTreeError::Other` has the text and the sources of its inner error, and that
+    /// `into_anyhow` returns that error, while `?` keeps the variant around it.
+    #[test]
+    fn test_other_cause_keeps_its_inner_error() {
+        type Cause = CommitmentsTreeError<CurrentNetwork>;
+        fn inner() -> anyhow::Error {
+            let io = std::io::Error::other("The disk failed");
+            anyhow::Error::new(io).context("Failed to read the map").context("Failed to read the storage")
+        }
+        fn with_question_mark() -> Result<()> {
+            Err(Cause::from(inner()))?
+        }
+        let chain = "Failed to read the storage: Failed to read the map: The disk failed";
+
+        // The variant has the first line of the inner error, and its sources.
+        let error = Cause::from(inner());
+        assert!(matches!(error, Cause::Other(_)), "{error:?}");
+        assert_eq!(error.to_string(), "Failed to read the storage");
+        // The alternate form prints the whole chain, as it does for an `anyhow::Error`.
+        assert_eq!(format!("{error:#}"), chain);
+        let source = std::error::Error::source(&error).unwrap();
+        assert_eq!(source.to_string(), "Failed to read the map");
+        assert_eq!(source.source().unwrap().to_string(), "The disk failed");
+
+        // `into_anyhow` returns the inner error, with its types.
+        let error = error.into_anyhow();
+        assert_eq!(format!("{error:#}"), chain);
+        assert!(error.downcast_ref::<Cause>().is_none());
+        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().to_string(), "The disk failed");
+
+        // `?` keeps the variant around the inner error: the text is the same, and the types of the inner
+        // error are out of reach of `downcast_ref`.
+        let error = with_question_mark().unwrap_err();
+        assert_eq!(format!("{error:#}"), chain);
+        assert!(matches!(error.downcast_ref::<Cause>(), Some(Cause::Other(_))));
+        assert!(error.downcast_ref::<std::io::Error>().is_none());
     }
 
     /// Ensures each failed read of the record commitments tree has its typed cause, with in-memory storage.

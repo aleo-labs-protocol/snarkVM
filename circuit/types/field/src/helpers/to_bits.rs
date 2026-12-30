@@ -349,4 +349,18 @@ mod tests {
         check_bits_le(Field::<Circuit>::new(Mode::Private, one));
         check_bits_be(Field::<Circuit>::new(Mode::Private, one));
     }
+
+    /// `to_non_unique_bits_le` does not read the cache of `to_bits_le`: it makes its own decomposition.
+    #[test]
+    fn test_to_non_unique_bits_le_does_not_read_the_cache() {
+        let candidate = Field::<Circuit>::new(Mode::Private, Uniform::rand(&mut TestRng::default()));
+        let unique_bits = candidate.to_bits_le();
+        let bits = candidate.to_non_unique_bits_le();
+        for (bit, unique_bit) in bits.iter().zip_eq(&unique_bits) {
+            assert_eq!(bit.eject_value(), unique_bit.eject_value());
+            // The difference of two linear combinations is constant only if they have the same variables.
+            assert!(!(&**bit - &**unique_bit).is_constant());
+        }
+        Circuit::reset();
+    }
 }
