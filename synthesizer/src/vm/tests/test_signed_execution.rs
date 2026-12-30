@@ -21,7 +21,7 @@ use super::{
     test_deployment_freeze::{Env, outcome},
     *,
 };
-use crate::vm::SIGNED_EXECUTION_CONSENSUS_VERSION;
+use crate::vm::{SIGNED_EXECUTION_CONSENSUS_VERSION, TransactionRootsStatus};
 
 use console::account::{IntentDomain, Signature};
 use snarkvm_ledger_block::{IntentHeader, SignedCall, SignedExecution, SignedExecutionBody, Transactions};
@@ -885,9 +885,13 @@ fn test_signed_execution_expiry_and_state_root() {
     };
 
     // One block below `V25`, the lookup of the roots of a transaction looks for the root of the header among the
-    // state roots.
+    // state roots. Its answer is never a root of the wrong kind.
     let knows_roots =
-        |transaction: &Transaction<CurrentNetwork>| env.vm.contains_transaction_roots(transaction).unwrap();
+        |transaction: &Transaction<CurrentNetwork>| match env.vm.transaction_roots_status(transaction).unwrap() {
+            TransactionRootsStatus::Known => true,
+            TransactionRootsStatus::Unknown => false,
+            TransactionRootsStatus::WrongKind => panic!("The root of a signed transaction is of the wrong kind"),
+        };
     assert!(CurrentNetwork::CONSENSUS_VERSION(env.height()).unwrap() < ConsensusVersion::V25);
     assert!(CurrentNetwork::CONSENSUS_VERSION(env.height() + 1).unwrap() >= ConsensusVersion::V25);
     let mut early_unknown_root = body(&env, signer, recipient, 1, 10, 6);

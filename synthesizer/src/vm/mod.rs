@@ -27,6 +27,7 @@ mod finalize;
 use finalize::BlockControls;
 mod proof_switch;
 mod verify;
+pub use verify::TransactionRootsStatus;
 
 #[cfg(test)]
 mod tests;
