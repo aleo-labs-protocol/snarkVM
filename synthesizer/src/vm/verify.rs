@@ -4943,7 +4943,8 @@ function add_one:
 
     /// Ensures that from `V25` on, a `credits.aleo` record from a block up to `INCLUSION_UPGRADE_HEIGHT` can be spent by
     /// `credits.aleo/upgrade` and by no other function, and a later one by any function but `credits.aleo/upgrade`,
-    /// even with a proof against another upgrade leaf index.
+    /// even with a proof against another upgrade leaf index. The same holds for a proof of inclusion V1 against a
+    /// global state root.
     #[test]
     #[ignore = "slow"]
     fn test_inclusion_v2_upgrade_rules() {
@@ -5013,7 +5014,23 @@ function add_one:
         let transfer = spend_credits(&vm, &private_key, "transfer_private", record, None, None, rng).unwrap();
         vm.check_transaction(&transfer, None, rng).unwrap();
 
-        let block = add_block(&vm, &private_key, &[upgrade.clone(), transfer], rng);
+        // With a global state root, inclusion V1 keeps the same rules for the other old record and the other new
+        // record.
+        let v1_spend =
+            |function, (commitment, record): &(Field<CurrentNetwork>, PlaintextRecord), rng: &mut TestRng| {
+                let query = v1_query(&vm, &[*commitment]);
+                spend_credits(&vm, &private_key, function, record, None, Some(&query), rng)
+            };
+        assert!(v1_spend("transfer_private", &old_records[1], rng).is_err());
+        assert!(v1_spend("upgrade", &new_records[1], rng).is_err());
+        let v1_upgrade = v1_spend("upgrade", &old_records[1], rng).unwrap();
+        let v1_transfer = v1_spend("transfer_private", &new_records[1], rng).unwrap();
+        for transaction in [&v1_upgrade, &v1_transfer] {
+            assert!(!transaction.execution().unwrap().inclusion_root().is_commitments());
+            vm.check_transaction(transaction, None, rng).unwrap();
+        }
+
+        let block = add_block(&vm, &private_key, &[upgrade.clone(), transfer, v1_upgrade, v1_transfer], rng);
         assert_eq!(block.height(), activation_height());
 
         // The upgraded record is new, so it can be spent by `transfer_private`, and not upgraded again.
