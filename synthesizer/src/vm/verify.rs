@@ -4071,8 +4071,8 @@ mod inclusion_v2_tests {
         assert_eq!(block.aborted_transaction_ids(), &vec![transaction.id()]);
     }
 
-    /// Runs `VM::check_speculate` on `block`, a block from `test_helpers::sample_next_block` for the block after the
-    /// tip of `vm`, with `replacement` in place of the accepted execution that has its ID.
+    /// Runs `VM::check_speculate` for the block after the tip of `vm`, on the contents of `block`, a block from
+    /// `test_helpers::sample_next_block`, with `replacement` in place of the accepted execution that has its ID.
     fn check_speculate_with(
         vm: &CurrentVM,
         block: &Block<CurrentNetwork>,
@@ -4091,7 +4091,7 @@ mod inclusion_v2_tests {
                 _ => confirmed.clone(),
             })
             .collect::<Transactions<_>>();
-        let height = block.height();
+        let height = vm.block_store().current_block_height() + 1;
         let timestamp =
             (height >= CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V12).unwrap()).then_some(block.timestamp());
         let state = FinalizeGlobalState::from(u64::from(height), height, timestamp, [0u8; 32], None, None);
@@ -4175,9 +4175,21 @@ mod inclusion_v2_tests {
             }
         }
 
-        // The next block is below `V25`, and holds the transactions with their global state roots.
-        let block = add_block(&vm, &private_key, &[public_transfer, record_spend], rng);
+        // The next block is below `V25`, and holds the transactions with their global state roots. The same block with
+        // a copy in place of its transaction is not valid.
+        let transactions = [public_transfer, record_spend];
+        let block = test_helpers::sample_next_block(&vm, &private_key, &transactions, rng).unwrap();
         assert_eq!(block.height(), activation_height() - 1);
+        assert_eq!(block.transactions().num_accepted(), transactions.len());
+        for transaction in &transactions {
+            check_speculate_with(&vm, &block, transaction, rng).unwrap();
+            for (in_execution, in_fee) in KIND_FLIPS {
+                let with_kind = execution_transaction_with_flipped_root_kind(transaction, in_execution, in_fee);
+                let error = check_speculate_with(&vm, &block, &with_kind, rng).unwrap_err().to_string();
+                assert!(error.contains(COMMITMENTS_KIND_ERROR), "{error}");
+            }
+        }
+        add_block(&vm, &private_key, &transactions, rng);
     }
 
     /// Ensures the VM proves a transaction for a block from `V25` on against the latest record commitments root, and
@@ -4355,6 +4367,10 @@ mod inclusion_v2_tests {
         let v1_root = expect_state_root(v1_transfer.execution().unwrap().inclusion_root());
         assert!(vm.block_store().contains_state_root(&v1_root).unwrap());
         vm.check_transaction(&v1_transfer, None, rng).unwrap();
+        let block_with_v1_transfer =
+            test_helpers::sample_next_block(&vm, &private_key, std::slice::from_ref(&v1_transfer), rng).unwrap();
+        assert_eq!(block_with_v1_transfer.transactions().num_accepted(), 1);
+        check_speculate_with(&vm, &block_with_v1_transfer, &v1_transfer, rng).unwrap();
 
         // A transaction proven with inclusion V2 is rejected below `V25`, even against the current record commitments root.
         let tree = current_commitments_tree(&vm);
@@ -4421,6 +4437,9 @@ mod inclusion_v2_tests {
         assert!(error.contains("Execution is invalid"), "{error}");
         assert!(vm.partially_verified_transactions().read().peek(&key).is_none());
         assert_speculation_aborts(&vm, &private_key, &v1_transfer, rng);
+        // A block that accepts it is not valid.
+        let error = check_speculate_with(&vm, &block_with_v1_transfer, &v1_transfer, rng).unwrap_err().to_string();
+        assert!(error.contains(&format!("Execution is invalid - {STATE_KIND_ERROR}")), "{error}");
 
         // From the block before `V25` on, the VM proves inclusion V2, against the current record commitments root.
         let transfer = spend_credits(&vm, &private_key, "transfer_private", &records[0].1, None, None, rng).unwrap();
