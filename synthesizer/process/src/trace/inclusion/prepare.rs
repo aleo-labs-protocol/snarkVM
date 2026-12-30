@@ -148,7 +148,7 @@ macro_rules! prepare_impl {
             transaction_tree.append(&[transaction_leaf.to_bits_le()])?;
         }
 
-        Ok((assignments, global_state_root))
+        Ok((assignments, InclusionRoot::State(global_state_root)))
     }};
 }
 
@@ -273,11 +273,17 @@ macro_rules! prepare_v2_impl {
             local_commitments_tree.append_transition(transition);
         }
 
-        Ok((assignments, N::StateRoot::from(commitments_root)))
+        Ok((assignments, Self::commitments_root_as_state_root(commitments_root)))
     }};
 }
 
 impl<N: Network> Inclusion<N> {
+    /// Returns the inclusion root that an execution or a fee of inclusion V2 holds for `commitments_root`, the record
+    /// commitments root as a field element: a global state root with that field element.
+    fn commitments_root_as_state_root(commitments_root: Field<N>) -> InclusionRoot<N> {
+        InclusionRoot::State(N::StateRoot::from(commitments_root))
+    }
+
     /// Returns the inclusion V0 or V1 assignments for the given transitions, and the global state root they prove
     /// against. The consensus version of `current_block_height`, the height of the latest block of `query`, selects
     /// between V0 and V1.
@@ -286,7 +292,7 @@ impl<N: Network> Inclusion<N> {
         transitions: &[Transition<N>],
         query: &dyn QueryTrait<N>,
         current_block_height: u32,
-    ) -> Result<(Vec<InclusionAssignmentWrapper<N>>, N::StateRoot)> {
+    ) -> Result<(Vec<InclusionAssignmentWrapper<N>>, InclusionRoot<N>)> {
         prepare_impl!(
             self,
             transitions,
@@ -306,7 +312,7 @@ impl<N: Network> Inclusion<N> {
         transitions: &[Transition<N>],
         query: &dyn QueryTrait<N>,
         current_block_height: u32,
-    ) -> Result<(Vec<InclusionAssignmentWrapper<N>>, N::StateRoot)> {
+    ) -> Result<(Vec<InclusionAssignmentWrapper<N>>, InclusionRoot<N>)> {
         prepare_impl!(
             self,
             transitions,
@@ -319,23 +325,23 @@ impl<N: Network> Inclusion<N> {
     }
 
     /// Returns the inclusion V2 assignments for the given transitions, and the record commitments root they prove
-    /// against.
+    /// against. See `Self::commitments_root_as_state_root` for the kind of the root.
     pub fn prepare_v2(
         &self,
         transitions: &[Transition<N>],
         query: &dyn QueryTrait<N>,
-    ) -> Result<(Vec<InclusionAssignmentWrapper<N>>, N::StateRoot)> {
+    ) -> Result<(Vec<InclusionAssignmentWrapper<N>>, InclusionRoot<N>)> {
         prepare_v2_impl!(self, transitions, query, current_commitments_root, get_commitment_paths, upgrade_leaf_index)
     }
 
     /// Returns the inclusion V2 assignments for the given transitions, and the record commitments root they prove
-    /// against.
+    /// against. See `Self::commitments_root_as_state_root` for the kind of the root.
     #[cfg(feature = "async")]
     pub async fn prepare_v2_async(
         &self,
         transitions: &[Transition<N>],
         query: &dyn QueryTrait<N>,
-    ) -> Result<(Vec<InclusionAssignmentWrapper<N>>, N::StateRoot)> {
+    ) -> Result<(Vec<InclusionAssignmentWrapper<N>>, InclusionRoot<N>)> {
         prepare_v2_impl!(
             self,
             transitions,

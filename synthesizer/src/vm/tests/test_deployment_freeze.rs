@@ -593,7 +593,7 @@ impl Env {
             self.vm.authorize(submitter, PROTOCOL_CONTROLS_PROGRAM_ID, SUBMIT_VOTES_FUNCTION, inputs.iter(), rng)?;
         let execution = Execution::from(
             authorization.transitions().into_values(),
-            self.vm.block_store().current_state_root(),
+            InclusionRoot::State(self.vm.block_store().current_state_root()),
             None,
         )?;
         let consensus_version = CurrentNetwork::CONSENSUS_VERSION(self.height())?;

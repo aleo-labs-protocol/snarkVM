@@ -152,9 +152,16 @@ impl<N: Network> Serialize for Fee<N> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match serializer.is_human_readable() {
             true => {
+                // Retrieve the global state root.
+                let global_state_root = match &self.inclusion_root {
+                    InclusionRoot::State(global_state_root) => global_state_root,
+                    InclusionRoot::Commitments(..) => {
+                        return Err(ser::Error::custom("Cannot serialize a fee that holds a record commitments root"));
+                    }
+                };
                 let mut fee = serializer.serialize_struct("Fee", 2 + self.authorization.num_fields())?;
                 fee.serialize_field("transition", &self.transition)?;
-                fee.serialize_field("global_state_root", &self.global_state_root)?;
+                fee.serialize_field("global_state_root", global_state_root)?;
                 self.authorization.serialize_fields(&mut fee)?;
                 fee.end()
             }
@@ -177,7 +184,8 @@ impl<'de, N: Network> Deserialize<'de> for Fee<N> {
                 // Retrieve the authorization.
                 let authorization = FeeAuthorization::take_from_value::<D>(&mut fee)?;
                 // Recover the fee.
-                Self::from(transition, global_state_root, authorization).map_err(de::Error::custom)
+                Self::from(transition, InclusionRoot::State(global_state_root), authorization)
+                    .map_err(de::Error::custom)
             }
             false => FromBytesDeserializer::<Self>::deserialize_with_size_encoding(deserializer, "fee"),
         }
@@ -187,6 +195,7 @@ impl<'de, N: Network> Deserialize<'de> for Fee<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use console::network::CommitmentsRoot;
 
     type CurrentNetwork = console::network::MainnetV0;
 
@@ -262,7 +271,7 @@ mod tests {
         let proof_fee = crate::transaction::fee::test_helpers::sample_fee_public_hardcoded(rng);
         let signature_fee = crate::transaction::fee::test_helpers::sample_fee_public_signature_hardcoded(rng);
         let unsigned_fee =
-            Fee::from(proof_fee.transition().clone(), proof_fee.global_state_root(), FeeAuthorization::None)?;
+            Fee::from(proof_fee.transition().clone(), proof_fee.inclusion_root(), FeeAuthorization::None)?;
 
         // Returns the JSON of `fee`, with its member `key` set to `member`.
         let with = |fee: &Fee<CurrentNetwork>, key: &str, member: serde_json::Value| -> Result<String> {
@@ -380,6 +389,73 @@ mod tests {
         assert_eq!(expected, Fee::read_le(&expected_bytes[..])?);
         assert_eq!(expected, bincode::deserialize(&expected_bytes_with_size_encoding[..])?);
 
+        Ok(())
+    }
+
+    /// The JSON of a fee with a global state root starts with the members `transition` and `global_state_root`, in
+    /// this order, and the members of the authorization follow. The global state root is its `sr1…` string.
+    #[test]
+    fn test_serde_json_with_state_root() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        for fee in [
+            crate::transaction::fee::test_helpers::sample_fee_private_hardcoded(rng),
+            crate::transaction::fee::test_helpers::sample_fee_public_hardcoded(rng),
+            crate::transaction::fee::test_helpers::sample_fee_public_signature_hardcoded(rng),
+        ] {
+            let InclusionRoot::State(state_root) = fee.inclusion_root() else { bail!("Expected a global state root") };
+            assert!(state_root.to_string().starts_with("sr1"));
+
+            let authorization = match fee.authorization() {
+                FeeAuthorization::None => bail!("Expected an authorization"),
+                FeeAuthorization::Proof(proof) => format!(r#""proof":"{proof}""#),
+                FeeAuthorization::Signature(signature) => {
+                    let (signature, tvk) = signature.as_ref();
+                    format!(r#""signature":"{signature}","tvk":"{tvk}""#)
+                }
+            };
+            let expected_string = format!(
+                r#"{{"transition":{},"global_state_root":"{state_root}",{authorization}}}"#,
+                serde_json::to_string(fee.transition())?,
+            );
+            assert_eq!(serde_json::to_string(&fee)?, expected_string);
+            assert_eq!(fee.to_string(), expected_string);
+            // The JSON reads back as a global state root.
+            assert_eq!(
+                Fee::<CurrentNetwork>::from_str(&expected_string)?.inclusion_root(),
+                InclusionRoot::State(state_root)
+            );
+        }
+        Ok(())
+    }
+
+    /// The JSON and the bincode encoding of a fee hold a global state root only, so the serializers and `Display`
+    /// return an error for a record commitments root.
+    #[test]
+    fn test_serde_with_commitments_root_fails() -> Result<()> {
+        use core::fmt::Write;
+
+        let rng = &mut TestRng::default();
+
+        for fee in [
+            crate::transaction::fee::test_helpers::sample_fee_private_hardcoded(rng),
+            crate::transaction::fee::test_helpers::sample_fee_public_hardcoded(rng),
+            crate::transaction::fee::test_helpers::sample_fee_public_signature_hardcoded(rng),
+        ] {
+            let commitments_root = CommitmentsRoot::from(fee.inclusion_root().to_field());
+            let fee = Fee::<CurrentNetwork>::from(
+                fee.transition().clone(),
+                InclusionRoot::Commitments(commitments_root),
+                fee.authorization().clone(),
+            )?;
+
+            assert!(serde_json::to_string(&fee).is_err());
+            assert!(serde_json::to_value(&fee).is_err());
+            assert!(bincode::serialize(&fee).is_err());
+            let mut string = String::new();
+            assert!(write!(string, "{fee}").is_err());
+            assert!(string.is_empty());
+        }
         Ok(())
     }
 }
