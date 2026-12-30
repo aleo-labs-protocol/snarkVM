@@ -24,13 +24,18 @@ mod commitments_tree;
 pub(crate) use commitments_tree::CommitmentsMapsWrite;
 use commitments_tree::{
     BuildingTree,
-    COMMITMENTS_TREE_BEHIND,
+    check_header_commitments_root,
     commitment_leaves,
     insert_block_commitments,
     open_commitments_tree,
     remove_block_commitments,
 };
-pub use commitments_tree::{CommitmentsTreeProgress, CommitmentsTreeUpdate, commitments_anchor_height};
+pub use commitments_tree::{
+    CommitmentsTreeError,
+    CommitmentsTreeProgress,
+    CommitmentsTreeUpdate,
+    commitments_anchor_height,
+};
 
 use crate::{
     TransactionStorage,
@@ -98,6 +103,14 @@ fn to_confirmed_tuple<N: Network>(
             // Return the confirmed tuple.
             Ok((ConfirmedTxType::RejectedExecute(index, rejected), tx, finalize_operations))
         }
+        ConfirmedTransaction::AcceptedBuiltin(index, tx, finalize_operations) => {
+            // Return the confirmed tuple.
+            Ok((ConfirmedTxType::AcceptedBuiltin(index), tx, finalize_operations))
+        }
+        ConfirmedTransaction::RejectedBuiltin(index, tx, finalize_operations) => {
+            // Return the confirmed tuple.
+            Ok((ConfirmedTxType::RejectedBuiltin(index), tx, finalize_operations))
+        }
         ConfirmedTransaction::AcceptedSignedExecution(index, tx, finalize_operations) => {
             // Return the confirmed tuple.
             Ok((ConfirmedTxType::AcceptedSignedExecution(index), tx, finalize_operations))
@@ -131,6 +144,14 @@ fn to_confirmed_transaction<N: Network>(
             // Return the confirmed transaction.
             ConfirmedTransaction::rejected_execute(index, transaction, rejected, finalize_operations)
         }
+        ConfirmedTxType::AcceptedBuiltin(index) => {
+            // Return the confirmed transaction.
+            ConfirmedTransaction::accepted_builtin(index, transaction, finalize_operations)
+        }
+        ConfirmedTxType::RejectedBuiltin(index) => {
+            // Return the confirmed transaction.
+            ConfirmedTransaction::rejected_builtin(index, transaction, finalize_operations)
+        }
         ConfirmedTxType::AcceptedSignedExecution(index) => {
             // Return the confirmed transaction.
             ConfirmedTransaction::accepted_signed_execution(index, transaction, finalize_operations)
@@ -151,6 +172,25 @@ pub(crate) const BLOCK_TREE_CACHE_PREFIX: &[u8; 12] = b"aleo.tree.01";
 
 /// Returns the path to the block tree cache file, or `None` if the block tree is not to be cached.
 pub(crate) fn block_tree_cache_path<N: Network, B: BlockStorage<N>>(storage: &B) -> Option<std::path::PathBuf> {
+    tree_cache_path::<N, B>(storage, "block_tree")
+}
+
+/// Returns the path to the cache file of the record commitments tree, or `None` if the tree is not to be
+/// cached. The file is beside the block tree cache file, and independent of it.
+///
+/// Only a store whose storage keeps the file has a path, so no other store reads, writes or removes a
+/// file in its ledger directory, which may be the directory of a node.
+fn commitments_tree_cache_path<N: Network, B: BlockStorage<N>>(storage: &B) -> Option<std::path::PathBuf> {
+    match storage.keeps_commitments_tree_cache() {
+        true => tree_cache_path::<N, B>(storage, "commitments_tree"),
+        false => None,
+    }
+}
+
+/// Returns the path to the cache file `file_name` of a tree, in the ledger directory, or `None` if the
+/// trees are not to be cached.
+#[cfg_attr(not(feature = "rocks"), allow(unused_variables))]
+fn tree_cache_path<N: Network, B: BlockStorage<N>>(storage: &B, file_name: &str) -> Option<std::path::PathBuf> {
     #[cfg(feature = "rocks")]
     {
         // A secondary instance must not touch the primary's cache, and it can't keep one of its own
@@ -160,12 +200,11 @@ pub(crate) fn block_tree_cache_path<N: Network, B: BlockStorage<N>>(storage: &B)
         }
 
         let mut path = aleo_ledger_dir(N::ID, storage.storage_mode());
-        path.push("block_tree");
+        path.push(file_name);
         Some(path)
     }
     #[cfg(not(feature = "rocks"))]
     {
-        let _ = storage;
         None
     }
 }
@@ -492,9 +531,9 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
     type CommitmentCountMap: for<'a> Map<'a, u32, u64>;
     /// The mapping of `block height` to the record commitments root after that block, for the heights whose
     /// roots are anchors.
-    type CommitmentsRootMap: for<'a> Map<'a, u32, Field<N>>;
+    type CommitmentsRootMap: for<'a> Map<'a, u32, CommitmentsRoot<N>>;
     /// The mapping of an anchor `record commitments root` to the first block height after which it is the root.
-    type ReverseCommitmentsRootMap: for<'a> Map<'a, Field<N>, u32>;
+    type ReverseCommitmentsRootMap: for<'a> Map<'a, CommitmentsRoot<N>, u32>;
     /// The mapping of `record commitment` to its `leaf index` in the record commitments tree.
     type ReverseCommitmentLeafMap: for<'a> Map<'a, Field<N>, u64>;
     /// The transaction storage.
@@ -599,6 +638,14 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
     fn record_commitments_counter(&self) -> Box<dyn FnOnce() -> usize + '_> {
         let num_commitments = self.transition_store().num_commitments();
         Box::new(move || num_commitments)
+    }
+
+    /// Returns `true` if a store over this storage keeps the cache file of the record commitments tree:
+    /// if it loads the file when it opens, and so may write and remove it. Storage that opens without
+    /// blocks has no tree to load, and its store leaves the file of its ledger directory alone.
+    #[doc(hidden)]
+    fn keeps_commitments_tree_cache(&self) -> bool {
+        false
     }
 
     /// Returns the number of background jobs of the storage engine that have failed since it opened.
@@ -896,8 +943,8 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         };
 
         // Prepare the rejected transaction IDs and their corresponding unconfirmed transaction IDs.
-        // A rejected signed execution has no rejected object: it keeps its ID, which the confirmed transactions
-        // map indexes.
+        // A rejected built-in transaction or signed execution has no rejected object: it keeps its ID, which the
+        // confirmed transactions map indexes.
         let rejected_transaction_ids: Vec<_> = block
             .transactions()
             .iter()
@@ -1023,8 +1070,8 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         let aborted_transaction_ids = self.get_block_aborted_transaction_ids(block_hash)?.unwrap_or_default();
 
         // Retrieve the rejected transaction IDs, and the deployment or execution ID.
-        // A rejected signed execution has no rejected object: it keeps its ID, which the confirmed transactions
-        // map indexes.
+        // A rejected built-in transaction or signed execution has no rejected object: it keeps its ID, which the
+        // confirmed transactions map indexes.
         let rejected_transaction_ids_and_deployment_or_execution_id = match self.get_block_transactions(block_hash)? {
             Some(transactions) => transactions
                 .iter()
@@ -1132,8 +1179,9 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
 
     /// Returns `true` if the given transaction ID exists.
     fn contains_transaction_id(&self, transaction_id: &N::TransactionID) -> Result<bool> {
-        // The transaction store holds every confirmed transaction, a rejected signed execution included,
-        // so the index of rejected and aborted IDs answers for the other IDs.
+        // The transaction store holds every confirmed transaction, a rejected built-in transaction and a
+        // rejected signed execution included, so the index of rejected and aborted IDs answers for the
+        // other IDs.
         Ok(self.transaction_store().contains_transaction_id(transaction_id)?
             || self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)?)
     }
@@ -1143,10 +1191,11 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         if self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)? {
             return Ok(true);
         }
-        // A rejected signed execution keeps its ID, so the index does not hold it: its confirmed type tells.
+        // A rejected built-in transaction and a rejected signed execution keep their IDs, so the index does
+        // not hold them: the confirmed type tells.
         Ok(matches!(
             self.confirmed_transactions_map().get_confirmed(transaction_id)?.as_deref(),
-            Some((_, ConfirmedTxType::RejectedSignedExecution(_), _))
+            Some((_, ConfirmedTxType::RejectedBuiltin(_) | ConfirmedTxType::RejectedSignedExecution(_), _))
         ))
     }
 
@@ -1639,6 +1688,11 @@ static TREES_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock:
 #[cfg(not(target_family = "wasm"))]
 const TREES_POOL_MAX_THREADS: usize = 16;
 
+/// The stack size of a thread of [`TREES_POOL`]. A thread that waits for its own parallel work runs the work
+/// of other callers on the same stack.
+#[cfg(not(target_family = "wasm"))]
+const TREES_POOL_STACK_SIZE: usize = 8 * 1024 * 1024;
+
 /// Runs `work` in a rayon pool whose threads never take `BlockStore::trees`, and blocks the caller until it
 /// returns. A caller that holds that lock runs its parallel work here.
 ///
@@ -1657,6 +1711,7 @@ fn in_trees_pool<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> 
         None => {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(rayon::current_num_threads().min(TREES_POOL_MAX_THREADS))
+                .stack_size(TREES_POOL_STACK_SIZE)
                 .thread_name(|index| format!("store-trees-{index}"))
                 .build()?;
             // If another caller set the pool first, this one is dropped.
@@ -1821,6 +1876,9 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     }
 
     /// Stores the given block into storage.
+    ///
+    /// While the record commitments tree is ready, fails, and changes nothing, if the block's header has
+    /// a commitments root other than the tree's root after the block.
     pub fn insert(&self, block: &Block<N>) -> Result<()> {
         let prepared = self.prepared_roots.lock();
         ensure!(prepared.is_none(), "Cannot insert a block while a block tree root is waiting to be installed");
@@ -1829,12 +1887,18 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         Self::ensure_next_height(&trees, block)?;
         // While the record commitments tree is behind, the block adds nothing to it or to its maps.
         let leaves = match trees.commitments {
-            Some(_) => commitment_leaves(block),
+            Some(_) => commitment_leaves(block.transactions()),
             None => Vec::new(),
         };
         let leaves_before = trees.commitments.as_ref().map(|tree| tree.number_of_leaves());
         // Append the block hash and record commitments to the trees in place.
         Self::append(&mut trees, block, &leaves, None)?;
+        // Check the header's commitments root against the tree, removing the appended leaves again if it differs.
+        if let Some(root) = trees.commitments.as_ref().map(|tree| *tree.root())
+            && let Err(error) = check_header_commitments_root(block.header(), root)
+        {
+            return Self::undo_append(&mut trees, leaves.len(), error);
+        }
         let commitments = match (leaves_before, &trees.commitments) {
             (Some(leaves_before), Some(tree)) => {
                 Some(self.commitments_update(block.height(), leaves_before, leaves.len(), *tree.root())?)
@@ -1856,6 +1920,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     }
 
     /// Stores `block` and retains the block tree root and the record commitments root that contain it.
+    /// Fails as [`Self::insert`] does for a header with another commitments root.
     ///
     /// The live trees are unchanged, and `insert` and `remove_last_n` fail until the roots are
     /// installed or dropped. `commit_paused_writes_and_publish_block_tree` appends
@@ -1874,8 +1939,9 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             let block_root = trees.block.append_root(&[block.hash().to_bits_le()])?;
             match &trees.commitments {
                 Some(tree) => {
-                    let leaves = commitment_leaves(block);
+                    let leaves = commitment_leaves(block.transactions());
                     let root = in_trees_pool(|| tree.append_root(&leaves))?;
+                    check_header_commitments_root(block.header(), root)?;
                     let update =
                         self.commitments_update(block.height(), tree.number_of_leaves(), leaves.len(), root)?;
                     (PreparedRoots { block: block_root, commitments: Some(root) }, Some(update))
@@ -1906,7 +1972,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         // Hold the live trees exclusive until the batch write returns.
         let mut trees = self.trees.write();
         let leaves = match roots.commitments {
-            Some(_) => commitment_leaves(block),
+            Some(_) => commitment_leaves(block.transactions()),
             None => Vec::new(),
         };
         // Append the block to the trees in place, removing it again if the batch write fails.
@@ -1999,7 +2065,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         let first_height_of_anchor = is_anchor && (num_leaves > 0 || Some(height) == self.commitments_anchor_height);
         Ok(CommitmentsTreeUpdate {
             leaves_before: u64::try_from(leaves_before)?,
-            anchor: is_anchor.then_some(root),
+            anchor: is_anchor.then_some(CommitmentsRoot::from(root)),
             first_height_of_anchor,
         })
     }
@@ -2186,7 +2252,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         self.storage.catch_up_with_primary()
     }
 
-    /// Serializes and persists the current block tree.
+    /// Serializes and persists the current block tree. The record commitments tree has its own cache file,
+    /// which [`Self::cache_commitments_tree`] writes.
     #[cfg(feature = "rocks")]
     pub fn cache_block_tree(&self) -> Result<()> {
         // Prepare the path for the target file.
@@ -2245,35 +2312,37 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     }
 
     /// Returns the current root of the record commitments tree, which may not be an anchor yet.
-    pub fn current_commitments_root(&self) -> Result<Field<N>> {
+    /// Fails with [`CommitmentsTreeError::Behind`] while the tree is behind.
+    pub fn current_commitments_root(&self) -> Result<CommitmentsRoot<N>> {
         match &self.trees.read().commitments {
-            Some(tree) => Ok(*tree.root()),
-            None => bail!("{COMMITMENTS_TREE_BEHIND}"),
+            Some(tree) => Ok(CommitmentsRoot::from(*tree.root())),
+            None => bail!(CommitmentsTreeError::<N>::Behind),
         }
     }
 
-    /// Fails while the record commitments tree is behind. Its maps then lack blocks the store holds, so
-    /// the methods that read them call this first. A tree that is ready stays ready.
+    /// Fails with [`CommitmentsTreeError::Behind`] while the record commitments tree is behind. Its maps then
+    /// lack blocks the store holds, so the methods that read them call this first. A tree that is ready stays
+    /// ready.
     fn ensure_commitments_ready(&self) -> Result<()> {
-        ensure!(self.trees.read().commitments.is_some(), "{COMMITMENTS_TREE_BEHIND}");
+        ensure!(self.trees.read().commitments.is_some(), CommitmentsTreeError::<N>::Behind);
         Ok(())
     }
 
     /// Returns `true` if `root` is an anchor: the record commitments root after a block at or above the
     /// anchor height.
-    pub fn contains_commitments_root(&self, root: &Field<N>) -> Result<bool> {
+    pub fn contains_commitments_root(&self, root: &CommitmentsRoot<N>) -> Result<bool> {
         self.ensure_commitments_ready()?;
         self.storage.reverse_commitments_root_map().contains_key_confirmed(root)
     }
 
     /// Returns the record commitments root after the block at `height`, if that root is an anchor.
-    pub fn get_commitments_root(&self, height: u32) -> Result<Option<Field<N>>> {
+    pub fn get_commitments_root(&self, height: u32) -> Result<Option<CommitmentsRoot<N>>> {
         self.ensure_commitments_ready()?;
         Ok(self.storage.commitments_root_map().get_confirmed(&height)?.map(|root| *root))
     }
 
     /// Returns the first block height after which the anchor `root` is the record commitments root.
-    pub fn find_block_height_from_commitments_root(&self, root: &Field<N>) -> Result<Option<u32>> {
+    pub fn find_block_height_from_commitments_root(&self, root: &CommitmentsRoot<N>) -> Result<Option<u32>> {
         self.ensure_commitments_ready()?;
         Ok(self.storage.reverse_commitments_root_map().get_confirmed(root)?.map(|height| *height))
     }
@@ -2298,13 +2367,17 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     /// only. Fails if the root is not an anchor, or if a commitment is in no block.
     ///
     /// Accepts at most [`Self::MAX_COMMITMENT_PATHS`] commitments.
-    pub fn get_commitment_paths(&self, commitments: &[Field<N>]) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
+    ///
+    /// A failure that the state of the tree or the request causes is a [`CommitmentsTreeError`].
+    pub fn get_commitment_paths(
+        &self,
+        commitments: &[Field<N>],
+    ) -> Result<(CommitmentsRoot<N>, Vec<CommitmentsPath<N>>)> {
         if commitments.len() > Self::MAX_COMMITMENT_PATHS {
-            bail!(
-                "Too many commitments provided: expected at most {}, got {}",
-                Self::MAX_COMMITMENT_PATHS,
-                commitments.len()
-            );
+            bail!(CommitmentsTreeError::<N>::TooManyCommitments {
+                max: Self::MAX_COMMITMENT_PATHS,
+                found: commitments.len()
+            });
         }
         let (leaf_indexes, removal_epoch) = self.find_commitment_leaf_indexes(commitments)?;
         self.prove_commitment_paths(commitments, &leaf_indexes, removal_epoch)
@@ -2312,11 +2385,11 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 
     /// Returns the leaf index of each of `commitments`, `None` for one that no block holds, and
     /// `Trees::removal_epoch` from before the first read. Holds no lock during the reads.
-    /// Fails while the record commitments tree is behind.
+    /// Fails with [`CommitmentsTreeError::Behind`] while the record commitments tree is behind.
     fn find_commitment_leaf_indexes(&self, commitments: &[Field<N>]) -> Result<(Vec<Option<u64>>, u64)> {
         let removal_epoch = {
             let trees = self.trees.read();
-            ensure!(trees.commitments.is_some(), "{COMMITMENTS_TREE_BEHIND}");
+            ensure!(trees.commitments.is_some(), CommitmentsTreeError::<N>::Behind);
             trees.removal_epoch
         };
         let leaf_indexes = commitments
@@ -2337,18 +2410,13 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         commitments: &[Field<N>],
         leaf_indexes: &[Option<u64>],
         removal_epoch: u64,
-    ) -> Result<(Field<N>, Vec<CommitmentsPath<N>>)> {
+    ) -> Result<(CommitmentsRoot<N>, Vec<CommitmentsPath<N>>)> {
         let trees = self.trees.read();
-        let Some(tree) = &trees.commitments else { bail!("{COMMITMENTS_TREE_BEHIND}") };
-        let root = *tree.root();
+        let Some(tree) = &trees.commitments else { bail!(CommitmentsTreeError::<N>::Behind) };
+        let root = CommitmentsRoot::from(*tree.root());
         // Not `contains_commitments_root`: it takes the read lock again, which can deadlock behind a writer.
         if !self.storage.reverse_commitments_root_map().contains_key_confirmed(&root)? {
-            match self.commitments_anchor_height {
-                Some(height) => {
-                    bail!("The record commitments root '{root}' is not an anchor: roots are from block {height} on")
-                }
-                None => bail!("The record commitments root '{root}' is not an anchor: no root is yet"),
-            }
+            bail!(CommitmentsTreeError::RootNotAnchor { root, anchor_height: self.commitments_anchor_height });
         }
         let removed = trees.removal_epoch != removal_epoch;
         let paths = commitments
@@ -2360,7 +2428,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
                     _ => commitments_tree::find_commitment_leaf_index(&self.storage, commitment)?,
                 };
                 let Some(leaf_index) = leaf_index else {
-                    bail!("Commitment '{commitment}' does not exist");
+                    bail!(CommitmentsTreeError::CommitmentNotFound { commitment: *commitment });
                 };
                 tree.prove(usize::try_from(leaf_index)?, &commitment.to_bits_le())
             })
@@ -2370,15 +2438,15 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 
     /// Returns the record commitments root after a block at `height` with `transactions`, without
     /// changing the tree. Fails unless `height` is the next height.
-    pub fn commitments_root_after(&self, height: u32, transactions: &Transactions<N>) -> Result<Field<N>> {
+    pub fn commitments_root_after(&self, height: u32, transactions: &Transactions<N>) -> Result<CommitmentsRoot<N>> {
         let trees = self.trees.read();
         ensure!(
             u64::from(height) == u64::try_from(trees.block.number_of_leaves())?,
             "Cannot compute the record commitments root of block {height}: it is not the next block"
         );
-        let Some(tree) = &trees.commitments else { bail!("{COMMITMENTS_TREE_BEHIND}") };
-        let leaves = transactions.commitments().map(|commitment| commitment.to_bits_le()).collect::<Vec<_>>();
-        in_trees_pool(|| tree.append_root(&leaves))
+        let Some(tree) = &trees.commitments else { bail!(CommitmentsTreeError::<N>::Behind) };
+        let leaves = commitment_leaves(transactions);
+        in_trees_pool(|| tree.append_root(&leaves)).map(CommitmentsRoot::from)
     }
 }
 

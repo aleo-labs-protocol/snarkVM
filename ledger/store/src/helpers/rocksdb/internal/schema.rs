@@ -44,9 +44,10 @@ pub enum StorageVersion {
     /// write history ranges into the block metadata map.
     V2 = 2,
     /// The fee map may hold a fee that a signature authorizes, and the transaction maps may hold a
-    /// signed execution. A database is stamped `V3` before it stores the first of either. Older
-    /// builds read the authorization of a fee as an optional proof, and would fail on a signature.
-    /// They do not know the type of a signed execution.
+    /// built-in transaction or a signed execution. A database is stamped `V3` before it stores the
+    /// first of any of them. Older builds read the authorization of a fee as an optional proof, and
+    /// would fail on a signature. They do not know the type of a built-in transaction or of a
+    /// signed execution.
     V3 = 3,
 }
 
@@ -298,6 +299,39 @@ mod tests {
         assert_eq!(version(), 3u32.to_le_bytes());
         assert_eq!(fee_store.get_fee(&proof_id).unwrap(), Some(proof_fee));
         assert_eq!(fee_store.get_fee(&signed_id).unwrap(), Some(signed_fee));
+    }
+
+    /// Ensures a transaction store is stamped `V3` when it first stores a built-in transaction.
+    #[test]
+    fn test_a_builtin_stamps_v3() {
+        use crate::{
+            TransactionStore,
+            TransitionStore,
+            helpers::rocksdb::{TransactionDB, TransitionDB},
+        };
+        type CurrentNetwork = console::network::MainnetV0;
+        const ID: u16 = <CurrentNetwork as console::network::Network>::ID;
+
+        let rng = &mut console::prelude::TestRng::default();
+        let storage = StorageMode::new_test(Some(std::sync::Arc::new(tempfile::tempdir().unwrap())));
+        let open = || {
+            let transition_store = TransitionStore::<CurrentNetwork, TransitionDB<_>>::open(storage.clone()).unwrap();
+            TransactionStore::<_, TransactionDB<_>>::open(transition_store).unwrap()
+        };
+        let version = || raw_version(&RocksDB::open(ID, storage.clone()).unwrap(), ID);
+
+        let transaction_store = open();
+        assert_eq!(version(), 0u32.to_le_bytes());
+
+        let builtin = snarkvm_ledger_test_helpers::sample_builtin_transaction(rng);
+        transaction_store.insert(&builtin).unwrap();
+        assert_eq!(version(), 3u32.to_le_bytes());
+        drop(transaction_store);
+
+        // The stamped store opens again, and holds the built-in transaction.
+        let transaction_store = open();
+        assert_eq!(version(), 3u32.to_le_bytes());
+        assert_eq!(transaction_store.get_transaction(&builtin.id()).unwrap(), Some(builtin));
     }
 
     /// Ensures a transaction store is stamped `V3` when it first stores a signed execution.

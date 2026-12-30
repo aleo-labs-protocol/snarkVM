@@ -49,7 +49,7 @@ pub struct Header<N: Network> {
     /// The subdag Merkle root of the authority.
     subdag_root: Field<N>,
     /// The root of the record commitments tree after this block, if the header commits to it.
-    commitments_root: Option<Field<N>>,
+    commitments_root: Option<CommitmentsRoot<N>>,
     /// The metadata of the block.
     metadata: Metadata<N>,
 }
@@ -63,7 +63,7 @@ impl<N: Network> Header<N> {
         ratifications_root: Field<N>,
         solutions_root: Field<N>,
         subdag_root: Field<N>,
-        commitments_root: Option<Field<N>>,
+        commitments_root: Option<CommitmentsRoot<N>>,
         metadata: Metadata<N>,
     ) -> Result<Self> {
         // Construct a new block header.
@@ -92,7 +92,7 @@ impl<N: Network> Header<N> {
     /// Returns `Ok(())` if the block header is well-formed, and error describing (one of) the problem(s) in the block header.
     pub fn check_validity(&self) -> Result<()> {
         // A zero commitments root would give the header the same header root as a header without one.
-        ensure!(self.commitments_root != Some(Field::zero()), "Commitments root cannot be zero");
+        ensure!(self.commitments_root != Some(CommitmentsRoot::from(Field::zero())), "Commitments root cannot be zero");
 
         if self.height() == 0u32 {
             if !self.is_genesis()? {
@@ -142,7 +142,7 @@ impl<N: Network> Header<N> {
     }
 
     /// Returns the record commitments root in the block header, if it has one.
-    pub const fn commitments_root(&self) -> Option<Field<N>> {
+    pub const fn commitments_root(&self) -> Option<CommitmentsRoot<N>> {
         self.commitments_root
     }
 
@@ -243,7 +243,7 @@ pub mod test_helpers {
     /// Returns `header` with its commitments root set to `commitments_root`.
     pub(crate) fn with_commitments_root<N: Network>(
         header: &Header<N>,
-        commitments_root: Option<Field<N>>,
+        commitments_root: Option<CommitmentsRoot<N>>,
     ) -> Result<Header<N>> {
         Header::from(
             header.previous_state_root(),
@@ -260,6 +260,6 @@ pub mod test_helpers {
     /// Samples a version 2 header: the pinned version 1 header with a random commitments root.
     pub(crate) fn sample_block_header_v2(rng: &mut TestRng) -> Header<CurrentNetwork> {
         // A random root is zero with negligible probability, so `unwrap` does not panic.
-        with_commitments_root(&pinned_v1_header(), Some(Field::rand(rng))).unwrap()
+        with_commitments_root(&pinned_v1_header(), Some(CommitmentsRoot::rand(rng))).unwrap()
     }
 }

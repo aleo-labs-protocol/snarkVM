@@ -87,9 +87,9 @@ pub struct BlockDB<N: Network> {
     /// The commitment count map.
     commitment_count_map: DataMap<u32, u64>,
     /// The commitments root map.
-    commitments_root_map: DataMap<u32, Field<N>>,
+    commitments_root_map: DataMap<u32, CommitmentsRoot<N>>,
     /// The reverse commitments root map.
-    reverse_commitments_root_map: DataMap<Field<N>, u32>,
+    reverse_commitments_root_map: DataMap<CommitmentsRoot<N>, u32>,
     /// The reverse commitment leaf map.
     reverse_commitment_leaf_map: DataMap<Field<N>, u64>,
     /// The transaction store.
@@ -120,8 +120,8 @@ impl<N: Network> BlockStorage<N> for BlockDB<N> {
     type BlockMetadataMap = DataMap<BlockMetadataKey, Vec<u8>>;
     type CommitmentLeafMap = DataMap<u64, Field<N>>;
     type CommitmentCountMap = DataMap<u32, u64>;
-    type CommitmentsRootMap = DataMap<u32, Field<N>>;
-    type ReverseCommitmentsRootMap = DataMap<Field<N>, u32>;
+    type CommitmentsRootMap = DataMap<u32, CommitmentsRoot<N>>;
+    type ReverseCommitmentsRootMap = DataMap<CommitmentsRoot<N>, u32>;
     type ReverseCommitmentLeafMap = DataMap<Field<N>, u64>;
     type TransactionStorage = TransactionDB<N>;
     type TransitionStorage = TransitionDB<N>;
@@ -288,6 +288,10 @@ impl<N: Network> BlockStorage<N> for BlockDB<N> {
         self.block_metadata_map
             .add_to_write_batch(&mut batch, write.watermark.map(|value| (BlockMetadataKey::CommitmentsTree, value)))?;
         self.commitment_leaf_map.write_outside_batch(batch)
+    }
+
+    fn keeps_commitments_tree_cache(&self) -> bool {
+        true
     }
 
     fn background_error_count(&self) -> u64 {

@@ -55,7 +55,7 @@ pub struct Trace<N: Network> {
     inclusion_assignments: OnceLock<Vec<InclusionAssignmentWrapper<N>>>,
     /// A tracker for the translation assignments, each paired with its translation index.
     translation_assignments: OnceLock<Vec<(ProvingKey<N>, Vec<(TranslationAssignment<N>, u16)>)>>,
-    /// A tracker for the global state root.
+    /// The global state root for V0 and V1, or the record commitments root for V2.
     global_state_root: OnceLock<N::StateRoot>,
 }
 
@@ -168,22 +168,39 @@ impl<N: Network> Trace<N> {
 }
 
 impl<N: Network> Trace<N> {
-    /// Returns the inclusion assignments, translation assignments, and global state root for the current transition(s).
+    /// Prepares the inclusion assignments, translation assignments, and root for the current transition(s), for the
+    /// block after the latest block of `query`.
+    ///
+    /// [`InclusionVersion::is_v2_for_next_block`] selects the inclusion version. V2 proves against the record
+    /// commitments root of `query`, which takes the place of the global state root. V0 and V1 prove against the
+    /// global state root of `query`.
     pub fn prepare(&mut self, query: &dyn QueryTrait<N>) -> Result<()> {
         // Compute the inclusion and translation assignments.
-        let (inclusion_assignments, global_state_root) = self.inclusion_tasks.prepare(&self.transitions, query)?;
+        let current_block_height = query.current_block_height()?;
+        let (inclusion_assignments, root) = match InclusionVersion::is_v2_for_next_block::<N>(current_block_height)? {
+            true => self.inclusion_tasks.prepare_v2(&self.transitions, query)?,
+            false => self.inclusion_tasks.prepare(&self.transitions, query, current_block_height)?,
+        };
         let translation_assignments = self.translation_tasks.prepare(&self.transitions, &self.call_graph)?;
-        self.set_prepared(inclusion_assignments, translation_assignments, global_state_root)
+        self.set_prepared(inclusion_assignments, translation_assignments, root)
     }
 
-    /// Returns the inclusion assignments, translation assignments, and global state root for the current transition(s).
+    /// Prepares the inclusion assignments, translation assignments, and root for the current transition(s), for the
+    /// block after the latest block of `query`.
+    ///
+    /// [`InclusionVersion::is_v2_for_next_block`] selects the inclusion version. V2 proves against the record
+    /// commitments root of `query`, which takes the place of the global state root. V0 and V1 prove against the
+    /// global state root of `query`.
     #[cfg(feature = "async")]
     pub async fn prepare_async(&mut self, query: &dyn QueryTrait<N>) -> Result<()> {
         // Compute the inclusion and translation assignments.
-        let (inclusion_assignments, global_state_root) =
-            self.inclusion_tasks.prepare_async(&self.transitions, query).await?;
+        let current_block_height = query.current_block_height_async().await?;
+        let (inclusion_assignments, root) = match InclusionVersion::is_v2_for_next_block::<N>(current_block_height)? {
+            true => self.inclusion_tasks.prepare_v2_async(&self.transitions, query).await?,
+            false => self.inclusion_tasks.prepare_async(&self.transitions, query, current_block_height).await?,
+        };
         let translation_assignments = self.translation_tasks.prepare_async(&self.transitions, &self.call_graph).await?;
-        self.set_prepared(inclusion_assignments, translation_assignments, global_state_root)
+        self.set_prepared(inclusion_assignments, translation_assignments, root)
     }
 
     /// Prepares the inclusion V2 assignments, translation assignments, and record commitments root for the current
@@ -330,10 +347,9 @@ impl<N: Network> Trace<N> {
         )
     }
 
-    /// Checks the proof for the execution.
-    /// Note: This does *not* check that the global state root exists in the ledger.
-    /// With `InclusionVersion::V2` the root is the record commitments root. The caller must then look for it among the
-    /// record commitments roots of the ledger only, and not among its state roots.
+    /// Checks the execution proof. The caller must check the execution root against the ledger.
+    /// Under V2, an execution with record inputs requires a record commitments anchor.
+    /// An execution without record inputs can also use a known global state root.
     pub fn verify_execution_proof(
         locator: &str,
         varuna_version: VarunaVersion,
@@ -367,10 +383,8 @@ impl<N: Network> Trace<N> {
         }
     }
 
-    /// Checks the proof for the fee.
-    /// Note: This does *not* check that the global state root exists in the ledger.
-    /// With `InclusionVersion::V2` the root is the record commitments root. The caller must then look for it among the
-    /// record commitments roots of the ledger only, and not among its state roots.
+    /// Checks the fee proof. The caller must check the fee root against the ledger independently of the execution.
+    /// Under V2, a private fee requires a record commitments anchor. A public fee can also use a known state root.
     pub fn verify_fee_proof(
         varuna_version: VarunaVersion,
         inclusion_version: InclusionVersion,
@@ -418,9 +432,7 @@ impl<N: Network> Trace<N> {
         global_state_root: N::StateRoot,
         rng: &mut R,
     ) -> Result<(N::StateRoot, Proof<N>)> {
-        // Ensure the global state root is not zero.
-        // Note: To protect user privacy, even when there are *no* inclusion assignments,
-        // the user must provide a real global state root (which is checked in consensus).
+        // Consensus requires a known root even when there are no inclusion assignments.
         if global_state_root == N::StateRoot::default() {
             bail!("Inclusion expected the global state root in the execution to *not* be zero")
         }
@@ -515,10 +527,7 @@ impl<N: Network> Trace<N> {
         Ok((global_state_root, proof))
     }
 
-    /// Checks the proof for the given inputs.
-    /// Note: This does *not* check that the global state root exists in the ledger.
-    /// With `InclusionVersion::V2` the root is the record commitments root. The caller must then look for it among the
-    /// record commitments roots of the ledger only, and not among its state roots.
+    /// Checks the proof for the given inputs. The caller must check root membership in the ledger separately.
     fn verify_batch<'a>(
         locator: &str,
         varuna_version: VarunaVersion,

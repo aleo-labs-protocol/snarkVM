@@ -119,7 +119,8 @@ mod tests {
         let rng = &mut TestRng::default();
 
         let header_v1 = crate::header::test_helpers::pinned_v1_header();
-        let header_v2 = crate::header::test_helpers::with_commitments_root(&header_v1, Some(Field::rand(rng)))?;
+        let header_v2 =
+            crate::header::test_helpers::with_commitments_root(&header_v1, Some(CommitmentsRoot::rand(rng)))?;
 
         // A version 1 header has exactly the seven keys of a header without a commitments root.
         let json_v1 = serde_json::to_value(header_v1)?;
@@ -147,11 +148,38 @@ mod tests {
         assert_eq!(header_v1, serde_json::from_value(json.clone())?);
 
         // A zero commitments root is rejected, and the same header with a non-zero root is accepted.
-        json["commitments_root"] = serde_json::to_value(Field::<console::network::MainnetV0>::zero())?;
+        json["commitments_root"] =
+            serde_json::to_value(CommitmentsRoot::<console::network::MainnetV0>::from(Field::zero()))?;
         let error = serde_json::from_value::<Header<console::network::MainnetV0>>(json.clone()).unwrap_err();
         assert!(error.to_string().contains("Invalid block header"), "{error}");
         json["commitments_root"] = json_v2["commitments_root"].clone();
         assert_eq!(header_v2, serde_json::from_value(json)?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_serde_json_commitments_root_prefix() -> Result<()> {
+        type CurrentNetwork = console::network::MainnetV0;
+
+        let rng = &mut TestRng::default();
+
+        let header = crate::header::test_helpers::sample_block_header_v2(rng);
+        let commitments_root = header.commitments_root().unwrap();
+
+        // The commitments root is a `cr1` string, which parses back.
+        let json = serde_json::to_value(header)?;
+        let string = json["commitments_root"].as_str().unwrap();
+        assert!(string.starts_with("cr1"), "{string}");
+        assert_eq!(string, commitments_root.to_string());
+        assert_eq!(header, serde_json::from_value(json.clone())?);
+
+        // The same field as a field literal, or with the prefix of a state root, is rejected.
+        let state_root = <CurrentNetwork as Network>::StateRoot::from(*commitments_root);
+        for other in [(*commitments_root).to_string(), state_root.to_string()] {
+            let mut json = json.clone();
+            json["commitments_root"] = serde_json::Value::String(other);
+            assert!(serde_json::from_value::<Header<CurrentNetwork>>(json).is_err());
+        }
         Ok(())
     }
 }

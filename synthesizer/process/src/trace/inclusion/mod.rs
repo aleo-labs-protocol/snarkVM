@@ -72,6 +72,17 @@ pub enum InclusionVersion {
     },
 }
 
+impl InclusionVersion {
+    /// Returns `true` if a transaction for the block after the block at `latest_block_height` proves inclusion with
+    /// V2, against a record commitments root: if that next block is at `ConsensusVersion::V25` or later.
+    ///
+    /// The transactions of the first `V25` block prove against the root after the block below it. V0 and V1 follow
+    /// the consensus version of the latest block itself.
+    pub fn is_v2_for_next_block<N: Network>(latest_block_height: u32) -> Result<bool> {
+        Ok(N::CONSENSUS_VERSION(latest_block_height.saturating_add(1))? >= ConsensusVersion::V25)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum InclusionAssignmentWrapper<N: Network> {
     V0(InclusionV0Assignment<N>),
@@ -326,36 +337,34 @@ impl<N: Network> Inclusion<N> {
             // Iterate through the inputs.
             let mut local_commitments_root = None;
             let mut upgrade_check = None;
-            for input in transition.inputs() {
-                // Filter the inputs for records.
-                if let Some(serial_number) = input.serial_number() {
-                    // Compute the local commitments root once for the transition.
-                    let local_commitments_root = match local_commitments_root {
-                        Some(root) => root,
-                        None => *local_commitments_root.insert(local_commitments_tree.root()?),
-                    };
-                    // Determine the `is_record_leaf_index_reached` flag and the threshold once for the transition.
-                    // This should be consistent with `Inclusion::prepare_v2`.
-                    let (is_record_leaf_index_reached, upgrade_leaf_index) = match upgrade_check {
-                        Some(check) => check,
-                        None => *upgrade_check.insert(Self::upgrade_check_v2(transition, || {
-                            upgrade_leaf_index.ok_or_else(|| {
-                                anyhow!(
-                                    "Inclusion V2 needs the upgrade leaf index to verify a record spent by credits.aleo"
-                                )
-                            })
-                        })?),
-                    };
-                    // Add the public inputs to the batch verifier inputs.
-                    batch_verifier_inputs.push(vec![
-                        N::Field::one(),
-                        **commitments_root,
-                        *local_commitments_root,
-                        **serial_number,
-                        *Field::<N>::from_bits_le(&[is_record_leaf_index_reached])?,
-                        *Field::<N>::from_u32(upgrade_leaf_index),
-                    ]);
-                }
+            // Each record input has one proof input. `Transition::serial_numbers` defines the record inputs.
+            for serial_number in transition.serial_numbers() {
+                // Compute the local commitments root once for the transition.
+                let local_commitments_root = match local_commitments_root {
+                    Some(root) => root,
+                    None => *local_commitments_root.insert(local_commitments_tree.root()?),
+                };
+                // Determine the `is_record_leaf_index_reached` flag and the threshold once for the transition.
+                // This should be consistent with `Inclusion::prepare_v2`.
+                let (is_record_leaf_index_reached, upgrade_leaf_index) = match upgrade_check {
+                    Some(check) => check,
+                    None => *upgrade_check.insert(Self::upgrade_check_v2(transition, || {
+                        upgrade_leaf_index.ok_or_else(|| {
+                            anyhow!(
+                                "Inclusion V2 needs the upgrade leaf index to verify a record spent by credits.aleo"
+                            )
+                        })
+                    })?),
+                };
+                // Add the public inputs to the batch verifier inputs.
+                batch_verifier_inputs.push(vec![
+                    N::Field::one(),
+                    **commitments_root,
+                    *local_commitments_root,
+                    **serial_number,
+                    *Field::<N>::from_bits_le(&[is_record_leaf_index_reached])?,
+                    *Field::<N>::from_u32(upgrade_leaf_index),
+                ]);
             }
 
             // Append the record outputs of the transition to the local commitments tree.
@@ -1953,7 +1962,7 @@ mod tests {
         inclusion.insert_transition(&[InputID::Public(Field::rand(rng))], &transition)?;
         let query = |root: Field<CurrentNetwork>| {
             snarkvm_ledger_query::StaticQuery::<CurrentNetwork>::new(0, Default::default(), HashMap::new())
-                .with_commitments(root, HashMap::new(), 0)
+                .with_commitments(root.into(), HashMap::new(), 0)
         };
         assert!(inclusion.prepare_v2(std::slice::from_ref(&transition), &query(Field::rand(rng))).is_ok());
         let error = inclusion.prepare_v2(&[transition], &query(Field::zero())).unwrap_err();
@@ -2109,8 +2118,8 @@ mod tests {
         fn get_commitment_paths(
             &self,
             _: &[Field<CurrentNetwork>],
-        ) -> Result<(Field<CurrentNetwork>, Vec<CommitmentsPath<CurrentNetwork>>)> {
-            Ok((self.root, vec![self.path.clone(); self.num_paths]))
+        ) -> Result<(CommitmentsRoot<CurrentNetwork>, Vec<CommitmentsPath<CurrentNetwork>>)> {
+            Ok((self.root.into(), vec![self.path.clone(); self.num_paths]))
         }
     }
 

@@ -54,15 +54,21 @@
 //!   changes nothing in the maps.
 //! - *Ready* (`Some`): the maps reach the latest block and are checked, and the tree in memory matches
 //!   them. An insert appends the block to the tree and writes its entries and the watermark in the
-//!   block's batch; a removal removes them in the same way.
+//!   block's batch; a removal removes them in the same way. An insert fails, and changes nothing, if the
+//!   block's header has a commitments root other than the tree's root after the block.
 //!
-//! The open reads the watermark and the ends of the maps, but no block. It enters *ready* if the
-//! watermark is at the latest block, matches it and the anchor height, and is checked, and the tree
-//! rebuilt from the leaf map matches its stored root; a store without blocks or entries is *ready* too.
-//! Otherwise it enters *behind*. If the watermark does not match, or the tree fails to rebuild, the open
-//! first removes the watermark, so that the steps clear the maps and build them again. A secondary
-//! instance writes nothing, and its steps fail: it is *ready* only if it opens over checked maps that
-//! reach the latest block.
+//! A header without a commitments root is not checked, in either state: the store does not decide which
+//! heights have one. While the tree is *behind*, a header's commitments root is not checked either.
+//!
+//! The open reads the watermark, the ends of the maps and the latest header, but no block. It enters
+//! *ready* if the watermark is at the latest block, matches it and the anchor height, and is checked, and
+//! the tree, loaded from the cache file or rebuilt from the leaf map, matches its stored root and the
+//! commitments root in the latest header, if that header has one; a store without blocks or entries is
+//! *ready* too. Otherwise it enters *behind*. If the watermark does not match, or the tree fails to
+//! rebuild or to match, the open first removes the watermark, so that the steps clear the maps and build
+//! them again. A failed read of the latest header says nothing about the maps: the open then fails, and
+//! writes nothing. A secondary instance writes nothing, and its steps fail: it is *ready* only if it
+//! opens over checked maps that reach the latest block.
 //!
 //! A stored watermark that does not parse, of another length, as one without the byte of the mark, or
 //! with a mark that is neither 0 nor 1, says nothing about the maps. It is no error of the open: the open removes it as a watermark that
@@ -85,7 +91,10 @@
 //! their entries and the new watermark. When the step's tree first reaches the latest block, the step
 //! checks its leaf count against the record commitments in the store, and marks its tree checked, in
 //! memory. A checked tree stays checked while later chunks extend it, and loses the mark when it is
-//! rebuilt or rolled back. A step installs a checked tree that is at the latest block.
+//! rebuilt or rolled back. A step installs a checked tree that is at the latest block, unless that
+//! block's header has a commitments root other than the tree's root: the step then fails as after a
+//! failed size check. The headers of the blocks below, stored while the tree was *behind*, are not
+//! compared.
 //!
 //! # The checked mark
 //!
@@ -100,14 +109,77 @@
 //!   watermark;
 //! - the open of a store that can write removes the mark of a checked watermark below the latest block:
 //!   the blocks above it were stored without their entries;
-//! - a failed size check, a watermark that does not match or does not parse, and a tree that fails to
-//!   rebuild remove the watermark, and a clear writes none.
+//! - a failed size check, a watermark that does not match or does not parse, a tree that fails to
+//!   rebuild, and a latest header with another commitments root remove the watermark, and a clear writes
+//!   none.
 //!
 //! So, in a store that can write, the watermark of a *ready* tree is checked, and the watermark of a
 //! tree that is *behind* is not: a removal leaves a checked watermark only on a *ready* tree. A store
 //! that closes after the steps' last chunk and before they install their tree opens *behind*: its next
 //! step rebuilds its tree from the leaf map, runs the size check, and installs the tree, without clearing
 //! the maps.
+//!
+//! # The cache file
+//!
+//! A rebuild from the leaf map hashes every leaf and node of the tree again. To save that at the next
+//! open, [`BlockStore::cache_commitments_tree`] writes a *ready* tree to the file `commitments_tree` in
+//! the ledger directory, beside the block tree's cache file and independent of it. No other call writes
+//! the file: [`BlockStore::cache_block_tree`], which a running node calls for a checkpoint or a backup,
+//! writes the block tree's file alone. A ledger calls both when it is dropped, and a failure of one does
+//! not stop the other. Only a store over RocksDB storage, built with the `rocks` feature, keeps the
+//! file. A store over other storage, and a secondary instance, neither read, write nor remove it. The
+//! file holds, in this order:
+//! - the prefix `aleo.commitments_tree.01`, which names the format;
+//! - the watermark the tree was at: the little-endian height, the byte form of the block hash, and the
+//!   little-endian number of leaves;
+//! - the tree's nodes, as the `bincode` form of its `MerkleTreeState`;
+//! - the checksum of everything between the prefix and itself: its BLAKE2b digest of 32 bytes,
+//!   personalized for this file.
+//!
+//! The file is never trusted. The open that makes the tree *ready* loads the tree from the file instead of
+//! the leaf map only if all of these hold, and rebuilds it from the leaf map if any does not:
+//! - the prefix matches;
+//! - the watermark in the file is the stored watermark: the same height, block hash and number of leaves;
+//! - the file has the length of a file for that number of leaves;
+//! - the tree's nodes decode, and the checksum matches;
+//! - the nodes are a tree of the stored number of leaves whose root follows from its top node;
+//! - the tree's root is the root stored for the watermark's height, if that height has one, and the
+//!   commitments root in the latest header, if that header has one;
+//! - for the last leaf and 16 more, evenly spaced from the first, the leaf map's commitment is the tree's
+//!   leaf, and the tree's path for it leads to the tree's root.
+//!
+//! These checks do not hash the tree again, so they do not prove that every node matches the leaf map.
+//! Below the anchor height no root is stored, and a file with a valid checksum and the stored watermark
+//! whose tree differs from the leaf map only in leaves outside the sample passes them. The checksum has no
+//! key, so it finds a file that was damaged or cut short, and not one that was written with other content.
+//! For the same reason, a load from the file does not find a leaf of the leaf map outside the sample that
+//! changed since the tree was built, with or without a stored root. A rebuild finds it where a root is
+//! stored, and the tree goes from file to file for as long as the store stops with a write of the file.
+//!
+//! A store writes the file only while its trees hold the stored blocks up to the stored watermark, and no
+//! others: the tip of its block tree is at the watermark's height, with the leaf of the watermark's block,
+//! the root of its block tree is the state root that storage holds for that height, and its tree has the
+//! watermark's number of leaves. The state root covers every block of the block tree. The tip leaf alone
+//! does not: an insert does not compare the previous hash of its block, so, while a batch is open, the
+//! trees can hold another block below a tip that matches. The file then holds the tree that the store's
+//! inserts and removals built for exactly the stored blocks up to the watermark. That is the tree of the
+//! leaf map, unless the tree in memory and the maps differed before the write: the writer does not compare
+//! them.
+//!
+//! A file that fails a check is no error of the open. An open that reaches the record commitments tree
+//! removes the file, whether it loaded the tree from it or not: a store that stops without writing a file
+//! then has none at its next open. An open that fails earlier leaves the file in place: if the storage
+//! does not open, if the block tree ends above the stored blocks, or if the pruning of authorities fails.
+//! A file that is left is loaded only by an open whose stored watermark is the file's, as any file is.
+//!
+//! The file is written without the trees' lock, and in place: a write that is interrupted leaves a file
+//! that fails the checks. The open reads the file once, through the checksum, into the tree's nodes, so
+//! it holds no second copy of the file. It compares the watermark and the length before it reads the
+//! nodes, so a file from another state of the store, or of another length, costs one read.
+//!
+//! A tree without leaves is neither written nor loaded: its rebuild hashes nothing, and a file for it
+//! has no leaf to check against the leaf map. The tree the steps build while the tree is *behind* is not
+//! cached.
 //!
 //! # Locks
 //!
@@ -137,8 +209,11 @@
 
 use super::*;
 
+#[cfg(feature = "rocks")]
+use console::network::MerkleTreeState;
 use console::program::COMMITMENTS_DEPTH;
-use std::{collections::HashSet, time::Instant};
+
+use std::{collections::HashSet, path::Path, time::Instant};
 use tracing::warn;
 
 /// The number of leaves read from the leaf map per append when a tree is rebuilt from it.
@@ -152,16 +227,98 @@ const COMMITMENTS_OPEN_LOAD_CHUNK_LEAVES: u64 = if cfg!(test) { 8 } else { COMMI
 /// chunk, so a clear takes several steps.
 const COMMITMENTS_CLEAR_CHUNK: usize = if cfg!(test) { 7 } else { 100_000 };
 
+/// The prefix of the cache file of the record commitments tree, which names its format. A file with
+/// another prefix is not loaded, so the trailing digits change whenever the format does.
+#[cfg(feature = "rocks")]
+const COMMITMENTS_TREE_CACHE_PREFIX: &[u8; 24] = b"aleo.commitments_tree.01";
+
+/// The personalization of the checksum of the cache file, which no other use of the hash shares.
+#[cfg(feature = "rocks")]
+const COMMITMENTS_TREE_CACHE_PERSONAL: &[u8; 16] = b"commitments_tree";
+
+/// The number of leaves, besides the last, at which a tree loaded from the cache file is checked against
+/// the leaf map.
+#[cfg(feature = "rocks")]
+const COMMITMENTS_CACHE_SAMPLED_LEAVES: u64 = 16;
+
+/// The size of the buffer through which the cache file is written and read. Unit tests use a small
+/// buffer, so the checksum of a small tree covers several writes and reads.
+#[cfg(feature = "rocks")]
+const COMMITMENTS_CACHE_BUFFER: usize = if cfg!(test) { 96 } else { 1 << 20 };
+
+#[cfg(test)]
+thread_local! {
+    /// The number of trees this thread loaded from the cache file, and the number it rebuilt from the
+    /// leaf map.
+    static COMMITMENTS_TREE_LOADS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// The error of a read of the record commitments tree or its maps while the tree is behind.
-pub(super) const COMMITMENTS_TREE_BEHIND: &str =
+const COMMITMENTS_TREE_BEHIND: &str =
     "The record commitments tree is still being built: its maps do not reach the latest block yet";
+
+/// The cause of a failed read of the record commitments tree. The read returns it as its `anyhow::Error`,
+/// from which `downcast_ref` returns it, also under added context. A read that fails for another reason,
+/// such as a failed read of the storage, returns an error of another type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommitmentsTreeError<N: Network> {
+    /// The tree is behind: its maps do not reach the latest block yet. The read succeeds once the tree is
+    /// ready.
+    Behind,
+    /// The current root of the tree, `root`, is not an anchor. The roots from the block at `anchor_height` on
+    /// are anchors, and no root is one if that height is `None`.
+    RootNotAnchor { root: CommitmentsRoot<N>, anchor_height: Option<u32> },
+    /// No block holds `commitment`.
+    CommitmentNotFound { commitment: Field<N> },
+    /// The request has `found` commitments, more than `max`.
+    TooManyCommitments { max: usize, found: usize },
+    /// The store holds no block at `height`, the inclusion upgrade height, so it has no count of the record
+    /// commitments up to that block.
+    NoBlockAtUpgradeHeight { height: u32 },
+}
+
+impl<N: Network> Display for CommitmentsTreeError<N> {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        match self {
+            Self::Behind => write!(f, "{COMMITMENTS_TREE_BEHIND}"),
+            Self::RootNotAnchor { root, anchor_height: Some(height) } => {
+                write!(f, "The record commitments root '{root}' is not an anchor: roots are from block {height} on")
+            }
+            Self::RootNotAnchor { root, anchor_height: None } => {
+                write!(f, "The record commitments root '{root}' is not an anchor: no root is yet")
+            }
+            Self::CommitmentNotFound { commitment } => write!(f, "Commitment '{commitment}' does not exist"),
+            Self::TooManyCommitments { max, found } => {
+                write!(f, "Too many commitments provided: expected at most {max}, got {found}")
+            }
+            Self::NoBlockAtUpgradeHeight { height } => write!(
+                f,
+                "The block store holds no record commitment count for block {height}, the inclusion upgrade height"
+            ),
+        }
+    }
+}
+
+impl<N: Network> std::error::Error for CommitmentsTreeError<N> {}
 
 /// Returns the first height whose record commitments root is an anchor, or `None` if no root is an anchor.
 ///
-/// No consensus version selects inclusion V2, so no root is an anchor and this returns `None`. The tree,
-/// the leaf map and the count map are kept regardless; only the root maps stay empty.
+/// It is the height below `ConsensusVersion::V25`, whose blocks are the first with the root in their
+/// header: a transaction of the first such block proves against the root after the block below. Without
+/// an anchor height, the tree, the leaf map and the count map are kept regardless; only the root maps stay
+/// empty.
 pub fn commitments_anchor_height<N: Network>() -> Result<Option<u32>> {
-    Ok(None)
+    Ok(anchor_height_below(N::CONSENSUS_HEIGHT(ConsensusVersion::V25)?))
+}
+
+/// Returns the anchor height for a consensus version that starts at `height`: the height below it, `None`
+/// if the version is unscheduled, at `u32::MAX`, and genesis if it starts at genesis, which has no block
+/// below.
+fn anchor_height_below(height: u32) -> Option<u32> {
+    match height {
+        u32::MAX => None,
+        height => Some(height.saturating_sub(1)),
+    }
 }
 
 /// How storing a block changes the maps of the record commitments tree, besides adding the block's
@@ -171,7 +328,7 @@ pub struct CommitmentsTreeUpdate<N: Network> {
     /// The number of leaves before the block.
     pub leaves_before: u64,
     /// The root after the block, if it is an anchor.
-    pub anchor: Option<Field<N>>,
+    pub anchor: Option<CommitmentsRoot<N>>,
     /// Whether the block is the first after which `anchor` is the root. Only then does the reverse
     /// root map point the root at the block.
     pub first_height_of_anchor: bool,
@@ -199,9 +356,9 @@ pub struct CommitmentsMapsWrite<N: Network> {
     /// The count map's entries.
     pub(crate) counts: Vec<(u32, Option<u64>)>,
     /// The root map's entries.
-    pub(crate) roots: Vec<(u32, Option<Field<N>>)>,
+    pub(crate) roots: Vec<(u32, Option<CommitmentsRoot<N>>)>,
     /// The reverse root map's entries.
-    pub(crate) first_heights: Vec<(Field<N>, Option<u32>)>,
+    pub(crate) first_heights: Vec<(CommitmentsRoot<N>, Option<u32>)>,
     /// The watermark's bytes, `Some(None)` to remove it, or `None` to leave it.
     pub(crate) watermark: Option<Option<Vec<u8>>>,
 }
@@ -235,11 +392,26 @@ pub(super) struct CommitmentsWatermark<N: Network> {
 impl<N: Network> CommitmentsWatermark<N> {
     /// Returns the stored form of the watermark.
     fn to_bytes(self) -> Result<Vec<u8>> {
-        let mut bytes = self.height.to_bytes_le()?;
-        self.block_hash.write_le(&mut bytes)?;
-        self.leaves.write_le(&mut bytes)?;
+        let mut bytes = Vec::new();
+        self.write_unmarked(&mut bytes)?;
         self.size_checked.write_le(&mut bytes)?;
         Ok(bytes)
+    }
+
+    /// Writes the stored form of the watermark without the checked mark: the little-endian `height`, the
+    /// byte form of `block_hash`, and the little-endian `leaves`.
+    fn write_unmarked<W: Write>(&self, mut writer: W) -> IoResult<()> {
+        self.height.write_le(&mut writer)?;
+        self.block_hash.write_le(&mut writer)?;
+        self.leaves.write_le(&mut writer)
+    }
+
+    /// Reads what [`Self::write_unmarked`] writes, as a watermark that is not checked.
+    fn read_unmarked<R: Read>(mut reader: R) -> IoResult<Self> {
+        let height = u32::read_le(&mut reader)?;
+        let block_hash = N::BlockHash::read_le(&mut reader)?;
+        let leaves = u64::read_le(&mut reader)?;
+        Ok(Self { height, block_hash, leaves, size_checked: false })
     }
 }
 
@@ -268,12 +440,10 @@ fn read_stored_watermark<N: Network, B: BlockStorage<N>>(
 /// Returns the watermark that `bytes`, a stored value, holds.
 fn parse_commitments_watermark<N: Network>(bytes: &[u8]) -> Result<CommitmentsWatermark<N>> {
     let mut reader = bytes;
-    let height = u32::read_le(&mut reader)?;
-    let block_hash = N::BlockHash::read_le(&mut reader)?;
-    let leaves = u64::read_le(&mut reader)?;
+    let watermark = CommitmentsWatermark::read_unmarked(&mut reader)?;
     let size_checked = bool::read_le(&mut reader)?;
     ensure!(reader.is_empty(), "{} trailing bytes", reader.len());
-    Ok(CommitmentsWatermark { height, block_hash, leaves, size_checked })
+    Ok(CommitmentsWatermark { size_checked, ..watermark })
 }
 
 /// Sets the watermark, or removes it with `None`. Call it in the batch that writes the maps.
@@ -309,9 +479,36 @@ fn mark_commitments_watermark<N: Network, B: BlockStorage<N>>(
     })
 }
 
-/// Returns the leaves `block` adds to the record commitments tree.
-pub(super) fn commitment_leaves<N: Network>(block: &Block<N>) -> Vec<Vec<bool>> {
-    block.commitments().map(|commitment| commitment.to_bits_le()).collect()
+/// Returns the leaves a block with `transactions` adds to the record commitments tree.
+pub(super) fn commitment_leaves<N: Network>(transactions: &Transactions<N>) -> Vec<Vec<bool>> {
+    transactions.commitments().map(|commitment| commitment.to_bits_le()).collect()
+}
+
+/// Fails if `header` has a commitments root other than `root`, the root of the record commitments tree
+/// after the header's block. A header without a commitments root passes: the store does not decide which
+/// heights have one.
+pub(super) fn check_header_commitments_root<N: Network>(header: &Header<N>, root: Field<N>) -> Result<()> {
+    let root = CommitmentsRoot::from(root);
+    if let Some(header_root) = header.commitments_root() {
+        ensure!(
+            header_root == root,
+            "The commitments root in the header of block {} is not the root of the record commitments tree \
+             after the block (found '{header_root}', expected '{root}')",
+            header.height()
+        );
+    }
+    Ok(())
+}
+
+/// Returns the header of the stored block at `height`.
+fn get_header_at<N: Network, B: BlockStorage<N>>(storage: &B, height: u32) -> Result<Header<N>> {
+    let Some(block_hash) = storage.get_block_hash(height)? else {
+        bail!("Missing block hash for block {height}");
+    };
+    let Some(header) = storage.get_block_header(&block_hash)? else {
+        bail!("Missing header for block {height} ('{block_hash}')");
+    };
+    Ok(header)
 }
 
 /// Returns the leaf map key of the leaf at `index`, or an error if a tree of depth `COMMITMENTS_DEPTH`
@@ -327,7 +524,7 @@ fn write_height<N: Network, B: BlockStorage<N>>(
     storage: &B,
     height: u32,
     leaves: u64,
-    anchor: Option<(Field<N>, bool)>,
+    anchor: Option<(CommitmentsRoot<N>, bool)>,
 ) -> Result<()> {
     storage.commitment_count_map().insert(height, leaves)?;
     if let Some((root, first_height_of_anchor)) = anchor {
@@ -460,23 +657,47 @@ pub(super) fn find_commitment_leaf_index<N: Network, B: BlockStorage<N>>(
 
 /// Returns the record commitments tree of a store whose latest block is at `latest_height`, or `None` if
 /// the tree is behind: if the maps end below the latest block, or their watermark is not checked. Reads
-/// no block, only the watermark, the ends of the maps and the leaf map.
+/// no block, only the watermark, the ends of the maps, the latest header, and the cache file or the leaf
+/// map.
 ///
 /// If the watermark does not match the blocks or the anchor height, or the tree rebuilt from the leaf map
-/// does not match its stored root, a `writable` store removes the watermark, so that the steps clear the
-/// maps and build them again. If the watermark is checked and below the latest block, a `writable` store
-/// removes its mark.
+/// does not match its stored root or the commitments root in the latest header, a `writable` store removes
+/// the watermark, so that the steps clear the maps and build them again. If the watermark is checked and
+/// below the latest block, a `writable` store removes its mark.
+///
+/// Fails, and writes nothing, if the read of the latest header fails. A header the storage does not hold
+/// counts as one with another commitments root.
 ///
 /// `latest_height` is the tip of the block tree. If the watermark is above it, and storage holds the
 /// watermark's block, the block tree is not the tree of the stored blocks, and the open writes nothing.
 ///
 /// A stored watermark that does not parse is no error: a `writable` store removes it, and the tree is
 /// behind.
+///
+/// Removes the cache file, if the store keeps one, whether the tree was loaded from it or not.
 pub(super) fn open_commitments_tree<N: Network, B: BlockStorage<N>>(
     storage: &B,
     latest_height: Option<u32>,
     anchor_height: Option<u32>,
     writable: bool,
+) -> Result<Option<CommitmentsTree<N>>> {
+    let cache_path = commitments_tree_cache_path::<N, B>(storage);
+    let tree = open_commitments_tree_with_cache(storage, latest_height, anchor_height, writable, cache_path.as_deref());
+    // The file goes whether it was loaded or not, so that one from an earlier height does not wait for a
+    // later open.
+    if let Some(path) = cache_path {
+        let _ = std::fs::remove_file(path);
+    }
+    tree
+}
+
+/// Does what [`open_commitments_tree`] describes, but leaves the cache file at `cache_path` in place.
+fn open_commitments_tree_with_cache<N: Network, B: BlockStorage<N>>(
+    storage: &B,
+    latest_height: Option<u32>,
+    anchor_height: Option<u32>,
+    writable: bool,
+    cache_path: Option<&Path>,
 ) -> Result<Option<CommitmentsTree<N>>> {
     let watermark = match read_stored_watermark(storage)? {
         Some(Ok(watermark)) => Some(watermark),
@@ -531,7 +752,38 @@ pub(super) fn open_commitments_tree<N: Network, B: BlockStorage<N>>(
         }
         return Ok(None);
     }
-    match load_commitments_tree(storage, &watermark, COMMITMENTS_OPEN_LOAD_CHUNK_LEAVES) {
+    // A header that fails to read says nothing about the maps: the open fails, and the watermark stays.
+    let header = storage.get_block_header(&watermark.block_hash)?;
+    let check_header = |tree: CommitmentsTree<N>| {
+        let Some(header) = &header else {
+            bail!("Missing header for block {} ('{}')", watermark.height, watermark.block_hash);
+        };
+        check_header_commitments_root(header, *tree.root())?;
+        Ok(tree)
+    };
+    // A cache file that fails a check is not an error: the tree is rebuilt from the leaf map instead.
+    let timer = Instant::now();
+    let cached = cache_path.and_then(|path| {
+        let tree = load_cached_commitments_tree(storage, path, &watermark)
+            .and_then(|tree| tree.map(check_header).transpose())
+            .unwrap_or_else(|error| {
+                warn!("Failed to load the cached record commitments tree ({error}); rebuilding it from the leaf map");
+                None
+            })?;
+        debug!(
+            "Loaded the cached record commitments tree of {} leaves in {:.1} s",
+            watermark.leaves,
+            timer.elapsed().as_secs_f64()
+        );
+        #[cfg(test)]
+        COMMITMENTS_TREE_LOADS.with(|loads| loads.set((loads.get().0 + 1, loads.get().1)));
+        Some(tree)
+    });
+    let tree = match cached {
+        Some(tree) => Ok(tree),
+        None => load_commitments_tree(storage, &watermark, COMMITMENTS_OPEN_LOAD_CHUNK_LEAVES).and_then(check_header),
+    };
+    match tree {
         Ok(tree) => Ok(Some(tree)),
         Err(error) if writable => {
             warn!("Failed to load the record commitments tree ({error}); rebuilding its maps");
@@ -604,21 +856,230 @@ fn load_commitments_tree<N: Network, B: BlockStorage<N>>(
         tree.append(&leaves)?;
         start = end;
     }
-    if let Some(root) = storage.commitments_root_map().get_confirmed(&watermark.height)? {
-        ensure!(
-            *tree.root() == *root,
-            "The record commitments tree's root {} does not match the root {} stored for block {}",
-            tree.root(),
-            *root,
-            watermark.height
-        );
-    }
+    check_stored_commitments_root(storage, watermark, &tree)?;
     debug!(
         "Loaded the record commitments tree of {} leaves in {:.1} s",
         watermark.leaves,
         timer.elapsed().as_secs_f64()
     );
+    #[cfg(test)]
+    COMMITMENTS_TREE_LOADS.with(|loads| loads.set((loads.get().0, loads.get().1 + 1)));
     Ok(tree)
+}
+
+/// Checks the root of `tree` against the root stored for the watermark's height, if that height has one.
+fn check_stored_commitments_root<N: Network, B: BlockStorage<N>>(
+    storage: &B,
+    watermark: &CommitmentsWatermark<N>,
+    tree: &CommitmentsTree<N>,
+) -> Result<()> {
+    if let Some(root) = storage.commitments_root_map().get_confirmed(&watermark.height)? {
+        let tree_root = CommitmentsRoot::from(*tree.root());
+        ensure!(
+            tree_root == *root,
+            "The record commitments tree's root {tree_root} does not match the root {} stored for block {}",
+            *root,
+            watermark.height
+        );
+    }
+    Ok(())
+}
+
+/// The number of bytes of the checksum of the cache file.
+#[cfg(feature = "rocks")]
+const COMMITMENTS_TREE_CACHE_CHECKSUM_LENGTH: usize = 32;
+
+/// Returns the hash that gives the checksum of the cache file, before any byte: BLAKE2b with a digest of
+/// [`COMMITMENTS_TREE_CACHE_CHECKSUM_LENGTH`] bytes, personalized with [`COMMITMENTS_TREE_CACHE_PERSONAL`].
+/// The checksum is its digest of the bytes between the prefix and the checksum. It has no key: it finds a
+/// file that was damaged or cut short, not one that was written with other content.
+#[cfg(feature = "rocks")]
+fn cache_checksum() -> blake2b_simd::State {
+    let mut params = blake2b_simd::Params::new();
+    params.hash_length(COMMITMENTS_TREE_CACHE_CHECKSUM_LENGTH).personal(COMMITMENTS_TREE_CACHE_PERSONAL).to_state()
+}
+
+/// A writer that adds the bytes it writes to a checksum.
+#[cfg(feature = "rocks")]
+struct ChecksumWriter<W: Write> {
+    writer: W,
+    checksum: blake2b_simd::State,
+}
+
+#[cfg(feature = "rocks")]
+impl<W: Write> Write for ChecksumWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.writer.write(bytes)?;
+        self.checksum.update(&bytes[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+/// A reader that adds the bytes it reads to a checksum.
+#[cfg(feature = "rocks")]
+struct ChecksumReader<R: Read> {
+    reader: R,
+    checksum: blake2b_simd::State,
+}
+
+#[cfg(feature = "rocks")]
+impl<R: Read> Read for ChecksumReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.reader.read(buffer)?;
+        self.checksum.update(&buffer[..read]);
+        Ok(read)
+    }
+}
+
+/// Writes the cache file at `path`: the tree `state`, which is at `watermark`. See "The cache file" in
+/// the module documentation for the format.
+///
+/// The file is written in place. An interrupted write leaves a file that is cut short, which fails the
+/// checks of [`load_cached_commitments_tree`].
+#[cfg(feature = "rocks")]
+fn write_commitments_tree_cache<N: Network>(
+    path: &Path,
+    watermark: &CommitmentsWatermark<N>,
+    state: &MerkleTreeState<'_, N>,
+) -> Result<()> {
+    let mut file = fs::File::create(path)?;
+    file.write_all(COMMITMENTS_TREE_CACHE_PREFIX)?;
+    // The buffer is above the checksum, so the checksum takes few large writes.
+    let checksummed = ChecksumWriter { writer: file, checksum: cache_checksum() };
+    let mut writer = BufWriter::with_capacity(COMMITMENTS_CACHE_BUFFER, checksummed);
+    watermark.write_unmarked(&mut writer)?;
+    bincode::serialize_into(&mut writer, state)?;
+    let ChecksumWriter { writer: mut file, checksum } =
+        writer.into_inner().map_err(|error| anyhow!("Failed to write the record commitments tree cache: {error}"))?;
+    file.write_all(checksum.finalize().as_bytes())?;
+    file.flush()?;
+    Ok(())
+}
+
+/// Returns the length of the cache file of a tree at `watermark`, which follows from its number of
+/// leaves.
+///
+/// The number of nodes is the one that `MerkleTree::from_state` requires for a number of leaves: the nodes
+/// above the leaf level, which has the next power of two of places, then the leaves, and one empty leaf
+/// after an odd number of leaves above one. A tree without leaves has its top node alone.
+#[cfg(feature = "rocks")]
+fn commitments_tree_cache_length<N: Network>(watermark: &CommitmentsWatermark<N>) -> Result<u128> {
+    let leaves = u128::from(watermark.leaves);
+    let padding = if leaves > 1 { leaves % 2 } else { 0 };
+    let nodes = (leaves.next_power_of_two() - 1 + leaves + padding).max(1);
+    let field = u128::try_from(Field::<N>::size_in_bytes())?;
+    let count = u128::try_from(std::mem::size_of::<u64>())?;
+    let mut unmarked = Vec::new();
+    watermark.write_unmarked(&mut unmarked)?;
+    // The `bincode` form of the state: the root, the number of nodes, the nodes, the empty hash, and the
+    // number of leaves.
+    let state = field + count + nodes * field + field + count;
+    let fixed = COMMITMENTS_TREE_CACHE_PREFIX.len() + unmarked.len() + COMMITMENTS_TREE_CACHE_CHECKSUM_LENGTH;
+    Ok(u128::try_from(fixed)? + state)
+}
+
+/// Returns no tree: without the `rocks` feature, no store keeps a cache file.
+#[cfg(not(feature = "rocks"))]
+fn load_cached_commitments_tree<N: Network, B: BlockStorage<N>>(
+    _storage: &B,
+    _path: &Path,
+    _watermark: &CommitmentsWatermark<N>,
+) -> Result<Option<CommitmentsTree<N>>> {
+    Ok(None)
+}
+
+/// Returns the tree in the cache file at `path`, or `None` if there is no file. Fails if the file does
+/// not pass the checks that "The cache file" in the module documentation lists, but for the commitments
+/// root in the latest header, which the caller checks.
+#[cfg(feature = "rocks")]
+fn load_cached_commitments_tree<N: Network, B: BlockStorage<N>>(
+    storage: &B,
+    path: &Path,
+    watermark: &CommitmentsWatermark<N>,
+) -> Result<Option<CommitmentsTree<N>>> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => bail!("Failed to open '{}': {error}", path.display()),
+    };
+    // The checksum is the end of the file, and covers the bytes between the prefix and itself.
+    let fixed_length = u64::try_from(COMMITMENTS_TREE_CACHE_PREFIX.len() + COMMITMENTS_TREE_CACHE_CHECKSUM_LENGTH)?;
+    let length = file.metadata()?.len();
+    let Some(checksummed_length) = length.checked_sub(fixed_length) else {
+        bail!("The cache file is cut short");
+    };
+    let mut prefix = [0; COMMITMENTS_TREE_CACHE_PREFIX.len()];
+    file.read_exact(&mut prefix)?;
+    ensure!(prefix == *COMMITMENTS_TREE_CACHE_PREFIX, "The cache file has another format");
+
+    // The buffer is above the checksum, so the checksum takes few large reads.
+    let checksummed = ChecksumReader { reader: (&mut file).take(checksummed_length), checksum: cache_checksum() };
+    let mut reader = std::io::BufReader::with_capacity(COMMITMENTS_CACHE_BUFFER, checksummed);
+    let malformed = |error: std::io::Error| anyhow!("Malformed watermark in the cache file: {error}");
+    let cached = CommitmentsWatermark::<N>::read_unmarked(&mut reader).map_err(malformed)?;
+    let CommitmentsWatermark { height, block_hash, leaves, .. } = cached;
+    ensure!(
+        cached == CommitmentsWatermark { size_checked: false, ..*watermark },
+        "The cache file holds the tree of {leaves} leaves up to block {height} ('{block_hash}'), and the maps \
+         hold {} leaves up to block {} ('{}')",
+        watermark.leaves,
+        watermark.height,
+        watermark.block_hash
+    );
+    // No leaf of such a file could be checked against the leaf map.
+    ensure!(leaves > 0, "A tree without leaves is not loaded from a cache file");
+    // The watermark fixes the length of the file, so a file of another length is not read further.
+    let expected_length = commitments_tree_cache_length(watermark)?;
+    ensure!(
+        u128::from(length) == expected_length,
+        "The cache file has {length} bytes, and the file of a tree of {leaves} leaves has {expected_length}"
+    );
+    // The state is not used before the checksum of its bytes is known to match.
+    let state: MerkleTreeState<'_, N> = bincode::deserialize_from(&mut reader)?;
+    let checksum = reader.into_inner().checksum.finalize();
+    let mut stored_checksum = [0; COMMITMENTS_TREE_CACHE_CHECKSUM_LENGTH];
+    file.read_exact(&mut stored_checksum)?;
+    ensure!(checksum.as_bytes() == stored_checksum, "The cache file does not match its checksum");
+    let tree: CommitmentsTree<N> = N::merkle_tree_bhp_from_state(state)?;
+    // A tree of the watermark's leaves has the nodes that the length of the file leaves room for, so the
+    // decode read, and the checksum covered, every byte between the watermark and the checksum.
+    ensure!(
+        u64::try_from(tree.number_of_leaves())? == watermark.leaves,
+        "The tree in the cache file has {} leaves, and the maps hold {}",
+        tree.number_of_leaves(),
+        watermark.leaves
+    );
+    check_stored_commitments_root(storage, watermark, &tree)?;
+    check_sampled_leaves(storage, &tree)?;
+    Ok(Some(tree))
+}
+
+/// Checks `tree` against the leaf map at its last leaf and at [`COMMITMENTS_CACHE_SAMPLED_LEAVES`] more,
+/// evenly spaced from the first: the leaf map's commitment is the tree's leaf, and the tree's path for it
+/// leads to the tree's root.
+#[cfg(feature = "rocks")]
+fn check_sampled_leaves<N: Network, B: BlockStorage<N>>(storage: &B, tree: &CommitmentsTree<N>) -> Result<()> {
+    let Some(last) = u64::try_from(tree.number_of_leaves())?.checked_sub(1) else {
+        return Ok(());
+    };
+    let samples = (0..=COMMITMENTS_CACHE_SAMPLED_LEAVES).map(|sample| sample * last / COMMITMENTS_CACHE_SAMPLED_LEAVES);
+    for index in samples.dedup() {
+        let Some(commitment) = storage.commitment_leaf_map().get_confirmed(&leaf_key(index)?)? else {
+            bail!("The record commitments tree's leaf {index} is missing");
+        };
+        let leaf = commitment.to_bits_le();
+        // The path is only made for the leaf the tree holds.
+        let path = tree.prove(usize::try_from(index)?, &leaf)?;
+        ensure!(
+            tree.verify(&path, tree.root(), &leaf),
+            "The path of leaf {index} in the cache file does not lead to the root of its tree"
+        );
+    }
+    Ok(())
 }
 
 /// Returns `true` if any of the maps holds an entry. Without a watermark, only an interrupted clear
@@ -723,13 +1184,62 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     ///
     /// A failed size check is not transient: the stored blocks and records disagree. The step removes the
     /// watermark and returns the error. A caller that calls the step again clears the maps, builds them
-    /// again from every block, and gets the same error.
+    /// again from every block, and gets the same error. A step fails in the same way if the header of the
+    /// latest block has a commitments root other than the root of the tree it is about to make ready.
     pub fn advance_commitments_tree(&self, max_heights: u32) -> Result<CommitmentsTreeProgress> {
         let mut building = self.commitments_step.lock();
         match self.read_commitments_chunk(&mut building, max_heights)? {
             CommitmentsStep::Done(progress) => Ok(progress),
             CommitmentsStep::Read(chunk) => self.write_commitments_chunk(&mut building, chunk),
         }
+    }
+
+    /// Writes the record commitments tree to its cache file, from which the next open loads it. Writes
+    /// nothing, and leaves a file from before in place, if the store keeps no cache file, if the tree is
+    /// behind or has no leaves, or if the trees are not at the stored watermark: while a batch is open,
+    /// the trees hold blocks that the stored watermark does not, lack blocks that it holds, or hold another
+    /// block than a stored one at or below its height.
+    ///
+    /// A file from before is the tree of the watermark it names, and an open loads it only under that
+    /// watermark.
+    #[cfg(feature = "rocks")]
+    pub fn cache_commitments_tree(&self) -> Result<()> {
+        let Some(path) = commitments_tree_cache_path::<N, B>(&self.storage) else {
+            return Ok(());
+        };
+        // An owned copy of the tree's nodes, so that the file is written without the trees' lock, which
+        // every insert needs. The copy lives until the write ends.
+        let (watermark, state) = {
+            let trees = self.trees.read();
+            let Some(tree) = &trees.commitments else {
+                return Ok(());
+            };
+            let Some(watermark) = get_commitments_watermark(&self.storage)? else {
+                return Ok(());
+            };
+            // The file pairs the stored watermark with the tree in memory, so the trees must hold the stored
+            // blocks up to the watermark, and no others: the latest block of the trees is the watermark's, by
+            // its height and its leaf of the block tree, the tree has the watermark's leaves, and the root of
+            // the block tree is the state root stored for the height. The proof is made only for the leaf
+            // that the block tree holds at the height, and hashes that leaf alone.
+            //
+            // The state root is the check of the blocks below the tip: an insert does not compare the
+            // previous hash of its block, so the trees can hold another block below a tip that matches.
+            // Under `dev_genesis_state_root`, height 0 stores a constant, and only the tip leaf is checked.
+            let at_watermark = Some(watermark.height) == tip_height(&trees)?
+                && u64::try_from(tree.number_of_leaves())? == watermark.leaves
+                && trees.block.prove(usize::try_from(watermark.height)?, &watermark.block_hash.to_bits_le()).is_ok()
+                && self.storage.get_state_root(watermark.height)?
+                    == Some(stored_state_root(watermark.height, *trees.block.root()));
+            // A tree without leaves has no leaf for the open to check, and is rebuilt at no cost.
+            if !at_watermark || watermark.leaves == 0 {
+                return Ok(());
+            }
+            (watermark, tree.to_state().into_owned())
+        };
+        write_commitments_tree_cache(&path, &watermark, &state)?;
+        debug!("Cached the record commitments tree to {}", path.display());
+        Ok(())
     }
 
     /// Counts a count of the size check, and runs the hook a test set for it.
@@ -747,8 +1257,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         }
     }
 
-    /// Returns how far the record commitments tree is.
-    fn commitments_progress(&self) -> Result<CommitmentsTreeProgress> {
+    /// Returns how far the record commitments tree is, without a step.
+    pub fn commitments_progress(&self) -> Result<CommitmentsTreeProgress> {
         let trees = self.trees.read();
         Ok(CommitmentsTreeProgress {
             ready: trees.commitments.is_some(),
@@ -974,11 +1484,12 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             {
                 tree.append(&pending)?;
                 pending.clear();
-                write.roots.push((height, Some(*tree.root())));
+                let root = CommitmentsRoot::from(*tree.root());
+                write.roots.push((height, Some(root)));
                 // A block without record commitments repeats the root of the block below, unless it is the
                 // first anchor.
                 if !commitments.is_empty() || height == anchor_height {
-                    write.first_heights.push((*tree.root(), Some(height)));
+                    write.first_heights.push((root, Some(height)));
                 }
             }
         }
@@ -1005,6 +1516,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     /// Makes the step's tree the store's, if the tree is at the latest block, its size is checked, no removal
     /// ran since the step began at `removal_epoch`, no block waits to be committed, and the stored watermark
     /// is the tree's. It first marks that watermark checked, in the same hold of the trees' write lock.
+    /// Fails, and removes the watermark, if the header of the latest block has a commitments root other than
+    /// the tree's root.
     ///
     /// The size check runs when the tree first reaches the latest block, and not again while chunks extend
     /// the tree. Under `prepared_roots` and the trees' lock, the stored blocks are exactly the blocks of the
@@ -1055,11 +1568,25 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
                 drop(prepared);
                 return self.commitments_progress();
             }
-            // The mark goes first, so that the watermark of a ready tree is always checked.
+            // `building` holds a tree here.
+            let Some(root) = building.as_ref().map(|built| *built.tree.root()) else {
+                bail!("The record commitments tree's step has no tree")
+            };
+            if let Some(height) = height
+                && let Err(error) = check_header_commitments_root(&get_header_at(&self.storage, height)?, root)
+            {
+                *building = None;
+                // The trees' write lock, which this step holds, keeps removals, which write the watermark, out.
+                remove_commitments_watermark(&self.storage)?;
+                bail!(
+                    "{error}. The watermark was removed, so the next steps clear the maps, and build and check \
+                     them again. Resync the store."
+                );
+            }
+            // The mark goes before the install, so that the watermark of a ready tree is always checked.
             if let Some(watermark) = watermark {
                 mark_commitments_watermark(&self.storage, watermark, true)?;
             }
-            // `building` holds a tree here.
             let Some(built) = building.take() else { bail!("The record commitments tree's step has no tree") };
             info!(
                 "The record commitments tree is ready: {} leaves up to block {}",
@@ -1187,11 +1714,11 @@ mod tests {
                 .sorted()
                 .collect(),
             count_map: storage.commitment_count_map().iter_confirmed().map(|(k, v)| (*k, *v)).sorted().collect(),
-            root_map: storage.commitments_root_map().iter_confirmed().map(|(k, v)| (*k, *v)).sorted().collect(),
+            root_map: storage.commitments_root_map().iter_confirmed().map(|(k, v)| (*k, **v)).sorted().collect(),
             reverse_root_map: storage
                 .reverse_commitments_root_map()
                 .iter_confirmed()
-                .map(|(k, v)| (*k, *v))
+                .map(|(k, v)| (**k, *v))
                 .sorted()
                 .collect(),
             watermark: get_commitments_watermark(storage).unwrap(),
@@ -1201,7 +1728,7 @@ mod tests {
     /// The state of a ready store's record commitments tree and its maps.
     #[derive(Debug, PartialEq, Eq)]
     struct Snapshot {
-        root: Field<CurrentNetwork>,
+        root: CommitmentsRoot<CurrentNetwork>,
         leaves: usize,
         maps: Maps,
     }
@@ -1210,7 +1737,7 @@ mod tests {
         let (root, leaves) = {
             let trees = store.trees.read();
             let tree = trees.commitments.as_ref().expect("The record commitments tree must be ready");
-            (*tree.root(), tree.number_of_leaves())
+            (CommitmentsRoot::from(*tree.root()), tree.number_of_leaves())
         };
         Snapshot { root, leaves, maps: maps(&store.storage) }
     }
@@ -1303,6 +1830,50 @@ mod tests {
     /// Returns the leaves of the record commitments tree over `blocks`.
     fn leaves_of(blocks: &[Block<CurrentNetwork>]) -> Vec<Field<CurrentNetwork>> {
         blocks.iter().flat_map(|block| block.commitments().copied()).collect()
+    }
+
+    /// Returns `block` with `commitments_root` in its header. The block keeps its hash.
+    fn with_commitments_root(
+        block: &Block<CurrentNetwork>,
+        commitments_root: Option<CommitmentsRoot<CurrentNetwork>>,
+    ) -> Block<CurrentNetwork> {
+        let header = Header::from(
+            block.header().previous_state_root(),
+            block.header().transactions_root(),
+            block.header().finalize_root(),
+            block.header().ratifications_root(),
+            block.header().solutions_root(),
+            block.header().subdag_root(),
+            commitments_root,
+            *block.header().metadata(),
+        )
+        .unwrap();
+        Block::from_unchecked(
+            block.hash(),
+            block.previous_hash(),
+            header,
+            block.authority().clone(),
+            block.ratifications().clone(),
+            block.solutions().clone(),
+            block.aborted_solution_ids().clone(),
+            block.transactions().clone(),
+            block.aborted_transaction_ids().clone(),
+        )
+        .unwrap()
+    }
+
+    /// Returns the chain of `sample_chain`, in which the header of each block above `ANCHOR_HEIGHT` has the
+    /// root of the record commitments tree after the block.
+    fn sample_chain_with_roots(rng: &mut TestRng) -> Vec<Block<CurrentNetwork>> {
+        let mut tree: Tree = CurrentNetwork::merkle_tree_bhp(&[]).unwrap();
+        let mut blocks = sample_chain(rng);
+        for block in &mut blocks {
+            tree.append(&commitment_leaves(block.transactions())).unwrap();
+            if block.height() > ANCHOR_HEIGHT {
+                *block = with_commitments_root(block, Some(CommitmentsRoot::from(*tree.root())));
+            }
+        }
+        blocks
     }
 
     /// Opens a memory store whose anchors start at `anchor_height`.
@@ -1409,7 +1980,7 @@ mod tests {
         let mut root_map = Vec::new();
         let mut reverse_root_map = Vec::<(Field<CurrentNetwork>, u32)>::new();
         for (height, block) in (0..).zip(blocks) {
-            tree.append(&commitment_leaves(block)).unwrap();
+            tree.append(&commitment_leaves(block.transactions())).unwrap();
             let leaves = u64::try_from(tree.number_of_leaves()).unwrap();
             count_map.push((height, leaves));
             if anchor_height.is_some_and(|anchor_height| height >= anchor_height) {
@@ -1514,9 +2085,24 @@ mod tests {
         assert!(!store.contains_commitments_root(&state.root).unwrap());
         let error = store.get_commitment_paths(&leaves_of(&blocks)[..1]).unwrap_err().to_string();
         assert!(error.contains("not an anchor"), "{error}");
+    }
 
-        // No consensus version selects inclusion V2, so no height is an anchor height.
-        assert_eq!(commitments_anchor_height::<CurrentNetwork>().unwrap(), None);
+    /// Ensures the anchor height is the height below `ConsensusVersion::V25`, and that there is none while
+    /// that version is unscheduled.
+    #[test]
+    fn test_commitments_anchor_height() {
+        assert_eq!(anchor_height_below(u32::MAX), None);
+        assert_eq!(anchor_height_below(u32::MAX - 1), Some(u32::MAX - 2));
+        assert_eq!(anchor_height_below(28), Some(27));
+        assert_eq!(anchor_height_below(1), Some(0));
+        // Genesis has no block below.
+        assert_eq!(anchor_height_below(0), Some(0));
+
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap();
+        assert_eq!(commitments_anchor_height::<CurrentNetwork>().unwrap(), anchor_height_below(v25_height));
+        let (version, height) = TEST_CONSENSUS_VERSION_HEIGHTS[ConsensusVersion::V25 as usize - 1];
+        assert_eq!(version, ConsensusVersion::V25);
+        assert_eq!(anchor_height_below(height), Some(height - 1));
     }
 
     /// Ensures the watermark reads back what was written, checked or not, that a watermark stored without
@@ -1639,6 +2225,85 @@ mod tests {
     fn test_failed_insert_leaves_the_commitments_tree_rocksdb() {
         let temp_dir = Arc::new(tempfile::tempdir().unwrap());
         check_failed_insert(open_rocks(&StorageMode::new_test(Some(temp_dir)), Some(ANCHOR_HEIGHT)).unwrap());
+    }
+
+    /// The error of an insert of a block whose header has a commitments root other than the tree's.
+    const WRONG_HEADER_ROOT: &str = "is not the root of the record commitments tree after the block";
+
+    /// Checks that a ready store inserts a block whose header has the tree's root after the block, or no
+    /// root, and that it rejects a block whose header has another root, directly or deferred as the VM
+    /// does, and leaves the trees, the maps and the stored blocks unchanged.
+    fn check_insert_checks_the_header_root<B: BlockStorage<CurrentNetwork>>(
+        store: BlockStore<CurrentNetwork, B>,
+        paused: bool,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain_with_roots(rng);
+        for block in &blocks[..18] {
+            insert(&store, block, paused);
+        }
+        // Block 18 adds 16 leaves, block 19 one, and block 20 none.
+        for height in 18..=20 {
+            let block = &blocks[height as usize];
+            let root = block.header().commitments_root().unwrap();
+            let root_before = store.current_commitments_root().unwrap();
+            assert_eq!(root == root_before, block.commitments().next().is_none());
+            assert_eq!(store.commitments_root_after(height, block.transactions()).unwrap(), root);
+            let before = snapshot(&store);
+            let block_tree = store.trees.read().block.clone();
+
+            // A root of no tree, the root before the block, and the root of the block's leaves alone.
+            let leaves_alone: Tree = CurrentNetwork::merkle_tree_bhp(&commitment_leaves(block.transactions())).unwrap();
+            for wrong_root in [CommitmentsRoot::rand(rng), root_before, CommitmentsRoot::from(*leaves_alone.root())] {
+                if wrong_root == root {
+                    continue;
+                }
+                let wrong = with_commitments_root(block, Some(wrong_root));
+                let error = match paused {
+                    true => {
+                        store.pause_atomic_writes().unwrap();
+                        let error = store.insert_deferring_block_tree(&wrong).unwrap_err();
+                        store.abort_atomic();
+                        store.discard_prepared_block_tree();
+                        store.unpause_atomic_writes::<true>().unwrap();
+                        error
+                    }
+                    false => store.insert(&wrong).unwrap_err(),
+                };
+                assert!(error.to_string().contains(WRONG_HEADER_ROOT), "{error}");
+                assert_eq!(snapshot(&store), before);
+                assert_eq!(store.trees.read().block.tree(), block_tree.tree());
+                assert_eq!(store.storage.get_block_hash(height).unwrap(), None);
+                assert_eq!(store.storage.get_block_height(&wrong.hash()).unwrap(), None);
+                assert!(store.prepared_roots.lock().is_none());
+            }
+
+            insert(&store, block, paused);
+            assert_eq!(store.current_commitments_root().unwrap(), root);
+            assert_eq!(store.get_block_header(&block.hash()).unwrap().unwrap().commitments_root(), Some(root));
+        }
+        // A header without a root is not checked.
+        insert(&store, &with_commitments_root(&blocks[21], None), paused);
+        assert_tree_holds(&store, &blocks[..=21], Some(ANCHOR_HEIGHT));
+    }
+
+    /// Ensures a ready store checks the commitments root in the header of a block it inserts, with in-memory
+    /// storage.
+    #[test]
+    fn test_insert_checks_the_header_root() {
+        for paused in [false, true] {
+            check_insert_checks_the_header_root(open_memory(Some(ANCHOR_HEIGHT)), paused);
+        }
+    }
+
+    /// Ensures a ready store checks the commitments root in the header of a block it inserts, with RocksDB
+    /// storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_insert_checks_the_header_root_rocksdb() {
+        for paused in [false, true] {
+            check_insert_checks_the_header_root(open_fresh_rocks(), paused);
+        }
     }
 
     /// A retention window small enough to prune in a short chain.
@@ -1803,7 +2468,7 @@ mod tests {
             let watermark = CommitmentsWatermark { height, block_hash, leaves, size_checked: true };
             set_watermark(&store.storage, Some(watermark));
             // A stale anchor the rebuild must remove.
-            store.storage.reverse_commitments_root_map().insert(Field::from_u32(7), 1).unwrap();
+            store.storage.reverse_commitments_root_map().insert(CommitmentsRoot::from(Field::from_u32(7)), 1).unwrap();
             let store = reopen(store.clone()).unwrap();
             assert!(!is_ready(&store));
             catch_up(&store, STEP_HEIGHTS).unwrap();
@@ -1919,6 +2584,54 @@ mod tests {
         });
     }
 
+    /// Ensures the steps build the same maps as a live insert for a block that holds signed executions and
+    /// built-in transactions, accepted and rejected, beside an execution with record outputs. A transaction
+    /// without transitions adds no leaf.
+    #[test]
+    fn test_steps_rebuild_a_block_with_signed_transactions() {
+        use snarkvm_ledger_test_helpers::{sample_builtin_transaction, sample_signed_execution_transaction};
+
+        let rng = &mut TestRng::default();
+        let operations = |count: usize, rng: &mut TestRng| -> Vec<FinalizeOperation<CurrentNetwork>> {
+            (0..count)
+                .map(|_| FinalizeOperation::UpdateKeyValue(Uniform::rand(rng), Uniform::rand(rng), Uniform::rand(rng)))
+                .collect()
+        };
+        let execution = sample_execution(vec![sample_transition(sample_outputs(2, rng), rng)], None, rng);
+        let transactions = [
+            ConfirmedTransaction::accepted_signed_execution(
+                0,
+                sample_signed_execution_transaction(rng),
+                operations(2, rng),
+            ),
+            ConfirmedTransaction::accepted_execute(1, execution, vec![]),
+            ConfirmedTransaction::accepted_builtin(2, sample_builtin_transaction(rng), operations(2, rng)),
+            ConfirmedTransaction::rejected_signed_execution(
+                3,
+                sample_signed_execution_transaction(rng),
+                operations(1, rng),
+            ),
+            ConfirmedTransaction::rejected_builtin(4, sample_builtin_transaction(rng), operations(1, rng)),
+        ]
+        .map(Result::unwrap);
+        let genesis = snarkvm_ledger_test_helpers::sample_genesis_block(rng);
+        let block =
+            sample_successor_block_with_transactions(&genesis, Transactions::from_iter(transactions), vec![], rng);
+
+        let store = open_memory(Some(ANCHOR_HEIGHT));
+        store.insert(&genesis).unwrap();
+        let leaves_before = snapshot(&store).leaves;
+        store.insert(&block).unwrap();
+        let expected = snapshot(&store);
+        assert_eq!(expected.leaves, leaves_before + 2);
+
+        clear_commitments_maps(&store.storage);
+        let store = BlockStore::from_storage(store.storage.clone(), None, Some(ANCHOR_HEIGHT)).unwrap();
+        assert!(!is_ready(&store));
+        catch_up(&store, STEP_HEIGHTS).unwrap();
+        assert_eq!(snapshot(&store), expected);
+    }
+
     /// Ensures the steps build the same maps as live inserts, with RocksDB storage, reopened.
     #[cfg(feature = "rocks")]
     #[test]
@@ -1975,7 +2688,7 @@ mod tests {
         let timer = Instant::now();
         let tree = load_commitments_tree(&storage, &watermark, COMMITMENTS_LOAD_CHUNK_LEAVES).unwrap();
         println!("Reload of the tree of {} leaves: {:.2} s", watermark.leaves, timer.elapsed().as_secs_f64());
-        assert_eq!(*tree.root(), expected);
+        assert_eq!(*tree.root(), *expected);
     }
 
     /// Ensures the paths for leaves at the edges of the tree, of blocks and of powers of two verify
@@ -2251,7 +2964,7 @@ mod tests {
             let store = BlockStore::from_storage(storage, None, Some(ANCHOR_HEIGHT)).unwrap();
             assert_eq!(store.current_block_height(), tip);
             let leaf = leaves_of(&blocks)[0];
-            let root = Field::rand(rng);
+            let root = CommitmentsRoot::rand(rng);
             let next = sample_block(&blocks[tip as usize], &[1], rng);
             assert!(!is_ready(&store));
             let errors = [
@@ -2337,12 +3050,14 @@ mod tests {
 
     /// Inserts `blocks` and checks, for each, that `Block::commitments` yields exactly the record outputs
     /// of its confirmed transactions' transitions in order, that the startup pass reads the same from the
-    /// maps of IDs, and that it adds `expected[i]` leaves. Then checks that the leaves are the keys of the
-    /// record map.
+    /// maps of IDs, that it adds `expected[i]` leaves, and that `commitments_root_after` gave the root that
+    /// the insert leaves. Then checks that the leaves are the keys of the record map.
     fn check_leaves_of_blocks(blocks: &[Block<CurrentNetwork>], expected: &[usize]) {
         let store = open_memory(Some(0));
         for (block, expected) in blocks.iter().zip_eq(expected) {
+            let root_after = store.commitments_root_after(block.height(), block.transactions()).unwrap();
             store.insert(block).unwrap();
+            assert_eq!(store.current_commitments_root().unwrap(), root_after, "block {}", block.height());
             let commitments = block.commitments().copied().collect::<Vec<_>>();
             assert_eq!(commitments, record_outputs(block), "block {}", block.height());
             assert_eq!(commitments.len(), *expected, "block {}", block.height());
@@ -2549,6 +3264,7 @@ mod tests {
     /// Checks that every map of the commitments tree joins the storage's atomic batches.
     fn check_maps_join_the_batches<B: BlockStorage<CurrentNetwork>>(storage: B) {
         let field = |i: u32| Field::<CurrentNetwork>::from_u32(i);
+        let root = |i: u32| CommitmentsRoot::from(field(i));
         check_map_joins_the_batches!(storage, commitment_leaf_map, [
             (1, field(1)),
             (2, field(2)),
@@ -2557,16 +3273,16 @@ mod tests {
         ]);
         check_map_joins_the_batches!(storage, commitment_count_map, [(1, 1u64), (2, 2), (3, 3), (4, 4)]);
         check_map_joins_the_batches!(storage, commitments_root_map, [
-            (1, field(1)),
-            (2, field(2)),
-            (3, field(3)),
-            (4, field(4))
+            (1, root(1)),
+            (2, root(2)),
+            (3, root(3)),
+            (4, root(4))
         ]);
         check_map_joins_the_batches!(storage, reverse_commitments_root_map, [
-            (field(1), 1u32),
-            (field(2), 2),
-            (field(3), 3),
-            (field(4), 4)
+            (root(1), 1u32),
+            (root(2), 2),
+            (root(3), 3),
+            (root(4), 4)
         ]);
         check_map_joins_the_batches!(storage, reverse_commitment_leaf_map, [
             (field(1), 1u64),
@@ -3090,6 +3806,79 @@ mod tests {
         check_ready_and_deferred_blocks(open_fresh_rocks, reopen_rocks);
     }
 
+    /// Checks that the steps make a tree ready over blocks whose headers have the tree's roots. Then
+    /// checks that a step fails and removes the watermark if the latest header, stored while the tree was
+    /// behind, has another root, that the next steps fail again, and that the steps make the tree ready
+    /// once the block is removed. Then checks that a header below the latest block is not compared, and
+    /// that a store whose latest header has another root than its tree opens behind.
+    fn check_ready_checks_the_header_root<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain_with_roots(rng);
+        let tip = blocks.len() - 1;
+        let expected = inserted_snapshot(&blocks, Some(ANCHOR_HEIGHT));
+        let expected_below = inserted_snapshot(&blocks[..tip], Some(ANCHOR_HEIGHT));
+
+        let store = reopen_behind(open(), &blocks, &reopen);
+        build_with_steps(&store, STEP_HEIGHTS);
+        assert_eq!(snapshot(&store), expected);
+
+        // A behind store does not check the header it stores.
+        let wrong = with_commitments_root(&blocks[tip], Some(CommitmentsRoot::rand(rng)));
+        let store = reopen_behind(open(), &blocks[..tip], &reopen);
+        store.insert(&wrong).unwrap();
+        for _ in 0..2 {
+            let error = catch_up(&store, STEP_HEIGHTS).unwrap_err().to_string();
+            assert!(error.contains(WRONG_HEADER_ROOT), "{error}");
+            assert!(error.contains("The watermark was removed"), "{error}");
+            assert!(!is_ready(&store));
+            assert_eq!(watermark_height(&store), None);
+            assert!(store.current_commitments_root().is_err());
+        }
+        store.remove_last_n(1).unwrap();
+        catch_up(&store, STEP_HEIGHTS).unwrap();
+        assert_eq!(snapshot(&store), expected_below);
+        // The store is ready, and checks the header it stores.
+        assert!(store.insert(&wrong).unwrap_err().to_string().contains(WRONG_HEADER_ROOT));
+        store.insert(&blocks[tip]).unwrap();
+        assert_eq!(snapshot(&store), expected);
+
+        // Only the latest header is compared.
+        let below = with_commitments_root(&blocks[tip - 1], Some(CommitmentsRoot::rand(rng)));
+        let store = reopen_behind(open(), &blocks[..tip - 1], &reopen);
+        store.insert(&below).unwrap();
+        store.insert(&blocks[tip]).unwrap();
+        catch_up(&store, STEP_HEIGHTS).unwrap();
+        assert_eq!(snapshot(&store), expected);
+
+        // The open compares the latest header with the tree it loads.
+        let store = reopen(store).unwrap();
+        assert!(is_ready(&store));
+        store.storage.header_map().insert(wrong.hash(), *wrong.header()).unwrap();
+        let store = reopen(store).unwrap();
+        assert!(!is_ready(&store));
+        assert_eq!(watermark_height(&store), None);
+        let error = catch_up(&store, STEP_HEIGHTS).unwrap_err().to_string();
+        assert!(error.contains(WRONG_HEADER_ROOT), "{error}");
+    }
+
+    /// Ensures a tree becomes ready only if its root is the commitments root in the latest header, with
+    /// in-memory storage.
+    #[test]
+    fn test_ready_checks_the_header_root() {
+        check_ready_checks_the_header_root(|| open_memory(Some(ANCHOR_HEIGHT)), reopen_memory);
+    }
+
+    /// Ensures a tree becomes ready only if its root is the commitments root in the latest header, with
+    /// RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_ready_checks_the_header_root_rocksdb() {
+        check_ready_checks_the_header_root(open_fresh_rocks, reopen_rocks);
+    }
+
     /// Checks that a block deferred during the count of the size check keeps the step from making its tree
     /// ready. The step began its count while no block waited, so only its look before the install sees the
     /// block, which is stored while the tree is behind. Once the block is committed, the steps add it to the
@@ -3153,7 +3942,7 @@ mod tests {
         };
         let store = reopen_behind(open_memory(Some(0)), &blocks, &reopen);
         let leaf = leaves_of(&blocks)[0];
-        let root = Field::rand(rng);
+        let root = CommitmentsRoot::rand(rng);
         let next = sample_block(&blocks[tip as usize], &[1], rng);
         let reads = |store: &BlockStore<CurrentNetwork, BlockMemory<CurrentNetwork>>| {
             [
@@ -3182,6 +3971,100 @@ mod tests {
         }
     }
 
+    /// Checks the typed cause of each failed read of the record commitments tree, and its text: a root that
+    /// is not an anchor, a commitment of no block, too many commitments, and a tree that is behind.
+    fn check_causes_of_failed_reads<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn(Option<u32>) -> BlockStore<CurrentNetwork, B>,
+        reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
+    ) {
+        type Cause = CommitmentsTreeError<CurrentNetwork>;
+        let cause = |error: &anyhow::Error| error.downcast_ref::<Cause>().cloned();
+
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let tip = u32::try_from(blocks.len() - 1).unwrap();
+        let leaves = leaves_of(&blocks);
+        let unknown = Field::rand(rng);
+
+        // No root is an anchor without an anchor height, or below it.
+        for (anchor_height, since) in
+            [(None, "no root is yet".to_string()), (Some(tip + 1), format!("roots are from block {} on", tip + 1))]
+        {
+            let store = open(anchor_height);
+            for block in &blocks {
+                store.insert(block).unwrap();
+            }
+            let root = store.current_commitments_root().unwrap();
+            // The root is checked before the commitments.
+            let error = store.get_commitment_paths(&[leaves[0], unknown]).unwrap_err();
+            assert_eq!(cause(&error), Some(Cause::RootNotAnchor { root, anchor_height }));
+            assert_eq!(error.to_string(), format!("The record commitments root '{root}' is not an anchor: {since}"));
+        }
+
+        let store = open(Some(ANCHOR_HEIGHT));
+        for block in &blocks {
+            store.insert(block).unwrap();
+        }
+
+        // A commitment of no block, after one of a block.
+        let error = store.get_commitment_paths(&[leaves[0], unknown]).unwrap_err();
+        assert_eq!(cause(&error), Some(Cause::CommitmentNotFound { commitment: unknown }));
+        assert_eq!(error.to_string(), format!("Commitment '{unknown}' does not exist"));
+        // The cause stays under added context.
+        let error = error.context("Failed to get the commitment paths").context("Failed to serve the request");
+        assert_eq!(cause(&error), Some(Cause::CommitmentNotFound { commitment: unknown }));
+
+        // Too many commitments.
+        let max = BlockStore::<CurrentNetwork, B>::MAX_COMMITMENT_PATHS;
+        let too_many = vec![unknown; max + 1];
+        let error = store.get_commitment_paths(&too_many).unwrap_err();
+        assert_eq!(cause(&error), Some(Cause::TooManyCommitments { max, found: max + 1 }));
+        let text = format!("Too many commitments provided: expected at most {max}, got {}", max + 1);
+        assert_eq!(error.to_string(), text);
+
+        // Every read of a tree that is behind.
+        clear_commitments_maps(&store.storage);
+        let store = reopen(store).unwrap();
+        assert!(!is_ready(&store));
+        let root = CommitmentsRoot::rand(rng);
+        let next = sample_block(&blocks[tip as usize], &[1], rng);
+        let errors = [
+            store.current_commitments_root().err(),
+            store.contains_commitments_root(&root).err(),
+            store.get_commitments_root(0).err(),
+            store.find_block_height_from_commitments_root(&root).err(),
+            store.get_commitment_count(0).err(),
+            store.find_commitment_leaf_index(&leaves[0]).err(),
+            store.get_commitment_paths(&[leaves[0], unknown]).err(),
+            store.commitments_root_after(tip + 1, next.transactions()).err(),
+        ];
+        for (read, error) in errors.into_iter().enumerate() {
+            let Some(error) = error else { panic!("Read {read} succeeded") };
+            assert_eq!(cause(&error), Some(Cause::Behind), "read {read}: {error}");
+            assert_eq!(error.to_string(), COMMITMENTS_TREE_BEHIND, "read {read}");
+        }
+        // The number of commitments is checked before the tree.
+        let error = store.get_commitment_paths(&too_many).unwrap_err();
+        assert_eq!(cause(&error), Some(Cause::TooManyCommitments { max, found: max + 1 }));
+    }
+
+    /// Ensures each failed read of the record commitments tree has its typed cause, with in-memory storage.
+    #[test]
+    fn test_causes_of_failed_reads() {
+        check_causes_of_failed_reads(open_memory, reopen_memory);
+    }
+
+    /// Ensures each failed read of the record commitments tree has its typed cause, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_causes_of_failed_reads_rocksdb() {
+        let open = |anchor_height| {
+            let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir().unwrap())));
+            open_rocks(&storage_mode, anchor_height).unwrap()
+        };
+        check_causes_of_failed_reads(open, reopen_rocks);
+    }
+
     /// Checks a store without blocks and a store with only genesis: a store without blocks opens ready, also
     /// after the steps clear leftover entries; a store with only genesis and no maps is ready after one step.
     fn check_empty_and_genesis_only_stores<B: BlockStorage<CurrentNetwork>>(
@@ -3191,7 +4074,7 @@ mod tests {
         let rng = &mut TestRng::default();
         let empty = maps(&open_memory(Some(0)).storage);
         let empty_tree: Tree = CurrentNetwork::merkle_tree_bhp(&[]).unwrap();
-        let empty_root = *empty_tree.root();
+        let empty_root = CommitmentsRoot::from(*empty_tree.root());
 
         let store = open();
         assert!(is_ready(&store));
@@ -3849,8 +4732,6 @@ mod tests {
         let rng = &mut TestRng::default();
         let blocks = sample_chain(rng);
         let open = |storage_mode: &StorageMode| open_rocks(storage_mode, Some(ANCHOR_HEIGHT));
-        let block_tree_file =
-            |storage_mode: &StorageMode| aleo_ledger_dir(CurrentNetwork::ID, storage_mode).join("block_tree");
         // Returns a store that cached its block tree with `cached` blocks, and holds `stored` blocks.
         let store_with = |cached: usize, stored: usize| {
             let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir().unwrap())));
@@ -3883,7 +4764,7 @@ mod tests {
             assert_eq!(store.max_height(), u32::try_from(stored).unwrap().checked_sub(1));
             assert!(!is_ready(&store));
             assert_eq!(maps(&store.storage), before.maps, "cached {cached}, stored {stored}");
-            assert!(!block_tree_file(&storage_mode).exists());
+            assert!(!block_tree_cache_file(&storage_mode).exists());
             // A step over the stale block tree writes nothing either.
             assert!(!store.advance_commitments_tree(STEP_HEIGHTS).unwrap().ready);
             assert_eq!(maps(&store.storage), before.maps, "cached {cached}, stored {stored}");
@@ -3919,11 +4800,1157 @@ mod tests {
             drop(store);
             let error = open(&storage_mode).err().unwrap().to_string();
             assert!(error.contains("exists in tree but not in storage"), "{error}");
-            assert!(!block_tree_file(&storage_mode).exists());
+            assert!(!block_tree_cache_file(&storage_mode).exists());
             let store = open(&storage_mode).unwrap();
             assert!(is_ready(&store));
             assert_eq!(snapshot(&store), before, "cached {cached}, stored {stored}");
         }
+    }
+
+    /// The loads of an open that took the tree from the cache file: one from the file, none rebuilt.
+    #[cfg(feature = "rocks")]
+    const CACHED: (usize, usize) = (1, 0);
+
+    /// The loads of an open that rebuilt the tree from the leaf map.
+    #[cfg(feature = "rocks")]
+    const REBUILT: (usize, usize) = (0, 1);
+
+    /// Returns the path of the cache file of the record commitments tree of the store at `storage_mode`.
+    #[cfg(feature = "rocks")]
+    fn cache_file(storage_mode: &StorageMode) -> std::path::PathBuf {
+        aleo_ledger_dir(CurrentNetwork::ID, storage_mode).join("commitments_tree")
+    }
+
+    /// Returns the path of the cache file of the block tree of the store at `storage_mode`.
+    #[cfg(feature = "rocks")]
+    fn block_tree_cache_file(storage_mode: &StorageMode) -> std::path::PathBuf {
+        aleo_ledger_dir(CurrentNetwork::ID, storage_mode).join("block_tree")
+    }
+
+    /// Caches the block tree and the record commitments tree of `store`, as a ledger does when it is dropped.
+    #[cfg(feature = "rocks")]
+    fn cache_trees<B: BlockStorage<CurrentNetwork>>(store: &BlockStore<CurrentNetwork, B>) {
+        store.cache_block_tree().unwrap();
+        store.cache_commitments_tree().unwrap();
+    }
+
+    /// Opens the RocksDB store at `storage_mode`, and returns it with the number of trees the open loaded
+    /// from the cache file, and the number it rebuilt from the leaf map.
+    #[cfg(feature = "rocks")]
+    fn open_counting(
+        storage_mode: &StorageMode,
+        anchor_height: Option<u32>,
+    ) -> (BlockStore<CurrentNetwork, BlockDB<CurrentNetwork>>, (usize, usize)) {
+        let before = COMMITMENTS_TREE_LOADS.with(|loads| loads.get());
+        let store = open_rocks(storage_mode, anchor_height).unwrap();
+        let after = COMMITMENTS_TREE_LOADS.with(|loads| loads.get());
+        (store, (after.0 - before.0, after.1 - before.1))
+    }
+
+    /// Returns a new RocksDB store that holds `blocks`, inserted in paused batches, and its storage mode.
+    #[cfg(feature = "rocks")]
+    fn rocks_with(
+        blocks: &[Block<CurrentNetwork>],
+        anchor_height: Option<u32>,
+    ) -> (BlockStore<CurrentNetwork, BlockDB<CurrentNetwork>>, StorageMode) {
+        let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir().unwrap())));
+        let store = open_rocks(&storage_mode, anchor_height).unwrap();
+        for block in blocks {
+            insert(&store, block, true);
+        }
+        (store, storage_mode)
+    }
+
+    /// Returns the nodes of the record commitments tree of `store`, which is ready.
+    #[cfg(feature = "rocks")]
+    fn nodes<B: BlockStorage<CurrentNetwork>>(store: &BlockStore<CurrentNetwork, B>) -> Vec<Field<CurrentNetwork>> {
+        store.trees.read().commitments.as_ref().unwrap().tree().to_vec()
+    }
+
+    /// Ensures a ready RocksDB store that caches its trees opens with the tree of the cache file, which
+    /// equals the tree rebuilt from the leaf map, and that the open removes the file.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_reopen_loads_the_cached_commitments_tree() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        for anchor_height in [Some(ANCHOR_HEIGHT), None] {
+            let (store, storage_mode) = rocks_with(&blocks, anchor_height);
+            let before = snapshot(&store);
+            let tree = nodes(&store);
+            assert!(!cache_file(&storage_mode).exists());
+            cache_trees(&store);
+            drop(store);
+
+            // The file begins with the prefix and the watermark, and ends with the checksum of the rest,
+            // which took several writes.
+            let file = std::fs::read(cache_file(&storage_mode)).unwrap();
+            let watermark = before.maps.watermark.unwrap();
+            let mut start = b"aleo.commitments_tree.01".to_vec();
+            watermark.height.write_le(&mut start).unwrap();
+            watermark.block_hash.write_le(&mut start).unwrap();
+            watermark.leaves.write_le(&mut start).unwrap();
+            assert!(file.starts_with(&start));
+            let body = &file[24..file.len() - 32];
+            assert!(body.len() > 16 * COMMITMENTS_CACHE_BUFFER);
+            let checksum = blake2b_simd::Params::new().hash_length(32).personal(b"commitments_tree").hash(body);
+            assert_eq!(file[file.len() - 32..], *checksum.as_bytes());
+
+            let (store, loads) = open_counting(&storage_mode, anchor_height);
+            assert_eq!(loads, CACHED);
+            assert!(!cache_file(&storage_mode).exists());
+            assert!(is_ready(&store));
+            assert_eq!(snapshot(&store), before);
+            assert_eq!(nodes(&store), tree);
+            assert_tree_holds(&store, &blocks, anchor_height);
+            drop(store);
+
+            // The file is used once: the next open rebuilds the same tree.
+            let (store, loads) = open_counting(&storage_mode, anchor_height);
+            assert_eq!(loads, REBUILT);
+            assert_eq!(snapshot(&store), before);
+            assert_eq!(nodes(&store), tree);
+        }
+    }
+
+    /// Ensures the cache file is written only for a ready tree that is at the stored watermark: not while
+    /// the tree is behind, and not while a block that the tree holds waits in a paused batch.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_cache_file_is_written_for_a_ready_tree_at_the_watermark() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+
+        // Behind: the block tree is cached alone. An open removes a file from before.
+        let store = reopen_behind(open_fresh_rocks(), &blocks, &reopen_rocks);
+        let storage_mode = store.storage_mode().clone();
+        cache_trees(&store);
+        assert!(block_tree_cache_file(&storage_mode).exists());
+        assert!(!cache_file(&storage_mode).exists());
+        std::fs::write(cache_file(&storage_mode), b"from before").unwrap();
+        let store = reopen_rocks(store).unwrap();
+        assert!(!is_ready(&store));
+        assert!(!cache_file(&storage_mode).exists());
+        // Ready after the steps: both trees are cached.
+        catch_up(&store, STEP_HEIGHTS).unwrap();
+        cache_trees(&store);
+        assert!(cache_file(&storage_mode).exists());
+        drop(store);
+        assert_eq!(open_counting(&storage_mode, Some(ANCHOR_HEIGHT)).1, CACHED);
+
+        // A block in a paused batch, with and without record commitments: the tree holds it, and the
+        // stored watermark does not.
+        for tip in [21, 20] {
+            assert_eq!(blocks[tip + 1].commitments().count() == 0, tip == 20);
+            let (store, storage_mode) = rocks_with(&blocks[..=tip], Some(ANCHOR_HEIGHT));
+            store.pause_atomic_writes().unwrap();
+            store.insert(&blocks[tip + 1]).unwrap();
+            cache_trees(&store);
+            assert!(block_tree_cache_file(&storage_mode).exists());
+            assert!(!cache_file(&storage_mode).exists());
+            store.unpause_atomic_writes::<false>().unwrap();
+            cache_trees(&store);
+            assert!(cache_file(&storage_mode).exists());
+            drop(store);
+            let (store, loads) = open_counting(&storage_mode, Some(ANCHOR_HEIGHT));
+            assert_eq!(loads, CACHED);
+            assert_tree_holds(&store, &blocks[..=tip + 1], Some(ANCHOR_HEIGHT));
+        }
+    }
+
+    /// Ensures the cache file is not written while the trees hold another block than the stored watermark's
+    /// at its height, as in a paused batch after a removal: with as many record commitments, so that only
+    /// the block differs, and with fewer. A file from before stays as it is. It is the tree of the stored
+    /// blocks if the batch is never written, and is not loaded if it is. Nor is the file written for a tree
+    /// with another number of leaves than the stored watermark's, or under a stored watermark with another
+    /// block hash than the tip leaf of the block tree.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_cache_file_is_not_written_for_another_block_at_the_watermark() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let same_leaves = sample_block(&blocks[21], RECORDS[21], rng);
+        let fewer_leaves = sample_block(&blocks[21], &[1], rng);
+        assert_eq!(same_leaves.commitments().count(), blocks[22].commitments().count());
+        assert_ne!(fewer_leaves.commitments().count(), blocks[22].commitments().count());
+
+        for (fork, file_from_before, batch_written) in [
+            (&same_leaves, false, false),
+            (&same_leaves, true, false),
+            (&same_leaves, true, true),
+            (&fewer_leaves, false, false),
+            (&fewer_leaves, true, true),
+        ] {
+            let case = format!("{} leaves, file from before: {file_from_before}", fork.commitments().count());
+            let (store, storage_mode) = rocks_with(&blocks[..=22], Some(ANCHOR_HEIGHT));
+            if file_from_before {
+                cache_trees(&store);
+            }
+            let file = std::fs::read(cache_file(&storage_mode)).ok();
+            assert_eq!(file.is_some(), file_from_before);
+            let before = snapshot(&store);
+
+            // The trees hold the fork, and the stored watermark the block it replaces, at one height.
+            store.pause_atomic_writes().unwrap();
+            store.remove_last_n(1).unwrap();
+            store.insert(fork).unwrap();
+            assert_eq!(store.current_block_height(), 22);
+            assert_eq!(maps(&store.storage).watermark, before.maps.watermark);
+            cache_trees(&store);
+            assert_eq!(std::fs::read(cache_file(&storage_mode)).ok(), file, "{case}");
+
+            let stored = match batch_written {
+                true => {
+                    store.unpause_atomic_writes::<false>().unwrap();
+                    [&blocks[..22], std::slice::from_ref(fork)].concat()
+                }
+                // The store stops with the batch unwritten, as in a crash.
+                false => blocks[..=22].to_vec(),
+            };
+            drop(store);
+            // The block tree was cached with the fork.
+            std::fs::remove_file(block_tree_cache_file(&storage_mode)).unwrap();
+            let (store, loads) = open_counting(&storage_mode, Some(ANCHOR_HEIGHT));
+            assert_eq!(loads, if file_from_before && !batch_written { CACHED } else { REBUILT }, "{case}");
+            assert_tree_holds(&store, &stored, Some(ANCHOR_HEIGHT));
+            if !batch_written {
+                assert_eq!(snapshot(&store), before, "{case}");
+            }
+        }
+
+        // The writer compares the number of leaves too, which only a tree that is not the store's shows:
+        // the trees are at the watermark's block, and the tree has one leaf less.
+        let (store, storage_mode) = rocks_with(&blocks[..=22], Some(ANCHOR_HEIGHT));
+        let leaves = leaves_of(&blocks[..=22]);
+        store.trees.write().commitments = Some(tree_of(&leaves[..leaves.len() - 1]));
+        cache_trees(&store);
+        assert!(block_tree_cache_file(&storage_mode).exists());
+        assert!(!cache_file(&storage_mode).exists());
+
+        // The writer compares the watermark's block hash with the tip leaf too, which only a watermark that
+        // is not the store's shows: the trees are the trees of the stored blocks, whose state root the
+        // block tree has, and the stored watermark names another block at their tip.
+        let (store, storage_mode) = rocks_with(&blocks[..=22], Some(ANCHOR_HEIGHT));
+        let watermark = maps(&store.storage).watermark.unwrap();
+        set_watermark(&store.storage, Some(CommitmentsWatermark { block_hash: same_leaves.hash(), ..watermark }));
+        cache_trees(&store);
+        assert!(block_tree_cache_file(&storage_mode).exists());
+        assert!(!cache_file(&storage_mode).exists());
+    }
+
+    /// Ensures the cache file is not written while the trees hold another block below the stored watermark's
+    /// block, and that block itself at the tip, as in a paused batch after a removal: the store does not
+    /// compare the previous hash of a block that it inserts. The other block has the record commitments of
+    /// the block it replaces, but for one leaf that an open does not check against the leaf map. A file
+    /// from before stays as it is, and the store, which stops with the batch unwritten, opens with the tree
+    /// of its blocks.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_cache_file_is_not_written_for_another_block_below_the_watermark() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let blocks = &blocks[..=23];
+        let leaves_below = leaves_of(&blocks[..22]).len();
+        let sample = sampled_leaves(leaves_of(blocks).len());
+        let changed = (leaves_below..leaves_of(&blocks[..=22]).len()).find(|index| !sample.contains(index)).unwrap();
+        let mut commitments = blocks[22].commitments().copied().collect::<Vec<_>>();
+        commitments[changed - leaves_below] = Field::rand(rng);
+        let fork = sample_block_with_commitments(&blocks[21], &commitments, rng);
+
+        for (anchor_height, file_from_before) in
+            [(None, false), (None, true), (Some(ANCHOR_HEIGHT), false), (Some(ANCHOR_HEIGHT), true)]
+        {
+            let case = format!("anchor height {anchor_height:?}, file from before: {file_from_before}");
+            let (store, storage_mode) = rocks_with(blocks, anchor_height);
+            if file_from_before {
+                cache_trees(&store);
+            }
+            let file = std::fs::read(cache_file(&storage_mode)).ok();
+            assert_eq!(file.is_some(), file_from_before);
+            let before = snapshot(&store);
+            let watermark = before.maps.watermark.unwrap();
+            let tree = nodes(&store);
+
+            // The trees hold the other block below the watermark's block, and are at the stored watermark
+            // by their tip and their number of leaves.
+            store.pause_atomic_writes().unwrap();
+            store.remove_last_n(2).unwrap();
+            store.insert(&fork).unwrap();
+            store.insert(&blocks[23]).unwrap();
+            assert_eq!(maps(&store.storage).watermark, Some(watermark));
+            {
+                let trees = store.trees.read();
+                assert_eq!(tip_height(&trees).unwrap(), Some(watermark.height));
+                assert!(trees.block.prove(23, &watermark.block_hash.to_bits_le()).is_ok());
+                let tree = trees.commitments.as_ref().unwrap();
+                assert_eq!(u64::try_from(tree.number_of_leaves()).unwrap(), watermark.leaves);
+            }
+            assert_ne!(nodes(&store), tree);
+            cache_trees(&store);
+            assert!(block_tree_cache_file(&storage_mode).exists(), "{case}");
+            assert_eq!(std::fs::read(cache_file(&storage_mode)).ok(), file, "{case}");
+
+            // The store stops with the batch unwritten, as in a crash. The block tree was cached with the
+            // other block.
+            store.abort_atomic();
+            store.unpause_atomic_writes::<true>().unwrap();
+            drop(store);
+            std::fs::remove_file(block_tree_cache_file(&storage_mode)).unwrap();
+            let (store, loads) = open_counting(&storage_mode, anchor_height);
+            assert_eq!(loads, if file_from_before { CACHED } else { REBUILT }, "{case}");
+            assert_eq!(snapshot(&store), before, "{case}");
+            assert_eq!(nodes(&store), tree, "{case}");
+            assert_tree_holds(&store, blocks, anchor_height);
+        }
+    }
+
+    /// Ensures a store over in-memory storage that is built with the `rocks` feature leaves the cache file
+    /// of its ledger directory alone, which may be the directory of a node: its open neither loads nor
+    /// removes a file that a RocksDB store over the same blocks would load, and it writes none.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_memory_store_leaves_the_cache_file_alone() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir().unwrap())));
+        let storage = BlockMemory::open(storage_mode.clone()).unwrap();
+        let store = BlockStore::from_storage(storage, None, Some(ANCHOR_HEIGHT)).unwrap();
+        for block in &blocks {
+            store.insert(block).unwrap();
+        }
+        let before = snapshot(&store);
+        let tree = store.trees.read().commitments.clone().unwrap();
+        let file = cache_bytes(&before.maps.watermark.unwrap(), &tree);
+        std::fs::write(cache_file(&storage_mode), &file).unwrap();
+
+        // An open over the blocks rebuilds the tree, and an open without blocks loads none.
+        let loads_before = COMMITMENTS_TREE_LOADS.with(|loads| loads.get());
+        let store = reopen_memory(store).unwrap();
+        let loads = COMMITMENTS_TREE_LOADS.with(|loads| loads.get());
+        assert_eq!((loads.0 - loads_before.0, loads.1 - loads_before.1), REBUILT);
+        assert_eq!(snapshot(&store), before);
+        let storage = BlockMemory::open(storage_mode.clone()).unwrap();
+        assert!(is_ready(&BlockStore::from_storage(storage, None, Some(ANCHOR_HEIGHT)).unwrap()));
+        assert_eq!(std::fs::read(cache_file(&storage_mode)).unwrap(), file);
+
+        // The store writes neither over the file nor a file of its own.
+        cache_trees(&store);
+        assert_eq!(std::fs::read(cache_file(&storage_mode)).unwrap(), file);
+        std::fs::remove_file(cache_file(&storage_mode)).unwrap();
+        cache_trees(&store);
+        assert!(!cache_file(&storage_mode).exists());
+    }
+
+    /// Returns the tree over `leaves`.
+    #[cfg(feature = "rocks")]
+    fn tree_of(leaves: &[Field<CurrentNetwork>]) -> Tree {
+        CurrentNetwork::merkle_tree_bhp(&leaves.iter().map(|leaf| leaf.to_bits_le()).collect::<Vec<_>>()).unwrap()
+    }
+
+    /// Returns the bytes of a cache file that holds `tree` under `watermark`, with its checksum.
+    #[cfg(feature = "rocks")]
+    fn cache_bytes(watermark: &CommitmentsWatermark<CurrentNetwork>, tree: &Tree) -> Vec<u8> {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cache");
+        write_commitments_tree_cache(&path, watermark, &tree.to_state()).unwrap();
+        std::fs::read(path).unwrap()
+    }
+
+    /// Returns the leaf indexes at which a tree of `leaves` leaves from the cache file is checked against
+    /// the leaf map: the last leaf, and 16 more, evenly spaced from the first.
+    #[cfg(feature = "rocks")]
+    fn sampled_leaves(leaves: usize) -> Vec<usize> {
+        (0..=16).map(|sample| sample * (leaves - 1) / 16).dedup().collect()
+    }
+
+    /// Returns cache files that an open of a store over `leaves`, at `watermark`, must not load, each with
+    /// what is wrong with it. `valid` is the file the store wrote. Every file but the first ones has a
+    /// valid checksum.
+    #[cfg(feature = "rocks")]
+    fn invalid_caches(
+        valid: &[u8],
+        watermark: CommitmentsWatermark<CurrentNetwork>,
+        leaves: &[Field<CurrentNetwork>],
+        rng: &mut TestRng,
+    ) -> Vec<(&'static str, Vec<u8>)> {
+        let tree = tree_of(leaves);
+        assert_eq!(valid, cache_bytes(&watermark, &tree));
+        let (prefix, length) = (COMMITMENTS_TREE_CACHE_PREFIX.len(), valid.len());
+        let with_leaf = |index: usize, leaf: Field<CurrentNetwork>| {
+            let mut leaves = leaves.to_vec();
+            leaves[index] = leaf;
+            cache_bytes(&watermark, &tree_of(&leaves))
+        };
+        let mut garbage = valid.to_vec();
+        garbage[prefix..].iter_mut().for_each(|byte| *byte = rng.random());
+        let mut longer = leaves.to_vec();
+        longer.push(Field::rand(rng));
+        let last = leaves.len() - 1;
+        vec![
+            ("no bytes", Vec::new()),
+            (
+                "no more than a part of the watermark",
+                valid[..prefix + COMMITMENTS_TREE_CACHE_CHECKSUM_LENGTH + 3].to_vec(),
+            ),
+            ("cut short in the tree", valid[..length / 2].to_vec()),
+            ("cut short by one byte", valid[..length - 1].to_vec()),
+            ("one byte too long", [valid, &[0]].concat()),
+            ("one byte more in the tree", with_checksum([&valid[..length / 2], &[0], &valid[length / 2..]].concat())),
+            ("one byte less in the tree", with_checksum([&valid[..length / 2], &valid[length / 2 + 1..]].concat())),
+            ("one byte more between the tree and the checksum", {
+                let (checksummed, checksum) = valid.split_at(length - COMMITMENTS_TREE_CACHE_CHECKSUM_LENGTH);
+                with_checksum([checksummed, &[0], checksum].concat())
+            }),
+            ("garbage after the prefix", garbage),
+            (
+                "the height above",
+                cache_bytes(&CommitmentsWatermark { height: watermark.height + 1, ..watermark }, &tree),
+            ),
+            (
+                "the height below",
+                cache_bytes(&CommitmentsWatermark { height: watermark.height - 1, ..watermark }, &tree),
+            ),
+            ("another block hash", cache_bytes(&CommitmentsWatermark { block_hash: rng.random(), ..watermark }, &tree)),
+            (
+                "one leaf more in the watermark",
+                cache_bytes(&CommitmentsWatermark { leaves: watermark.leaves + 1, ..watermark }, &tree),
+            ),
+            (
+                "one leaf less in the watermark",
+                cache_bytes(&CommitmentsWatermark { leaves: watermark.leaves - 1, ..watermark }, &tree),
+            ),
+            ("a tree with one leaf more", cache_bytes(&watermark, &tree_of(&longer))),
+            ("a tree with one leaf less", cache_bytes(&watermark, &tree_of(&leaves[..last]))),
+            ("a tree without leaves", cache_bytes(&watermark, &tree_of(&[]))),
+            ("another last leaf", with_leaf(last, Field::rand(rng))),
+            ("another first leaf", with_leaf(0, Field::rand(rng))),
+            ("another leaf in the sample", with_leaf(sampled_leaves(leaves.len())[8], Field::rand(rng))),
+            ("two leaves in the sample exchanged", {
+                let sample = sampled_leaves(leaves.len());
+                let mut leaves = leaves.to_vec();
+                leaves.swap(sample[3], sample[4]);
+                cache_bytes(&watermark, &tree_of(&leaves))
+            }),
+        ]
+    }
+
+    /// Ensures the length that the loader requires of a cache file is the length of the file that the
+    /// writer writes, for trees around the numbers of leaves at which the number of nodes changes shape:
+    /// none, one, odd and even numbers, powers of two, and one more.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_cache_file_length_follows_from_the_number_of_leaves() {
+        let rng = &mut TestRng::default();
+        let leaves = (0..65).map(|_| Field::rand(rng)).collect::<Vec<_>>();
+        for count in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
+            let watermark = CommitmentsWatermark::<CurrentNetwork> {
+                height: rng.random(),
+                block_hash: rng.random(),
+                leaves: u64::try_from(count).unwrap(),
+                size_checked: true,
+            };
+            let file = cache_bytes(&watermark, &tree_of(&leaves[..count]));
+            let expected = commitments_tree_cache_length(&watermark).unwrap();
+            assert_eq!(u128::try_from(file.len()).unwrap(), expected, "{count} leaves");
+        }
+        // A number of leaves that no tree has gives a length, which no file has.
+        let watermark = CommitmentsWatermark::<CurrentNetwork> {
+            height: 0,
+            block_hash: rng.random(),
+            leaves: u64::MAX,
+            size_checked: true,
+        };
+        assert!(commitments_tree_cache_length(&watermark).unwrap() > u128::from(u64::MAX));
+    }
+
+    /// Ensures a tree without leaves is neither written to a cache file nor loaded from one: the loader has
+    /// no leaf of such a file to check, so the file could hold any top node. A store without blocks has no
+    /// file either.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_tree_without_leaves_is_not_cached() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let (store, storage_mode) = rocks_with(&blocks, None);
+        let path = cache_file(&storage_mode);
+        let watermark = CommitmentsWatermark { leaves: 0, ..maps(&store.storage).watermark.unwrap() };
+        let empty = tree_of(&[]);
+
+        // The file that the writer would write for the tree loads no tree.
+        std::fs::write(&path, cache_bytes(&watermark, &empty)).unwrap();
+        let error = load_cached_commitments_tree(&store.storage, &path, &watermark).err().unwrap();
+        assert!(error.to_string().contains("without leaves"), "{error}");
+        std::fs::remove_file(&path).unwrap();
+
+        // The store writes no file while its tree has no leaves, at the watermark of the latest block.
+        set_watermark(&store.storage, Some(watermark));
+        store.trees.write().commitments = Some(empty);
+        cache_trees(&store);
+        assert!(block_tree_cache_file(&storage_mode).exists());
+        assert!(!path.exists());
+
+        // A store without blocks has no watermark: it writes no file, and its open loads no tree.
+        let (store, storage_mode) = rocks_with(&[], Some(ANCHOR_HEIGHT));
+        cache_trees(&store);
+        drop(store);
+        assert!(!cache_file(&storage_mode).exists());
+        let (store, loads) = open_counting(&storage_mode, Some(ANCHOR_HEIGHT));
+        assert_eq!(loads, (0, 0));
+        assert!(is_ready(&store));
+    }
+
+    /// Returns the first leaf index of a tree of `leaves` leaves that is not checked against the leaf map.
+    #[cfg(feature = "rocks")]
+    fn leaf_outside_the_sample(leaves: usize) -> usize {
+        let sample = sampled_leaves(leaves);
+        (0..leaves).find(|index| !sample.contains(index)).expect("The chain must have a leaf outside the sample")
+    }
+
+    /// Ensures an open does not load a cache file that fails a check, rebuilds the tree from the leaf map
+    /// instead, to the same tree, and removes the file: with roots stored from the anchor height, with no
+    /// root stored, and with no root stored but the root in the latest header. The chains have an odd
+    /// number of leaves, and an even one, after which the file of a tree with one leaf less has the length
+    /// of the store's file.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_invalid_cache_file_falls_back_to_the_rebuild() {
+        let rng = &mut TestRng::default();
+        let plain = sample_chain(rng);
+        let with_roots = sample_chain_with_roots(rng);
+        let even = &plain[..=22];
+        assert_eq!((leaves_of(&plain).len() % 2, leaves_of(even).len() % 2), (1, 0));
+        for (blocks, anchor_height) in [
+            (&plain[..], Some(ANCHOR_HEIGHT)),
+            (&plain[..], None),
+            (&with_roots[..], None),
+            (even, Some(ANCHOR_HEIGHT)),
+            (even, None),
+        ] {
+            let leaves = leaves_of(blocks);
+            let (store, storage_mode) = rocks_with(blocks, anchor_height);
+            let before = snapshot(&store);
+            let tree = nodes(&store);
+            let watermark = before.maps.watermark.unwrap();
+            let has_stored_root = !before.maps.root_map.is_empty();
+            let has_header_root = blocks.last().unwrap().header().commitments_root().is_some();
+            assert_eq!(has_stored_root, anchor_height.is_some());
+            cache_trees(&store);
+            drop(store);
+            let valid = std::fs::read(cache_file(&storage_mode)).unwrap();
+
+            let mut caches = invalid_caches(&valid, watermark, &leaves, rng);
+            // A tree with one leaf less than an even number has as many nodes, so the length of its file
+            // does not show it.
+            let one_leaf_less = caches.iter().find(|(name, _)| *name == "a tree with one leaf less").unwrap();
+            assert_eq!(one_leaf_less.1.len() == valid.len(), leaves.len().is_multiple_of(2));
+            // A changed leaf outside the sample changes the root, which only a stored root or a root in
+            // the latest header shows.
+            if has_stored_root || has_header_root {
+                let mut changed = leaves.clone();
+                changed[leaf_outside_the_sample(leaves.len())] = Field::rand(rng);
+                caches.push(("another leaf outside the sample", cache_bytes(&watermark, &tree_of(&changed))));
+            }
+            for (name, bytes) in caches {
+                std::fs::write(cache_file(&storage_mode), bytes).unwrap();
+                let (store, loads) = open_counting(&storage_mode, anchor_height);
+                assert_eq!(loads, REBUILT, "{name}");
+                assert!(!cache_file(&storage_mode).exists(), "{name}");
+                assert!(is_ready(&store), "{name}");
+                assert_eq!(snapshot(&store), before, "{name}");
+                assert_eq!(nodes(&store), tree, "{name}");
+            }
+
+            // The file the store wrote is loaded after all of them.
+            std::fs::write(cache_file(&storage_mode), &valid).unwrap();
+            let (store, loads) = open_counting(&storage_mode, anchor_height);
+            assert_eq!(loads, CACHED);
+            assert_eq!(snapshot(&store), before);
+            assert_eq!(nodes(&store), tree);
+        }
+    }
+
+    /// Returns `bytes`, a cache file, with the checksum of its bytes as they are.
+    #[cfg(feature = "rocks")]
+    fn with_checksum(mut bytes: Vec<u8>) -> Vec<u8> {
+        let end = bytes.len() - COMMITMENTS_TREE_CACHE_CHECKSUM_LENGTH;
+        let mut checksum = cache_checksum();
+        checksum.update(&bytes[COMMITMENTS_TREE_CACHE_PREFIX.len()..end]);
+        bytes[end..].copy_from_slice(checksum.finalize().as_bytes());
+        bytes
+    }
+
+    /// Ensures the loader rejects the cache file after a change of any one of its bytes, whichever check
+    /// the byte falls under, and loads the unchanged file.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_cache_file_with_a_changed_byte_is_rejected() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let (store, storage_mode) = rocks_with(&blocks, None);
+        let watermark = maps(&store.storage).watermark.unwrap();
+        let path = cache_file(&storage_mode);
+        cache_trees(&store);
+        let valid = std::fs::read(&path).unwrap();
+        let load = || load_cached_commitments_tree(&store.storage, &path, &watermark);
+        assert_eq!(load().unwrap().unwrap().tree(), nodes(&store));
+
+        for index in 0..valid.len() {
+            let mut bytes = valid.clone();
+            bytes[index] ^= 1 << (index % 8);
+            std::fs::write(&path, bytes).unwrap();
+            assert!(load().is_err(), "byte {index}");
+        }
+        // Without a file, there is nothing to load.
+        std::fs::remove_file(&path).unwrap();
+        assert!(load().unwrap().is_none());
+    }
+
+    /// Shows what the checks of a cache file cover once its checksum matches, as it does in a file that
+    /// was written with other content. No check hashes the tree again. The checks reject a change of any
+    /// byte outside the tree's nodes, of the top node, of a sampled leaf, and of a node beside the path
+    /// from a sampled leaf to the top. Other nodes have only the checksum: the test finds one whose change
+    /// is loaded, with and without a stored root. With no root stored for the watermark's height and none
+    /// in the latest header, a tree with another leaf outside the sample is loaded too, with another root.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_checks_of_a_cache_file_with_a_matching_checksum() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let leaves = leaves_of(&blocks);
+        for anchor_height in [Some(ANCHOR_HEIGHT), None] {
+            let (store, storage_mode) = rocks_with(&blocks, anchor_height);
+            let watermark = maps(&store.storage).watermark.unwrap();
+            let path = cache_file(&storage_mode);
+            cache_trees(&store);
+            let valid = std::fs::read(&path).unwrap();
+            assert_eq!(with_checksum(valid.clone()), valid);
+            let tree = store.trees.read().commitments.clone().unwrap();
+            let load = |bytes: Vec<u8>| {
+                std::fs::write(&path, with_checksum(bytes)).unwrap();
+                load_cached_commitments_tree(&store.storage, &path, &watermark)
+            };
+
+            // The file: the prefix, the watermark, the root, the number of nodes, the nodes, the empty
+            // hash, the number of leaves, and the checksum.
+            let (num_nodes, num_leaves) = (tree.tree().len(), tree.number_of_leaves());
+            let nodes_start = COMMITMENTS_TREE_CACHE_PREFIX.len() + (4 + 32 + 8) + 32 + 8;
+            let nodes_end = nodes_start + 32 * num_nodes;
+            assert_eq!(valid.len(), nodes_end + 32 + 8 + COMMITMENTS_TREE_CACHE_CHECKSUM_LENGTH);
+            for (index, node) in tree.tree().iter().enumerate() {
+                assert_eq!(valid[nodes_start + 32 * index..][..32], node.to_bytes_le().unwrap());
+            }
+            let with_byte = |index: usize| {
+                let mut bytes = valid.clone();
+                bytes[index] ^= 1;
+                bytes
+            };
+
+            // A change of any byte outside the nodes is rejected.
+            for index in (0..nodes_start).chain(nodes_end..valid.len() - COMMITMENTS_TREE_CACHE_CHECKSUM_LENGTH) {
+                assert!(load(with_byte(index)).is_err(), "byte {index}");
+            }
+
+            // The nodes that the checks read: the top node, and for each sampled leaf its node and the
+            // node beside each node on its way to the top. A change of any of them is rejected.
+            let first_leaf = num_leaves.next_power_of_two() - 1;
+            let mut checked = HashSet::from([0]);
+            for leaf in sampled_leaves(num_leaves) {
+                let mut node = first_leaf + leaf;
+                checked.insert(node);
+                while node > 0 {
+                    let beside = if node % 2 == 1 { node + 1 } else { node - 1 };
+                    checked.insert(beside);
+                    node = (node - 1) / 2;
+                }
+            }
+            for node in &checked {
+                assert!(load(with_byte(nodes_start + 32 * node)).is_err(), "node {node}");
+            }
+            // The limit: a change of some other node is loaded.
+            let mut others = (0..num_nodes).filter(|node| !checked.contains(node));
+            assert!(others.any(|node| load(with_byte(nodes_start + 32 * node)).is_ok_and(|tree| tree.is_some())));
+
+            // The limit without a root to compare: the tree over other leaves, with its own root, is
+            // loaded for some leaf outside the sample.
+            if anchor_height.is_none() {
+                let sample = sampled_leaves(num_leaves);
+                let mut outside = (0..num_leaves).filter(|leaf| !sample.contains(leaf));
+                assert!(outside.any(|leaf| {
+                    let mut changed = leaves.clone();
+                    changed[leaf] = Field::rand(rng);
+                    let loaded = load(cache_bytes(&watermark, &tree_of(&changed)));
+                    loaded.is_ok_and(|loaded| loaded.is_some_and(|loaded| loaded.root() != tree.root()))
+                }));
+            }
+        }
+    }
+
+    /// Ensures a cache file from another state of the store is not loaded, and the store opens with the
+    /// tree of the stored blocks, rebuilt from the leaf map: after a stop without a new file, as a crash
+    /// is, with blocks added or removed since the file was written, and after another block took the
+    /// place of the latest block.
+    ///
+    /// The block tree's cache file is then from another state too. With it in place, the first open has
+    /// a block tree that is not the tree of the stored blocks: it leaves the maps as they are, or fails,
+    /// and the second open rebuilds the tree.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_stale_cache_file_falls_back_to_the_rebuild() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let fork = sample_block(&blocks[21], RECORDS[21], rng);
+        assert_eq!(fork.commitments().count(), blocks[22].commitments().count());
+        assert_ne!(fork.hash(), blocks[22].hash());
+        let with_fork = [&blocks[..22], std::slice::from_ref(&fork)].concat();
+
+        /// What the first open does while the block tree's cache file from another state is in place.
+        #[derive(Clone, Copy, PartialEq)]
+        enum FirstOpen {
+            /// The block tree ends below the stored blocks: the tree opens behind, and nothing is written.
+            Behind,
+            /// The block tree ends above the stored blocks: the open fails.
+            Fails,
+            /// The block tree ends at the latest block: the tree is rebuilt.
+            Rebuilds,
+        }
+        type Store = BlockStore<CurrentNetwork, BlockDB<CurrentNetwork>>;
+        type Change = fn(&Store, &[Block<CurrentNetwork>], &Block<CurrentNetwork>);
+        // The latest block when the files are written, the change after it, and the latest block then.
+        let cases: [(&str, usize, Change, usize, FirstOpen); 6] = [
+            (
+                "a block with record commitments added",
+                21,
+                |store, blocks, _| insert(store, &blocks[22], true),
+                22,
+                FirstOpen::Behind,
+            ),
+            (
+                "a block without record commitments added",
+                19,
+                |store, blocks, _| insert(store, &blocks[20], true),
+                20,
+                FirstOpen::Behind,
+            ),
+            (
+                "several blocks added",
+                17,
+                |store, blocks, _| blocks[18..=23].iter().for_each(|block| insert(store, block, false)),
+                23,
+                FirstOpen::Behind,
+            ),
+            (
+                "a block with record commitments removed",
+                22,
+                |store, _, _| store.remove_last_n(1).unwrap(),
+                21,
+                FirstOpen::Fails,
+            ),
+            (
+                "a block without record commitments removed",
+                21,
+                |store, _, _| store.remove_last_n(1).unwrap(),
+                20,
+                FirstOpen::Fails,
+            ),
+            (
+                "another block at the same height, with as many leaves",
+                22,
+                |store, _, fork| {
+                    store.remove_last_n(1).unwrap();
+                    insert(store, fork, true);
+                },
+                22,
+                FirstOpen::Rebuilds,
+            ),
+        ];
+        for (anchor_height, stale_block_tree) in
+            [(Some(ANCHOR_HEIGHT), true), (Some(ANCHOR_HEIGHT), false), (None, true), (None, false)]
+        {
+            for (name, cached_tip, change, tip, first_open) in cases {
+                let name = format!("{name}, anchor height {anchor_height:?}, stale block tree: {stale_block_tree}");
+                let (store, storage_mode) = rocks_with(&blocks[..=cached_tip], anchor_height);
+                cache_trees(&store);
+                change(&store, &blocks, &fork);
+                let before = snapshot(&store);
+                // The store stops without new files.
+                drop(store);
+                assert!(cache_file(&storage_mode).exists(), "{name}");
+                assert!(block_tree_cache_file(&storage_mode).exists(), "{name}");
+
+                let first_open = match stale_block_tree {
+                    true => first_open,
+                    false => {
+                        std::fs::remove_file(block_tree_cache_file(&storage_mode)).unwrap();
+                        FirstOpen::Rebuilds
+                    }
+                };
+                match first_open {
+                    FirstOpen::Behind => {
+                        let (store, loads) = open_counting(&storage_mode, anchor_height);
+                        assert_eq!(loads, (0, 0), "{name}");
+                        assert!(!is_ready(&store), "{name}");
+                        assert_eq!(maps(&store.storage), before.maps, "{name}");
+                        assert!(!cache_file(&storage_mode).exists(), "{name}");
+                    }
+                    FirstOpen::Fails => assert!(open_rocks(&storage_mode, anchor_height).is_err(), "{name}"),
+                    FirstOpen::Rebuilds => {}
+                }
+
+                let (store, loads) = open_counting(&storage_mode, anchor_height);
+                assert_eq!(loads, REBUILT, "{name}");
+                assert!(!cache_file(&storage_mode).exists(), "{name}");
+                assert!(!block_tree_cache_file(&storage_mode).exists(), "{name}");
+                assert!(is_ready(&store), "{name}");
+                assert_eq!(snapshot(&store), before, "{name}");
+                let stored = if name.starts_with("another block") { &with_fork[..] } else { &blocks[..=tip] };
+                assert_tree_holds(&store, stored, anchor_height);
+            }
+        }
+
+        // A file that the store wrote before it removed blocks is its tree again once the same blocks are
+        // back: the watermark's block hash fixes every leaf.
+        let (store, storage_mode) = rocks_with(&blocks[..=22], Some(ANCHOR_HEIGHT));
+        cache_trees(&store);
+        let before = snapshot(&store);
+        store.remove_last_n(3).unwrap();
+        for block in &blocks[20..=22] {
+            insert(&store, block, true);
+        }
+        drop(store);
+        let (store, loads) = open_counting(&storage_mode, Some(ANCHOR_HEIGHT));
+        assert_eq!(loads, CACHED);
+        assert_eq!(snapshot(&store), before);
+        assert_tree_holds(&store, &blocks[..=22], Some(ANCHOR_HEIGHT));
+    }
+
+    /// Ensures a store whose tree came from the cache file and a store whose tree was rebuilt from the leaf
+    /// map give the same roots, nodes, maps and commitment paths through later inserts and removals.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_cached_tree_equals_the_rebuilt_tree_through_inserts_and_removals() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        for anchor_height in [Some(ANCHOR_HEIGHT), None] {
+            let open = |cache: bool| {
+                let (store, storage_mode) = rocks_with(&blocks[..=14], anchor_height);
+                if cache {
+                    cache_trees(&store);
+                }
+                drop(store);
+                let (store, loads) = open_counting(&storage_mode, anchor_height);
+                assert_eq!(loads, if cache { CACHED } else { REBUILT });
+                store
+            };
+            let (cached, rebuilt) = (open(true), open(false));
+            let mut tip = 14;
+            let compare = |tip: usize| {
+                assert_eq!(snapshot(&cached), snapshot(&rebuilt), "at block {tip}");
+                assert_eq!(nodes(&cached), nodes(&rebuilt), "at block {tip}");
+                assert_tree_holds(&cached, &blocks[..=tip], anchor_height);
+                // The root is an anchor, and has paths, only from the anchor height on.
+                let leaves = leaves_of(&blocks[..=tip]);
+                let has_paths = anchor_height.is_some_and(|anchor_height| tip >= anchor_height as usize);
+                for chunk in leaves.chunks(CurrentNetwork::MAX_INPUTS) {
+                    let (paths, expected) = (cached.get_commitment_paths(chunk), rebuilt.get_commitment_paths(chunk));
+                    assert_eq!(paths.is_ok(), has_paths, "at block {tip}");
+                    assert_eq!(paths.as_ref().ok(), expected.as_ref().ok(), "at block {tip}");
+                    if let Ok((root, paths)) = paths {
+                        for (commitment, path) in chunk.iter().zip_eq(&paths) {
+                            assert!(CurrentNetwork::verify_merkle_path_bhp(path, &root, &commitment.to_bits_le()));
+                        }
+                    }
+                }
+            };
+            compare(tip);
+            // Inserts, direct and in paused batches, then removals through blocks with and without record
+            // commitments, then inserts again.
+            for (step, target) in [18usize, 24, 21, 20, 16, 15, 22, 9, 24].into_iter().enumerate() {
+                while tip < target {
+                    tip += 1;
+                    let next = &blocks[tip];
+                    let root_after = cached.commitments_root_after(next.height(), next.transactions()).unwrap();
+                    assert_eq!(rebuilt.commitments_root_after(next.height(), next.transactions()).unwrap(), root_after);
+                    insert(&cached, next, step % 2 == 0);
+                    insert(&rebuilt, next, step % 2 == 0);
+                    assert_eq!(cached.current_commitments_root().unwrap(), root_after);
+                    compare(tip);
+                }
+                if tip > target {
+                    let n = u32::try_from(tip - target).unwrap();
+                    cached.remove_last_n(n).unwrap();
+                    rebuilt.remove_last_n(n).unwrap();
+                    tip = target;
+                    compare(tip);
+                }
+            }
+        }
+    }
+
+    /// The line an open logs when it loads the block tree from its cache file.
+    #[cfg(feature = "rocks")]
+    const BLOCK_TREE_CACHED: &str = "Loading the cached block tree from";
+
+    /// The line an open logs when the block tree in its cache file fails to load.
+    #[cfg(feature = "rocks")]
+    const BLOCK_TREE_FAILED: &str = "Failed to load the cached block tree";
+
+    /// The line an open logs when it builds the block tree from the stored blocks.
+    #[cfg(feature = "rocks")]
+    const BLOCK_TREE_REBUILT: &str = "Creating the block tree from scratch";
+
+    /// Ensures the cache file of each tree is used whatever the state of the other's: a missing file or
+    /// one that fails to load makes only its own tree rebuild.
+    #[cfg(feature = "rocks")]
+    #[test]
+    #[tracing_test::traced_test]
+    fn test_tree_cache_files_are_independent() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let (store, storage_mode) = rocks_with(&blocks, Some(ANCHOR_HEIGHT));
+        let before = snapshot(&store);
+        let block_root = store.get_block_tree_root();
+        cache_trees(&store);
+        drop(store);
+        let (block_path, commitments_path) = (block_tree_cache_file(&storage_mode), cache_file(&storage_mode));
+        let block_cache = std::fs::read(&block_path).unwrap();
+        let commitments_cache = std::fs::read(&commitments_path).unwrap();
+        let garbage = |valid: &[u8], prefix: usize| [&valid[..prefix], &[0xff; 64]].concat();
+
+        // The numbers of the lines that the opens logged for the block tree so far.
+        let block_tree_lines = || {
+            let counts = std::cell::Cell::new((0, 0, 0));
+            logs_assert(|lines: &[&str]| {
+                let count = |text: &str| lines.iter().filter(|line| line.contains(text)).count();
+                counts.set((count(BLOCK_TREE_CACHED), count(BLOCK_TREE_FAILED), count(BLOCK_TREE_REBUILT)));
+                Ok(())
+            });
+            counts.get()
+        };
+
+        // The block tree's file, the commitments tree's file, whether the block tree is loaded from its
+        // file, and the loads of the commitments tree.
+        let cases = [
+            (Some(block_cache.clone()), Some(commitments_cache.clone()), true, CACHED),
+            (Some(block_cache.clone()), None, true, REBUILT),
+            (Some(block_cache.clone()), Some(garbage(&commitments_cache, 24)), true, REBUILT),
+            (Some(block_cache.clone()), Some(garbage(&commitments_cache, 0)), true, REBUILT),
+            (None, Some(commitments_cache.clone()), false, CACHED),
+            (Some(garbage(&block_cache, 12)), Some(commitments_cache.clone()), false, CACHED),
+            (None, None, false, REBUILT),
+        ];
+        for (case, (block_file, commitments_file, block_tree_cached, commitments_loads)) in
+            cases.into_iter().enumerate()
+        {
+            let garbage_block_file = block_file.as_ref().is_some_and(|bytes| *bytes != block_cache);
+            for (path, file) in [(&block_path, block_file), (&commitments_path, commitments_file)] {
+                match file {
+                    Some(bytes) => std::fs::write(path, bytes).unwrap(),
+                    None => assert!(!path.exists(), "case {case}"),
+                }
+            }
+            let lines_before = block_tree_lines();
+            let (store, loads) = open_counting(&storage_mode, Some(ANCHOR_HEIGHT));
+            let lines = block_tree_lines();
+            let lines = (lines.0 - lines_before.0, lines.1 - lines_before.1, lines.2 - lines_before.2);
+            match (block_tree_cached, garbage_block_file) {
+                (true, _) => assert_eq!(lines, (1, 0, 0), "case {case}"),
+                (false, true) => assert_eq!(lines, (1, 1, 0), "case {case}"),
+                (false, false) => assert_eq!(lines, (0, 0, 1), "case {case}"),
+            }
+            assert_eq!(loads, commitments_loads, "case {case}");
+            assert!(!block_path.exists() && !commitments_path.exists(), "case {case}");
+            assert_eq!(store.get_block_tree_root(), block_root, "case {case}");
+            assert_eq!(snapshot(&store), before, "case {case}");
+        }
+
+        // Each file has its own call, which fails alone: a directory is in the place of the other file.
+        let (store, _) = open_counting(&storage_mode, Some(ANCHOR_HEIGHT));
+        for blocked in [&block_path, &commitments_path] {
+            std::fs::create_dir(blocked).unwrap();
+            assert_eq!(store.cache_block_tree().is_err(), *blocked == block_path);
+            assert_eq!(store.cache_commitments_tree().is_err(), *blocked == commitments_path);
+            let written = if *blocked == block_path { &commitments_path } else { &block_path };
+            assert!(written.is_file());
+            std::fs::remove_dir(blocked).unwrap();
+            std::fs::remove_file(written).unwrap();
+        }
+    }
+
+    /// Ensures `cache_block_tree` writes the file of the block tree alone, as the checkpoint of a running
+    /// node needs it, also while the file of the record commitments tree cannot be written: a directory
+    /// is in its place. The next open loads the block tree from its file, and rebuilds the record
+    /// commitments tree from the leaf map.
+    #[cfg(feature = "rocks")]
+    #[test]
+    #[tracing_test::traced_test]
+    fn test_cache_block_tree_writes_the_block_tree_alone() {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain(rng);
+        let (store, storage_mode) = rocks_with(&blocks, Some(ANCHOR_HEIGHT));
+        let before = snapshot(&store);
+        let block_root = store.get_block_tree_root();
+        let (block_path, commitments_path) = (block_tree_cache_file(&storage_mode), cache_file(&storage_mode));
+
+        store.cache_block_tree().unwrap();
+        assert!(block_path.is_file() && !commitments_path.exists());
+        std::fs::remove_file(&block_path).unwrap();
+
+        std::fs::create_dir(&commitments_path).unwrap();
+        store.cache_block_tree().unwrap();
+        assert!(block_path.is_file());
+        assert!(std::fs::read_dir(&commitments_path).unwrap().next().is_none());
+        drop(store);
+
+        let (store, loads) = open_counting(&storage_mode, Some(ANCHOR_HEIGHT));
+        assert!(logs_contain(BLOCK_TREE_CACHED) && !logs_contain(BLOCK_TREE_FAILED));
+        assert!(!block_path.exists());
+        assert_eq!(loads, REBUILT);
+        assert_eq!(store.get_block_tree_root(), block_root);
+        assert_eq!(snapshot(&store), before);
+        assert_tree_holds(&store, &blocks, Some(ANCHOR_HEIGHT));
+    }
+
+    /// Ensures a secondary instance neither reads nor removes the cache file of its primary, and writes
+    /// none: it rebuilds its tree from the leaf map.
+    ///
+    /// Only one non-test database can be open per process, so each instance runs in its own.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_secondary_ignores_the_cache_file() {
+        use std::{env, path::PathBuf, process::Command};
+
+        const ROLE: &str = "CACHE_FILE_TEST_ROLE";
+        const PRIMARY: &str = "CACHE_FILE_TEST_PRIMARY";
+        const SECONDARY: &str = "CACHE_FILE_TEST_SECONDARY";
+
+        if let Ok(role) = env::var(ROLE) {
+            let rng = &mut TestRng::from_seed(1);
+            let blocks = sample_chain(rng);
+            let primary = PathBuf::from(env::var(PRIMARY).unwrap());
+            if role == "primary" {
+                let storage_mode = StorageMode::Custom(primary, None);
+                let store = open_rocks(&storage_mode, Some(ANCHOR_HEIGHT)).unwrap();
+                for block in &blocks {
+                    store.insert(block).unwrap();
+                }
+                cache_trees(&store);
+                assert!(cache_file(&storage_mode).exists());
+                return;
+            }
+            let secondary = PathBuf::from(env::var(SECONDARY).unwrap());
+            let storage_mode = StorageMode::Custom(primary, Some(secondary));
+            let (store, loads) = open_counting(&storage_mode, Some(ANCHOR_HEIGHT));
+            assert_eq!(loads, REBUILT);
+            assert_tree_holds(&store, &blocks, Some(ANCHOR_HEIGHT));
+            cache_trees(&store);
+            return;
+        }
+
+        let (primary, secondary) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let run = |role: &str| {
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["block::commitments_tree::tests::test_secondary_ignores_the_cache_file", "--exact"])
+                .env(ROLE, role)
+                .env(PRIMARY, primary.path())
+                .env(SECONDARY, secondary.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{role} failed: {stdout}");
+            // A test name that matches nothing also exits successfully.
+            assert!(stdout.contains("1 passed"), "{role} ran no test: {stdout}");
+        };
+        run("primary");
+        let files =
+            |directory: &Path| ["block_tree", "commitments_tree"].map(|name| std::fs::read(directory.join(name)).ok());
+        let cached = files(primary.path());
+        assert!(cached.iter().all(|file| file.is_some()));
+        run("secondary");
+        // The primary's files are as they were, and the secondary's directory has none.
+        assert_eq!(files(primary.path()), cached);
+        assert_eq!(files(secondary.path()), [None, None]);
+    }
+
+    /// Ensures a failed read of the latest header fails the open, of a store that can write and of a
+    /// secondary instance, with and without a cache file, and writes nothing to the maps. Once the header
+    /// reads again, the store opens ready over the same maps.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_failed_header_read_keeps_the_commitments_watermark() {
+        use crate::helpers::rocksdb::{BlockMap, DataMap, Database, MapID, RocksDB};
+
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain_with_roots(rng);
+        // The open of a store reads its latest block before the tree, unless that block is genesis.
+        for stored in [1, blocks.len()] {
+            let tip = &blocks[stored - 1];
+            let storage_mode = StorageMode::new_test(Some(Arc::new(tempfile::tempdir().unwrap())));
+            let store = open_rocks(&storage_mode, Some(ANCHOR_HEIGHT)).unwrap();
+            for block in &blocks[..stored] {
+                store.insert(block).unwrap();
+            }
+            let before = snapshot(&store);
+            // The first open below finds the tree in the cache file, and the second rebuilds it.
+            store.cache_commitments_tree().unwrap();
+            assert!(cache_file(&storage_mode).exists());
+            let storage = store.storage.clone();
+            drop(store);
+            let open = |writable| open_commitments_tree(&storage, Some(tip.height()), Some(ANCHOR_HEIGHT), writable);
+
+            // A value that is no header, under the key of the latest header.
+            let values: DataMap<<CurrentNetwork as Network>::BlockHash, u8> =
+                RocksDB::open_map(CurrentNetwork::ID, storage_mode.clone(), MapID::Block(BlockMap::Header)).unwrap();
+            values.insert(tip.hash(), 0).unwrap();
+            let read_error = storage.get_block_header(&tip.hash()).unwrap_err().to_string();
+            for writable in [true, false] {
+                assert_eq!(open(writable).err().unwrap().to_string(), read_error, "{stored} blocks");
+                assert_eq!(maps(&storage), before.maps, "{stored} blocks");
+            }
+            if stored == 1 {
+                let error = open_rocks(&storage_mode, Some(ANCHOR_HEIGHT)).err().unwrap().to_string();
+                assert_eq!(error, read_error);
+                assert_eq!(maps(&storage), before.maps);
+            }
+
+            storage.header_map().insert(tip.hash(), *tip.header()).unwrap();
+            let store = open_rocks(&storage_mode, Some(ANCHOR_HEIGHT)).unwrap();
+            assert_eq!(snapshot(&store), before, "{stored} blocks");
+        }
+    }
+
+    /// Checks that the open of a store that can write removes the watermark if the storage holds no header
+    /// for the latest block, and that the open of a secondary instance fails and writes nothing.
+    fn check_missing_header_removes_the_watermark<B: BlockStorage<CurrentNetwork>>(
+        store: BlockStore<CurrentNetwork, B>,
+    ) {
+        let rng = &mut TestRng::default();
+        let blocks = sample_chain_with_roots(rng);
+        let tip = blocks.last().unwrap();
+        for block in &blocks {
+            store.insert(block).unwrap();
+        }
+        let before = maps(&store.storage);
+        store.storage.header_map().remove(&tip.hash()).unwrap();
+        let open = |writable| open_commitments_tree(&store.storage, Some(tip.height()), Some(ANCHOR_HEIGHT), writable);
+
+        let error = open(false).err().unwrap().to_string();
+        assert!(error.contains("Missing header for block"), "{error}");
+        assert_eq!(maps(&store.storage), before);
+        assert!(open(true).unwrap().is_none());
+        assert_eq!(maps(&store.storage), Maps { watermark: None, ..before });
+    }
+
+    /// Ensures a missing latest header makes the open remove the watermark, with in-memory storage.
+    #[test]
+    fn test_missing_header_removes_the_watermark() {
+        check_missing_header_removes_the_watermark(open_memory(Some(ANCHOR_HEIGHT)));
+    }
+
+    /// Ensures a missing latest header makes the open remove the watermark, with RocksDB storage.
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_missing_header_removes_the_watermark_rocksdb() {
+        check_missing_header_removes_the_watermark(open_fresh_rocks());
     }
 
     /// The record outputs of the executions of two blocks after genesis. The tree hashes the record
@@ -4075,7 +6102,7 @@ mod tests {
         .unwrap();
         let leaves = leaves_of(&blocks[..2]).iter().map(|leaf| leaf.to_bits_le()).collect::<Vec<_>>();
         let expected: Tree = CurrentNetwork::merkle_tree_bhp(&leaves).unwrap();
-        assert_eq!(root, *expected.root());
+        assert_eq!(root, CommitmentsRoot::from(*expected.root()));
     }
 
     /// Ensures the removal of a block with hundreds of record commitments does not wait for the global rayon

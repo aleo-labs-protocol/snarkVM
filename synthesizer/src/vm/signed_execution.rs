@@ -117,6 +117,21 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         signed.verify()
     }
 
+    /// Checks that a signed transaction is the transaction that its ID names, and that its signature
+    /// verifies. A transaction of another type passes.
+    ///
+    /// The ID does not cover the signature, and an unchecked read trusts both. So a transaction that
+    /// fails this check can carry the ID of another signed transaction.
+    pub(super) fn check_intent_id_and_signature(transaction: &Transaction<N>) -> Result<()> {
+        match transaction {
+            Transaction::Builtin(_, signed) => signed.verify()?,
+            Transaction::SignedExecution(_, signed) => signed.verify()?,
+            Transaction::Deploy(..) | Transaction::Execute(..) | Transaction::Fee(..) => return Ok(()),
+        }
+        ensure!(*transaction.id() == transaction.to_root()?, "Incorrect signed transaction ID");
+        Ok(())
+    }
+
     /// Checks what every signed transaction must pass to be included in the block at `height`, beside
     /// the rules of its payload and its signature: the chain, the expiry height, the state root, the ID,
     /// the fee, and that the signer can pay the fee from the confirmed state.
