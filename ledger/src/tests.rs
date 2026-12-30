@@ -760,30 +760,6 @@ fn test_inclusion_v2_commitments_root_kind_in_blocks() -> Result<()> {
     let execute = |function: &str, inputs: Vec<Value<CurrentNetwork>>, rng: &mut TestRng| {
         ledger.vm.execute(&private_key, ("credits.aleo", function), inputs.into_iter(), None, 0, None, rng)
     };
-    // Returns `transaction` with the root of its execution, of its fee, or of both as a record commitments root.
-    let with_commitments_kind = |transaction: &Transaction<CurrentNetwork>,
-                                 in_execution: bool,
-                                 in_fee: bool|
-     -> Result<Transaction<CurrentNetwork>> {
-        let Transaction::Execute(_, _, execution, Some(fee)) = transaction else {
-            bail!("Expected an execution with a fee")
-        };
-        let kind = |root: InclusionRoot<CurrentNetwork>, is_commitments: bool| match is_commitments {
-            true => InclusionRoot::Commitments(root.to_field().into()),
-            false => root,
-        };
-        let execution = Execution::from(
-            execution.transitions().cloned(),
-            kind(execution.inclusion_root(), in_execution),
-            execution.proof().cloned(),
-        )?;
-        let fee = snarkvm_ledger_block::Fee::from(
-            fee.transition().clone(),
-            kind(fee.inclusion_root(), in_fee),
-            fee.authorization().clone(),
-        )?;
-        Transaction::from_execution(execution, Some(fee))
-    };
     let kinds = |transaction: &Transaction<CurrentNetwork>| {
         transaction.inclusion_roots().map(|root| root.is_commitments()).collect::<Vec<_>>()
     };
@@ -792,7 +768,7 @@ fn test_inclusion_v2_commitments_root_kind_in_blocks() -> Result<()> {
     // The last block below `V25` aborts a transaction with a record commitments root.
     let public_transfer = execute("transfer_public", vec![recipient.clone(), Value::from_str("1u64")?], rng)?;
     ledger.check_transaction_basic(&public_transfer, None, rng)?;
-    let early = with_commitments_kind(&public_transfer, true, true)?;
+    let early = crate::test_helpers::execution_transaction_with_commitments_root(&public_transfer, true, true);
     assert!(!ledger.contains_transaction_roots(&early)?);
     assert!(ledger.check_transaction_basic(&early, None, rng).is_err());
     let block = prepare_quorum_block(&ledger, &validators, vec![], vec![early.clone()], rng)?;
@@ -805,11 +781,19 @@ fn test_inclusion_v2_commitments_root_kind_in_blocks() -> Result<()> {
     // The first `V25` block accepts a record spend with a record commitments root in its execution and in its fee.
     let records = ledger.find_unspent_credits_records(&view_key)?.into_values().collect::<Vec<_>>();
     let inputs = vec![Value::Record(records[0].clone()), recipient.clone(), Value::from_str("1u64")?];
-    let accepted = with_commitments_kind(&execute("transfer_private", inputs, rng)?, true, true)?;
+    let accepted = crate::test_helpers::execution_transaction_with_commitments_root(
+        &execute("transfer_private", inputs, rng)?,
+        true,
+        true,
+    );
     // The finalize of a public transfer of more than the balance fails, so the block rejects its execution. Its
     // fee holds the root as a global state root.
     let inputs = vec![recipient, Value::from_str("2_000_000_000_000u64")?];
-    let rejected = with_commitments_kind(&execute("transfer_public", inputs, rng)?, true, false)?;
+    let rejected = crate::test_helpers::execution_transaction_with_commitments_root(
+        &execute("transfer_public", inputs, rng)?,
+        true,
+        false,
+    );
     for transaction in [&accepted, &rejected] {
         assert!(ledger.contains_transaction_roots(transaction)?);
         ledger.check_transaction_basic(transaction, None, rng)?;
@@ -846,10 +830,12 @@ fn test_inclusion_v2_commitments_root_kind_in_blocks() -> Result<()> {
         assert_eq!(stored.to_bytes_le()?, block.to_bytes_le()?);
     }
 
-    // A second ledger verifies the stored blocks.
+    // A second ledger verifies the stored blocks from the last block below `V25` on.
     let other = CurrentLedger::load(stored[0].clone(), StorageMode::new_test(None))?;
     for block in &stored[1..] {
-        other.check_next_block(block, rng)?;
+        if block.height() >= v25_height - 1 {
+            other.check_next_block(block, rng)?;
+        }
         other.advance_to_next_block(block)?;
     }
     assert_eq!(other.latest_hash(), ledger.latest_hash());

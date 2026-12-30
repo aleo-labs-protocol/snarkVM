@@ -31,8 +31,9 @@ use crate::{
 use console::{
     network::prelude::*,
     program::{Identifier, ProgramID},
+    types::Field,
 };
-use snarkvm_ledger_block::{Deployment, Execution, Transaction};
+use snarkvm_ledger_block::{Deployment, Execution, InclusionRoot, Transaction};
 use snarkvm_synthesizer_program::Program;
 use snarkvm_synthesizer_snark::{Certificate, VerifyingKey};
 use snarkvm_utilities::StorageMode;
@@ -53,6 +54,29 @@ pub enum TransactionType {
     SignedExecution,
     /// A transaction that is a built-in transaction.
     Builtin,
+}
+
+/// Returns the tag byte of a row that holds `root` and one of `num_variants` forms of the data after the tag.
+///
+/// The tag is `num_variants * kind + variant`: `kind` is `0` for a global state root and `1` for a record
+/// commitments root.
+const fn row_tag<N: Network>(root: &InclusionRoot<N>, num_variants: u8, variant: u8) -> u8 {
+    let kind = match root {
+        InclusionRoot::State(..) => 0,
+        InclusionRoot::Commitments(..) => 1,
+    };
+    num_variants * kind + variant
+}
+
+/// Returns the root with the field element `root` and the kind in the given tag byte, and the variant in that tag.
+/// Returns `None` if [`row_tag`] does not return `tag` for any kind of root.
+fn split_row_tag<N: Network>(tag: u8, num_variants: u8, root: Field<N>) -> Option<(InclusionRoot<N>, u8)> {
+    let inclusion_root = match tag / num_variants {
+        0 => InclusionRoot::State(root.into()),
+        1 => InclusionRoot::Commitments(root.into()),
+        _ => return None,
+    };
+    Some((inclusion_root, tag % num_variants))
 }
 
 /// A trait for transaction storage.

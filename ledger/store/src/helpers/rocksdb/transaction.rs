@@ -349,7 +349,6 @@ impl<N: Network> ExecutionStorage<N> for ExecutionDB<N> {
 
 /// A database for fee storage.
 #[derive(Clone)]
-#[allow(clippy::type_complexity)]
 pub struct FeeDB<N: Network> {
     /// The fee map.
     fee_map: DataMap<N::TransactionID, FeeRow<N>>,

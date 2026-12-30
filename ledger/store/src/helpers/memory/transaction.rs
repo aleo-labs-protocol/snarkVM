@@ -318,7 +318,6 @@ impl<N: Network> ExecutionStorage<N> for ExecutionMemory<N> {
 
 /// An in-memory fee storage.
 #[derive(Clone)]
-#[allow(clippy::type_complexity)]
 pub struct FeeMemory<N: Network> {
     /// The fee map.
     fee_map: MemoryMap<N::TransactionID, FeeRow<N>>,

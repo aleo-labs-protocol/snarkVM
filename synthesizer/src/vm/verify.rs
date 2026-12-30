@@ -415,7 +415,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // before it, so it is the last block that may hold such a transaction.
         Self::ensure_protocol_controls_program_is_active(transaction, consensus_version)?;
 
-        // Reject a record commitments root in a transaction for a block below inclusion V2.
         Self::ensure_commitments_roots_are_active(transaction, current_block_height)?;
 
         // Fetch all required stacks for transition checks once, and reuse them for static import checks.
@@ -1516,6 +1515,7 @@ mod tests {
         types::Field,
     };
     use snarkvm_ledger_block::{FeeAuthorization, Input, Transaction, Transition};
+    use snarkvm_ledger_test_helpers::{execution_transaction_with_commitments_root, fee_with_commitments_root};
     use snarkvm_synthesizer_snark::Proof;
     use snarkvm_utilities::bytes_from_bits_le;
 
@@ -2271,21 +2271,8 @@ finalize verify:
 
         let rng = &mut TestRng::default();
         let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap();
-        let with_commitments_root = |fee: &Fee<CurrentNetwork>| {
-            let root = InclusionRoot::Commitments(fee.inclusion_root().to_field().into());
-            Fee::from_unchecked(fee.transition().clone(), root, fee.authorization().clone())
-        };
-
         let execute = crate::vm::test_helpers::sample_execution_transaction_with_public_fee(rng);
-        let Transaction::Execute(_, _, execution, Some(fee)) = &execute else {
-            panic!("Expected an execution with a fee")
-        };
-        let commitments_execution = Execution::from(
-            execution.transitions().cloned(),
-            InclusionRoot::Commitments(execution.inclusion_root().to_field().into()),
-            execution.proof().cloned(),
-        )
-        .unwrap();
+        let Transaction::Execute(_, _, _, Some(fee)) = &execute else { panic!("Expected an execution with a fee") };
         let deploy = crate::vm::test_helpers::sample_deployment_transaction(rng);
         let Transaction::Deploy(_, _, owner, deployment, deployment_fee) = &deploy else {
             panic!("Expected a deployment")
@@ -2293,11 +2280,11 @@ finalize verify:
 
         let with_state_roots = [execute.clone(), deploy.clone(), Transaction::from_fee(fee.clone()).unwrap()];
         let with_commitments_roots = [
-            Transaction::from_execution(commitments_execution, Some(fee.clone())).unwrap(),
-            Transaction::from_execution((**execution).clone(), Some(with_commitments_root(fee))).unwrap(),
-            Transaction::from_deployment(*owner, (**deployment).clone(), with_commitments_root(deployment_fee))
+            execution_transaction_with_commitments_root(&execute, true, false),
+            execution_transaction_with_commitments_root(&execute, false, true),
+            Transaction::from_deployment(*owner, (**deployment).clone(), fee_with_commitments_root(deployment_fee))
                 .unwrap(),
-            Transaction::from_fee(with_commitments_root(fee)).unwrap(),
+            Transaction::from_fee(fee_with_commitments_root(fee)).unwrap(),
         ];
 
         for tip_height in [0, v25_height - 2, v25_height - 1, v25_height, v25_height + 1] {
@@ -3897,6 +3884,7 @@ mod inclusion_v2_tests {
     };
     use snarkvm_ledger_block::Transition;
     use snarkvm_ledger_query::StaticQuery;
+    use snarkvm_ledger_test_helpers::execution_transaction_with_commitments_root;
 
     type CurrentAleo = test_helpers::CurrentAleo;
     type CurrentNetwork = test_helpers::CurrentNetwork;
@@ -4071,33 +4059,6 @@ mod inclusion_v2_tests {
         assert_eq!(*expect_state_root(fee.as_ref().unwrap().inclusion_root()), *root);
     }
 
-    /// Returns `transaction` with the root of its execution, of its fee, or of both as a record commitments root with
-    /// the same field element, and the original proofs.
-    fn with_commitments_kind(
-        transaction: &Transaction<CurrentNetwork>,
-        in_execution: bool,
-        in_fee: bool,
-    ) -> Transaction<CurrentNetwork> {
-        let Transaction::Execute(_, _, execution, Some(fee)) = transaction else { panic!("Expected an execution") };
-        let kind = |root: InclusionRoot<CurrentNetwork>, is_commitments: bool| match is_commitments {
-            true => InclusionRoot::Commitments(root.to_field().into()),
-            false => root,
-        };
-        let execution = Execution::from(
-            execution.transitions().cloned(),
-            kind(execution.inclusion_root(), in_execution),
-            execution.proof().cloned(),
-        )
-        .unwrap();
-        let fee = Fee::from(fee.transition().clone(), kind(fee.inclusion_root(), in_fee), fee.authorization().clone())
-            .unwrap();
-        let with_kind = Transaction::from_execution(execution, Some(fee)).unwrap();
-        // The ID of a transaction does not cover its roots.
-        assert_eq!(with_kind.id(), transaction.id());
-        assert_eq!(with_kind == *transaction, !in_execution && !in_fee);
-        with_kind
-    }
-
     /// The three ways to hold a record commitments root: in the execution, in the fee, and in both.
     const COMMITMENTS_KINDS: [(bool, bool); 3] = [(true, false), (false, true), (true, true)];
 
@@ -4154,7 +4115,7 @@ mod inclusion_v2_tests {
             assert_eq!((confirmed.len(), aborted.len()), (1, 0));
 
             for (in_execution, in_fee) in COMMITMENTS_KINDS {
-                let with_kind = with_commitments_kind(transaction, in_execution, in_fee);
+                let with_kind = execution_transaction_with_commitments_root(transaction, in_execution, in_fee);
                 assert!(!vm.contains_transaction_roots(&with_kind).unwrap());
                 let error = vm.check_transaction(&with_kind, None, rng).unwrap_err().to_string();
                 assert!(error.contains(COMMITMENTS_KIND_ERROR), "{error}");
@@ -4204,7 +4165,7 @@ mod inclusion_v2_tests {
             vm.check_transaction(transaction, None, rng).unwrap();
             // The same transaction with a record commitments root is another transmission, and is accepted.
             for (in_execution, in_fee) in COMMITMENTS_KINDS {
-                let with_kind = with_commitments_kind(transaction, in_execution, in_fee);
+                let with_kind = execution_transaction_with_commitments_root(transaction, in_execution, in_fee);
                 assert_ne!(checksum(&with_kind), checksum(transaction));
                 assert!(vm.contains_transaction_roots(&with_kind).unwrap());
                 vm.check_transaction(&with_kind, None, rng).unwrap();
@@ -4224,7 +4185,7 @@ mod inclusion_v2_tests {
             ] {
                 assert_eq!(vm.contains_transaction_roots(&with_root).unwrap(), is_known);
                 assert_eq!(vm.check_transaction(&with_root, None, rng).is_ok(), is_known);
-                let with_kind = with_commitments_kind(&with_root, in_execution, !in_execution);
+                let with_kind = execution_transaction_with_commitments_root(&with_root, in_execution, !in_execution);
                 assert!(!vm.contains_transaction_roots(&with_kind).unwrap());
                 let error = vm.check_transaction(&with_kind, None, rng).unwrap_err().to_string();
                 assert!(error.contains("verification failed"), "{error}");
@@ -4234,9 +4195,9 @@ mod inclusion_v2_tests {
         // The first `V25` block accepts a record commitments root in an execution that spends a record, in a fee that
         // spends a record, and in an execution and a fee that spend none.
         let with_kinds = [
-            with_commitments_kind(&transfer, true, false),
-            with_commitments_kind(&transfer_with_private_fee, false, true),
-            with_commitments_kind(&public_transfer, true, true),
+            execution_transaction_with_commitments_root(&transfer, true, false),
+            execution_transaction_with_commitments_root(&transfer_with_private_fee, false, true),
+            execution_transaction_with_commitments_root(&public_transfer, true, true),
         ];
         let block = add_block(&vm, &private_key, &with_kinds, rng);
         assert_eq!(block.height(), activation_height());
@@ -4261,7 +4222,7 @@ mod inclusion_v2_tests {
         let new_transfer =
             spend_credits(&vm, &private_key, "transfer_private", &new_records[0].1, None, None, rng).unwrap();
         assert_proves_against_current_root(&vm, &new_transfer);
-        let with_kind = with_commitments_kind(&new_transfer, true, true);
+        let with_kind = execution_transaction_with_commitments_root(&new_transfer, true, true);
         let block = add_block(&vm, &private_key, std::slice::from_ref(&with_kind), rng);
         assert_eq!(block.height(), activation_height() + 1);
         assert_eq!(kinds(block.transactions().iter().next().unwrap().transaction()), [true, true]);
