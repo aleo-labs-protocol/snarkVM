@@ -35,7 +35,7 @@ use console::{
     types::{Field, Group},
 };
 use snarkvm_algorithms::snark::varuna::VarunaVersion;
-use snarkvm_ledger_block::{Execution, Output};
+use snarkvm_ledger_block::{Execution, InclusionRoot, Output};
 use snarkvm_ledger_query::StaticQuery;
 use snarkvm_synthesizer_program::Program;
 
@@ -190,8 +190,8 @@ fn test_transfer_private_inclusion_v2() -> Result<()> {
     trace.prepare_v2(&query)?;
     let execution = trace.prove_execution::<CurrentAleo, _>("credits.aleo/transfer_private", VARUNA_VERSION, rng)?;
 
-    // The execution carries the commitments root in its global state root.
-    assert_eq!(*execution.global_state_root(), root);
+    // The execution holds the record commitments root as `InclusionRoot::State`.
+    assert_eq!(execution.inclusion_root(), InclusionRoot::State(root.into()));
     verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) })?;
 
     // It does not verify with another upgrade leaf index past the record.
@@ -199,7 +199,7 @@ fn test_transfer_private_inclusion_v2() -> Result<()> {
     // It does not verify as inclusion V1.
     assert!(verify(&process, &execution, InclusionVersion::V1).is_err());
     // It does not verify against another root.
-    let other_root = Field::<CurrentNetwork>::rand(rng).into();
+    let other_root = InclusionRoot::State(Field::<CurrentNetwork>::rand(rng).into());
     let moved = Execution::from(execution.transitions().cloned(), other_root, execution.proof().cloned())?;
     assert!(verify(&process, &moved, InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) }).is_err());
     Ok(())
@@ -352,7 +352,7 @@ fn test_fee_private_inclusion_v2() -> Result<()> {
     let (query, root) = sample_query(&global, 1, 2, upgrade_leaf_index, rng)?;
     trace.prepare_v2(&query)?;
     let fee = trace.prove_fee::<CurrentAleo, _>(VARUNA_VERSION, rng)?;
-    assert_eq!(*fee.global_state_root(), root);
+    assert_eq!(fee.inclusion_root(), InclusionRoot::State(root.into()));
 
     let verify_fee = |inclusion_version| {
         process.verify_fee(CONSENSUS_VERSION, VARUNA_VERSION, inclusion_version, &fee, execution_id)
@@ -400,7 +400,7 @@ fn test_credits_without_records_inclusion_v2() -> Result<()> {
     trace.prepare_v2(&query)?;
     let execution =
         trace.prove_execution::<CurrentAleo, _>("credits.aleo/transfer_public_to_private", VARUNA_VERSION, rng)?;
-    assert_eq!(*execution.global_state_root(), root);
+    assert_eq!(execution.inclusion_root(), InclusionRoot::State(root.into()));
     verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index: Some(3) })?;
 
     // `fee_public` spends no record.
@@ -411,7 +411,7 @@ fn test_credits_without_records_inclusion_v2() -> Result<()> {
     let (query, root) = root_only_query(rng)?;
     trace.prepare_v2(&query)?;
     let fee = trace.prove_fee::<CurrentAleo, _>(VARUNA_VERSION, rng)?;
-    assert_eq!(*fee.global_state_root(), root);
+    assert_eq!(fee.inclusion_root(), InclusionRoot::State(root.into()));
     process.verify_fee(
         CONSENSUS_VERSION,
         VARUNA_VERSION,
@@ -626,6 +626,6 @@ fn test_prepare_async_selects_inclusion_v2() -> Result<()> {
     // For the block at `ConsensusVersion::V25`, the execution proves against the commitments root.
     poll_ready(trace.prepare_async(&query_at(v25_height - 1)))?;
     let execution = trace.prove_execution::<CurrentAleo, _>("credits.aleo/transfer_private", VARUNA_VERSION, rng)?;
-    assert_eq!(*execution.global_state_root(), root);
+    assert_eq!(execution.inclusion_root(), InclusionRoot::State(root.into()));
     verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) })
 }

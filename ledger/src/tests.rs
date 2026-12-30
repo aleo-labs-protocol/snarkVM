@@ -41,6 +41,7 @@ use snarkvm_ledger_block::{
     ConfirmedTransaction,
     Execution,
     Header,
+    InclusionRoot,
     Ratifications,
     Ratify,
     Rejected,
@@ -689,10 +690,14 @@ fn test_inclusion_v2_in_blocks_from_v25() -> Result<()> {
         ];
         ledger.vm.execute(&private_key, ("credits.aleo", "transfer_private"), inputs.into_iter(), None, 0, None, rng)
     };
+    let state_root = |root| match root {
+        InclusionRoot::State(root) => root,
+        InclusionRoot::Commitments(root) => panic!("Expected a global state root, found '{root}'"),
+    };
     let roots = |transaction: &Transaction<CurrentNetwork>| {
         (
-            transaction.execution().unwrap().global_state_root(),
-            transaction.fee_transition().unwrap().global_state_root(),
+            state_root(transaction.execution().unwrap().inclusion_root()),
+            state_root(transaction.fee_transition().unwrap().inclusion_root()),
         )
     };
     let records = ledger.find_unspent_credits_records(&view_key)?.into_values().collect::<Vec<_>>();
@@ -736,6 +741,104 @@ fn test_inclusion_v2_in_blocks_from_v25() -> Result<()> {
     assert_eq!(block.transactions().num_accepted(), 1);
     ledger.check_next_block(&block, rng)?;
     ledger.advance_to_next_block(&block)?;
+    Ok(())
+}
+
+/// Ensures blocks keep the kind of the roots of their transactions. The last block below `ConsensusVersion::V25`
+/// aborts a transaction with a record commitments root. The first `V25` block accepts one, and rejects an execution
+/// with one whose fee holds a global state root. The ledger returns the same blocks when it is loaded again, and a
+/// second ledger verifies them: block verification compares the checksum of the bytes of each transaction with the
+/// checksum in the subdag.
+#[test]
+fn test_inclusion_v2_commitments_root_kind_in_blocks() -> Result<()> {
+    let rng = &mut TestRng::default();
+    let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+    let funded_version = CurrentNetwork::CONSENSUS_VERSION(v25_height - 3)?;
+    let crate::test_helpers::TestEnv { ledger, private_key, validators, view_key, address } =
+        crate::test_helpers::sample_funded_test_env(funded_version, rng);
+    assert_eq!(ledger.latest_height(), v25_height - 2);
+    let execute = |function: &str, inputs: Vec<Value<CurrentNetwork>>, rng: &mut TestRng| {
+        ledger.vm.execute(&private_key, ("credits.aleo", function), inputs.into_iter(), None, 0, None, rng)
+    };
+    let kinds = |transaction: &Transaction<CurrentNetwork>| {
+        transaction.inclusion_roots().map(|root| root.is_commitments()).collect::<Vec<_>>()
+    };
+    let recipient = Value::from_str(&address.to_string())?;
+
+    // The last block below `V25` aborts a transaction with a record commitments root.
+    let public_transfer = execute("transfer_public", vec![recipient.clone(), Value::from_str("1u64")?], rng)?;
+    ledger.check_transaction_basic(&public_transfer, None, rng)?;
+    let early = crate::test_helpers::execution_transaction_with_commitments_root(&public_transfer, true, true);
+    assert!(!ledger.contains_transaction_roots(&early)?);
+    assert!(ledger.check_transaction_basic(&early, None, rng).is_err());
+    let block = prepare_quorum_block(&ledger, &validators, vec![], vec![early.clone()], rng)?;
+    assert_eq!(block.height(), v25_height - 1);
+    assert_eq!(block.transactions().len(), 0);
+    assert_eq!(block.aborted_transaction_ids(), &vec![early.id()]);
+    ledger.check_next_block(&block, rng)?;
+    ledger.advance_to_next_block(&block)?;
+
+    // The first `V25` block accepts a record spend with a record commitments root in its execution and in its fee.
+    let records = ledger.find_unspent_credits_records(&view_key)?.into_values().collect::<Vec<_>>();
+    let inputs = vec![Value::Record(records[0].clone()), recipient.clone(), Value::from_str("1u64")?];
+    let accepted = crate::test_helpers::execution_transaction_with_commitments_root(
+        &execute("transfer_private", inputs, rng)?,
+        true,
+        true,
+    );
+    // The finalize of a public transfer of more than the balance fails, so the block rejects its execution. Its
+    // fee holds the root as a global state root.
+    let inputs = vec![recipient, Value::from_str("2_000_000_000_000u64")?];
+    let rejected = crate::test_helpers::execution_transaction_with_commitments_root(
+        &execute("transfer_public", inputs, rng)?,
+        true,
+        false,
+    );
+    for transaction in [&accepted, &rejected] {
+        assert!(ledger.contains_transaction_roots(transaction)?);
+        ledger.check_transaction_basic(transaction, None, rng)?;
+    }
+    let transactions = vec![accepted.clone(), rejected.clone()];
+    let block = prepare_quorum_block(&ledger, &validators, vec![], transactions, rng)?;
+    assert_eq!(block.height(), v25_height);
+    assert_eq!((block.transactions().num_accepted(), block.transactions().num_rejected()), (1, 1));
+    assert!(block.aborted_transaction_ids().is_empty());
+    ledger.check_next_block(&block, rng)?;
+    ledger.advance_to_next_block(&block)?;
+    crate::test_helpers::advance_to_height(&ledger, &validators, v25_height + 1, rng);
+
+    let tip = ledger.latest_height();
+    let blocks = (0..=tip).map(|height| ledger.get_block(height)).collect::<Result<Vec<_>>>()?;
+    let unconfirmed = blocks[v25_height as usize]
+        .transactions()
+        .iter()
+        .map(|confirmed| confirmed.to_unconfirmed_transaction())
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(unconfirmed, [accepted, rejected]);
+    assert_eq!(unconfirmed.iter().map(kinds).collect::<Vec<_>>(), [[true, true], [true, false]]);
+
+    // The ledger returns the same blocks when it is loaded again.
+    #[cfg(feature = "rocks")]
+    let ledger = {
+        let storage_mode = ledger.vm().block_store().storage_mode().clone();
+        drop(ledger);
+        CurrentLedger::load(blocks[0].clone(), storage_mode)?
+    };
+    let stored = (0..=tip).map(|height| ledger.get_block(height)).collect::<Result<Vec<_>>>()?;
+    assert_eq!(stored, blocks);
+    for (stored, block) in stored.iter().zip_eq(&blocks) {
+        assert_eq!(stored.to_bytes_le()?, block.to_bytes_le()?);
+    }
+
+    // A second ledger verifies the stored blocks from the last block below `V25` on.
+    let other = CurrentLedger::load(stored[0].clone(), StorageMode::new_test(None))?;
+    for block in &stored[1..] {
+        if block.height() >= v25_height - 1 {
+            other.check_next_block(block, rng)?;
+        }
+        other.advance_to_next_block(block)?;
+    }
+    assert_eq!(other.latest_hash(), ledger.latest_hash());
     Ok(())
 }
 
@@ -959,8 +1062,10 @@ fn test_upgrade_leaf_index_from_block_store() -> Result<()> {
 
     crate::test_helpers::advance_to_height(&ledger, &validators, height - 1, rng);
     let error = Query::upgrade_leaf_index_from_block_store(store).unwrap_err();
-    let cause = CommitmentsTreeError::<CurrentNetwork>::NoBlockAtUpgradeHeight { height };
-    assert_eq!(error.downcast_ref(), Some(&cause));
+    assert!(
+        matches!(error, CommitmentsTreeError::NoBlockAtUpgradeHeight { height: found } if found == height),
+        "{error:?}"
+    );
 
     crate::test_helpers::advance_to_height(&ledger, &validators, height, rng);
     let upgrade_leaf_index = Query::upgrade_leaf_index_from_block_store(store)?;
@@ -1881,8 +1986,9 @@ mod commitments_build {
         Ok(())
     }
 
-    /// Ensures the lookups of the record commitments tree of a block store whose build failed, from the
-    /// store and through a query, fail with `CommitmentsTreeError::Behind`.
+    /// Ensures the lookups of the record commitments tree of a block store whose build failed fail with
+    /// `CommitmentsTreeError::Behind`: as the error of the store, and through a query as an `anyhow::Error`
+    /// of that type.
     #[test]
     fn test_lookups_after_a_failed_commitments_build_are_behind() -> Result<()> {
         use crate::query::{Query, QueryTrait};
@@ -1895,15 +2001,60 @@ mod commitments_build {
         let errors = [
             store.current_commitments_root().err(),
             store.get_commitment_paths(&[commitment]).err(),
+            Query::upgrade_leaf_index_from_block_store(store).err(),
+        ];
+        for (lookup, error) in errors.into_iter().enumerate() {
+            let Some(error) = error else { panic!("Lookup {lookup} of the store succeeded") };
+            assert!(matches!(error, CommitmentsTreeError::Behind), "lookup {lookup} of the store: {error:?}");
+        }
+        let errors = [
             query.current_commitments_root().err(),
             query.get_commitment_paths(&[commitment]).err(),
             query.upgrade_leaf_index().err(),
         ];
         for (lookup, error) in errors.into_iter().enumerate() {
-            let Some(error) = error else { panic!("Lookup {lookup} succeeded") };
+            let Some(error) = error else { panic!("Lookup {lookup} of the query succeeded") };
             let cause = error.downcast_ref::<CommitmentsTreeError<CurrentNetwork>>();
-            assert_eq!(cause, Some(&CommitmentsTreeError::Behind), "lookup {lookup}: {error:#}");
+            assert!(matches!(cause, Some(CommitmentsTreeError::Behind)), "lookup {lookup} of the query: {error:#}");
         }
+        Ok(())
+    }
+
+    /// Ensures the functions of the ledger and the VM that read a record commitments tree that is behind keep
+    /// `CommitmentsTreeError::Behind` in their `anyhow::Error`, that a read which fails for another reason
+    /// gives the error of that reason alone, and that the verification of a transaction names the cause.
+    #[test]
+    fn test_errors_of_a_behind_commitments_tree_through_the_ledger() -> Result<()> {
+        type Cause = CommitmentsTreeError<CurrentNetwork>;
+
+        let rng = &mut TestRng::default();
+        let (ledger, _, block) = sample_failed_build(rng);
+        let height = block.height();
+        let behind = Cause::Behind.to_string();
+
+        let error = ledger.next_commitments_root(height, block.transactions()).unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(Cause::Behind)), "{error:?}");
+        let context = format!("This node cannot compute the commitments root of block {height}");
+        assert_eq!(format!("{error:#}"), format!("{context}: {behind}"));
+
+        // The height after the next one.
+        let height = height + 1;
+        let error = ledger.next_commitments_root(height, block.transactions()).unwrap_err();
+        assert!(error.downcast_ref::<Cause>().is_none(), "{error:?}");
+        let context = format!("This node cannot compute the commitments root of block {height}");
+        let reason = format!("Cannot compute the record commitments root of block {height}: it is not the next block");
+        assert_eq!(format!("{error:#}"), format!("{context}: {reason}"));
+
+        // The roots of the transaction are record commitments roots.
+        let transaction = block.transactions().iter().next().unwrap().transaction();
+        let error = ledger.contains_transaction_roots(transaction).unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(Cause::Behind)), "{error:?}");
+        assert_eq!(format!("{error:#}"), behind);
+        let error = ledger.check_transaction_basic(transaction, None, rng).unwrap_err();
+        assert!(
+            format!("{error:#}").contains(&format!("Fee verification failed - Storage error - {behind}")),
+            "{error:#}"
+        );
         Ok(())
     }
 
@@ -2162,7 +2313,8 @@ mod commitments_build {
                 let CommitmentsBuildError::NotRunning { error: store_error } = cause else {
                     panic!("Expected NotRunning, found {cause:?}")
                 };
-                assert_eq!(store_error.downcast_ref(), Some(&CommitmentsTreeError::<CurrentNetwork>::Behind));
+                let store_cause = store_error.downcast_ref::<CommitmentsTreeError<CurrentNetwork>>();
+                assert!(matches!(store_cause, Some(CommitmentsTreeError::Behind)), "{store_error:#}");
                 assert!(!typed.is_block_fault());
             }
             assert_eq!(waits(&ledger), 0);
@@ -3377,7 +3529,7 @@ finalize foo:
     // Create a mutated execution.
     let mutated_execution = Execution::from(
         mutated_transitions,
-        execution_to_mutate.global_state_root(),
+        execution_to_mutate.inclusion_root(),
         execution_to_mutate.proof().cloned(),
     )
     .unwrap();

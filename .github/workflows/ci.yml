@@ -198,7 +198,7 @@ jobs:
 
   lint:
     runs-on: [self-hosted, linux, x64, cpu]
-    timeout-minutes: 90
+    timeout-minutes: 30
     # As `hosted-if` on check-shared-refs, except that a fleet job runs only in
     # this repository on every event. The other fleet jobs reuse this condition
     # as `*fleet-if`.
@@ -256,7 +256,7 @@ jobs:
 
   lint-locktick:
     runs-on: [self-hosted, linux, x64, cpu]
-    timeout-minutes: 90
+    timeout-minutes: 30
     needs: schedule-due
     if: *fleet-if
     steps:
@@ -283,7 +283,7 @@ jobs:
   # Cheap entries run on free hosted runners, the rest on the fleet.
   test:
     runs-on: [self-hosted, linux, x64, cpu]
-    timeout-minutes: 90
+    timeout-minutes: 45
     needs: schedule-due
     if: *fleet-if
     strategy:
@@ -486,7 +486,7 @@ jobs:
   # a release branch, on pull requests to one, and on demand.
   test-merge:
     runs-on: [self-hosted, linux, x64, cpu]
-    timeout-minutes: 90
+    timeout-minutes: 60
     needs: schedule-due
     if: &merge-if >-
       !cancelled() &&
@@ -562,7 +562,7 @@ jobs:
   # and on demand.
   each-feature:
     runs-on: [self-hosted, linux, x64, cpu]
-    timeout-minutes: 90
+    timeout-minutes: 45
     needs: schedule-due
     if: *merge-if
     steps:

@@ -236,8 +236,7 @@ constructor:
         )
         .unwrap();
         let execution =
-            Execution::from([transition].into_iter(), execution.global_state_root(), execution.proof().cloned())
-                .unwrap();
+            Execution::from([transition].into_iter(), execution.inclusion_root(), execution.proof().cloned()).unwrap();
         Transaction::from_execution(execution, transaction.fee_transition()).unwrap()
     };
 

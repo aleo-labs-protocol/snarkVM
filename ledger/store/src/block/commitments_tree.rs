@@ -257,10 +257,9 @@ thread_local! {
 const COMMITMENTS_TREE_BEHIND: &str =
     "The record commitments tree is still being built: its maps do not reach the latest block yet";
 
-/// The cause of a failed read of the record commitments tree. The read returns it as its `anyhow::Error`,
-/// from which `downcast_ref` returns it, also under added context. A read that fails for another reason,
-/// such as a failed read of the storage, returns an error of another type.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The error of a read of the record commitments tree. Each cause that a caller can act on has its own
+/// variant, and every other failure is [`Self::Other`].
+#[derive(Debug)]
 pub enum CommitmentsTreeError<N: Network> {
     /// The tree is behind: its maps do not reach the latest block yet. The read succeeds once the tree is
     /// ready.
@@ -275,6 +274,23 @@ pub enum CommitmentsTreeError<N: Network> {
     /// The store holds no block at `height`, the inclusion upgrade height, so it has no count of the record
     /// commitments up to that block.
     NoBlockAtUpgradeHeight { height: u32 },
+    /// The read failed for another reason, such as a failed read of the storage, or a height that is not the
+    /// next one. The variant has the text and the source of its inner error.
+    Other(anyhow::Error),
+}
+
+impl<N: Network> CommitmentsTreeError<N> {
+    /// Returns the error as an `anyhow::Error`. [`Self::Other`] gives its inner error. Every other variant
+    /// keeps its type, so that `downcast_ref::<CommitmentsTreeError<N>>()` returns it.
+    ///
+    /// The `?` operator in a function that returns `anyhow::Result` does not call this function: it keeps
+    /// [`Self::Other`] around the inner error, and `downcast_ref` then finds no type of that error.
+    pub fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Other(error) => error,
+            _ => anyhow::Error::new(self),
+        }
+    }
 }
 
 impl<N: Network> Display for CommitmentsTreeError<N> {
@@ -295,11 +311,25 @@ impl<N: Network> Display for CommitmentsTreeError<N> {
                 f,
                 "The block store holds no record commitment count for block {height}, the inclusion upgrade height"
             ),
+            Self::Other(error) => Display::fmt(error, f),
         }
     }
 }
 
-impl<N: Network> std::error::Error for CommitmentsTreeError<N> {}
+impl<N: Network> std::error::Error for CommitmentsTreeError<N> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Other(error) => error.source(),
+            _ => None,
+        }
+    }
+}
+
+impl<N: Network> From<anyhow::Error> for CommitmentsTreeError<N> {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Other(error)
+    }
+}
 
 /// Returns the first height whose record commitments root is an anchor, or `None` if no root is an anchor.
 ///
@@ -1656,7 +1686,7 @@ mod tests {
         program::{Identifier, ProgramID},
         types::Group,
     };
-    use snarkvm_ledger_block::{Execution, Output, Transition};
+    use snarkvm_ledger_block::{Execution, InclusionRoot, Output, Transition};
 
     type Tree = CommitmentsTree<CurrentNetwork>;
 
@@ -1766,8 +1796,8 @@ mod tests {
         fee: Option<snarkvm_ledger_block::Fee<CurrentNetwork>>,
         rng: &mut TestRng,
     ) -> Transaction<CurrentNetwork> {
-        let execution =
-            Execution::from(transitions.into_iter(), Field::<CurrentNetwork>::rand(rng).into(), None).unwrap();
+        let root = InclusionRoot::State(Field::<CurrentNetwork>::rand(rng).into());
+        let execution = Execution::from(transitions.into_iter(), root, None).unwrap();
         Transaction::from_execution(execution, fee).unwrap()
     }
 
@@ -2976,12 +3006,13 @@ mod tests {
                 store.find_commitment_leaf_index(&leaf).err(),
                 store.get_commitment_paths(&[leaf]).err(),
                 store.commitments_root_after(tip + 1, next.transactions()).err(),
-                store.advance_commitments_tree(STEP_HEIGHTS).err(),
             ];
             for (call, error) in errors.into_iter().enumerate() {
                 let Some(error) = error else { panic!("Call {call} succeeded") };
-                assert!(error.to_string().contains(COMMITMENTS_TREE_BEHIND), "call {call}: {error}");
+                assert!(matches!(error, CommitmentsTreeError::Behind), "call {call}: {error}");
             }
+            let error = store.advance_commitments_tree(STEP_HEIGHTS).unwrap_err();
+            assert!(error.to_string().contains(COMMITMENTS_TREE_BEHIND), "{error}");
             assert!(store.insert(&next).is_err());
             assert!(store.insert_deferring_block_tree(&next).is_err());
             assert!(store.remove_last_n(1).is_err());
@@ -3971,14 +4002,14 @@ mod tests {
         }
     }
 
-    /// Checks the typed cause of each failed read of the record commitments tree, and its text: a root that
-    /// is not an anchor, a commitment of no block, too many commitments, and a tree that is behind.
+    /// Checks the typed error of each failed read of the record commitments tree, and its text: a root that
+    /// is not an anchor, a commitment of no block, too many commitments, a tree that is behind, and a failure
+    /// with another cause.
     fn check_causes_of_failed_reads<B: BlockStorage<CurrentNetwork>>(
         open: impl Fn(Option<u32>) -> BlockStore<CurrentNetwork, B>,
         reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
     ) {
         type Cause = CommitmentsTreeError<CurrentNetwork>;
-        let cause = |error: &anyhow::Error| error.downcast_ref::<Cause>().cloned();
 
         let rng = &mut TestRng::default();
         let blocks = sample_chain(rng);
@@ -3997,7 +4028,7 @@ mod tests {
             let root = store.current_commitments_root().unwrap();
             // The root is checked before the commitments.
             let error = store.get_commitment_paths(&[leaves[0], unknown]).unwrap_err();
-            assert_eq!(cause(&error), Some(Cause::RootNotAnchor { root, anchor_height }));
+            assert!(matches!(error, Cause::RootNotAnchor { .. }), "{error:?}");
             assert_eq!(error.to_string(), format!("The record commitments root '{root}' is not an anchor: {since}"));
         }
 
@@ -4008,26 +4039,36 @@ mod tests {
 
         // A commitment of no block, after one of a block.
         let error = store.get_commitment_paths(&[leaves[0], unknown]).unwrap_err();
-        assert_eq!(cause(&error), Some(Cause::CommitmentNotFound { commitment: unknown }));
+        assert!(matches!(error, Cause::CommitmentNotFound { .. }), "{error:?}");
         assert_eq!(error.to_string(), format!("Commitment '{unknown}' does not exist"));
-        // The cause stays under added context.
+        // As an `anyhow::Error`, the error keeps its type and its text, also under added context.
+        let error = error.into_anyhow();
+        assert_eq!(error.to_string(), format!("Commitment '{unknown}' does not exist"));
         let error = error.context("Failed to get the commitment paths").context("Failed to serve the request");
-        assert_eq!(cause(&error), Some(Cause::CommitmentNotFound { commitment: unknown }));
+        let cause = error.downcast_ref::<Cause>();
+        assert!(matches!(cause, Some(Cause::CommitmentNotFound { commitment }) if *commitment == unknown), "{error:?}");
 
         // Too many commitments.
         let max = BlockStore::<CurrentNetwork, B>::MAX_COMMITMENT_PATHS;
         let too_many = vec![unknown; max + 1];
+        let too_many_text = format!("Too many commitments provided: expected at most {max}, got {}", max + 1);
         let error = store.get_commitment_paths(&too_many).unwrap_err();
-        assert_eq!(cause(&error), Some(Cause::TooManyCommitments { max, found: max + 1 }));
-        let text = format!("Too many commitments provided: expected at most {max}, got {}", max + 1);
-        assert_eq!(error.to_string(), text);
+        assert!(matches!(error, Cause::TooManyCommitments { .. }), "{error:?}");
+        assert_eq!(error.to_string(), too_many_text);
+
+        // A failure with another cause: a height that is not the next one.
+        let next = sample_block(&blocks[tip as usize], &[1], rng);
+        let not_next_text =
+            format!("Cannot compute the record commitments root of block {}: it is not the next block", tip + 2);
+        let error = store.commitments_root_after(tip + 2, next.transactions()).unwrap_err();
+        assert!(matches!(error, Cause::Other(_)), "{error:?}");
+        assert_eq!(error.to_string(), not_next_text);
 
         // Every read of a tree that is behind.
         clear_commitments_maps(&store.storage);
         let store = reopen(store).unwrap();
         assert!(!is_ready(&store));
         let root = CommitmentsRoot::rand(rng);
-        let next = sample_block(&blocks[tip as usize], &[1], rng);
         let errors = [
             store.current_commitments_root().err(),
             store.contains_commitments_root(&root).err(),
@@ -4040,12 +4081,55 @@ mod tests {
         ];
         for (read, error) in errors.into_iter().enumerate() {
             let Some(error) = error else { panic!("Read {read} succeeded") };
-            assert_eq!(cause(&error), Some(Cause::Behind), "read {read}: {error}");
+            assert!(matches!(error, Cause::Behind), "read {read}: {error:?}");
             assert_eq!(error.to_string(), COMMITMENTS_TREE_BEHIND, "read {read}");
         }
         // The number of commitments is checked before the tree.
         let error = store.get_commitment_paths(&too_many).unwrap_err();
-        assert_eq!(cause(&error), Some(Cause::TooManyCommitments { max, found: max + 1 }));
+        assert!(matches!(error, Cause::TooManyCommitments { .. }), "{error:?}");
+        assert_eq!(error.to_string(), too_many_text);
+        // The height is checked before the tree.
+        let error = store.commitments_root_after(tip + 2, next.transactions()).unwrap_err();
+        assert!(matches!(error, Cause::Other(_)), "{error:?}");
+        assert_eq!(error.to_string(), not_next_text);
+    }
+
+    /// Ensures `CommitmentsTreeError::Other` has the text and the sources of its inner error, and that
+    /// `into_anyhow` returns that error, while `?` keeps the variant around it.
+    #[test]
+    fn test_other_cause_keeps_its_inner_error() {
+        type Cause = CommitmentsTreeError<CurrentNetwork>;
+        fn inner() -> anyhow::Error {
+            let io = std::io::Error::other("The disk failed");
+            anyhow::Error::new(io).context("Failed to read the map").context("Failed to read the storage")
+        }
+        fn with_question_mark() -> Result<()> {
+            Err(Cause::from(inner()))?
+        }
+        let chain = "Failed to read the storage: Failed to read the map: The disk failed";
+
+        // The variant has the first line of the inner error, and its sources.
+        let error = Cause::from(inner());
+        assert!(matches!(error, Cause::Other(_)), "{error:?}");
+        assert_eq!(error.to_string(), "Failed to read the storage");
+        // The alternate form prints the whole chain, as it does for an `anyhow::Error`.
+        assert_eq!(format!("{error:#}"), chain);
+        let source = std::error::Error::source(&error).unwrap();
+        assert_eq!(source.to_string(), "Failed to read the map");
+        assert_eq!(source.source().unwrap().to_string(), "The disk failed");
+
+        // `into_anyhow` returns the inner error, with its types.
+        let error = error.into_anyhow();
+        assert_eq!(format!("{error:#}"), chain);
+        assert!(error.downcast_ref::<Cause>().is_none());
+        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().to_string(), "The disk failed");
+
+        // `?` keeps the variant around the inner error: the text is the same, and the types of the inner
+        // error are out of reach of `downcast_ref`.
+        let error = with_question_mark().unwrap_err();
+        assert_eq!(format!("{error:#}"), chain);
+        assert!(matches!(error.downcast_ref::<Cause>(), Some(Cause::Other(_))));
+        assert!(error.downcast_ref::<std::io::Error>().is_none());
     }
 
     /// Ensures each failed read of the record commitments tree has its typed cause, with in-memory storage.

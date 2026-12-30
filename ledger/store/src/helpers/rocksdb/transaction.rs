@@ -18,8 +18,10 @@ use crate::{
     DeploymentStore,
     ExecutionStorage,
     ExecutionStore,
+    FeeRow,
     FeeStorage,
     FeeStore,
+    InclusionRow,
     TransactionStorage,
     TransactionType,
     TransitionStore,
@@ -40,9 +42,9 @@ use console::{
     program::{Identifier, ProgramID, ProgramOwner},
     types::U8,
 };
-use snarkvm_ledger_block::{FeeAuthorization, Transaction};
+use snarkvm_ledger_block::Transaction;
 use snarkvm_synthesizer_program::Program;
-use snarkvm_synthesizer_snark::{Certificate, Proof, VerifyingKey};
+use snarkvm_synthesizer_snark::{Certificate, VerifyingKey};
 
 /// A database transaction storage.
 #[derive(Clone)]
@@ -293,7 +295,7 @@ pub struct ExecutionDB<N: Network> {
     /// The reverse ID map.
     reverse_id_map: DataMap<N::TransitionID, N::TransactionID>,
     /// The inclusion map.
-    inclusion_map: DataMap<N::TransactionID, (N::StateRoot, Option<Proof<N>>)>,
+    inclusion_map: DataMap<N::TransactionID, InclusionRow<N>>,
     /// The fee store.
     fee_store: FeeStore<N, FeeDB<N>>,
 }
@@ -304,7 +306,7 @@ impl<N: Network> crate::sealed::Sealed for ExecutionDB<N> {}
 impl<N: Network> ExecutionStorage<N> for ExecutionDB<N> {
     type IDMap = DataMap<N::TransactionID, (Vec<N::TransitionID>, bool)>;
     type ReverseIDMap = DataMap<N::TransitionID, N::TransactionID>;
-    type InclusionMap = DataMap<N::TransactionID, (N::StateRoot, Option<Proof<N>>)>;
+    type InclusionMap = DataMap<N::TransactionID, InclusionRow<N>>;
     type FeeStorage = FeeDB<N>;
 
     /// Initializes the execution storage.
@@ -338,14 +340,18 @@ impl<N: Network> ExecutionStorage<N> for ExecutionDB<N> {
     fn fee_store(&self) -> &FeeStore<N, Self::FeeStorage> {
         &self.fee_store
     }
+
+    /// Stamps the database with the version that an execution with a record commitments root needs.
+    fn allow_commitments_roots(&self) -> Result<()> {
+        self.inclusion_map.raise_storage_version(rocksdb::StorageVersion::V3)
+    }
 }
 
 /// A database for fee storage.
 #[derive(Clone)]
-#[allow(clippy::type_complexity)]
 pub struct FeeDB<N: Network> {
     /// The fee map.
-    fee_map: DataMap<N::TransactionID, (N::TransitionID, N::StateRoot, FeeAuthorization<N>)>,
+    fee_map: DataMap<N::TransactionID, FeeRow<N>>,
     /// The reverse fee map.
     reverse_fee_map: DataMap<N::TransitionID, N::TransactionID>,
     /// The transition store.
@@ -356,7 +362,7 @@ impl<N: Network> crate::sealed::Sealed for FeeDB<N> {}
 
 #[rustfmt::skip]
 impl<N: Network> FeeStorage<N> for FeeDB<N> {
-    type FeeMap = DataMap<N::TransactionID, (N::TransitionID, N::StateRoot, FeeAuthorization<N>)>;
+    type FeeMap = DataMap<N::TransactionID, FeeRow<N>>;
     type ReverseFeeMap = DataMap<N::TransitionID, N::TransactionID>;
     type TransitionStorage = TransitionDB<N>;
 
@@ -394,6 +400,11 @@ impl<N: Network> FeeStorage<N> for FeeDB<N> {
 
     /// Stamps the database with the version that a fee authorized by a signature needs.
     fn allow_signed_fees(&self) -> Result<()> {
+        self.fee_map.raise_storage_version(rocksdb::StorageVersion::V3)
+    }
+
+    /// Stamps the database with the version that a fee with a record commitments root needs.
+    fn allow_commitments_roots(&self) -> Result<()> {
         self.fee_map.raise_storage_version(rocksdb::StorageVersion::V3)
     }
 }

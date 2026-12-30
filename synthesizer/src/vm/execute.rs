@@ -886,12 +886,8 @@ constructor:
 
         // Construct an unproven execution from the authorized transitions, which determine the finalize cost.
         // The authorization holds at least the root transition, so the list of transitions is not empty and the construction does not fail.
-        let execution = Execution::from(
-            authorization.transitions().into_values(),
-            <CurrentNetwork as Network>::StateRoot::default(),
-            None,
-        )
-        .unwrap();
+        let execution =
+            Execution::from(authorization.transitions().into_values(), InclusionRoot::default(), None).unwrap();
 
         // Check that the number of transitions is correct.
         assert_eq!(execution.transitions().len(), Transaction::<CurrentNetwork>::MAX_TRANSITIONS - 1);

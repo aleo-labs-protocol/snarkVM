@@ -18,21 +18,13 @@ use super::PolynomialLabel;
 use crate::fft::DensePolynomial;
 use crate::fft::{EvaluationDomain, Evaluations as EvaluationsOnDomain, Polynomial};
 use snarkvm_fields::{Field, PrimeField};
-use snarkvm_utilities::{
-    CanonicalDeserialize,
-    CanonicalSerialize,
-    Compress,
-    SerializationError,
-    cfg_iter,
-    cfg_iter_mut,
-};
+use snarkvm_utilities::{cfg_iter, cfg_iter_mut};
 
-use anyhow::Result;
 use std::borrow::Cow;
 
 use rayon::prelude::*;
 
-#[derive(Clone, Debug, CanonicalSerialize, CanonicalDeserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PolynomialInfo {
     label: PolynomialLabel,
     degree_bound: Option<usize>,
@@ -87,7 +79,7 @@ impl PolynomialInfo {
 ///
 /// With `cuda`, the coefficients may be only on the device. Then `polynomial`
 /// is empty, and every accessor reads the device copy or downloads it.
-#[derive(Debug, Clone, CanonicalDeserialize, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct LabeledPolynomial<F: Field> {
     pub info: PolynomialInfo,
     polynomial: Polynomial<'static, F>,
@@ -104,21 +96,6 @@ impl<F: Field> core::ops::Deref for LabeledPolynomial<F> {
 impl<F: Field> PartialEq for LabeledPolynomial<F> {
     fn eq(&self, other: &Self) -> bool {
         self.info == other.info && self.polynomial() == other.polynomial()
-    }
-}
-
-impl<F: Field> CanonicalSerialize for LabeledPolynomial<F> {
-    fn serialize_with_mode<W: std::io::Write>(
-        &self,
-        mut writer: W,
-        compress: Compress,
-    ) -> Result<(), SerializationError> {
-        self.info.serialize_with_mode(&mut writer, compress)?;
-        self.polynomial().serialize_with_mode(writer, compress)
-    }
-
-    fn serialized_size(&self, compress: Compress) -> usize {
-        self.info.serialized_size(compress) + self.polynomial().serialized_size(compress)
     }
 }
 
