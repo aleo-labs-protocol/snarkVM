@@ -90,6 +90,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             "Built-in '{}' transactions are inactive at height {height}",
             body.function_name()
         );
+        Self::ensure_signed_identities_are_active(body.contains_identity(), height)?;
         let compute_spend = builtin_compute_spend_in_microcredits(&body.action);
         self.check_intent_at(transaction, &body.header, signed.minimum_base_fee()?, compute_spend, height)?;
         // `SignedBuiltin::verify` checks the network, the nonzero expiry height, the fee sum, the action and the
@@ -135,6 +136,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             "Built-in '{}' transactions are inactive at height {height}",
             body.function_name()
         );
+        Self::ensure_signed_identities_are_active(body.contains_identity(), height)?;
         let description = format!("built-in '{}'", body.function_name());
         self.finalize_intent(&body.header, signed.minimum_base_fee()?, &description, balance_after_fee, || match &body
             .action

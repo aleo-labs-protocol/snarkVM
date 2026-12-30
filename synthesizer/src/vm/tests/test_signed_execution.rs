@@ -23,14 +23,26 @@ use super::{
 };
 use crate::vm::SIGNED_EXECUTION_CONSENSUS_VERSION;
 
-use console::account::{IntentDomain, Signature};
-use snarkvm_ledger_block::{IntentHeader, SignedCall, SignedExecution, SignedExecutionBody, Transactions};
-use snarkvm_ledger_test_helpers::sample_credits_call;
+use console::account::{Identity, IntentDomain, MlDsa65SigningKey, ShortIdentity, Signature};
+use snarkvm_ledger_block::{
+    BuiltinAction,
+    BuiltinScheme,
+    IntentAction,
+    IntentBody,
+    IntentHeader,
+    SignedCall,
+    SignedExecution,
+    SignedExecutionBody,
+    SignedFunction,
+    Transactions,
+};
+use snarkvm_ledger_test_helpers::{sample_builtin_transaction, sample_credits_call};
 
 /// The priority fee of every signed execution in these tests.
 pub(super) const PRIORITY_FEE: u64 = 5;
 
-/// The compute spend of a `transfer_public` signed execution at the signed execution version.
+/// The compute charge of a `transfer_public` signed execution at the latest consensus version, which
+/// `SignedExecutionBody::new` pays.
 pub(super) const TRANSFER_PUBLIC_SPEND: u64 = 1_596;
 
 /// Returns the first block height of the signed execution version.
@@ -108,7 +120,7 @@ impl CreditsCall {
 
     /// Returns the compute spend of a signed execution of the function.
     pub(super) fn compute_spend(&self) -> u64 {
-        signed_execution_compute_spend_in_microcredits(self.to_call().function().unwrap())
+        signed_execution_compute_spend_in_microcredits(self.to_call().function().unwrap(), ConsensusVersion::latest())
     }
 }
 
@@ -403,6 +415,123 @@ fn test_signed_execution_version_is_test_height_28() {
     assert_eq!(activation_height(), 28);
 }
 
+/// A signed transaction carries a short identity as its signer or as an input, and is refused only until short
+/// identities are active.
+#[test]
+fn test_short_identities_in_signed_transactions() -> Result<()> {
+    type VM = crate::VM<CurrentNetwork, LedgerType>;
+
+    let rng = &mut TestRng::default();
+    let legacy = Identity::Old(fresh_address(rng));
+    let short_key = MlDsa65SigningKey::from_seed(&[7; 32]);
+    let short = Identity::New(ShortIdentity::from_ml_dsa_65_public_key(&short_key.public_key())?);
+    let body = |signer, action| -> Result<IntentBody<CurrentNetwork>> {
+        let mut body = IntentBody {
+            network: CurrentNetwork::ID,
+            genesis: Default::default(),
+            state_root: Default::default(),
+            expires_at: 1,
+            base_fee: 0,
+            priority_fee: 0,
+            salt: [0; 32],
+            signer,
+            action,
+        };
+        body.base_fee = body.minimum_base_fee()?;
+        Ok(body)
+    };
+
+    let active = (0..100).find(|height| CurrentNetwork::identities_active(*height)).unwrap();
+    let legacy_transfer = body(legacy, IntentAction::transfer_public(legacy, 1))?;
+    let short_input = body(legacy, IntentAction::transfer_public(short, 1))?;
+    let short_signer = body(short, IntentAction::transfer_public(legacy, 1))?;
+    assert!(!legacy_transfer.contains_identity());
+    assert!(short_input.contains_identity());
+    assert!(short_signer.contains_identity());
+
+    let vote = |signer| -> Result<bool> {
+        let vote = sample_builtin_transaction(&mut TestRng::default());
+        let BuiltinAction::ProtocolVote(vote) = vote.builtin().unwrap().body.action.clone();
+        Ok(body(signer, IntentAction::ProtocolVote(vote))?.contains_identity())
+    };
+    assert!(!vote(legacy)?);
+    assert!(vote(short)?);
+
+    VM::ensure_signed_identities_are_active(false, active - 1)?;
+    let error = VM::ensure_signed_identities_are_active(true, active - 1).unwrap_err().to_string();
+    assert!(error.contains("Short identities are inactive"), "{error}");
+    VM::ensure_signed_identities_are_active(true, active)?;
+    Ok(())
+}
+
+/// A transfer to a short identity is refused and aborted in the last block before short identities are active, and
+/// accepted in the next one.
+#[test]
+#[ignore = "slow"]
+fn test_signed_transfer_to_short_identity_aborted_before_activation() {
+    let rng = &mut TestRng::default();
+    let env = Env::new(rng);
+    let active = (0..100).find(|height| CurrentNetwork::identities_active(*height)).unwrap();
+    env.advance_to(active - 2, rng);
+    let short_key = MlDsa65SigningKey::from_seed(&[7; 32]);
+    let recipient =
+        Literal::from(Identity::New(ShortIdentity::from_ml_dsa_65_public_key(&short_key.public_key()).unwrap()));
+    let transfer = |env: &Env, rng: &mut TestRng| {
+        let body = SignedExecutionBody::new(
+            env.vm.block_store().get_block_hash(0).unwrap().unwrap(),
+            env.vm.block_store().current_state_root(),
+            env.height() + 10,
+            PRIORITY_FEE,
+            [1; 32],
+            env.address(1),
+            sample_credits_call("transfer_public", vec![recipient.clone(), Literal::U64(U64::new(1_000_000))]),
+        );
+        sign(body.unwrap(), &env.keys[1], rng)
+    };
+
+    let transaction = transfer(&env, rng);
+    let error = env.vm.check_transaction(&transaction, None, rng).unwrap_err().to_string();
+    assert!(error.contains("inactive"), "{error}");
+    let block = env.add_block(std::slice::from_ref(&transaction), rng);
+    assert_eq!((block.height(), outcome(&block, &transaction)), (active - 1, "aborted"));
+
+    let transaction = transfer(&env, rng);
+    env.vm.check_transaction(&transaction, None, rng).unwrap();
+    let block = env.add_block(std::slice::from_ref(&transaction), rng);
+    assert_eq!((block.height(), outcome(&block, &transaction)), (active, "accepted"));
+    let balance = env.mapping("credits.aleo", "account", Plaintext::from(recipient));
+    assert_eq!(balance, Some(Value::from(Literal::U64(U64::new(1_000_000)))));
+}
+
+/// The least base fee that a block accepts is the one at the consensus version of that block, in the first block of
+/// the signed execution version and in the first block that prices identities.
+#[test]
+#[ignore = "slow"]
+fn test_signed_execution_base_fee_follows_the_block_version() {
+    let rng = &mut TestRng::default();
+    let env = Env::new(rng);
+    let priced =
+        (0..100).find(|height| CurrentNetwork::CONSENSUS_VERSION(*height).unwrap().prices_identities()).unwrap();
+    for height in [activation_height(), priced] {
+        if env.height() >= height {
+            continue;
+        }
+        env.advance_to(height - 1, rng);
+        let version = CurrentNetwork::CONSENSUS_VERSION(height).unwrap();
+        let mut body = body(&env, env.address(1), fresh_address(rng), 1_000_000, 10, 1);
+        body.header.base_fee = body.minimum_base_fee_at(BuiltinScheme::Legacy, version).unwrap();
+        let transaction = sign_unchecked(&body, &env.keys[1], rng);
+        body.header.base_fee -= 1;
+        let underpaid = sign_unchecked(&body, &env.keys[1], rng);
+
+        let error = env.vm.check_transaction(&underpaid, None, rng).unwrap_err().to_string();
+        assert!(error.contains("insufficient base fee"), "{error}");
+        env.vm.check_transaction(&transaction, None, rng).unwrap();
+        let block = env.add_block(std::slice::from_ref(&transaction), rng);
+        assert_eq!((block.height(), outcome(&block, &transaction)), (height, "accepted"));
+    }
+}
+
 #[test]
 #[ignore = "slow"]
 fn test_signed_execution_refused_before_activation() {
@@ -656,7 +785,8 @@ fn test_signed_execution_duplicate_variants_add_no_spend() {
 
     // A variant of a signed execution in the ledger is aborted, and adds no spend either.
     let late = transfer(&env, 3, recipient, 1, 2, rng);
-    let (_, confirmed, aborted) = speculate_with_spend_limit(&env, &[variants[1].clone(), late.clone()], spend);
+    let (_, confirmed, aborted) =
+        speculate_with_spend_limit(&env, &[variants[1].clone(), late.clone()], transfer_spend(&env));
     let confirmed_ids: Vec<_> = confirmed.iter().map(|tx| tx.to_unconfirmed_transaction_id().unwrap()).collect();
     assert_eq!(confirmed_ids, vec![late.id()]);
     assert_eq!(aborted, vec![(variants[1].clone(), "Duplicate signed execution ID".to_string())]);
@@ -839,7 +969,6 @@ fn test_signed_execution_unpayable_fees_add_no_spend() {
     let payer_key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
     let payer = Address::try_from(&payer_key).unwrap();
     let recipient = fresh_address(rng);
-    let spend = transfer_spend(&env);
     let fee = total_fee(&sign(body(&env, payer, recipient, 1, 10, 0), &payer_key, rng));
     // The payer can pay one fee and transfer one microcredit.
     let funding = transfer(&env, 0, payer, fee + 1, 1, rng);
@@ -854,7 +983,7 @@ fn test_signed_execution_unpayable_fees_add_no_spend() {
     }
     let honest: Vec<_> = (1..4).map(|signer| transfer(&env, signer, recipient, 1, 6, rng)).collect();
     let candidates = [signed_executions.clone(), honest.clone()].concat();
-    let limit = 4 * spend;
+    let limit = 4 * transfer_spend(&env);
 
     // Under a limit of the honest transfers and one signed execution, the first signed execution pays its fee.
     // The others cannot pay theirs: they are aborted before their spend is counted, and the honest transfers are
@@ -1119,9 +1248,14 @@ fn assert_refused_and_aborted(
     let (block, _) = env.next_block(std::slice::from_ref(twin), rng);
     assert_eq!(outcome(&block, twin), "accepted");
     let operations = confirmed_operations(&block, twin);
-    let confirmed = ConfirmedTransaction::accepted_signed_execution(0, transaction.clone(), operations).unwrap();
-    for error in assert_block_refused(env, vec![confirmed], rng) {
-        assert!(!error.is_empty());
+    match ConfirmedTransaction::accepted_signed_execution(0, transaction.clone(), operations) {
+        Ok(confirmed) => {
+            for error in assert_block_refused(env, vec![confirmed], rng) {
+                assert!(!error.is_empty());
+            }
+        }
+        // No block holds the confirmed form of a call that a signed execution may not make.
+        Err(error) => assert!(error.to_string().contains(expected), "{expected}: {error}"),
     }
     // A block aborts it, and accepts the valid transaction beside it.
     let block = env.add_block(&[transaction.clone(), valid.clone()], rng);
@@ -1257,7 +1391,8 @@ fn test_signed_execution_with_wrong_inputs_refused() {
 
 /// Returns the compute spend of a `transfer_public` signed execution.
 fn transfer_spend(env: &Env) -> u64 {
-    CreditsCall::TransferPublic { recipient: env.address(0), amount: 1 }.compute_spend()
+    let version = CurrentNetwork::CONSENSUS_VERSION(env.height() + 1).unwrap();
+    signed_execution_compute_spend_in_microcredits(SignedFunction::TransferPublic, version)
 }
 
 /// Returns the finalize state of the env's next block with the given block spend limit.
@@ -1333,10 +1468,10 @@ fn test_signed_execution_compute_spend_matches_execution() {
         transaction_compute_spend_in_microcredits(process, &signed_execution, consensus_version).unwrap();
     assert_eq!(signed_execution_spend, execution_spend);
     assert_eq!(signed_execution_spend, transfer_spend(&env));
-    assert_eq!(signed_execution_spend, TRANSFER_PUBLIC_SPEND);
 
-    // The base fee of the signed execution charges its compute spend, as the base fee of the execution does.
-    assert_eq!(total_fee(&signed_execution), 1_000 + 425 + signed_execution_spend + PRIORITY_FEE);
+    // The base fee of the signed execution covers its compute spend, as the base fee of the execution does.
+    assert_eq!(total_fee(&signed_execution), 1_000 + 425 + TRANSFER_PUBLIC_SPEND + PRIORITY_FEE);
+    assert!(TRANSFER_PUBLIC_SPEND >= signed_execution_spend);
 }
 
 #[test]
@@ -1346,7 +1481,6 @@ fn test_signed_execution_base_fee_without_the_compute_charge_refused() {
     let env = env_before_activation(rng);
     let signer = env.address(3);
     let recipient = fresh_address(rng);
-    let spend = transfer_spend(&env);
 
     // A base fee of the operation cost and the storage charge alone is refused at inclusion, and the block aborts it.
     let mut storage_only = body(&env, signer, recipient, 1, 10, 1);
@@ -1356,9 +1490,9 @@ fn test_signed_execution_base_fee_without_the_compute_charge_refused() {
     let error = env.vm.check_transaction(&storage_only, None, rng).unwrap_err().to_string();
     assert!(error.contains("insufficient base fee"), "{error}");
 
-    // The minimum base fee adds the compute spend, and a signed execution that pays it is accepted.
+    // The quoted base fee adds the compute charge, and a signed execution that pays it is accepted.
     let full = sign(body(&env, signer, recipient, 1, 10, 2), &env.keys[3], rng);
-    assert_eq!(full.signed_execution().unwrap().body.header.base_fee, 1_000 + size + spend);
+    assert_eq!(full.signed_execution().unwrap().body.header.base_fee, 1_000 + size + TRANSFER_PUBLIC_SPEND);
     env.vm.check_transaction(&full, None, rng).unwrap();
     let block = env.add_block(&[storage_only.clone(), full.clone()], rng);
     assert_eq!(outcome(&block, &storage_only), "aborted");

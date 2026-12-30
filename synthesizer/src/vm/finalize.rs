@@ -283,15 +283,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             .filter(|tx| tx.transaction().intent_header().is_some())
             .map(|tx| tx.id())
             .collect();
-        // A later abort can coexist with a confirmation. An ID that has only been aborted has
-        // a single reverse index, which must keep pointing to its first block across rollback.
-        for id in &aborted_intent_ids {
-            if self.block_store().contains_rejected_or_aborted_transaction_id(id)?
-                && !self.transaction_store().contains_transaction_id(id)?
-            {
-                listed_intent_ids.insert(*id);
-            }
-        }
         // Filter and order the aborted transaction ids according to candidate_transactions
         let aborted_transaction_ids: Vec<_> = candidate_transaction_ids
             .into_iter()
@@ -733,7 +724,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                                 "Insufficient public balance for the built-in fee",
                             )),
                             Transaction::SignedExecution(_, signed) => Some((
-                                self.signed_execution_balance_after_fee(signed),
+                                self.signed_execution_balance_after_fee(signed, consensus_version),
                                 "Insufficient public balance for the signed execution fee",
                             )),
                             Transaction::Deploy(..) | Transaction::Execute(..) | Transaction::Fee(..) => None,
@@ -1492,8 +1483,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     signed.body.function_name()
                 ));
             }
-            // Abort a built-in transaction whose body fails the checks that need no ledger state.
-            if let Err(error) = signed.body.validate() {
+            // Abort a built-in transaction whose body fails the checks that need no ledger state, or that carries a
+            // short identity before short identities are active.
+            let height = self.block_store().current_block_height().saturating_add(1);
+            if let Err(error) = signed
+                .body
+                .validate()
+                .and_then(|()| Self::ensure_signed_identities_are_active(signed.body.contains_identity(), height))
+            {
                 return ShouldAbortResult::Abort(format!("Invalid built-in transaction - {error}"));
             }
             // Abort a built-in transaction whose ID is already in this block or in the ledger. It adds no compute
@@ -1526,8 +1523,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             }
             // Abort a signed execution whose body fails the checks that need no ledger state, whose call is
             // not for the edition of the program, or whose function refuses the call: the inputs do not match
-            // the inputs of the function, or an instruction in the body of the function fails.
-            if let Err(error) = body.validate().and_then(|()| self.evaluate_signed_call(body)) {
+            // the inputs of the function, or an instruction in the body of the function fails. Abort one that carries
+            // a short identity before short identities are active too.
+            let height = self.block_store().current_block_height().saturating_add(1);
+            if let Err(error) = body
+                .validate()
+                .and_then(|()| Self::ensure_signed_identities_are_active(body.contains_identity(), height))
+                .and_then(|()| self.evaluate_signed_call(body))
+            {
                 return ShouldAbortResult::Abort(format!("Invalid signed execution - {error}"));
             }
             // Abort a signed execution whose ID is already in this block or in the ledger. It adds no compute
