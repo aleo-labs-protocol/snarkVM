@@ -1634,14 +1634,23 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
                 bail!("The record commitments tree's step has no tree")
             };
             // The stored watermark is the tree's, so the count map holds the heights up to the tree's.
-            if let Some(UpgradeLeafIndex { height, .. }) = self.upgrade_leaf_index
-                && let Some(leaves) = self.storage.commitment_count_map().get_confirmed(&height)?
-                && let Err(error) = self.check_upgrade_leaf_index(height, *leaves)
+            if let Some(UpgradeLeafIndex { height: upgrade_height, .. }) = self.upgrade_leaf_index
+                && height >= Some(upgrade_height)
             {
-                *building = None;
-                // The trees' write lock, which this step holds, keeps removals, which write the watermark, out.
-                remove_commitments_watermark(&self.storage)?;
-                return Err(error);
+                let checked = match self.storage.commitment_count_map().get_confirmed(&upgrade_height)? {
+                    Some(leaves) => self.check_upgrade_leaf_index(upgrade_height, *leaves),
+                    None => Err(anyhow!("The record commitments tree has no leaf count for block {upgrade_height}")),
+                };
+                if let Err(error) = checked {
+                    *building = None;
+                    // The trees' write lock, which this step holds, keeps removals, which write the watermark, out.
+                    remove_commitments_watermark(&self.storage)?;
+                    return Err(error.context(
+                        "The record commitments tree failed the check of its leaf count at the inclusion upgrade \
+                         height. The watermark was removed, so the next steps clear the maps, and build and check \
+                         them again. Resync the store",
+                    ));
+                }
             }
             if let Some(height) = height
                 && let Err(error) = check_header_commitments_root(&get_header_at(&self.storage, height)?, root)
@@ -4051,7 +4060,8 @@ mod tests {
     /// Checks that the steps make a tree ready only if its count at the inclusion upgrade height is the upgrade
     /// leaf index: that the step fails otherwise with its typed cause and removes the watermark, that the next
     /// steps and the steps after a reopen fail again, and that the steps then make the tree ready with the
-    /// index of the chain. Then checks that the steps compare nothing for a tree that ends below that height.
+    /// index of the chain. Then checks that the step fails if the count is missing, and that the steps compare
+    /// nothing for a tree that ends below that height.
     fn check_ready_checks_the_upgrade_leaf_index<B: BlockStorage<CurrentNetwork>>(
         open: impl Fn() -> BlockStore<CurrentNetwork, B>,
         reopen: impl Fn(BlockStore<CurrentNetwork, B>) -> Result<BlockStore<CurrentNetwork, B>>,
@@ -4069,6 +4079,7 @@ mod tests {
                 for _ in 0..2 {
                     let error = catch_up(&store, STEP_HEIGHTS).unwrap_err();
                     assert_eq!(upgrade_leaf_index_mismatch(&error), mismatch(wrong), "{error}");
+                    assert!(error.to_string().contains("The watermark was removed"), "{error}");
                     assert!(!is_ready(&store));
                     assert_eq!(watermark_height(&store), None);
                 }
@@ -4078,7 +4089,30 @@ mod tests {
             let store = with_upgrade_leaf_index(store, leaves);
             catch_up(&store, STEP_HEIGHTS).unwrap();
             assert_eq!(snapshot(&store), inserted_snapshot(&blocks, Some(ANCHOR_HEIGHT)));
+            // The compared number is the count that the inclusion verifier reads.
+            assert_eq!(store.get_commitment_count(UPGRADE_HEIGHT).unwrap(), Some(u64::try_from(leaves).unwrap()));
         }
+
+        // The tree ends at the upgrade height.
+        let up_to_upgrade = &blocks[..=UPGRADE_HEIGHT as usize];
+        let store = with_upgrade_leaf_index(reopen_behind(open(), up_to_upgrade, &reopen), leaves + 1);
+        let error = catch_up(&store, STEP_HEIGHTS).unwrap_err();
+        assert_eq!(upgrade_leaf_index_mismatch(&error), mismatch(leaves + 1), "{error}");
+
+        // The maps hold no count at the upgrade height. The next steps build it again.
+        let store = with_upgrade_leaf_index(open(), leaves);
+        for block in &blocks {
+            store.insert(block).unwrap();
+        }
+        let watermark = get_commitments_watermark(&store.storage).unwrap().unwrap();
+        mark_commitments_watermark(&store.storage, watermark, false).unwrap();
+        store.storage.commitment_count_map().remove(&UPGRADE_HEIGHT).unwrap();
+        let store = with_upgrade_leaf_index(reopen(store).unwrap(), leaves);
+        let error = format!("{:#}", catch_up(&store, STEP_HEIGHTS).unwrap_err());
+        assert!(error.contains(&format!("no leaf count for block {UPGRADE_HEIGHT}")), "{error}");
+        assert_eq!((is_ready(&store), watermark_height(&store)), (false, None));
+        catch_up(&store, STEP_HEIGHTS).unwrap();
+        assert_eq!(snapshot(&store), inserted_snapshot(&blocks, Some(ANCHOR_HEIGHT)));
 
         // The tree ends below the upgrade height. The store is ready, and compares the block it inserts there.
         let store = with_upgrade_leaf_index(reopen_behind(open(), below, &reopen), leaves + 1);
@@ -4152,6 +4186,8 @@ mod tests {
                 insert(&store, block, paused);
             }
             assert_tree_holds(&store, &blocks, Some(ANCHOR_HEIGHT));
+            // The compared number is the count that the inclusion verifier reads.
+            assert_eq!(store.get_commitment_count(UPGRADE_HEIGHT).unwrap(), Some(u64::try_from(leaves).unwrap()));
             store.remove_last_n(u32::try_from(from_upgrade.len()).unwrap()).unwrap();
             assert_eq!(snapshot(&store), before);
         }
