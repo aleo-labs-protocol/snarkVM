@@ -2053,20 +2053,32 @@ mod tests {
     }
 
     /// A query that answers with `num_paths` copies of `path`, whatever it is asked for.
-    #[cfg(not(feature = "async"))]
     struct FixedPathsQuery {
         root: Field<CurrentNetwork>,
         path: CommitmentsPath<CurrentNetwork>,
         num_paths: usize,
     }
 
-    #[cfg(not(feature = "async"))]
+    #[cfg_attr(feature = "async", async_trait::async_trait(?Send))]
     impl QueryTrait<CurrentNetwork> for FixedPathsQuery {
         fn current_state_root(&self) -> Result<<CurrentNetwork as Network>::StateRoot> {
             bail!("Unused")
         }
 
+        #[cfg(feature = "async")]
+        async fn current_state_root_async(&self) -> Result<<CurrentNetwork as Network>::StateRoot> {
+            bail!("Unused")
+        }
+
         fn get_state_path_for_commitment(&self, _: &Field<CurrentNetwork>) -> Result<StatePath<CurrentNetwork>> {
+            bail!("Unused")
+        }
+
+        #[cfg(feature = "async")]
+        async fn get_state_path_for_commitment_async(
+            &self,
+            _: &Field<CurrentNetwork>,
+        ) -> Result<StatePath<CurrentNetwork>> {
             bail!("Unused")
         }
 
@@ -2077,7 +2089,20 @@ mod tests {
             bail!("Unused")
         }
 
+        #[cfg(feature = "async")]
+        async fn get_state_paths_for_commitments_async(
+            &self,
+            _: &[Field<CurrentNetwork>],
+        ) -> Result<Vec<StatePath<CurrentNetwork>>> {
+            bail!("Unused")
+        }
+
         fn current_block_height(&self) -> Result<u32> {
+            bail!("Unused")
+        }
+
+        #[cfg(feature = "async")]
+        async fn current_block_height_async(&self) -> Result<u32> {
             bail!("Unused")
         }
 
@@ -2090,7 +2115,6 @@ mod tests {
     }
 
     /// The prover rejects a query that answers with more or fewer paths than the commitments it asked for.
-    #[cfg(not(feature = "async"))]
     #[test]
     fn test_prover_rejects_a_wrong_number_of_paths() -> Result<()> {
         let rng = &mut TestRng::default();
