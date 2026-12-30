@@ -2237,7 +2237,7 @@ mod commitments_build {
         // Neither the execution nor the fee spends a record, and each holds a record commitments root.
         let transaction = block.transactions().iter().next().unwrap().transaction();
         assert_eq!(root_kinds(transaction), [true, true]);
-        assert!(transaction.transitions().all(|transition| transition.serial_numbers().next().is_none()));
+        assert!(transaction.serial_numbers().next().is_none());
         assert!(is_behind(transaction));
 
         // A private fee spends a record. With a record commitments root in it, the lookup reads the tree.
