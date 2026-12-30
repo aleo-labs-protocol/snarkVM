@@ -2881,6 +2881,8 @@ finalize transfer_public_to_private:
         // Check that the transaction is valid.
         vm.check_transaction(&transaction, None, rng).unwrap();
 
+        // Get the root of the execution.
+        let inclusion_root = transaction.execution().unwrap().inclusion_root();
         // Check that the transaction is as expected.
         let transaction_string = transaction.to_string();
         // Parse the transaction string as a JSON map.
@@ -2950,13 +2952,8 @@ finalize transfer_public_to_private:
             let string = serde_json::to_string(value).unwrap();
             Transition::from_str(&string).unwrap()
         }));
-        let global_state_root = <CurrentNetwork as Network>::StateRoot::from_str(
-            execution.get("global_state_root").unwrap().as_str().unwrap(),
-        )
-        .unwrap();
         let proof = Proof::<CurrentNetwork>::from_str(execution.get("proof").unwrap().as_str().unwrap()).unwrap();
-        let new_execution =
-            Execution::from(new_transitions.into_iter(), InclusionRoot::State(global_state_root), Some(proof)).unwrap();
+        let new_execution = Execution::from(new_transitions.into_iter(), inclusion_root, Some(proof)).unwrap();
         let authorization = vm
             .authorize_fee_public(&caller_private_key, 10_000_000, 0, new_execution.to_execution_id().unwrap(), rng)
             .unwrap();
@@ -3003,6 +3000,8 @@ finalize transfer_public_to_private:
         // Check that the transaction is valid.
         vm.check_transaction(&transaction, None, rng).unwrap();
 
+        // Get the root of the fee.
+        let inclusion_root = transaction.fee_transition().unwrap().inclusion_root();
         // Check that the transaction is as expected.
         let transaction_string = transaction.to_string();
         // Parse the transaction string as a JSON map.
@@ -3070,16 +3069,10 @@ finalize transfer_public_to_private:
             scm,
         )
         .unwrap();
-        // Get the state root.
-        let global_state_root =
-            <CurrentNetwork as Network>::StateRoot::from_str(fee.get("global_state_root").unwrap().as_str().unwrap())
-                .unwrap();
         // Get the proof.
         let proof = Proof::<CurrentNetwork>::from_str(fee.get("proof").unwrap().as_str().unwrap()).unwrap();
         // Construct the new fee.
-        let fee =
-            Fee::from(transition, InclusionRoot::State(global_state_root), FeeAuthorization::Proof(Box::new(proof)))
-                .unwrap();
+        let fee = Fee::from(transition, inclusion_root, FeeAuthorization::Proof(Box::new(proof))).unwrap();
 
         // Construct the new transaction.
         let new_transaction = Transaction::from_execution(execution, Some(fee)).unwrap();
@@ -3141,6 +3134,8 @@ function add_thrice:
         // Check that the transaction is valid.
         vm.check_transaction(&transaction, None, rng).unwrap();
 
+        // Get the root of the execution.
+        let inclusion_root = transaction.execution().unwrap().inclusion_root();
         // Get the transaction string.
         let transaction_string = transaction.to_string();
         // Parse the transaction string as a JSON map.
@@ -3214,13 +3209,8 @@ function add_thrice:
             let string = serde_json::to_string(value).unwrap();
             Transition::from_str(&string).unwrap()
         }));
-        let global_state_root = <CurrentNetwork as Network>::StateRoot::from_str(
-            execution.get("global_state_root").unwrap().as_str().unwrap(),
-        )
-        .unwrap();
         let proof = Proof::<CurrentNetwork>::from_str(execution.get("proof").unwrap().as_str().unwrap()).unwrap();
-        let new_execution =
-            Execution::from(new_transitions.into_iter(), InclusionRoot::State(global_state_root), Some(proof)).unwrap();
+        let new_execution = Execution::from(new_transitions.into_iter(), inclusion_root, Some(proof)).unwrap();
         let authorization = vm
             .authorize_fee_public(&caller_private_key, 10_000_000, 0, new_execution.to_execution_id().unwrap(), rng)
             .unwrap();

@@ -165,7 +165,7 @@ macro_rules! prepare_v2_impl {
             .collect();
 
         // Fetch the commitments root, and the paths of the commitments against it.
-        let (commitments_root, mut commitment_paths) = match commitments.is_empty() {
+        let (root, mut commitment_paths) = match commitments.is_empty() {
             true => {
                 let root = $query.$current_commitments_root()
                     $(.$await)??;
@@ -182,7 +182,7 @@ macro_rules! prepare_v2_impl {
             }
         };
         // The paths and the assignments take the root as a field.
-        let commitments_root: Field<N> = *commitments_root;
+        let commitments_root: Field<N> = *root;
 
         // Ensure the commitments root is not zero.
         if commitments_root == Field::zero() {
@@ -273,17 +273,11 @@ macro_rules! prepare_v2_impl {
             local_commitments_tree.append_transition(transition);
         }
 
-        Ok((assignments, Self::commitments_root_as_state_root(commitments_root)))
+        Ok((assignments, InclusionRoot::Commitments(root)))
     }};
 }
 
 impl<N: Network> Inclusion<N> {
-    /// Returns the inclusion root that an execution or a fee of inclusion V2 holds for `commitments_root`, the record
-    /// commitments root as a field element: a global state root with that field element.
-    fn commitments_root_as_state_root(commitments_root: Field<N>) -> InclusionRoot<N> {
-        InclusionRoot::State(N::StateRoot::from(commitments_root))
-    }
-
     /// Returns the inclusion V0 or V1 assignments for the given transitions, and the global state root they prove
     /// against. The consensus version of `current_block_height`, the height of the latest block of `query`, selects
     /// between V0 and V1.
@@ -325,7 +319,7 @@ impl<N: Network> Inclusion<N> {
     }
 
     /// Returns the inclusion V2 assignments for the given transitions, and the record commitments root they prove
-    /// against. See `Self::commitments_root_as_state_root` for the kind of the root.
+    /// against. Without a record input there is no assignment, and the root is the latest one of `query`.
     pub fn prepare_v2(
         &self,
         transitions: &[Transition<N>],
@@ -335,7 +329,7 @@ impl<N: Network> Inclusion<N> {
     }
 
     /// Returns the inclusion V2 assignments for the given transitions, and the record commitments root they prove
-    /// against. See `Self::commitments_root_as_state_root` for the kind of the root.
+    /// against. Without a record input there is no assignment, and the root is the latest one of `query`.
     #[cfg(feature = "async")]
     pub async fn prepare_v2_async(
         &self,
