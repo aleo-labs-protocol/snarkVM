@@ -586,8 +586,8 @@ mod tests {
     }
 
     /// Returns a global state root that is not zero.
-    fn nonzero_state_root() -> <MainnetV0 as Network>::StateRoot {
-        Field::<MainnetV0>::one().into()
+    fn nonzero_state_root() -> InclusionRoot<MainnetV0> {
+        InclusionRoot::State(Field::<MainnetV0>::one().into())
     }
 
     /// Returns a public input with the given plaintext and a recomputed input ID.
@@ -899,7 +899,7 @@ mod tests {
             let transition = Transition::new(program_id, function_name, inputs, outputs, self.tpk, self.tcm, self.scm)?;
             Ok(Fee::from_unchecked(
                 transition,
-                InclusionRoot::State(nonzero_state_root()),
+                nonzero_state_root(),
                 FeeAuthorization::new_signature(self.signature, self.tvk),
             ))
         }
@@ -938,7 +938,7 @@ mod tests {
             // The native check accepts the transition of the circuit with the signature and `tvk` of the request.
             let fee = Fee::from(
                 transition.clone(),
-                InclusionRoot::State(nonzero_state_root()),
+                nonzero_state_root(),
                 FeeAuthorization::new_signature(*request.signature(), *request.tvk()),
             )?;
             verify_at(&process, ConsensusVersion::V25, &fee)?;

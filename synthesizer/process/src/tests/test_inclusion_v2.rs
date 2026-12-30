@@ -190,7 +190,7 @@ fn test_transfer_private_inclusion_v2() -> Result<()> {
     trace.prepare_v2(&query)?;
     let execution = trace.prove_execution::<CurrentAleo, _>("credits.aleo/transfer_private", VARUNA_VERSION, rng)?;
 
-    // The execution carries the commitments root in its global state root.
+    // The execution holds the record commitments root as `InclusionRoot::State`.
     assert_eq!(execution.inclusion_root(), InclusionRoot::State(root.into()));
     verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) })?;
 

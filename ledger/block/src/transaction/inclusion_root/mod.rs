@@ -27,8 +27,9 @@ pub enum InclusionRoot<N: Network> {
     ///
     /// The bytes, the JSON and the storage rows of an `Execution` and a `Fee` hold a global state root, and do not
     /// record the kind of the root. Their writers and the execution and fee stores return an error for this
-    /// variant: written in the place of the global state root, this root reads back as `State`. `Display` returns
-    /// that error too, so `to_string` panics for an `Execution`, a `Fee` or a `Transaction` that holds this variant.
+    /// variant: written in the place of the global state root, this root reads back as `State`. `Display` and `Debug`
+    /// return that error too, so `to_string` and `format!` panic for an `Execution`, a `Fee` or a `Transaction` that
+    /// holds this variant.
     Commitments(CommitmentsRoot<N>),
 }
 

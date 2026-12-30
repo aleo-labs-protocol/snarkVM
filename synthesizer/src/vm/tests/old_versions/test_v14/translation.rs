@@ -1115,7 +1115,7 @@ fn test_malicious_dynamic_id_tampering() {
 
     // Find a child transition containing RecordWithDynamicID inputs.
     let transitions: Vec<_> = execution.transitions().cloned().collect();
-    let global_state_root = execution.inclusion_root();
+    let inclusion_root = execution.inclusion_root();
     let proof = execution.proof().cloned();
 
     let mut found_dynamic_input = false;
@@ -1169,7 +1169,7 @@ fn test_malicious_dynamic_id_tampering() {
     assert!(found_dynamic_input, "Expected at least one transition with RecordWithDynamicID input");
 
     // Reconstruct the execution and transaction.
-    let tampered_execution = Execution::from(tampered_transitions.into_iter(), global_state_root, proof).unwrap();
+    let tampered_execution = Execution::from(tampered_transitions.into_iter(), inclusion_root, proof).unwrap();
     let tampered_transaction = Transaction::from_execution(tampered_execution, fee).unwrap();
 
     // The tampered transaction should fail verification.
@@ -1320,7 +1320,7 @@ fn test_malicious_external_record_dynamic_id_tampering() {
 
     // Find a transition containing ExternalRecordWithDynamicID inputs.
     let transitions: Vec<_> = execution.transitions().cloned().collect();
-    let global_state_root = execution.inclusion_root();
+    let inclusion_root = execution.inclusion_root();
     let proof = execution.proof().cloned();
 
     let mut found_external_dynamic_input = false;
@@ -1369,7 +1369,7 @@ fn test_malicious_external_record_dynamic_id_tampering() {
     assert!(found_external_dynamic_input, "Expected at least one transition with ExternalRecordWithDynamicID input");
 
     // Reconstruct the execution and transaction.
-    let tampered_execution = Execution::from(tampered_transitions.into_iter(), global_state_root, proof).unwrap();
+    let tampered_execution = Execution::from(tampered_transitions.into_iter(), inclusion_root, proof).unwrap();
     let tampered_transaction = Transaction::from_execution(tampered_execution, fee).unwrap();
 
     // The tampered transaction should fail verification.

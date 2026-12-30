@@ -1108,7 +1108,7 @@ mod tests {
     use console::{
         account::Address,
         prelude::TestRng,
-        types::{Boolean, Field, U8, U64},
+        types::{Boolean, U8, U64},
     };
     use snarkvm_ledger_block::InclusionRoot;
     use snarkvm_ledger_store::{
@@ -1193,8 +1193,8 @@ mod tests {
                 .authorize::<CurrentAleo, _>(&keys[signer], "credits.aleo", function_name, inputs.iter(), rng)
                 .unwrap();
             let (_, trace) = process.execute::<CurrentAleo, _>(authorization, rng).unwrap();
-            let state_root = InclusionRoot::State(Field::<CurrentNetwork>::from_u64(0).into());
-            let execution = Execution::from(trace.transitions().iter().cloned(), state_root, None).unwrap();
+            let execution =
+                Execution::from(trace.transitions().iter().cloned(), InclusionRoot::default(), None).unwrap();
             // The arguments are those of the future of the transition.
             let transition = execution.peek().unwrap();
             let future = transition.outputs().last().and_then(|output| output.future()).unwrap();
