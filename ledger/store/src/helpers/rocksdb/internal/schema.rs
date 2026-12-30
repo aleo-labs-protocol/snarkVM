@@ -44,11 +44,12 @@ pub enum StorageVersion {
     /// write history ranges into the block metadata map.
     V2 = 2,
     /// The fee map may hold a fee that a signature authorizes, and the transaction maps may hold a
-    /// built-in transaction or a signed execution. The fee map and the inclusion map may hold a
-    /// record commitments root. A database is stamped `V3` before it stores the first of any of
-    /// them. Older builds read the authorization of a fee as an optional proof, and would fail on a
-    /// signature. They do not know the type of a built-in transaction or of a signed execution.
-    /// They read the tag of a row with a record commitments root as an unknown variant.
+    /// built-in transaction or a signed execution. The fee map, the inclusion map and a rejected
+    /// execution may hold a record commitments root. A database is stamped `V3` before it stores
+    /// the first of any of them. Older builds read the authorization of a fee as an optional proof,
+    /// and would fail on a signature. They do not know the type of a built-in transaction or of a
+    /// signed execution. They fail on the tag of a row with a record commitments root, and on the
+    /// version of a rejected execution with one.
     V3 = 3,
 }
 
@@ -395,6 +396,51 @@ mod tests {
             let candidate = execution_store.get_transaction(&with_commitments_root.id()).unwrap();
             assert_eq!(candidate, Some(with_commitments_root));
         }
+    }
+
+    /// Ensures a block store is stamped `V3` when it first stores a rejected execution with a record commitments
+    /// root, and not when it stores a rejected execution with a global state root. The fee of each holds a global
+    /// state root, so the fee store does not stamp the database.
+    #[test]
+    fn test_only_a_rejected_commitments_root_stamps_v3() {
+        use crate::{
+            BlockStore,
+            block::test_chain::{sample_block_with_rejected_execution, with_commitments_root},
+            helpers::rocksdb::BlockDB,
+        };
+        type CurrentNetwork = console::network::MainnetV0;
+        const ID: u16 = <CurrentNetwork as console::network::Network>::ID;
+
+        let rng = &mut console::prelude::TestRng::default();
+        let storage = StorageMode::new_test(Some(std::sync::Arc::new(tempfile::tempdir().unwrap())));
+        let open = || BlockStore::<CurrentNetwork, BlockDB<_>>::open(storage.clone()).unwrap();
+        let version = || raw_version(&RocksDB::open(ID, storage.clone()).unwrap(), ID);
+
+        let genesis = snarkvm_ledger_test_helpers::sample_genesis_block(rng);
+        let rejected = snarkvm_ledger_test_helpers::sample_rejected_execution(rng);
+        let public_fee = snarkvm_ledger_test_helpers::sample_fee_public_transaction(rng);
+        let private_fee = snarkvm_ledger_test_helpers::sample_fee_private_transaction(rng);
+        let (with_state_root, state_root_id) =
+            sample_block_with_rejected_execution(&genesis, public_fee, rejected.clone(), rng);
+        let (with_commitments_root, commitments_root_id) =
+            sample_block_with_rejected_execution(&with_state_root, private_fee, with_commitments_root(&rejected), rng);
+
+        let block_store = open();
+        block_store.insert(&genesis).unwrap();
+        block_store.insert(&with_state_root).unwrap();
+        assert_eq!(version(), 0u32.to_le_bytes());
+
+        block_store.insert(&with_commitments_root).unwrap();
+        assert_eq!(version(), 3u32.to_le_bytes());
+        drop(block_store);
+
+        // The stamped store opens again, and holds both rejected executions.
+        let block_store = open();
+        assert_eq!(version(), 3u32.to_le_bytes());
+        let unconfirmed = block_store.get_unconfirmed_transaction(&state_root_id).unwrap().unwrap();
+        assert!(!unconfirmed.execution().unwrap().inclusion_root().is_commitments());
+        let unconfirmed = block_store.get_unconfirmed_transaction(&commitments_root_id).unwrap().unwrap();
+        assert!(unconfirmed.execution().unwrap().inclusion_root().is_commitments());
     }
 
     /// Ensures a transaction store is stamped `V3` when it first stores a built-in transaction.
