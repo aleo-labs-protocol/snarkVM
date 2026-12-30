@@ -24,12 +24,6 @@ pub enum InclusionRoot<N: Network> {
     /// A global state root.
     State(N::StateRoot),
     /// A record commitments root.
-    ///
-    /// The bytes, the JSON and the storage rows of an `Execution` and a `Fee` hold a global state root, and do not
-    /// record the kind of the root. Their writers and the execution and fee stores return an error for this
-    /// variant: written in the place of the global state root, this root reads back as `State`. `Display` and `Debug`
-    /// return that error too, so `to_string` and `format!` panic for an `Execution`, a `Fee` or a `Transaction` that
-    /// holds this variant.
     Commitments(CommitmentsRoot<N>),
 }
 
@@ -45,6 +39,83 @@ impl<N: Network> InclusionRoot<N> {
     /// Returns `true` if the root is zero.
     pub fn is_zero(&self) -> bool {
         self.to_field().is_zero()
+    }
+}
+
+impl<N: Network> InclusionRoot<N> {
+    /// The version of the bytes of an execution or a fee that holds a record commitments root.
+    const COMMITMENTS_VERSION: u8 = 2;
+    /// The version of the bytes of an execution or a fee that holds a global state root.
+    const STATE_VERSION: u8 = 1;
+
+    /// Returns `true` if `version` is a version of the bytes of an execution or a fee.
+    pub(crate) const fn is_version(version: u8) -> bool {
+        matches!(version, Self::STATE_VERSION | Self::COMMITMENTS_VERSION)
+    }
+
+    /// Returns the version of the bytes of an execution or a fee that holds this root. The version is the only
+    /// record of the kind of the root in those bytes.
+    pub(crate) const fn version(&self) -> u8 {
+        match self {
+            Self::State(..) => Self::STATE_VERSION,
+            Self::Commitments(..) => Self::COMMITMENTS_VERSION,
+        }
+    }
+
+    /// Reads the root of an execution or a fee whose bytes have the given version.
+    pub(crate) fn read_le_for_version<R: Read>(reader: R, version: u8) -> IoResult<Self> {
+        match version {
+            Self::STATE_VERSION => Ok(Self::State(FromBytes::read_le(reader)?)),
+            Self::COMMITMENTS_VERSION => Ok(Self::Commitments(FromBytes::read_le(reader)?)),
+            _ => Err(error(format!("Invalid version '{version}' for an inclusion root"))),
+        }
+    }
+
+    /// Writes the root without its kind: the bytes of its field element.
+    pub(crate) fn write_root_le<W: Write>(&self, writer: W) -> IoResult<()> {
+        match self {
+            Self::State(root) => root.write_le(writer),
+            Self::Commitments(root) => root.write_le(writer),
+        }
+    }
+}
+
+impl<N: Network> InclusionRoot<N> {
+    /// The member of the JSON of an execution or a fee that holds a record commitments root.
+    const COMMITMENTS_MEMBER: &'static str = "commitments_root";
+    /// The member of the JSON of an execution or a fee that holds a global state root.
+    const STATE_MEMBER: &'static str = "global_state_root";
+
+    /// Serializes the root as the `global_state_root` or the `commitments_root` field of a human-readable struct. The
+    /// name of the field is the only record of the kind of the root in the JSON of an execution or a fee.
+    pub(crate) fn serialize_field<S: SerializeStruct>(&self, serializer: &mut S) -> Result<(), S::Error> {
+        match self {
+            Self::State(root) => serializer.serialize_field(Self::STATE_MEMBER, root),
+            Self::Commitments(root) => serializer.serialize_field(Self::COMMITMENTS_MEMBER, root),
+        }
+    }
+
+    /// Takes the root from the `global_state_root` or the `commitments_root` member of a human-readable value, which
+    /// must hold exactly one of the two. A `null` member is a member.
+    pub(crate) fn take_from_value<'de, D: Deserializer<'de>>(value: &mut serde_json::Value) -> Result<Self, D::Error> {
+        let has_state_root = value.get(Self::STATE_MEMBER).is_some();
+        let has_commitments_root = value.get(Self::COMMITMENTS_MEMBER).is_some();
+        match (has_state_root, has_commitments_root) {
+            (true, false) => Ok(Self::State(DeserializeExt::take_from_value::<D>(value, Self::STATE_MEMBER)?)),
+            (false, true) => {
+                Ok(Self::Commitments(DeserializeExt::take_from_value::<D>(value, Self::COMMITMENTS_MEMBER)?))
+            }
+            (true, true) => Err(de::Error::custom(format!(
+                "The \"{}\" and \"{}\" fields cannot both be present",
+                Self::STATE_MEMBER,
+                Self::COMMITMENTS_MEMBER
+            ))),
+            (false, false) => Err(de::Error::custom(format!(
+                "The \"{}\" or \"{}\" field is missing",
+                Self::STATE_MEMBER,
+                Self::COMMITMENTS_MEMBER
+            ))),
+        }
     }
 }
 

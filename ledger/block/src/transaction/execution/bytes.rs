@@ -18,10 +18,10 @@ use super::*;
 impl<N: Network> FromBytes for Execution<N> {
     /// Reads the execution from a buffer, either with or without checking the data.
     fn read_le_with_unchecked<R: Read>(mut reader: R, unchecked: bool) -> IoResult<Self> {
-        // Read the version.
+        // Read the version, which names the kind of the inclusion root.
         let version = u8::read_le(&mut reader)?;
         // Ensure the version is valid.
-        if version != 1 {
+        if !InclusionRoot::<N>::is_version(version) {
             return Err(error("Invalid execution version"));
         }
         // Read the number of transitions.
@@ -42,8 +42,8 @@ impl<N: Network> FromBytes for Execution<N> {
         let transitions = (0..num_transitions)
             .map(|_| Transition::read_le_with_unchecked(&mut reader, unchecked))
             .collect::<IoResult<Vec<_>>>()?;
-        // Read the global state root.
-        let global_state_root = N::StateRoot::read_le(&mut reader)?;
+        // Read the inclusion root.
+        let inclusion_root = InclusionRoot::read_le_for_version(&mut reader, version)?;
         // Read the proof variant.
         let proof_variant = u8::read_le(&mut reader)?;
         // Read the proof.
@@ -53,8 +53,7 @@ impl<N: Network> FromBytes for Execution<N> {
             _ => return Err(error(format!("Invalid proof variant '{proof_variant}'"))),
         };
         // Return the new `Execution` instance.
-        Self::from(transitions.into_iter(), InclusionRoot::State(global_state_root), proof)
-            .map_err(|e| error(e.to_string()))
+        Self::from(transitions.into_iter(), inclusion_root, proof).map_err(|e| error(e.to_string()))
     }
 
     /// Reads the execution from a buffer.
@@ -71,23 +70,16 @@ impl<N: Network> FromBytes for Execution<N> {
 impl<N: Network> ToBytes for Execution<N> {
     /// Writes the execution to a buffer.
     fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
-        // Retrieve the global state root.
-        let global_state_root = match &self.inclusion_root {
-            InclusionRoot::State(global_state_root) => global_state_root,
-            InclusionRoot::Commitments(..) => {
-                return Err(error("Cannot write an execution that holds a record commitments root"));
-            }
-        };
-        // Write the version.
-        1u8.write_le(&mut writer)?;
+        // Write the version, which names the kind of the inclusion root.
+        self.inclusion_root.version().write_le(&mut writer)?;
         // Write the number of transitions.
         (u8::try_from(self.transitions.len()).map_err(|e| error(e.to_string()))?).write_le(&mut writer)?;
         // Write the transitions.
         for transition in self.transitions.values() {
             transition.write_le(&mut writer)?;
         }
-        // Write the global state root.
-        global_state_root.write_le(&mut writer)?;
+        // Write the inclusion root.
+        self.inclusion_root.write_root_le(&mut writer)?;
         // Write the proof.
         match self.proof {
             None => 0u8.write_le(&mut writer)?,
@@ -154,25 +146,46 @@ mod tests {
         Ok(())
     }
 
-    /// The bytes of an execution hold a global state root only, so the writer returns an error for a record
-    /// commitments root, and writes nothing.
+    /// An execution with a record commitments root is the version byte `2`, and then the bytes of the same
+    /// execution with a global state root of the same field element.
     #[test]
-    fn test_bytes_with_commitments_root_fails() -> Result<()> {
+    fn test_bytes_with_commitments_root() -> Result<()> {
         let rng = &mut TestRng::default();
 
-        let execution = crate::transaction::execution::test_helpers::sample_execution(rng, 0);
-        let commitments_root = CommitmentsRoot::from(execution.inclusion_root().to_field());
-        let execution = Execution::<CurrentNetwork>::from(
-            execution.transitions().cloned(),
-            InclusionRoot::Commitments(commitments_root),
-            execution.proof().cloned(),
-        )?;
+        let state_execution = crate::transaction::execution::test_helpers::sample_execution(rng, 0);
+        let execution = crate::transaction::execution::test_helpers::with_commitments_root(&state_execution);
+        let commitments_root = CommitmentsRoot::from(state_execution.inclusion_root().to_field());
+        assert_eq!(execution.inclusion_root(), InclusionRoot::Commitments(commitments_root));
 
-        let mut bytes = Vec::new();
-        assert!(execution.write_le(&mut bytes).is_err());
-        assert!(bytes.is_empty());
-        assert!(execution.to_bytes_le().is_err());
-        assert!(execution.size_in_bytes().is_err());
+        let state_bytes = state_execution.to_bytes_le()?;
+        let bytes = execution.to_bytes_le()?;
+        assert_eq!(state_bytes[0], 1u8);
+        assert_eq!(bytes[0], 2u8);
+        assert_eq!(bytes[1..], state_bytes[1..]);
+        assert_eq!(execution.size_in_bytes()?, state_execution.size_in_bytes()?);
+
+        // The bytes read back as a record commitments root, and the execution is not the one with the global
+        // state root.
+        for candidate in [Execution::read_le(&bytes[..])?, Execution::read_le_unchecked(&bytes[..])?] {
+            assert_eq!(candidate, execution);
+            assert_eq!(candidate.inclusion_root(), InclusionRoot::Commitments(commitments_root));
+            assert_ne!(candidate, state_execution);
+            assert_eq!(candidate.to_bytes_le()?, bytes);
+        }
+        Ok(())
+    }
+
+    /// A reader rejects every version byte other than `1` and `2`.
+    #[test]
+    fn test_bytes_with_unknown_version_fails() -> Result<()> {
+        let rng = &mut TestRng::default();
+
+        let mut bytes = crate::transaction::execution::test_helpers::sample_execution(rng, 0).to_bytes_le()?;
+        for version in (0..=u8::MAX).filter(|version| !matches!(version, 1 | 2)) {
+            bytes[0] = version;
+            assert!(Execution::<CurrentNetwork>::read_le(&bytes[..]).is_err());
+            assert!(Execution::<CurrentNetwork>::read_le_unchecked(&bytes[..]).is_err());
+        }
         Ok(())
     }
 }

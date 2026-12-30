@@ -573,7 +573,10 @@ pub mod test_helpers {
         types::Address,
     };
 
-    pub(crate) use super::execution::test_helpers::sample_execution;
+    pub(crate) use super::{
+        execution::test_helpers::{sample_execution, with_commitments_root as execution_with_commitments_root},
+        fee::test_helpers::with_commitments_root as fee_with_commitments_root,
+    };
 
     type CurrentNetwork = MainnetV0;
 
@@ -874,52 +877,50 @@ mod tests {
         }
     }
 
-    /// The bytes and the JSON of a transaction hold a global state root only, so their writers return an error for
-    /// a transaction whose execution or fee holds a record commitments root. The transaction ID does not cover the
-    /// root, so it is the ID of the transaction with the global state root.
+    /// The bytes, the JSON and the bincode encoding of a transaction record the kind of the root of its execution and
+    /// of its fee. The transaction ID does not cover the root, so it is the ID of the transaction with the global
+    /// state root.
     #[test]
-    fn test_bytes_and_serde_with_commitments_root_fail() -> Result<()> {
-        use core::fmt::Write;
+    fn test_bytes_and_serde_with_commitments_root() -> Result<()> {
+        use test_helpers::{execution_with_commitments_root, fee_with_commitments_root};
 
         let rng = &mut TestRng::default();
-
-        let commitments = |root: InclusionRoot<CurrentNetwork>| InclusionRoot::Commitments(root.to_field().into());
-        let with_commitments_root = |fee: &Fee<CurrentNetwork>| {
-            Fee::from(fee.transition().clone(), commitments(fee.inclusion_root()), fee.authorization().clone())
-        };
 
         // Each pair is a transaction, and the same transaction with one record commitments root.
         let mut pairs = Vec::new();
         let transaction = test_helpers::sample_deployment_transaction(1, 0, false, false, rng);
         let Transaction::Deploy(_, _, owner, deployment, fee) = &transaction else { bail!("Expected a deployment") };
-        let mutated = Transaction::from_deployment(*owner, (**deployment).clone(), with_commitments_root(fee)?)?;
+        let mutated = Transaction::from_deployment(*owner, (**deployment).clone(), fee_with_commitments_root(fee))?;
         pairs.push((transaction, mutated));
         let transaction = test_helpers::sample_execution_transaction_with_fee(false, rng, 0);
         let Transaction::Execute(_, _, execution, Some(fee)) = &transaction else { bail!("Expected an execution") };
-        let mutated = Transaction::from_execution((**execution).clone(), Some(with_commitments_root(fee)?))?;
+        let mutated = Transaction::from_execution((**execution).clone(), Some(fee_with_commitments_root(fee)))?;
         pairs.push((transaction.clone(), mutated));
-        let mutated_execution = Execution::from(
-            execution.transitions().cloned(),
-            commitments(execution.inclusion_root()),
-            execution.proof().cloned(),
-        )?;
-        let mutated = Transaction::from_execution(mutated_execution, Some(fee.clone()))?;
+        let mutated = Transaction::from_execution(execution_with_commitments_root(execution), Some(fee.clone()))?;
         pairs.push((transaction, mutated));
         let transaction = test_helpers::sample_fee_public_transaction(rng);
         let Transaction::Fee(_, fee) = &transaction else { bail!("Expected a fee") };
-        let mutated = Transaction::from_fee(with_commitments_root(fee)?)?;
+        let mutated = Transaction::from_fee(fee_with_commitments_root(fee))?;
         pairs.push((transaction, mutated));
 
         for (transaction, mutated) in pairs {
-            assert!(transaction.to_bytes_le().is_ok());
-            assert!(mutated.to_bytes_le().is_err());
-            assert!(serde_json::to_string(&mutated).is_err());
-            assert!(bincode::serialize(&mutated).is_err());
-            let mut string = String::new();
-            assert!(write!(string, "{mutated}").is_err());
-
             assert_ne!(transaction, mutated);
             assert_eq!(transaction.id(), mutated.id());
+
+            // The bytes differ in one byte: the version of the execution or of the fee.
+            let bytes = transaction.to_bytes_le()?;
+            let mutated_bytes = mutated.to_bytes_le()?;
+            assert_eq!(bytes.len(), mutated_bytes.len());
+            let differences: Vec<_> =
+                bytes.iter().zip_eq(&mutated_bytes).filter(|(byte, mutated_byte)| byte != mutated_byte).collect();
+            assert_eq!(differences, [(&1u8, &2u8)]);
+
+            // Each encoding reads back as the transaction with the record commitments root.
+            assert_eq!(mutated, Transaction::read_le(&mutated_bytes[..])?);
+            assert_eq!(mutated, Transaction::read_le_unchecked(&mutated_bytes[..])?);
+            assert_eq!(mutated, serde_json::from_str(&serde_json::to_string(&mutated)?)?);
+            assert_eq!(mutated, Transaction::from_str(&mutated.to_string())?);
+            assert_eq!(mutated, bincode::deserialize(&bincode::serialize(&mutated)?)?);
         }
         Ok(())
     }
