@@ -442,7 +442,7 @@ impl<N: Network> Trace<N> {
             // Ensure the inclusion version is the same across iterations.
             match &mut inclusion_version {
                 None => inclusion_version = Some(assignment),
-                Some(expected) if std::mem::discriminant(expected) == std::mem::discriminant(&assignment) => {}
+                Some(expected) if std::mem::discriminant(*expected) == std::mem::discriminant(assignment) => {}
                 Some(_) => bail!("Inclusion version expected to be the same across iterations."),
             }
             // Add the assignment to the assignments.
