@@ -43,7 +43,7 @@ impl<N: Network> Block<N> {
             && subdag.has_typed_certificate()
             && !N::identities_active(header.height())
         {
-            return Err(error("Typed certificates require V25"));
+            return Err(error("Typed certificates are not active at this height"));
         }
 
         // Read the ratifications.
