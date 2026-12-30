@@ -172,8 +172,8 @@ impl<N: Network> Trace<N> {
     /// block after the latest block of `query`.
     ///
     /// [`InclusionVersion::is_v2_for_next_block`] selects the inclusion version. V2 proves against the record
-    /// commitments root of `query`, which takes the place of the global state root. V0 and V1 prove against the
-    /// global state root of `query`.
+    /// commitments root of `query`, and the root is an `InclusionRoot::Commitments`. V0 and V1 prove against the
+    /// global state root of `query`, and the root is an `InclusionRoot::State`.
     pub fn prepare(&mut self, query: &dyn QueryTrait<N>) -> Result<()> {
         // Compute the inclusion and translation assignments.
         let current_block_height = query.current_block_height()?;
@@ -189,8 +189,8 @@ impl<N: Network> Trace<N> {
     /// block after the latest block of `query`.
     ///
     /// [`InclusionVersion::is_v2_for_next_block`] selects the inclusion version. V2 proves against the record
-    /// commitments root of `query`, which takes the place of the global state root. V0 and V1 prove against the
-    /// global state root of `query`.
+    /// commitments root of `query`, and the root is an `InclusionRoot::Commitments`. V0 and V1 prove against the
+    /// global state root of `query`, and the root is an `InclusionRoot::State`.
     #[cfg(feature = "async")]
     pub async fn prepare_async(&mut self, query: &dyn QueryTrait<N>) -> Result<()> {
         // Compute the inclusion and translation assignments.
@@ -204,7 +204,7 @@ impl<N: Network> Trace<N> {
     }
 
     /// Prepares the inclusion V2 assignments, translation assignments, and record commitments root for the current
-    /// transition(s). The record commitments root takes the place of the global state root.
+    /// transition(s). The root is an `InclusionRoot::Commitments`, also without a record input.
     pub fn prepare_v2(&mut self, query: &dyn QueryTrait<N>) -> Result<()> {
         // Compute the inclusion and translation assignments.
         let (inclusion_assignments, commitments_root) = self.inclusion_tasks.prepare_v2(&self.transitions, query)?;
@@ -213,7 +213,7 @@ impl<N: Network> Trace<N> {
     }
 
     /// Prepares the inclusion V2 assignments, translation assignments, and record commitments root for the current
-    /// transition(s). The record commitments root takes the place of the global state root.
+    /// transition(s). The root is an `InclusionRoot::Commitments`, also without a record input.
     #[cfg(feature = "async")]
     pub async fn prepare_v2_async(&mut self, query: &dyn QueryTrait<N>) -> Result<()> {
         // Compute the inclusion and translation assignments.
@@ -345,8 +345,8 @@ impl<N: Network> Trace<N> {
     }
 
     /// Checks the execution proof. The caller must check the execution root against the ledger.
-    /// Under V2, an execution with record inputs requires a record commitments anchor.
-    /// An execution without record inputs can also use a known global state root.
+    /// Under V2, an execution with record inputs requires a record commitments anchor, and this rejects a global
+    /// state root for it. An execution without record inputs can also use a known global state root.
     pub fn verify_execution_proof(
         locator: &str,
         varuna_version: VarunaVersion,
@@ -381,7 +381,8 @@ impl<N: Network> Trace<N> {
     }
 
     /// Checks the fee proof. The caller must check the fee root against the ledger independently of the execution.
-    /// Under V2, a private fee requires a record commitments anchor. A public fee can also use a known state root.
+    /// Under V2, a private fee requires a record commitments anchor, and this rejects a global state root for it.
+    /// A public fee can also use a known state root.
     pub fn verify_fee_proof(
         varuna_version: VarunaVersion,
         inclusion_version: InclusionVersion,
@@ -417,6 +418,9 @@ impl<N: Network> Trace<N> {
 
 impl<N: Network> Trace<N> {
     /// Returns the inclusion root and proof for the given assignments.
+    ///
+    /// Each assignment must prove against `inclusion_root`, of the kind of its inclusion version: a global state
+    /// root for V0 and V1, and a record commitments root for V2.
     ///
     /// It is public for other snarkVM crates, but it is not part of the API, and semver does not cover it.
     #[doc(hidden)]
@@ -462,9 +466,9 @@ impl<N: Network> Trace<N> {
                     assignment_v1.to_circuit_assignment::<A>()?
                 }
                 InclusionAssignmentWrapper::V2(assignment_v2) => {
-                    // Ensure the record commitments root, in place of the global state root, is the same across iterations.
-                    if inclusion_root.to_field() != assignment_v2.commitments_root() {
-                        bail!("Inclusion expected the global state root to be the same across iterations")
+                    // Ensure the record commitments root is the same across iterations.
+                    if inclusion_root != InclusionRoot::Commitments(assignment_v2.commitments_root().into()) {
+                        bail!("Inclusion expected the record commitments root to be the same across iterations")
                     }
                     assignment_v2.to_circuit_assignment::<A>()?
                 }
