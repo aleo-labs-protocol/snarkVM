@@ -2194,6 +2194,10 @@ finalize verify:
             execution.proof().cloned(),
         )
         .unwrap();
+        let stacks = vm.process().get_stacks(execution.transitions(), true).unwrap();
+        vm.check_execution_internal(execution, &stacks, false).unwrap();
+        let error = vm.check_execution_internal(&mutated_execution, &stacks, false).unwrap_err();
+        assert!(error.to_string().contains("global state root does not exist"), "{error}");
         let mutated = Transaction::from_execution(mutated_execution, Some(fee.clone())).unwrap();
         assert!(!vm.contains_transaction_roots(&mutated).unwrap());
         assert!(vm.check_transaction(&mutated, None, rng).is_err());
