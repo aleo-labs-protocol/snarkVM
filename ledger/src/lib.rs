@@ -40,6 +40,7 @@ mod helpers;
 pub use helpers::*;
 
 pub use crate::block::*;
+pub use snarkvm_synthesizer::vm::TransactionRootsStatus;
 
 mod check_next_block;
 pub use check_next_block::{CheckBlockError, CommitmentsBuildError, PendingBlock};

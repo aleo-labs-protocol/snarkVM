@@ -18,6 +18,7 @@ mod pending_blocks;
 use crate::{
     Ledger,
     RecordsFilter,
+    TransactionRootsStatus,
     advance::split_candidate_solutions,
     test_helpers::{
         CurrentAleo,
@@ -703,19 +704,19 @@ fn test_inclusion_v2_in_blocks_from_v25() -> Result<()> {
         bail!("Expected global state roots")
     };
     assert!(store.contains_state_root(&execution_root)? && store.contains_state_root(&fee_root)?);
-    assert!(ledger.contains_transaction_roots(&v1_transfer)?);
+    assert_eq!(ledger.transaction_roots_status(&v1_transfer)?, TransactionRootsStatus::Known);
     ledger.check_transaction_basic(&v1_transfer, None, rng)?;
 
-    // For the first `V25` block, that transaction is invalid, and a transaction proves against the record
-    // commitments root after the block below.
+    // For the first `V25` block, that transaction is invalid: the global state root of its record spend is a root
+    // of the wrong kind. A transaction proves against the record commitments root after the block below.
     crate::test_helpers::advance_to_height(&ledger, &validators, v25_height - 1, rng);
     assert!(ledger.check_transaction_basic(&v1_transfer, None, rng).is_err());
-    assert!(!ledger.contains_transaction_roots(&v1_transfer)?);
+    assert_eq!(ledger.transaction_roots_status(&v1_transfer)?, TransactionRootsStatus::WrongKind);
     let root_below = store.current_commitments_root()?;
     let transfer = transfer_private(&records[1], rng)?;
     let anchor = InclusionRoot::Commitments(root_below);
     assert_eq!(roots(&transfer), (anchor, anchor));
-    assert!(ledger.contains_transaction_roots(&transfer)?);
+    assert_eq!(ledger.transaction_roots_status(&transfer)?, TransactionRootsStatus::Known);
     ledger.check_transaction_basic(&transfer, None, rng)?;
 
     // The first `V25` block aborts the V1 transaction and accepts the V2 transaction.
@@ -829,7 +830,7 @@ fn test_inclusion_v2_root_kind_in_blocks() -> Result<()> {
     assert_eq!(root_kinds(&public_transfer), [false, false]);
     ledger.check_transaction_basic(&public_transfer, None, rng)?;
     let early = execution_transaction_with_flipped_root_kind(&public_transfer, true, true);
-    assert!(!ledger.contains_transaction_roots(&early)?);
+    assert_eq!(ledger.transaction_roots_status(&early)?, TransactionRootsStatus::WrongKind);
     assert!(ledger.check_transaction_basic(&early, None, rng).is_err());
     // Two transactions that stay in the memory pool until the first `V25` block: a record spend and a public
     // transfer.
@@ -874,14 +875,14 @@ fn test_inclusion_v2_root_kind_in_blocks() -> Result<()> {
     let overdraft = execute("transfer_public", overdraft_inputs, rng)?;
     for transaction in [&spend, &transfer, &overdraft] {
         assert_eq!(root_kinds(transaction), [true, true]);
-        assert!(ledger.contains_transaction_roots(transaction)?);
+        assert_eq!(ledger.transaction_roots_status(transaction)?, TransactionRootsStatus::Known);
         ledger.check_transaction_basic(transaction, None, rng)?;
     }
     // The public transfer from below `V25` is valid with its global state roots. The record spend from below
-    // `V25` is not.
-    assert!(ledger.contains_transaction_roots(&v1_public_transfer)?);
+    // `V25` is not: its global state root is a root of the wrong kind.
+    assert_eq!(ledger.transaction_roots_status(&v1_public_transfer)?, TransactionRootsStatus::Known);
     ledger.check_transaction_basic(&v1_public_transfer, None, rng)?;
-    assert!(!ledger.contains_transaction_roots(&v1_spend)?);
+    assert_eq!(ledger.transaction_roots_status(&v1_spend)?, TransactionRootsStatus::WrongKind);
     assert!(ledger.check_transaction_basic(&v1_spend, None, rng).is_err());
 
     let candidates =
@@ -897,7 +898,14 @@ fn test_inclusion_v2_root_kind_in_blocks() -> Result<()> {
             .map(|transaction| execution_transaction_with_flipped_root_kind(transaction, in_execution, in_fee))
             .collect::<Vec<_>>();
         for copy in &copies {
-            assert!(!ledger.contains_transaction_roots(copy)?);
+            // A global state root in an execution that spends a record is a root of the wrong kind. Each other
+            // copy holds a root that the ledger does not know as its kind.
+            let spends_record = copy.execution().unwrap().transitions().any(|t| t.serial_numbers().next().is_some());
+            let expected = match spends_record && !root_kinds(copy)[0] {
+                true => TransactionRootsStatus::WrongKind,
+                false => TransactionRootsStatus::Unknown,
+            };
+            assert_eq!(ledger.transaction_roots_status(copy)?, expected);
             assert!(ledger.check_transaction_basic(copy, None, rng).is_err());
         }
         let block = prepare(copies.clone(), timestamp, rng)?;
@@ -2176,7 +2184,8 @@ mod commitments_build {
 
     /// Ensures the functions of the ledger and the VM that read a record commitments tree that is behind keep
     /// `CommitmentsTreeError::Behind` in their `anyhow::Error`, that a read which fails for another reason
-    /// gives the error of that reason alone, and that the verification of a transaction names the cause.
+    /// gives the error of that reason alone, that the lookup of the roots of a transaction fails with
+    /// `CommitmentsTreeError::Behind` itself, and that the verification of a transaction names the cause.
     #[test]
     fn test_errors_of_a_behind_commitments_tree_through_the_ledger() -> Result<()> {
         type Cause = CommitmentsTreeError<CurrentNetwork>;
@@ -2201,14 +2210,50 @@ mod commitments_build {
 
         // The roots of the transaction are record commitments roots.
         let transaction = block.transactions().iter().next().unwrap().transaction();
-        let error = ledger.contains_transaction_roots(transaction).unwrap_err();
-        assert!(matches!(error.downcast_ref(), Some(Cause::Behind)), "{error:?}");
-        assert_eq!(format!("{error:#}"), behind);
+        let error = ledger.transaction_roots_status(transaction).unwrap_err();
+        assert!(matches!(error, Cause::Behind), "{error:?}");
         let error = ledger.check_transaction_basic(transaction, None, rng).unwrap_err();
         assert!(
             format!("{error:#}").contains(&format!("Fee verification failed - Storage error - {behind}")),
             "{error:#}"
         );
+        Ok(())
+    }
+
+    /// Ensures the lookup of the roots of a transaction checks the kind of each root before it reads the record
+    /// commitments tree. While the tree is behind, a root of the wrong kind is the answer, also if the lookup of
+    /// another root would fail, and the lookup stops at a global state root that the ledger does not know.
+    #[test]
+    fn test_root_kind_is_checked_before_a_behind_commitments_tree_is_read() -> Result<()> {
+        use snarkvm_ledger_test_helpers::{fee_with_flipped_root_kind, sample_fee_private_hardcoded};
+
+        let rng = &mut TestRng::default();
+        let (ledger, _, block) = sample_failed_build(rng);
+        assert!(InclusionVersion::is_v2_for_next_block::<CurrentNetwork>(ledger.latest_height())?);
+        let is_behind = |transaction: &Transaction<CurrentNetwork>| {
+            matches!(ledger.transaction_roots_status(transaction), Err(CommitmentsTreeError::Behind))
+        };
+
+        // Neither the execution nor the fee spends a record, and each holds a record commitments root.
+        let transaction = block.transactions().iter().next().unwrap().transaction();
+        assert_eq!(root_kinds(transaction), [true, true]);
+        assert!(transaction.serial_numbers().next().is_none());
+        assert!(is_behind(transaction));
+
+        // A private fee spends a record. With a record commitments root in it, the lookup reads the tree.
+        let execution = transaction.execution().unwrap().clone();
+        let private_fee = sample_fee_private_hardcoded(rng);
+        assert!(private_fee.is_fee_private() && !private_fee.inclusion_root().is_commitments());
+        let with_anchor = fee_with_flipped_root_kind(&private_fee);
+        assert!(is_behind(&Transaction::from_execution(execution.clone(), Some(with_anchor))?));
+        // With a global state root in it, the answer is the wrong kind, and no lookup reads the tree.
+        let wrong_kind = Transaction::from_execution(execution, Some(private_fee))?;
+        assert_eq!(ledger.transaction_roots_status(&wrong_kind)?, TransactionRootsStatus::WrongKind);
+
+        // The root of the execution as a global state root is the right kind, and the ledger does not know it.
+        // The lookup stops there, before the record commitments root of the fee.
+        let unknown = execution_transaction_with_flipped_root_kind(transaction, true, false);
+        assert_eq!(ledger.transaction_roots_status(&unknown)?, TransactionRootsStatus::Unknown);
         Ok(())
     }
 

@@ -21,7 +21,7 @@ use super::{
     test_deployment_freeze::{Env, outcome},
     *,
 };
-use crate::vm::SIGNED_EXECUTION_CONSENSUS_VERSION;
+use crate::vm::{SIGNED_EXECUTION_CONSENSUS_VERSION, TransactionRootsStatus};
 
 use console::account::{IntentDomain, Signature};
 use snarkvm_ledger_block::{IntentHeader, SignedCall, SignedExecution, SignedExecutionBody, Transactions};
@@ -886,14 +886,15 @@ fn test_signed_execution_expiry_and_state_root() {
 
     // One block below `V25`, the lookup of the roots of a transaction looks for the root of the header among the
     // state roots.
-    let knows_roots =
-        |transaction: &Transaction<CurrentNetwork>| env.vm.contains_transaction_roots(transaction).unwrap();
+    let roots_status =
+        |transaction: &Transaction<CurrentNetwork>| env.vm.transaction_roots_status(transaction).unwrap();
     assert!(CurrentNetwork::CONSENSUS_VERSION(env.height()).unwrap() < ConsensusVersion::V25);
     assert!(CurrentNetwork::CONSENSUS_VERSION(env.height() + 1).unwrap() >= ConsensusVersion::V25);
     let mut early_unknown_root = body(&env, signer, recipient, 1, 10, 6);
     early_unknown_root.header.state_root = Field::<CurrentNetwork>::rand(rng).into();
-    assert!(!knows_roots(&sign(early_unknown_root, &env.keys[3], rng)));
-    assert!(knows_roots(&sign(body(&env, signer, recipient, 1, 10, 7), &env.keys[3], rng)));
+    assert_eq!(roots_status(&sign(early_unknown_root, &env.keys[3], rng)), TransactionRootsStatus::Unknown);
+    let early_known_root = sign(body(&env, signer, recipient, 1, 10, 7), &env.keys[3], rng);
+    assert_eq!(roots_status(&early_known_root), TransactionRootsStatus::Known);
 
     // A signed execution expires at `expires_at`: the block at that height refuses it.
     let expired = sign(body(&env, signer, recipient, 1, 0, 1), &env.keys[3], rng);
@@ -915,7 +916,8 @@ fn test_signed_execution_expiry_and_state_root() {
     check(&old_root, rng).unwrap();
     // From `V25` on, the lookup of the roots of a transaction looks for that root among the state roots.
     assert!(CurrentNetwork::CONSENSUS_VERSION(env.height()).unwrap() >= ConsensusVersion::V25);
-    assert!(knows_roots(&old_root) && !knows_roots(&unknown_root));
+    assert_eq!(roots_status(&old_root), TransactionRootsStatus::Known);
+    assert_eq!(roots_status(&unknown_root), TransactionRootsStatus::Unknown);
 
     // A commitments anchor alone cannot establish the freshness of a signed header.
     let store = env.vm.block_store();
@@ -925,7 +927,7 @@ fn test_signed_execution_expiry_and_state_root() {
     wrong_root.header.state_root = (*anchor).into();
     assert!(!store.contains_state_root(&wrong_root.header.state_root).unwrap());
     let wrong_root = sign(wrong_root, &env.keys[3], rng);
-    assert!(!knows_roots(&wrong_root));
+    assert_eq!(roots_status(&wrong_root), TransactionRootsStatus::Unknown);
     assert!(check(&wrong_root, rng).unwrap_err().contains("state root"));
 
     // Another genesis is refused.
