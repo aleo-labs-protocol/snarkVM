@@ -143,7 +143,8 @@
 //!   the open logs both and removes the watermark, as for a watermark that does not match. It returns no error:
 //!   the store is *behind*, and its steps build the maps again and compare the new count.
 //!
-//! The step and the open take a count map without an entry at that height for a mismatch.
+//! A count map without an entry at that height fails the comparison of the step and of the open in the same way,
+//! but the step's error is then not a [`CommitmentsTreeError`].
 //!
 //! A secondary instance compares nothing. It opens *ready* over the checked maps of its primary, whatever
 //! their count. A network with another inclusion upgrade height, as one with the consensus heights of a test or
@@ -1345,7 +1346,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     /// again from every block, and gets the same error. A step fails in the same way if the header of the
     /// latest block has a commitments root other than the root of the tree it is about to make ready. It
     /// fails with [`CommitmentsTreeError::UpgradeLeafIndexMismatch`], and removes the watermark too, if the
-    /// count map's entry at the inclusion upgrade height is not the upgrade leaf index of the network.
+    /// count map's entry at the inclusion upgrade height is not the upgrade leaf index of the network, and with
+    /// another error if the map has no entry there.
     pub fn advance_commitments_tree(&self, max_heights: u32) -> Result<CommitmentsTreeProgress> {
         let mut building = self.commitments_step.lock();
         match self.read_commitments_chunk(&mut building, max_heights)? {
@@ -1677,8 +1679,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     /// ran since the step began at `removal_epoch`, no block waits to be committed, and the stored watermark
     /// is the tree's. It first marks that watermark checked, in the same hold of the trees' write lock.
     /// Fails, and removes the watermark, if the header of the latest block has a commitments root other than
-    /// the tree's root, or, with [`CommitmentsTreeError::UpgradeLeafIndexMismatch`], if the count map's entry
-    /// at the inclusion upgrade height is not the upgrade leaf index of the network.
+    /// the tree's root, or if the count map's entry at the inclusion upgrade height is missing or, with
+    /// [`CommitmentsTreeError::UpgradeLeafIndexMismatch`], is not the upgrade leaf index of the network.
     ///
     /// The size check runs when the tree first reaches the latest block, and not again while chunks extend
     /// the tree. Under `prepared_roots` and the trees' lock, the stored blocks are exactly the blocks of the
@@ -2141,6 +2143,24 @@ mod tests {
         }
     }
 
+    /// Returns the error of an insert of `block` that fails, directly or as the VM does with RocksDB: deferred,
+    /// in a paused batch, which it then discards.
+    fn insert_error<B: BlockStorage<CurrentNetwork>>(
+        store: &BlockStore<CurrentNetwork, B>,
+        block: &Block<CurrentNetwork>,
+        paused: bool,
+    ) -> anyhow::Error {
+        if !paused {
+            return store.insert(block).unwrap_err();
+        }
+        store.pause_atomic_writes().unwrap();
+        let error = store.insert_deferring_block_tree(block).unwrap_err();
+        store.abort_atomic();
+        store.discard_prepared_block_tree();
+        store.unpause_atomic_writes::<true>().unwrap();
+        error
+    }
+
     /// Checks that the tree and its maps hold exactly `blocks`, whose roots from `anchor_height` on are anchors.
     fn assert_tree_holds<B: BlockStorage<CurrentNetwork>>(
         store: &BlockStore<CurrentNetwork, B>,
@@ -2499,17 +2519,7 @@ mod tests {
                     continue;
                 }
                 let wrong = with_commitments_root(block, Some(wrong_root));
-                let error = match paused {
-                    true => {
-                        store.pause_atomic_writes().unwrap();
-                        let error = store.insert_deferring_block_tree(&wrong).unwrap_err();
-                        store.abort_atomic();
-                        store.discard_prepared_block_tree();
-                        store.unpause_atomic_writes::<true>().unwrap();
-                        error
-                    }
-                    false => store.insert(&wrong).unwrap_err(),
-                };
+                let error = insert_error(&store, &wrong, paused);
                 assert!(error.to_string().contains(WRONG_HEADER_ROOT), "{error}");
                 assert_eq!(snapshot(&store), before);
                 assert_eq!(store.trees.read().block.tree(), block_tree.tree());
@@ -4191,6 +4201,7 @@ mod tests {
         let blocks = sample_chain(rng);
         let (below, from_upgrade) = blocks.split_at(UPGRADE_HEIGHT as usize);
         let (leaves, is_mismatch) = upgrade_leaves(&blocks);
+        let expected = inserted_snapshot(&blocks, Some(ANCHOR_HEIGHT));
 
         // The index minus one, and the counts of the block below and of the block above.
         for wrong in [leaves - 1, leaves_of(below).len(), leaves + from_upgrade[1].commitments().count()] {
@@ -4209,7 +4220,7 @@ mod tests {
             }
             let store = with_upgrade_leaf_index(store, leaves);
             catch_up(&store, STEP_HEIGHTS).unwrap();
-            assert_eq!(snapshot(&store), inserted_snapshot(&blocks, Some(ANCHOR_HEIGHT)));
+            assert_eq!(snapshot(&store), expected);
             // The compared number is the count that the inclusion verifier reads.
             assert_eq!(store.get_commitment_count(UPGRADE_HEIGHT).unwrap(), Some(u64::try_from(leaves).unwrap()));
         }
@@ -4221,10 +4232,7 @@ mod tests {
         assert!(is_mismatch(&error, leaves + 1), "{error:?}");
 
         // The maps hold no count at the upgrade height. The next steps build it again.
-        let store = with_upgrade_leaf_index(open(), leaves);
-        for block in &blocks {
-            store.insert(block).unwrap();
-        }
+        let store = filled(with_upgrade_leaf_index(open(), leaves), &blocks);
         let watermark = get_commitments_watermark(&store.storage).unwrap().unwrap();
         mark_commitments_watermark(&store.storage, watermark, false).unwrap();
         store.storage.commitment_count_map().remove(&UPGRADE_HEIGHT).unwrap();
@@ -4234,7 +4242,7 @@ mod tests {
         assert!(error.downcast_ref::<CommitmentsTreeError<CurrentNetwork>>().is_none(), "{error:?}");
         assert_eq!((is_ready(&store), watermark_height(&store)), (false, None));
         catch_up(&store, STEP_HEIGHTS).unwrap();
-        assert_eq!(snapshot(&store), inserted_snapshot(&blocks, Some(ANCHOR_HEIGHT)));
+        assert_eq!(snapshot(&store), expected);
 
         // The tree ends below the upgrade height. The store is ready, and compares the block it inserts there.
         let store = with_upgrade_leaf_index(reopen_behind(open(), below, &reopen), leaves + 1);
@@ -4285,17 +4293,7 @@ mod tests {
             for wrong in [leaves_of(below).len(), leaves - 1, leaves + 1] {
                 assert_ne!(wrong, leaves);
                 store = with_upgrade_leaf_index(store, wrong);
-                let error = match paused {
-                    true => {
-                        store.pause_atomic_writes().unwrap();
-                        let error = store.insert_deferring_block_tree(&from_upgrade[0]).unwrap_err();
-                        store.abort_atomic();
-                        store.discard_prepared_block_tree();
-                        store.unpause_atomic_writes::<true>().unwrap();
-                        error
-                    }
-                    false => store.insert(&from_upgrade[0]).unwrap_err(),
-                };
+                let error = insert_error(&store, &from_upgrade[0], paused);
                 assert!(is_mismatch(&error, wrong), "{error:?}");
                 assert_eq!(snapshot(&store), before);
                 assert_eq!(store.trees.read().block.tree(), block_tree.tree());
@@ -4494,15 +4492,14 @@ mod tests {
         let (store, storage_mode) = rocks_with(&blocks, Some(ANCHOR_HEIGHT));
         let before = snapshot(&store);
         let storage = store.storage.clone();
-        let open = |store| reopen_rocks_with_index(store, index_of(leaves));
 
         // A value that is no count, under the key of the upgrade height.
         let values: DataMap<u32, u8> =
             RocksDB::open_map(CurrentNetwork::ID, storage_mode, MapID::Block(BlockMap::CommitmentCount)).unwrap();
         values.insert(UPGRADE_HEIGHT, 0).unwrap();
         let read_error = storage.commitment_count_map().get_confirmed(&UPGRADE_HEIGHT).unwrap_err().to_string();
-        let store = open(store).map(|_| ()).unwrap_err();
-        assert_eq!(store.to_string(), read_error);
+        let error = reopen_rocks_with_index(store, index_of(leaves)).map(|_| ()).unwrap_err();
+        assert_eq!(error.to_string(), read_error);
         assert_eq!(get_commitments_watermark(&storage).unwrap(), before.maps.watermark);
 
         let count = u64::try_from(leaves).unwrap();
