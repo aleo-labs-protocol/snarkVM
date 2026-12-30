@@ -2239,6 +2239,33 @@ finalize verify:
         assert_eq!(block.transactions().num_accepted(), 1);
     }
 
+    /// Each inclusion version accepts a root of its own kind alone. V0 and V1 accept a known global state root, and no
+    /// record commitments root. V2 accepts no global state root, also when the block store holds it. The VM is at
+    /// genesis, below the anchor height, so its record commitments root is not an anchor.
+    #[test]
+    fn test_accepts_root_takes_the_kind_of_the_inclusion_version() {
+        let vm = crate::vm::test_helpers::sample_vm_with_genesis_block();
+        let block_store = vm.block_store();
+        let state_root = block_store.current_state_root();
+        let commitments_root = block_store.current_commitments_root().unwrap();
+        assert!(block_store.contains_state_root(&state_root).unwrap());
+        assert!(!block_store.contains_commitments_root(&commitments_root).unwrap());
+        let state_root = InclusionRoot::State(state_root);
+        let commitments_root = InclusionRoot::Commitments(commitments_root);
+        let v2 = InclusionVersion::V2 { upgrade_leaf_index: None };
+
+        for inclusion_version in [InclusionVersion::V0, InclusionVersion::V1] {
+            assert!(vm.accepts_root(inclusion_version, &state_root).unwrap());
+            assert!(!vm.accepts_root(inclusion_version, &commitments_root).unwrap());
+        }
+        assert!(!vm.accepts_root(v2, &state_root).unwrap());
+        assert!(!vm.accepts_root(v2, &commitments_root).unwrap());
+
+        // A global state root that the block store does not hold is not accepted.
+        let unknown = InclusionRoot::State(Field::<CurrentNetwork>::from_u64(1).into());
+        assert!(!vm.accepts_root(InclusionVersion::V1, &unknown).unwrap());
+    }
+
     /// The gate on the kind of a root opens for the block after the tip: with the tip one block below `V25`, a
     /// record commitments root is allowed in an execution, in its fee, in the fee of a deployment and in a fee
     /// transaction. A global state root is allowed at every height.
