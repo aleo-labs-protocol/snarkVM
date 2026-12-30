@@ -37,6 +37,7 @@ use console::{
 use snarkvm_algorithms::snark::varuna::VarunaVersion;
 use snarkvm_ledger_block::{Execution, Fee, InclusionRoot, Output};
 use snarkvm_ledger_query::StaticQuery;
+use snarkvm_ledger_test_helpers::{execution_with_flipped_root_kind, fee_with_flipped_root_kind};
 use snarkvm_synthesizer_program::Program;
 
 use std::collections::{HashMap, HashSet};
@@ -119,25 +120,6 @@ fn execute(
 const STATE_ROOT_ERROR: &str = "Inclusion V2 does not take a global state root for a record input";
 /// The error of the inclusion V0 and V1 verifier for a record commitments root.
 const COMMITMENTS_ROOT_ERROR: &str = "Inclusion V0 and V1 do not take a record commitments root";
-
-/// Returns `root` as a root of the other kind, with the same field element.
-fn flip_root_kind(root: InclusionRoot<CurrentNetwork>) -> InclusionRoot<CurrentNetwork> {
-    match root {
-        InclusionRoot::State(root) => InclusionRoot::Commitments((*root).into()),
-        InclusionRoot::Commitments(root) => InclusionRoot::State((*root).into()),
-    }
-}
-
-/// Returns `execution` with its root as a root of the other kind, and the same transitions and proof.
-fn flip_kind(execution: &Execution<CurrentNetwork>) -> Result<Execution<CurrentNetwork>> {
-    let root = flip_root_kind(execution.inclusion_root());
-    Execution::from(execution.transitions().cloned(), root, execution.proof().cloned())
-}
-
-/// Returns `fee` with its root as a root of the other kind, and the same transition and proof.
-fn flip_fee_kind(fee: &Fee<CurrentNetwork>) -> Result<Fee<CurrentNetwork>> {
-    Fee::from(fee.transition().clone(), flip_root_kind(fee.inclusion_root()), fee.authorization().clone())
-}
 
 /// Verifies `execution` with the given inclusion version.
 fn verify(
@@ -232,7 +214,7 @@ fn test_transfer_private_inclusion_v2() -> Result<()> {
     let moved = Execution::from(execution.transitions().cloned(), other_root, execution.proof().cloned())?;
     assert!(verify(&process, &moved, InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) }).is_err());
     // It does not verify with its root as a global state root.
-    let flipped = flip_kind(&execution)?;
+    let flipped = execution_with_flipped_root_kind(&execution);
     assert_eq!(flipped.inclusion_root(), InclusionRoot::State(root.into()));
     let error =
         verify(&process, &flipped, InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) }).unwrap_err();
@@ -402,7 +384,7 @@ fn test_fee_private_inclusion_v2() -> Result<()> {
     let error = verify_fee(&fee, InclusionVersion::V1).unwrap_err();
     assert!(error.to_string().contains(COMMITMENTS_ROOT_ERROR), "{error}");
     // The fee does not verify with its root as a global state root.
-    let flipped = flip_fee_kind(&fee)?;
+    let flipped = fee_with_flipped_root_kind(&fee);
     let error =
         verify_fee(&flipped, InclusionVersion::V2 { upgrade_leaf_index: Some(upgrade_leaf_index) }).unwrap_err();
     assert!(error.to_string().contains(STATE_ROOT_ERROR), "{error}");
@@ -449,11 +431,13 @@ fn test_credits_without_records_inclusion_v2() -> Result<()> {
         trace.prove_execution::<CurrentAleo, _>("credits.aleo/transfer_public_to_private", VARUNA_VERSION, rng)?;
     assert_eq!(execution.inclusion_root(), InclusionRoot::Commitments(root.into()));
     verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index: Some(3) })?;
-    verify(&process, &flip_kind(&execution)?, InclusionVersion::V2 { upgrade_leaf_index: Some(3) })?;
+    verify(&process, &execution_with_flipped_root_kind(&execution), InclusionVersion::V2 {
+        upgrade_leaf_index: Some(3),
+    })?;
     // Inclusion V1 takes the global state root alone.
     let error = verify(&process, &execution, InclusionVersion::V1).unwrap_err();
     assert!(error.to_string().contains(COMMITMENTS_ROOT_ERROR), "{error}");
-    verify(&process, &flip_kind(&execution)?, InclusionVersion::V1)?;
+    verify(&process, &execution_with_flipped_root_kind(&execution), InclusionVersion::V1)?;
 
     // `fee_public` spends no record.
     let execution_id = Field::rand(rng);
@@ -468,10 +452,10 @@ fn test_credits_without_records_inclusion_v2() -> Result<()> {
         process.verify_fee(CONSENSUS_VERSION, VARUNA_VERSION, inclusion_version, fee, execution_id)
     };
     verify_fee(&fee, InclusionVersion::V2 { upgrade_leaf_index: Some(3) })?;
-    verify_fee(&flip_fee_kind(&fee)?, InclusionVersion::V2 { upgrade_leaf_index: Some(3) })?;
+    verify_fee(&fee_with_flipped_root_kind(&fee), InclusionVersion::V2 { upgrade_leaf_index: Some(3) })?;
     let error = verify_fee(&fee, InclusionVersion::V1).unwrap_err();
     assert!(error.to_string().contains(COMMITMENTS_ROOT_ERROR), "{error}");
-    verify_fee(&flip_fee_kind(&fee)?, InclusionVersion::V1)?;
+    verify_fee(&fee_with_flipped_root_kind(&fee), InclusionVersion::V1)?;
     Ok(())
 }
 
@@ -619,8 +603,10 @@ function spend: input r0 as coin.record; add r0.amount 0u64 into r1; output r1 a
     assert!(matches!(execution.inclusion_root(), InclusionRoot::State(..)));
     let error = verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index: Some(0) }).unwrap_err();
     assert!(error.to_string().contains(STATE_ROOT_ERROR), "{error}");
-    let error =
-        verify(&process, &flip_kind(&execution)?, InclusionVersion::V2 { upgrade_leaf_index: Some(0) }).unwrap_err();
+    let error = verify(&process, &execution_with_flipped_root_kind(&execution), InclusionVersion::V2 {
+        upgrade_leaf_index: Some(0),
+    })
+    .unwrap_err();
     assert!(error.to_string().contains("Failed to verify proof"), "{error}");
 
     // The same execution with inclusion V2 verifies only as inclusion V2.
@@ -631,7 +617,7 @@ function spend: input r0 as coin.record; add r0.amount 0u64 into r1; output r1 a
     verify(&process, &execution, InclusionVersion::V2 { upgrade_leaf_index: Some(0) })?;
     let error = verify(&process, &execution, InclusionVersion::V1).unwrap_err();
     assert!(error.to_string().contains(COMMITMENTS_ROOT_ERROR), "{error}");
-    let error = verify(&process, &flip_kind(&execution)?, InclusionVersion::V1).unwrap_err();
+    let error = verify(&process, &execution_with_flipped_root_kind(&execution), InclusionVersion::V1).unwrap_err();
     assert!(error.to_string().contains("Failed to verify proof"), "{error}");
     Ok(())
 }

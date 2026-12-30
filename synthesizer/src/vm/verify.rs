@@ -3864,6 +3864,7 @@ mod inclusion_v2_tests {
     };
     use snarkvm_ledger_block::{ConfirmedTransaction, Transactions, Transition};
     use snarkvm_ledger_query::StaticQuery;
+    use snarkvm_ledger_test_helpers::{execution_transaction_with_flipped_root_kind, flip_root_kind};
 
     type CurrentAleo = test_helpers::CurrentAleo;
     type CurrentNetwork = test_helpers::CurrentNetwork;
@@ -4029,14 +4030,6 @@ mod inclusion_v2_tests {
         }
     }
 
-    /// Returns `root` as a root of the other kind, with the same field element.
-    fn flip_kind(root: InclusionRoot<CurrentNetwork>) -> InclusionRoot<CurrentNetwork> {
-        match root {
-            InclusionRoot::State(..) => InclusionRoot::Commitments(root.to_field().into()),
-            InclusionRoot::Commitments(..) => InclusionRoot::State(root.to_field().into()),
-        }
-    }
-
     /// Returns the latest record commitments root of `vm`, as the root of an execution or a fee.
     fn current_anchor(vm: &CurrentVM) -> InclusionRoot<CurrentNetwork> {
         InclusionRoot::Commitments(vm.block_store().current_commitments_root().unwrap())
@@ -4053,21 +4046,6 @@ mod inclusion_v2_tests {
         let Transaction::Execute(_, _, execution, fee) = transaction else { panic!("Expected an execution") };
         assert_eq!(execution.inclusion_root(), current_anchor(vm));
         assert_eq!(fee.as_ref().unwrap().inclusion_root(), current_anchor(vm));
-    }
-
-    /// Returns `transaction` with the root of its execution, of its fee, or of both as a root of the other kind with
-    /// the same field element, and the original proofs.
-    fn with_flipped_kind(
-        transaction: &Transaction<CurrentNetwork>,
-        in_execution: bool,
-        in_fee: bool,
-    ) -> Transaction<CurrentNetwork> {
-        let Transaction::Execute(_, _, execution, Some(fee)) = transaction else { panic!("Expected an execution") };
-        let flip = |root, is_flipped: bool| if is_flipped { flip_kind(root) } else { root };
-        let flipped =
-            with_roots(transaction, flip(execution.inclusion_root(), in_execution), flip(fee.inclusion_root(), in_fee));
-        assert_eq!(flipped == *transaction, !in_execution && !in_fee);
-        flipped
     }
 
     /// The three ways to flip the kind of a root of a transaction: in the execution, in the fee, and in both.
@@ -4172,8 +4150,8 @@ mod inclusion_v2_tests {
         assert_eq!(v2_spend.execution().unwrap().inclusion_root(), InclusionRoot::Commitments((*tree.root()).into()));
         assert_eq!(kinds(&v2_spend), [true, false]);
         // The same record spend with that root as a global state root. The loop below restores the kind.
-        let v2_spend_with_state_root = with_flipped_kind(&v2_spend, true, false);
-        assert_eq!(with_flipped_kind(&v2_spend_with_state_root, true, false), v2_spend);
+        let v2_spend_with_state_root = execution_transaction_with_flipped_root_kind(&v2_spend, true, false);
+        assert_eq!(execution_transaction_with_flipped_root_kind(&v2_spend_with_state_root, true, false), v2_spend);
 
         let speculate = |transaction: &Transaction<CurrentNetwork>| {
             let height = vm.block_store().current_block_height() + 1;
@@ -4192,7 +4170,7 @@ mod inclusion_v2_tests {
             assert_eq!((confirmed.len(), aborted.len()), (1, 0));
 
             for (in_execution, in_fee) in KIND_FLIPS {
-                let with_kind = with_flipped_kind(transaction, in_execution, in_fee);
+                let with_kind = execution_transaction_with_flipped_root_kind(transaction, in_execution, in_fee);
                 assert!(!vm.contains_transaction_roots(&with_kind).unwrap());
                 let error = vm.check_transaction(&with_kind, None, rng).unwrap_err().to_string();
                 assert!(error.contains(COMMITMENTS_KIND_ERROR), "{error}");
@@ -4260,13 +4238,13 @@ mod inclusion_v2_tests {
 
             for (in_execution, in_fee) in KIND_FLIPS {
                 // The copy is another transmission with the same transaction ID.
-                let flipped = with_flipped_kind(transaction, in_execution, in_fee);
+                let flipped = execution_transaction_with_flipped_root_kind(transaction, in_execution, in_fee);
                 assert_ne!(checksum(&flipped), checksum(transaction));
                 assert!(!vm.contains_transaction_roots(&flipped).unwrap());
                 // The fee is checked first. The proof check rejects a global state root for a record input, and the
                 // lookup of the root rejects a global state root that the ledger does not hold.
                 let error = vm.check_transaction(&flipped, None, rng).unwrap_err().to_string();
-                let flipped_fee_root = flip_kind(fee.inclusion_root());
+                let flipped_fee_root = flip_root_kind(fee.inclusion_root());
                 let expected = match (in_fee, fee_spends, execution_spends) {
                     (true, true, _) => format!("Fee is invalid - {STATE_KIND_ERROR}"),
                     (true, false, _) => format!("Fee verification failed - Root {flipped_fee_root} not found"),
@@ -4278,9 +4256,9 @@ mod inclusion_v2_tests {
             }
 
             // With the proofs taken as verified, the lookup of each root rejects the copy too.
-            let flipped = with_flipped_kind(transaction, true, true);
+            let flipped = execution_transaction_with_flipped_root_kind(transaction, true, true);
             let error = vm.check_fee(&flipped, None, true).unwrap_err().to_string();
-            let flipped_fee_root = flip_kind(fee.inclusion_root());
+            let flipped_fee_root = flip_root_kind(fee.inclusion_root());
             let expected = match fee_spends {
                 true => format!("Record commitments root {flipped_fee_root} not found"),
                 false => format!("Fee verification failed - Root {flipped_fee_root} not found"),
@@ -4304,7 +4282,7 @@ mod inclusion_v2_tests {
         for transaction in &transactions {
             check_speculate_with(&vm, &block, Some(transaction), rng).unwrap();
             for (in_execution, in_fee) in KIND_FLIPS {
-                let flipped = with_flipped_kind(transaction, in_execution, in_fee);
+                let flipped = execution_transaction_with_flipped_root_kind(transaction, in_execution, in_fee);
                 let error = check_speculate_with(&vm, &block, Some(&flipped), rng).unwrap_err().to_string();
                 assert!(error.contains("Invalid transaction found in the transactions list"), "{error}");
                 assert!(error.contains("verification failed"), "{error}");
@@ -4323,7 +4301,7 @@ mod inclusion_v2_tests {
             {
                 assert_eq!(vm.contains_transaction_roots(&with_root).unwrap(), is_known);
                 assert_eq!(vm.check_transaction(&with_root, None, rng).is_ok(), is_known);
-                let flipped = with_flipped_kind(&with_root, in_execution, !in_execution);
+                let flipped = execution_transaction_with_flipped_root_kind(&with_root, in_execution, !in_execution);
                 assert!(!vm.contains_transaction_roots(&flipped).unwrap());
                 let error = vm.check_transaction(&flipped, None, rng).unwrap_err().to_string();
                 assert!(error.contains("verification failed"), "{error}");
@@ -4333,7 +4311,7 @@ mod inclusion_v2_tests {
         for (transaction, in_execution) in
             [(&transactions[0], true), (&transactions[1], true), (&transactions[1], false)]
         {
-            for root in [state_root, flip_kind(state_root)] {
+            for root in [state_root, flip_root_kind(state_root)] {
                 let with_root = match in_execution {
                     true => with_roots(transaction, root, anchor),
                     false => with_roots(transaction, anchor, root),
@@ -4360,7 +4338,7 @@ mod inclusion_v2_tests {
         assert_eq!(stored_kinds.collect::<Vec<_>>(), [[true, true], [true, true], [true, true], [false, false]]);
 
         // The copy of a transaction in the ledger has the ID of that transaction.
-        let flipped = with_flipped_kind(&transactions[0], true, true);
+        let flipped = execution_transaction_with_flipped_root_kind(&transactions[0], true, true);
         let error = vm.check_transaction(&flipped, None, rng).unwrap_err().to_string();
         assert!(error.contains("already exists in the ledger"), "{error}");
 
@@ -4370,7 +4348,7 @@ mod inclusion_v2_tests {
             spend_credits(&vm, &private_key, "transfer_private", &new_records[0].1, None, None, rng).unwrap();
         assert_proves_against_current_root(&vm, &new_transfer);
         for (in_execution, in_fee) in KIND_FLIPS {
-            let flipped = with_flipped_kind(&new_transfer, in_execution, in_fee);
+            let flipped = execution_transaction_with_flipped_root_kind(&new_transfer, in_execution, in_fee);
             assert!(!vm.contains_transaction_roots(&flipped).unwrap());
             assert!(vm.check_transaction(&flipped, None, rng).is_err());
             assert_speculation_aborts(&vm, &private_key, &flipped, rng);
@@ -4412,7 +4390,7 @@ mod inclusion_v2_tests {
         }
         // The same transfer with its root as a record commitments root is not valid: the root is not an anchor.
         for (in_execution, in_fee) in KIND_FLIPS {
-            let flipped = with_flipped_kind(&transfer, in_execution, in_fee);
+            let flipped = execution_transaction_with_flipped_root_kind(&transfer, in_execution, in_fee);
             assert!(!vm.contains_transaction_roots(&flipped).unwrap());
             let error = vm.check_transaction(&flipped, None, rng).unwrap_err().to_string();
             assert!(error.contains("verification failed"), "{error}");
@@ -4469,7 +4447,9 @@ mod inclusion_v2_tests {
         let error = vm.check_transaction(&v2_transfer, None, rng).unwrap_err().to_string();
         assert!(error.contains(COMMITMENTS_KIND_ERROR), "{error}");
         // With its root as a global state root, the inclusion V1 proof check rejects it.
-        let error = vm.check_transaction(&with_flipped_kind(&v2_transfer, true, false), None, rng).unwrap_err();
+        let error = vm
+            .check_transaction(&execution_transaction_with_flipped_root_kind(&v2_transfer, true, false), None, rng)
+            .unwrap_err();
         assert!(error.to_string().contains("Execution verification failed"), "{error}");
         assert!(!vm.block_store().contains_commitments_root(&tree_root).unwrap());
 
@@ -4489,7 +4469,7 @@ mod inclusion_v2_tests {
         assert!(error.contains("record commitments root does not exist"), "{error}");
         // The same holds with its global state root as a record commitments root: the proof is not an inclusion V2
         // proof, and the root is not an anchor.
-        let flipped = with_flipped_kind(&v1_transfer, true, false);
+        let flipped = execution_transaction_with_flipped_root_kind(&v1_transfer, true, false);
         assert!(!vm.contains_transaction_roots(&flipped).unwrap());
         let flipped_execution = flipped.execution().unwrap();
         let error = vm.check_execution_internal(flipped_execution, &stacks, false).unwrap_err().to_string();
@@ -4925,11 +4905,11 @@ function mint_dynamic:
         let zero = "root must not be zero".to_string();
         for (unknown, expected) in [
             (random_root, not_found(random_root)),
-            (flip_kind(random_root), not_found(flip_kind(random_root))),
-            (flip_kind(anchor), not_found(flip_kind(anchor))),
-            (flip_kind(state_root), not_found(flip_kind(state_root))),
+            (flip_root_kind(random_root), not_found(flip_root_kind(random_root))),
+            (flip_root_kind(anchor), not_found(flip_root_kind(anchor))),
+            (flip_root_kind(state_root), not_found(flip_root_kind(state_root))),
             (zero_root, zero.clone()),
-            (flip_kind(zero_root), zero),
+            (flip_root_kind(zero_root), zero),
         ] {
             let transaction = with_root(unknown);
             assert!(!vm.contains_transaction_roots(&transaction).unwrap());
@@ -4978,7 +4958,7 @@ function add_one:
 
         // A global state root is rejected by the proof check, and by the root check alone if the proof is taken as
         // verified: the latest global state root, and the anchor as a global state root.
-        for state_root in [current_state_root(&vm), flip_kind(fee.inclusion_root())] {
+        for state_root in [current_state_root(&vm), flip_root_kind(fee.inclusion_root())] {
             let missing_anchor = format!("Record commitments root {state_root} not found");
             for (invalid, rejected_id) in with_fee(&fee_with_root(fee, state_root)) {
                 assert!(!vm.contains_transaction_roots(&invalid).unwrap());
@@ -4989,7 +4969,7 @@ function add_one:
             }
         }
         // The latest global state root as a record commitments root is no anchor.
-        for (invalid, rejected_id) in with_fee(&fee_with_root(fee, flip_kind(current_state_root(&vm)))) {
+        for (invalid, rejected_id) in with_fee(&fee_with_root(fee, flip_root_kind(current_state_root(&vm)))) {
             assert!(!vm.contains_transaction_roots(&invalid).unwrap());
             let error = vm.check_transaction(&invalid, rejected_id, rng).unwrap_err().to_string();
             assert!(error.contains("Fee is invalid - Failed to verify proof"), "{error}");
