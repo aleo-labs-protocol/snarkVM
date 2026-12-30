@@ -204,7 +204,7 @@ impl<N: Network, B: BlockStorage<N>> QueryTrait<N> for Query<N, B> {
     /// Returns the current record commitments root.
     fn current_commitments_root(&self) -> Result<CommitmentsRoot<N>> {
         match self {
-            Self::VM(block_store) => block_store.current_commitments_root(),
+            Self::VM(block_store) => block_store.current_commitments_root().map_err(CommitmentsTreeError::into_anyhow),
             Self::REST(query) => query.current_commitments_root(),
             Self::STATIC(query) => query.current_commitments_root(),
         }
@@ -214,7 +214,7 @@ impl<N: Network, B: BlockStorage<N>> QueryTrait<N> for Query<N, B> {
     #[cfg(feature = "async")]
     async fn current_commitments_root_async(&self) -> Result<CommitmentsRoot<N>> {
         match self {
-            Self::VM(block_store) => block_store.current_commitments_root(),
+            Self::VM(block_store) => block_store.current_commitments_root().map_err(CommitmentsTreeError::into_anyhow),
             Self::REST(query) => query.current_commitments_root_async().await,
             Self::STATIC(query) => query.current_commitments_root_async().await,
         }
@@ -223,7 +223,9 @@ impl<N: Network, B: BlockStorage<N>> QueryTrait<N> for Query<N, B> {
     /// Returns a record commitments root, and the path of each of the given `commitment`s against it.
     fn get_commitment_paths(&self, commitments: &[Field<N>]) -> Result<(CommitmentsRoot<N>, Vec<CommitmentsPath<N>>)> {
         match self {
-            Self::VM(block_store) => block_store.get_commitment_paths(commitments),
+            Self::VM(block_store) => {
+                block_store.get_commitment_paths(commitments).map_err(CommitmentsTreeError::into_anyhow)
+            }
             Self::REST(query) => query.get_commitment_paths(commitments),
             Self::STATIC(query) => query.get_commitment_paths(commitments),
         }
@@ -236,7 +238,9 @@ impl<N: Network, B: BlockStorage<N>> QueryTrait<N> for Query<N, B> {
         commitments: &[Field<N>],
     ) -> Result<(CommitmentsRoot<N>, Vec<CommitmentsPath<N>>)> {
         match self {
-            Self::VM(block_store) => block_store.get_commitment_paths(commitments),
+            Self::VM(block_store) => {
+                block_store.get_commitment_paths(commitments).map_err(CommitmentsTreeError::into_anyhow)
+            }
             Self::REST(query) => query.get_commitment_paths_async(commitments).await,
             Self::STATIC(query) => query.get_commitment_paths_async(commitments).await,
         }
@@ -245,7 +249,9 @@ impl<N: Network, B: BlockStorage<N>> QueryTrait<N> for Query<N, B> {
     /// Returns the number of record commitments in blocks up to and including `N::INCLUSION_UPGRADE_HEIGHT()`.
     fn upgrade_leaf_index(&self) -> Result<u32> {
         match self {
-            Self::VM(block_store) => Self::upgrade_leaf_index_from_block_store(block_store),
+            Self::VM(block_store) => {
+                Self::upgrade_leaf_index_from_block_store(block_store).map_err(CommitmentsTreeError::into_anyhow)
+            }
             Self::REST(query) => query.upgrade_leaf_index(),
             Self::STATIC(query) => query.upgrade_leaf_index(),
         }
@@ -255,7 +261,9 @@ impl<N: Network, B: BlockStorage<N>> QueryTrait<N> for Query<N, B> {
     #[cfg(feature = "async")]
     async fn upgrade_leaf_index_async(&self) -> Result<u32> {
         match self {
-            Self::VM(block_store) => Self::upgrade_leaf_index_from_block_store(block_store),
+            Self::VM(block_store) => {
+                Self::upgrade_leaf_index_from_block_store(block_store).map_err(CommitmentsTreeError::into_anyhow)
+            }
             Self::REST(query) => query.upgrade_leaf_index_async().await,
             Self::STATIC(query) => query.upgrade_leaf_index_async().await,
         }
@@ -267,12 +275,13 @@ impl<N: Network, B: BlockStorage<N>> Query<N, B> {
     /// `N::INCLUSION_UPGRADE_HEIGHT()`, which is the leaf index of the first record commitment of a later block.
     /// Fails with [`CommitmentsTreeError::Behind`] while the record commitments tree of `block_store` is behind,
     /// and with [`CommitmentsTreeError::NoBlockAtUpgradeHeight`] if `block_store` holds no block at that height.
-    pub fn upgrade_leaf_index_from_block_store(block_store: &BlockStore<N, B>) -> Result<u32> {
+    pub fn upgrade_leaf_index_from_block_store(block_store: &BlockStore<N, B>) -> Result<u32, CommitmentsTreeError<N>> {
         let height = N::INCLUSION_UPGRADE_HEIGHT()?;
         let Some(count) = block_store.get_commitment_count(height)? else {
-            bail!(CommitmentsTreeError::<N>::NoBlockAtUpgradeHeight { height })
+            return Err(CommitmentsTreeError::NoBlockAtUpgradeHeight { height });
         };
-        u32::try_from(count).map_err(|_| anyhow!("The upgrade leaf index {count} does not fit in 32 bits"))
+        u32::try_from(count)
+            .map_err(|_| CommitmentsTreeError::Other(anyhow!("The upgrade leaf index {count} does not fit in 32 bits")))
     }
 
     /// Returns the transaction for the given transaction ID.
@@ -341,8 +350,8 @@ mod tests {
         assert!(matches!(query, Query::STATIC(_)));
     }
 
-    /// Ensures a failed lookup of the record commitments tree of a block store keeps its typed cause, from
-    /// the store and through the query.
+    /// Ensures a failed lookup of the record commitments tree of a block store has its typed cause: the store
+    /// returns it as its error, and the query as an `anyhow::Error` of that type.
     #[test]
     fn test_block_store_query_keeps_the_cause_of_a_failed_lookup() -> Result<()> {
         type Cause = CommitmentsTreeError<CurrentNetwork>;
@@ -351,22 +360,52 @@ mod tests {
 
         // A store without blocks holds no block at the inclusion upgrade height.
         let height = CurrentNetwork::INCLUSION_UPGRADE_HEIGHT()?;
-        for error in [
-            CurrentQuery::upgrade_leaf_index_from_block_store(&store).unwrap_err(),
-            query.upgrade_leaf_index().unwrap_err(),
-        ] {
-            assert_eq!(error.downcast_ref::<Cause>(), Some(&Cause::NoBlockAtUpgradeHeight { height }));
-            let text = "The block store holds no record commitment count for block";
-            assert_eq!(error.to_string(), format!("{text} {height}, the inclusion upgrade height"));
-        }
+        let text = "The block store holds no record commitment count for block";
+        let text = format!("{text} {height}, the inclusion upgrade height");
+        let error = CurrentQuery::upgrade_leaf_index_from_block_store(&store).unwrap_err();
+        assert!(matches!(error, Cause::NoBlockAtUpgradeHeight { .. }), "{error:?}");
+        assert_eq!(error.to_string(), text);
+        let error = query.upgrade_leaf_index().unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(Cause::NoBlockAtUpgradeHeight { .. })), "{error:?}");
+        assert_eq!(error.to_string(), text);
 
         // Its root is not an anchor.
         let root = store.current_commitments_root()?;
         assert_eq!(query.current_commitments_root()?, root);
-        let error = query.get_commitment_paths(&[Field::from_u64(1)]).unwrap_err();
         let anchor_height = store.commitments_anchor_height();
-        assert_eq!(error.downcast_ref::<Cause>(), Some(&Cause::RootNotAnchor { root, anchor_height }));
+        let text = Cause::RootNotAnchor { root, anchor_height }.to_string();
+        let error = store.get_commitment_paths(&[Field::from_u64(1)]).unwrap_err();
+        assert!(matches!(error, Cause::RootNotAnchor { .. }), "{error:?}");
+        assert_eq!(error.to_string(), text);
+        let error = query.get_commitment_paths(&[Field::from_u64(1)]).unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(Cause::RootNotAnchor { .. })), "{error:?}");
+        assert_eq!(error.to_string(), text);
         Ok(())
+    }
+
+    /// Ensures the async lookups of a block store through a query return the typed cause and the text that the
+    /// sync lookups return.
+    #[cfg(feature = "async")]
+    #[test]
+    fn test_async_block_store_query_keeps_the_cause_of_a_failed_lookup() -> Result<()> {
+        type Cause = CommitmentsTreeError<CurrentNetwork>;
+        let store = BlockStore::<CurrentNetwork, BlockMemory<_>>::open(StorageMode::new_test(None))?;
+        let query = CurrentQuery::from(&store);
+        let commitments = [Field::from_u64(1)];
+
+        tokio::runtime::Builder::new_current_thread().build()?.block_on(async {
+            // A store without blocks holds no block at the inclusion upgrade height.
+            let error = query.upgrade_leaf_index_async().await.unwrap_err();
+            assert!(matches!(error.downcast_ref(), Some(Cause::NoBlockAtUpgradeHeight { .. })), "{error:?}");
+            assert_eq!(error.to_string(), query.upgrade_leaf_index().unwrap_err().to_string());
+
+            // Its root is not an anchor.
+            assert_eq!(query.current_commitments_root_async().await?, store.current_commitments_root()?);
+            let error = query.get_commitment_paths_async(&commitments).await.unwrap_err();
+            assert!(matches!(error.downcast_ref(), Some(Cause::RootNotAnchor { .. })), "{error:?}");
+            assert_eq!(error.to_string(), query.get_commitment_paths(&commitments).unwrap_err().to_string());
+            Ok(())
+        })
     }
 
     #[test]

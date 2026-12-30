@@ -19,6 +19,7 @@ use console::{
 };
 use snarkvm_algorithms::{crypto_hash::Sha256Writer, snark::varuna::VarunaVersion};
 use snarkvm_ledger_block::{Input, Output, Transition};
+use snarkvm_ledger_store::CommitmentsTreeError;
 use snarkvm_synthesizer_process::aleo_protocol_controls::{
     DEPLOYMENT_FREEZE_CONSENSUS_VERSION,
     DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION,
@@ -1325,7 +1326,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         block_height: u32,
         consensus_version: ConsensusVersion,
         transitions: impl IntoIterator<Item = &'a Transition<N>>,
-        upgrade_leaf_index: impl FnOnce() -> Result<u32>,
+        upgrade_leaf_index: impl FnOnce() -> Result<u32, CommitmentsTreeError<N>>,
     ) -> Result<InclusionVersion> {
         if InclusionVersion::is_v2_for_next_block::<N>(block_height)? {
             let spends_credits_record = transitions
@@ -1371,7 +1372,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 Ok(!spends_record(transitions) && self.block_store().contains_state_root(root)?)
             }
             (InclusionVersion::V2 { .. }, InclusionRoot::Commitments(root)) => {
-                self.block_store().contains_commitments_root(root)
+                self.block_store().contains_commitments_root(root).map_err(CommitmentsTreeError::into_anyhow)
             }
         }
     }
@@ -4586,7 +4587,7 @@ function add_one:
         let varuna_version = varuna_version_from_consensus(consensus_version);
         let select = |transitions: Vec<&Transition<CurrentNetwork>>| {
             CurrentVM::select_inclusion_version(height, consensus_version, transitions, || {
-                bail!("the index is unreadable in this test")
+                Err(anyhow!("the index is unreadable in this test").into())
             })
         };
         let verify_fee = |transaction: &Transaction<CurrentNetwork>, id: Field<CurrentNetwork>| {

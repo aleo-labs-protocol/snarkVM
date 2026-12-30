@@ -1698,6 +1698,13 @@ struct Trees<N: Network> {
     removal_epoch: u64,
 }
 
+impl<N: Network> Trees<N> {
+    /// Returns the record commitments tree. Fails with [`CommitmentsTreeError::Behind`] while the tree is behind.
+    fn ready_commitments(&self) -> Result<&CommitmentsTree<N>, CommitmentsTreeError<N>> {
+        self.commitments.as_ref().ok_or(CommitmentsTreeError::Behind)
+    }
+}
+
 /// The rayon pool of [`in_trees_pool`]. Its threads never take `BlockStore::trees`.
 #[cfg(not(target_family = "wasm"))]
 static TREES_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
@@ -2331,70 +2338,77 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 
     /// Returns the current root of the record commitments tree, which may not be an anchor yet.
     /// Fails with [`CommitmentsTreeError::Behind`] while the tree is behind.
-    pub fn current_commitments_root(&self) -> Result<CommitmentsRoot<N>> {
-        match &self.trees.read().commitments {
-            Some(tree) => Ok(CommitmentsRoot::from(*tree.root())),
-            None => bail!(CommitmentsTreeError::<N>::Behind),
-        }
+    pub fn current_commitments_root(&self) -> Result<CommitmentsRoot<N>, CommitmentsTreeError<N>> {
+        Ok(CommitmentsRoot::from(*self.trees.read().ready_commitments()?.root()))
     }
 
     /// Fails with [`CommitmentsTreeError::Behind`] while the record commitments tree is behind. Its maps then
     /// lack blocks the store holds, so the methods that read them call this first. A tree that is ready stays
     /// ready.
-    fn ensure_commitments_ready(&self) -> Result<()> {
-        ensure!(self.trees.read().commitments.is_some(), CommitmentsTreeError::<N>::Behind);
+    fn ensure_commitments_ready(&self) -> Result<(), CommitmentsTreeError<N>> {
+        self.trees.read().ready_commitments()?;
         Ok(())
     }
 
     /// Returns `true` if `root` is an anchor: the record commitments root after a block at or above the
     /// anchor height.
-    pub fn contains_commitments_root(&self, root: &CommitmentsRoot<N>) -> Result<bool> {
+    /// Fails with [`CommitmentsTreeError::Behind`] while the tree is behind.
+    pub fn contains_commitments_root(&self, root: &CommitmentsRoot<N>) -> Result<bool, CommitmentsTreeError<N>> {
         self.ensure_commitments_ready()?;
-        self.storage.reverse_commitments_root_map().contains_key_confirmed(root)
+        Ok(self.storage.reverse_commitments_root_map().contains_key_confirmed(root)?)
     }
 
     /// Returns the record commitments root after the block at `height`, if that root is an anchor.
-    pub fn get_commitments_root(&self, height: u32) -> Result<Option<CommitmentsRoot<N>>> {
+    /// Fails with [`CommitmentsTreeError::Behind`] while the tree is behind.
+    pub fn get_commitments_root(&self, height: u32) -> Result<Option<CommitmentsRoot<N>>, CommitmentsTreeError<N>> {
         self.ensure_commitments_ready()?;
         Ok(self.storage.commitments_root_map().get_confirmed(&height)?.map(|root| *root))
     }
 
     /// Returns the first block height after which the anchor `root` is the record commitments root.
-    pub fn find_block_height_from_commitments_root(&self, root: &CommitmentsRoot<N>) -> Result<Option<u32>> {
+    /// Fails with [`CommitmentsTreeError::Behind`] while the tree is behind.
+    pub fn find_block_height_from_commitments_root(
+        &self,
+        root: &CommitmentsRoot<N>,
+    ) -> Result<Option<u32>, CommitmentsTreeError<N>> {
         self.ensure_commitments_ready()?;
         Ok(self.storage.reverse_commitments_root_map().get_confirmed(root)?.map(|height| *height))
     }
 
     /// Returns the number of leaves of the record commitments tree after the block at `height`: the
     /// number of record commitments in blocks `0..=height`.
-    pub fn get_commitment_count(&self, height: u32) -> Result<Option<u64>> {
+    /// Fails with [`CommitmentsTreeError::Behind`] while the tree is behind.
+    pub fn get_commitment_count(&self, height: u32) -> Result<Option<u64>, CommitmentsTreeError<N>> {
         self.ensure_commitments_ready()?;
         Ok(self.storage.commitment_count_map().get_confirmed(&height)?.map(|count| *count))
     }
 
     /// Returns the leaf index of `commitment` in the record commitments tree, or `None` if no block
     /// holds it. A commitment that occurs more than once has the index of its first leaf.
-    pub fn find_commitment_leaf_index(&self, commitment: &Field<N>) -> Result<Option<u64>> {
+    /// Fails with [`CommitmentsTreeError::Behind`] while the tree is behind.
+    pub fn find_commitment_leaf_index(&self, commitment: &Field<N>) -> Result<Option<u64>, CommitmentsTreeError<N>> {
         self.ensure_commitments_ready()?;
-        commitments_tree::find_commitment_leaf_index(&self.storage, commitment)
+        Ok(commitments_tree::find_commitment_leaf_index(&self.storage, commitment)?)
     }
 
     /// Returns the current record commitments root and, for each of `commitments`, its Merkle path to
     /// that root. One read lock covers every path, so a block inserted meanwhile cannot give them
     /// different roots. The leaf indexes are read before that lock, so the lock is held for the paths
-    /// only. Fails if the root is not an anchor, or if a commitment is in no block.
+    /// only.
     ///
-    /// Accepts at most [`Self::MAX_COMMITMENT_PATHS`] commitments.
-    ///
-    /// A failure that the state of the tree or the request causes is a [`CommitmentsTreeError`].
+    /// Accepts at most [`Self::MAX_COMMITMENT_PATHS`] commitments, and fails with
+    /// [`CommitmentsTreeError::TooManyCommitments`] for more. Fails with [`CommitmentsTreeError::Behind`]
+    /// while the tree is behind, with [`CommitmentsTreeError::RootNotAnchor`] if the root is not an anchor,
+    /// and with [`CommitmentsTreeError::CommitmentNotFound`] if a commitment is in no block.
+    #[allow(clippy::type_complexity)]
     pub fn get_commitment_paths(
         &self,
         commitments: &[Field<N>],
-    ) -> Result<(CommitmentsRoot<N>, Vec<CommitmentsPath<N>>)> {
+    ) -> Result<(CommitmentsRoot<N>, Vec<CommitmentsPath<N>>), CommitmentsTreeError<N>> {
         if commitments.len() > Self::MAX_COMMITMENT_PATHS {
-            bail!(CommitmentsTreeError::<N>::TooManyCommitments {
+            return Err(CommitmentsTreeError::TooManyCommitments {
                 max: Self::MAX_COMMITMENT_PATHS,
-                found: commitments.len()
+                found: commitments.len(),
             });
         }
         let (leaf_indexes, removal_epoch) = self.find_commitment_leaf_indexes(commitments)?;
@@ -2404,10 +2418,13 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     /// Returns the leaf index of each of `commitments`, `None` for one that no block holds, and
     /// `Trees::removal_epoch` from before the first read. Holds no lock during the reads.
     /// Fails with [`CommitmentsTreeError::Behind`] while the record commitments tree is behind.
-    fn find_commitment_leaf_indexes(&self, commitments: &[Field<N>]) -> Result<(Vec<Option<u64>>, u64)> {
+    fn find_commitment_leaf_indexes(
+        &self,
+        commitments: &[Field<N>],
+    ) -> Result<(Vec<Option<u64>>, u64), CommitmentsTreeError<N>> {
         let removal_epoch = {
             let trees = self.trees.read();
-            ensure!(trees.commitments.is_some(), CommitmentsTreeError::<N>::Behind);
+            trees.ready_commitments()?;
             trees.removal_epoch
         };
         let leaf_indexes = commitments
@@ -2423,18 +2440,19 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     /// An insert only adds leaves, so a leaf index from before the lock is still right unless a removal ran
     /// since. A commitment without a leaf index, and every commitment after a removal, is read again under
     /// the lock.
+    #[allow(clippy::type_complexity)]
     fn prove_commitment_paths(
         &self,
         commitments: &[Field<N>],
         leaf_indexes: &[Option<u64>],
         removal_epoch: u64,
-    ) -> Result<(CommitmentsRoot<N>, Vec<CommitmentsPath<N>>)> {
+    ) -> Result<(CommitmentsRoot<N>, Vec<CommitmentsPath<N>>), CommitmentsTreeError<N>> {
         let trees = self.trees.read();
-        let Some(tree) = &trees.commitments else { bail!(CommitmentsTreeError::<N>::Behind) };
+        let tree = trees.ready_commitments()?;
         let root = CommitmentsRoot::from(*tree.root());
         // Not `contains_commitments_root`: it takes the read lock again, which can deadlock behind a writer.
         if !self.storage.reverse_commitments_root_map().contains_key_confirmed(&root)? {
-            bail!(CommitmentsTreeError::RootNotAnchor { root, anchor_height: self.commitments_anchor_height });
+            return Err(CommitmentsTreeError::RootNotAnchor { root, anchor_height: self.commitments_anchor_height });
         }
         let removed = trees.removal_epoch != removal_epoch;
         let paths = commitments
@@ -2446,25 +2464,33 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
                     _ => commitments_tree::find_commitment_leaf_index(&self.storage, commitment)?,
                 };
                 let Some(leaf_index) = leaf_index else {
-                    bail!(CommitmentsTreeError::CommitmentNotFound { commitment: *commitment });
+                    return Err(CommitmentsTreeError::CommitmentNotFound { commitment: *commitment });
                 };
-                tree.prove(usize::try_from(leaf_index)?, &commitment.to_bits_le())
+                let leaf_index = usize::try_from(leaf_index).map_err(anyhow::Error::from)?;
+                Ok(tree.prove(leaf_index, &commitment.to_bits_le())?)
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>, CommitmentsTreeError<N>>>()?;
         Ok((root, paths))
     }
 
     /// Returns the record commitments root after a block at `height` with `transactions`, without
-    /// changing the tree. Fails unless `height` is the next height.
-    pub fn commitments_root_after(&self, height: u32, transactions: &Transactions<N>) -> Result<CommitmentsRoot<N>> {
+    /// changing the tree. Fails with [`CommitmentsTreeError::Other`] unless `height` is the next height, and
+    /// with [`CommitmentsTreeError::Behind`] while the tree is behind.
+    pub fn commitments_root_after(
+        &self,
+        height: u32,
+        transactions: &Transactions<N>,
+    ) -> Result<CommitmentsRoot<N>, CommitmentsTreeError<N>> {
         let trees = self.trees.read();
-        ensure!(
-            u64::from(height) == u64::try_from(trees.block.number_of_leaves())?,
-            "Cannot compute the record commitments root of block {height}: it is not the next block"
-        );
-        let Some(tree) = &trees.commitments else { bail!(CommitmentsTreeError::<N>::Behind) };
+        let num_blocks = u64::try_from(trees.block.number_of_leaves()).map_err(anyhow::Error::from)?;
+        if u64::from(height) != num_blocks {
+            return Err(CommitmentsTreeError::Other(anyhow!(
+                "Cannot compute the record commitments root of block {height}: it is not the next block"
+            )));
+        }
+        let tree = trees.ready_commitments()?;
         let leaves = commitment_leaves(transactions);
-        in_trees_pool(|| tree.append_root(&leaves)).map(CommitmentsRoot::from)
+        Ok(CommitmentsRoot::from(in_trees_pool(|| tree.append_root(&leaves))?))
     }
 }
 
