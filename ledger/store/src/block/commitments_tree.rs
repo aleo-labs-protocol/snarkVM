@@ -407,12 +407,14 @@ pub(super) struct UpgradeLeafIndex {
 impl UpgradeLeafIndex {
     /// Fails with [`CommitmentsTreeError::UpgradeLeafIndexMismatch`] if `leaves`, the number of leaves of the
     /// record commitments tree after the block at the inclusion upgrade height, is not the index.
-    fn check<N: Network>(&self, leaves: u64) -> Result<()> {
-        ensure!(leaves == u64::from(self.leaves), CommitmentsTreeError::<N>::UpgradeLeafIndexMismatch {
-            height: self.height,
-            expected: self.leaves,
-            found: leaves
-        });
+    fn check<N: Network>(&self, leaves: u64) -> Result<(), CommitmentsTreeError<N>> {
+        if leaves != u64::from(self.leaves) {
+            return Err(CommitmentsTreeError::UpgradeLeafIndexMismatch {
+                height: self.height,
+                expected: self.leaves,
+                found: leaves,
+            });
+        }
         Ok(())
     }
 }
@@ -436,25 +438,26 @@ pub(super) fn find_upgrade_leaf_index(network_id: u16, upgrade_height: u32) -> O
 /// Compares the count map's entry at the inclusion upgrade height with `index`, the upgrade leaf index of the
 /// network. The maps hold the blocks up to `height`, or none if it is `None`.
 ///
-/// Returns why the two differ: a [`CommitmentsTreeError::UpgradeLeafIndexMismatch`], or an error of another
-/// type if the map has no entry at that height. Returns `None` if they are equal, if the maps end below that
-/// height, and without an index. Fails only if the read fails, which says nothing about the maps.
+/// Returns why the two differ: [`CommitmentsTreeError::UpgradeLeafIndexMismatch`], or
+/// [`CommitmentsTreeError::Other`] if the map has no entry at that height. Returns `None` if they are equal, if
+/// the maps end below that height, and without an index. Fails only if the read fails, which says nothing about
+/// the maps.
 fn find_upgrade_leaf_index_mismatch<N: Network, B: BlockStorage<N>>(
     storage: &B,
     index: Option<UpgradeLeafIndex>,
     height: Option<u32>,
-) -> Result<Option<anyhow::Error>> {
+) -> Result<Option<CommitmentsTreeError<N>>> {
     let Some(index) = index.filter(|index| height >= Some(index.height)) else {
         return Ok(None);
     };
     Ok(match storage.commitment_count_map().get_confirmed(&index.height)? {
-        Some(leaves) => index.check::<N>(*leaves).err(),
-        None => Some(anyhow!(
+        Some(leaves) => index.check(*leaves).err(),
+        None => Some(CommitmentsTreeError::Other(anyhow!(
             "The record commitments tree has no leaf count for block {}, the inclusion upgrade height, but the \
              upgrade leaf index of the network is {}",
             index.height,
             index.leaves
-        )),
+        ))),
     })
 }
 
@@ -1735,7 +1738,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
                 *building = None;
                 // The trees' write lock, which this step holds, keeps removals, which write the watermark, out.
                 remove_commitments_watermark(&self.storage)?;
-                return Err(mismatch.context(
+                return Err(mismatch.into_anyhow().context(
                     "The record commitments tree failed the check of its leaf count at the inclusion upgrade \
                      height. The watermark was removed, so the next steps clear the maps, and build and check \
                      them again. Resync the store",
@@ -1770,9 +1773,9 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     /// Fails with [`CommitmentsTreeError::UpgradeLeafIndexMismatch`] if `height` is the inclusion upgrade height,
     /// and `leaves`, the number of leaves of the record commitments tree after the block at `height`, is not the
     /// upgrade leaf index of the network. Passes at any other height, and for a network without an index.
-    pub(super) fn check_upgrade_leaf_index(&self, height: u32, leaves: u64) -> Result<()> {
+    pub(super) fn check_upgrade_leaf_index(&self, height: u32, leaves: u64) -> Result<(), CommitmentsTreeError<N>> {
         match self.upgrade_leaf_index.filter(|index| index.height == height) {
-            Some(index) => index.check::<N>(leaves),
+            Some(index) => index.check(leaves),
             None => Ok(()),
         }
     }
@@ -2329,7 +2332,7 @@ mod tests {
         // The last but one has the low 32 bits of the index.
         for found in [0, 6, 8, (1 << 32) + 7, u64::MAX] {
             let error = store.check_upgrade_leaf_index(UPGRADE_HEIGHT, found).unwrap_err();
-            assert!(is_upgrade_leaf_index_mismatch(error.downcast_ref(), 7, found), "{error:?}");
+            assert!(is_upgrade_leaf_index_mismatch(Some(&error), 7, found), "{error:?}");
             let text = format!(
                 "The block store counts {found} record commitments up to block {UPGRADE_HEIGHT}, the inclusion \
                  upgrade height, but the upgrade leaf index of the network is 7"
@@ -4226,8 +4229,9 @@ mod tests {
         mark_commitments_watermark(&store.storage, watermark, false).unwrap();
         store.storage.commitment_count_map().remove(&UPGRADE_HEIGHT).unwrap();
         let store = with_upgrade_leaf_index(reopen(store).unwrap(), leaves);
-        let error = format!("{:#}", catch_up(&store, STEP_HEIGHTS).unwrap_err());
-        assert!(error.contains(&format!("no leaf count for block {UPGRADE_HEIGHT}")), "{error}");
+        let error = catch_up(&store, STEP_HEIGHTS).unwrap_err();
+        assert!(format!("{error:#}").contains(&format!("no leaf count for block {UPGRADE_HEIGHT}")), "{error:#}");
+        assert!(error.downcast_ref::<CommitmentsTreeError<CurrentNetwork>>().is_none(), "{error:?}");
         assert_eq!((is_ready(&store), watermark_height(&store)), (false, None));
         catch_up(&store, STEP_HEIGHTS).unwrap();
         assert_eq!(snapshot(&store), inserted_snapshot(&blocks, Some(ANCHOR_HEIGHT)));

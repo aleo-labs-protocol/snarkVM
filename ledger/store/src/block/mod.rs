@@ -2072,6 +2072,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     fn check_commitments_after(&self, header: &Header<N>, root: Field<N>, leaves: usize) -> Result<()> {
         check_header_commitments_root(header, root)?;
         self.check_upgrade_leaf_index(header.height(), u64::try_from(leaves)?)
+            .map_err(CommitmentsTreeError::into_anyhow)
     }
 
     /// Ensures `block` is the next block for `trees`.
