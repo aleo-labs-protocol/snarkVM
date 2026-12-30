@@ -868,8 +868,8 @@ fn test_headers_keep_their_commitments_roots_after_a_reload() -> Result<()> {
 /// again by itself, and then checks, prepares, and adds a block from `ConsensusVersion::V25` on.
 ///
 /// The test runs itself as two child processes over one store. The first writes blocks with the default
-/// test heights. The second starts `ConsensusVersion::V25` one block later, so the store's root maps do
-/// not match its anchor height, and the tree opens behind.
+/// test heights. The second starts `ConsensusVersion::V25`, and every version after it, one block later,
+/// so the store's root maps do not match its anchor height, and the tree opens behind.
 #[cfg(feature = "rocks")]
 #[test]
 fn test_behind_commitments_tree_from_v25() -> Result<()> {
@@ -924,7 +924,7 @@ fn test_behind_commitments_tree_from_v25() -> Result<()> {
     };
     let later_heights = TEST_CONSENSUS_VERSION_HEIGHTS
         .iter()
-        .map(|(version, height)| (height + u32::from(*version == ConsensusVersion::V25)).to_string())
+        .map(|(version, height)| (height + u32::from(*version >= ConsensusVersion::V25)).to_string())
         .collect::<Vec<_>>()
         .join(",");
     for (role, heights) in [("write", None), ("read", Some(&later_heights))] {
