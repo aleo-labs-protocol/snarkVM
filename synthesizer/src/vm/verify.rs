@@ -1128,6 +1128,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             }
             // Do not allow upgrades to be callable by other programs.
             // This is to prevent local records from being upgraded, which would ignore the record block height checks.
+            // Nothing else enforces this: a program that calls `credits.aleo/upgrade` can be deployed and executed.
             if execution.transitions().len() > 1 {
                 bail!("Execution verification failed - `credits.aleo/upgrade` cannot be called by another program");
             }
@@ -3879,6 +3880,11 @@ mod inclusion_v2_tests {
         Transaction::from_execution(execution, Some(fee))
     }
 
+    /// Returns `fee` with the given root and the original proof or signature.
+    fn fee_with_root(fee: &Fee<CurrentNetwork>, root: <CurrentNetwork as Network>::StateRoot) -> Fee<CurrentNetwork> {
+        Fee::from(fee.transition().clone(), root, fee.authorization().clone()).unwrap()
+    }
+
     /// Returns a transaction with the given execution and fee roots and the original proofs.
     fn with_roots(
         transaction: &Transaction<CurrentNetwork>,
@@ -3888,8 +3894,7 @@ mod inclusion_v2_tests {
         let Transaction::Execute(_, _, execution, Some(fee)) = transaction else { panic!("Expected an execution") };
         let execution =
             Execution::from(execution.transitions().cloned(), execution_root, execution.proof().cloned()).unwrap();
-        let fee = Fee::from(fee.transition().clone(), fee_root, fee.authorization().clone()).unwrap();
-        Transaction::from_execution(execution, Some(fee)).unwrap()
+        Transaction::from_execution(execution, Some(fee_with_root(fee, fee_root))).unwrap()
     }
 
     /// Ensures the root of the execution and fee of `transaction` is the latest record commitments root of `vm`.
@@ -4387,5 +4392,155 @@ function mint_dynamic:
         assert!(vm.block_store().find_commitment_leaf_index(&minted[0].0).unwrap().is_some());
         let spend = execute(&vm, ("inclusion_token.aleo", "spend"), vec![Value::Record(minted[0].1.clone())], rng);
         add_block(&vm, &private_key, &[spend], rng);
+    }
+
+    /// Ensures that from `V25` on, the fee transaction of a signed public fee is accepted with a record commitments
+    /// anchor or a known global state root, and rejected with an unknown root or the zero root.
+    #[test]
+    #[ignore = "slow"]
+    fn test_inclusion_v2_signed_fee_roots() {
+        let rng = &mut TestRng::default();
+        let private_key = test_helpers::sample_genesis_private_key();
+        let vm = test_helpers::sample_vm_at_height(activation_height(), rng);
+
+        // The default public fee is signed, and carries the current record commitments root.
+        let execution_id = Field::rand(rng);
+        let authorization = vm.authorize_fee_public(&private_key, 10_000, 0, execution_id, rng).unwrap();
+        let fee = vm.execute_fee_authorization(authorization, None, rng).unwrap();
+        assert!(fee.signature().is_some());
+        let anchor = fee.global_state_root();
+        assert_eq!(*anchor, *vm.block_store().current_commitments_root().unwrap());
+
+        let with_root = |root| Transaction::from_fee(fee_with_root(&fee, root)).unwrap();
+        for known in [anchor, vm.block_store().current_state_root()] {
+            let transaction = with_root(known);
+            assert!(vm.contains_transaction_roots(&transaction).unwrap());
+            vm.check_transaction(&transaction, Some(execution_id), rng).unwrap();
+        }
+        // The signature does not cover the root. The root lookup rejects the random root, and the fee verification
+        // rejects the zero root.
+        type StateRoot = <CurrentNetwork as Network>::StateRoot;
+        let random_root = StateRoot::from(Field::rand(rng));
+        for (unknown, expected) in [
+            (random_root, format!("Root {random_root} not found")),
+            (StateRoot::default(), "root must not be zero".to_string()),
+        ] {
+            let transaction = with_root(unknown);
+            assert!(!vm.contains_transaction_roots(&transaction).unwrap());
+            let error = vm.check_transaction(&transaction, Some(execution_id), rng).unwrap_err().to_string();
+            assert!(error.contains(&expected), "{error}");
+        }
+    }
+
+    /// Ensures that from `V25` on, a deployment with a private fee, and the fee transaction that confirms it if it is
+    /// rejected, are accepted with a record commitments anchor, and rejected with a global state root.
+    #[test]
+    #[ignore = "slow"]
+    fn test_inclusion_v2_private_fee_of_deployment() {
+        let rng = &mut TestRng::default();
+        let (mut vm, records_block) = test_helpers::sample_vm_past_v8();
+        let private_key = test_helpers::sample_genesis_private_key();
+        let records = records_in(records_block.transitions(), &private_key);
+        test_helpers::advance_vm_to_height(&mut vm, private_key, activation_height() - 1, rng);
+
+        let program = Program::<CurrentNetwork>::from_str(
+            r"
+program inclusion_private_fee.aleo;
+
+constructor:
+    assert.eq edition 0u16;
+
+function add_one:
+    input r0 as u64.public;
+    add r0 1u64 into r1;
+    output r1 as u64.public;",
+        )
+        .unwrap();
+        let transaction = vm.deploy(&private_key, &program, Some(records[0].1.clone()), 0, None, rng).unwrap();
+        let Transaction::Deploy(_, deployment_id, owner, deployment, fee) = &transaction else {
+            panic!("Expected a deployment")
+        };
+        assert!(fee.is_fee_private());
+        assert_eq!(*fee.global_state_root(), *vm.block_store().current_commitments_root().unwrap());
+        // Returns the deployment and the fee transaction, with their rejected IDs.
+        let with_fee = |fee: &Fee<CurrentNetwork>| {
+            [
+                (Transaction::from_deployment(*owner, (**deployment).clone(), fee.clone()).unwrap(), None),
+                (Transaction::from_fee(fee.clone()).unwrap(), Some(*deployment_id)),
+            ]
+        };
+
+        // A global state root is rejected by the proof check, and by the root check alone if the proof is taken as
+        // verified.
+        let state_root = vm.block_store().current_state_root();
+        let missing_anchor =
+            format!("Record commitments root {} not found", CommitmentsRoot::<CurrentNetwork>::from(*state_root));
+        for (invalid, rejected_id) in with_fee(&fee_with_root(fee, state_root)) {
+            assert!(!vm.contains_transaction_roots(&invalid).unwrap());
+            let error = vm.check_transaction(&invalid, rejected_id, rng).unwrap_err().to_string();
+            assert!(error.contains("Fee is invalid"), "{error}");
+            let error = vm.check_fee(&invalid, rejected_id, true).unwrap_err().to_string();
+            assert!(error.contains(&missing_anchor), "{error}");
+        }
+
+        // The record commitments anchor is accepted.
+        for (valid, rejected_id) in with_fee(fee) {
+            assert!(vm.contains_transaction_roots(&valid).unwrap());
+            vm.check_transaction(&valid, rejected_id, rng).unwrap();
+        }
+        let block = add_block(&vm, &private_key, std::slice::from_ref(&transaction), rng);
+        assert_eq!(block.height(), activation_height());
+    }
+
+    /// Ensures that from `V25` on, an execution in which another program calls `credits.aleo/upgrade` is rejected, even
+    /// with a valid proof and root. The program makes the call with `call.dynamic`, and its deployment is accepted.
+    #[test]
+    #[ignore = "slow"]
+    fn test_inclusion_v2_rejects_upgrade_by_another_program() {
+        let rng = &mut TestRng::default();
+
+        // Initialize the VM on a genesis block whose records `upgrade` accepts, and deploy the caller.
+        let (mut vm, private_key, genesis) = test_helpers::sample_vm_with_upgradable_records();
+        let record = &records_in(genesis.transitions(), &private_key)[0].1;
+        test_helpers::advance_vm_to_height(&mut vm, private_key, activation_height() - 2, rng);
+        let program = Program::<CurrentNetwork>::from_str(
+            r"
+program inclusion_upgrader.aleo;
+
+constructor:
+    assert.eq edition 0u16;
+
+function relay:
+    input r0 as dynamic.record;
+    call.dynamic 'credits' 'aleo' 'upgrade' with r0 (as dynamic.record) into r1 r2 (as dynamic.record dynamic.future);
+    async relay r2 into r3;
+    output r1 as dynamic.record;
+    output r3 as inclusion_upgrader.aleo/relay.future;
+
+finalize relay:
+    input r0 as dynamic.future;
+    await r0;",
+        )
+        .unwrap();
+        let deployment = vm.deploy(&private_key, &program, None, 0, None, rng).unwrap();
+        add_block(&vm, &private_key, &[deployment], rng);
+
+        // The execution proves inclusion V2 of a record that `upgrade` accepts.
+        let inputs = [Value::DynamicRecord(DynamicRecord::from_record(record).unwrap())];
+        let relay = vm
+            .execute(&private_key, ("inclusion_upgrader.aleo", "relay"), inputs.into_iter(), None, 0, None, rng)
+            .unwrap();
+        assert_proves_against_current_root(&vm, &relay);
+        let execution = relay.execution().unwrap();
+        let height = vm.block_store().current_block_height();
+        let consensus_version = CurrentNetwork::CONSENSUS_VERSION(height).unwrap();
+        let varuna_version = varuna_version_from_consensus(consensus_version);
+        let inclusion_version = vm.inclusion_version(height, consensus_version, execution.transitions()).unwrap();
+        let stacks = vm.process().get_stacks(execution.transitions(), true).unwrap();
+        Process::verify_execution(consensus_version, varuna_version, inclusion_version, execution, &stacks).unwrap();
+        assert!(vm.contains_transaction_roots(&relay).unwrap());
+        // It is rejected, because `upgrade` is not its only transition.
+        let error = vm.check_transaction(&relay, None, rng).unwrap_err().to_string();
+        assert!(error.contains("`credits.aleo/upgrade` cannot be called by another program"), "{error}");
     }
 }
