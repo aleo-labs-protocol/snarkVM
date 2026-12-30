@@ -101,6 +101,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             Self::is_signed_function_active_at(function, height),
             "Signed executions are inactive at height {height}"
         );
+        Self::ensure_signed_identities_are_active(body.contains_identity(), height)?;
         // The restrictions list applies to the call as it applies to the transitions of an execution: at the
         // height of the tip that the block at `height` extends.
         let (program_id, function_name) = (&call.program_id, &call.function_name);
@@ -111,8 +112,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         );
         // The body of the function accepts the call. No proof shows it, so the VM evaluates the body.
         self.evaluate_signed_call(body)?;
-        let compute_spend = signed_execution_compute_spend_in_microcredits(function);
-        self.check_intent_at(transaction, &body.header, signed.minimum_base_fee()?, compute_spend, height)?;
+        let consensus_version = N::CONSENSUS_VERSION(height)?;
+        let minimum_base_fee = signed.minimum_base_fee_at(consensus_version)?;
+        let compute_spend = signed_execution_compute_spend_in_microcredits(function, consensus_version);
+        self.check_intent_at(transaction, &body.header, minimum_base_fee, compute_spend, height)?;
         // `SignedExecution::verify` checks the network, the nonzero expiry height, the fee sum and the signature.
         signed.verify()
     }
@@ -223,6 +226,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         process!(self, logic)
     }
 
+    /// Ensures that a signed transaction in the block at `height` carries no short identity before short identities
+    /// are active. `contains_identity` is `true` if its signer, an input of its call or a voter is a short identity.
+    pub(super) fn ensure_signed_identities_are_active(contains_identity: bool, height: u32) -> Result<()> {
+        ensure!(!contains_identity || N::identities_active(height), "Short identities are inactive at height {height}");
+        Ok(())
+    }
+
     /// Returns the total fee of a signed transaction with the given header, after checking its base
     /// fee covers `minimum_base_fee`, the minimum for its payload.
     pub(super) fn intent_fee(header: &IntentHeader<N>, minimum_base_fee: u64) -> Result<u64> {
@@ -253,9 +263,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     }
 
     /// Returns the speculative public balance of the signer after the fee of the signed
-    /// execution, or `None` if the balance cannot pay the fee.
-    pub(super) fn signed_execution_balance_after_fee(&self, signed: &SignedExecution<N>) -> Result<Option<u64>> {
-        self.intent_balance_after_fee(&signed.body.header, signed.minimum_base_fee()?)
+    /// execution in a block at `consensus_version`, or `None` if the balance cannot pay the fee.
+    pub(super) fn signed_execution_balance_after_fee(
+        &self,
+        signed: &SignedExecution<N>,
+        consensus_version: ConsensusVersion,
+    ) -> Result<Option<u64>> {
+        self.intent_balance_after_fee(&signed.body.header, signed.minimum_base_fee_at(consensus_version)?)
     }
 
     /// Returns the speculative public balance of the signer of `header` after the fee of its signed
@@ -292,11 +306,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             Self::is_signed_function_active_at(function, height),
             "Signed executions are inactive at height {height}"
         );
+        Self::ensure_signed_identities_are_active(body.contains_identity(), height)?;
         // Evaluate the body of the function before the fee debit: a call that its body refuses pays no fee.
         let arguments = self.evaluate_signed_call(body)?;
 
         let description = format!("signed execution of '{program_id}/{function_name}'");
-        self.finalize_intent(&body.header, signed.minimum_base_fee()?, &description, balance_after_fee, || {
+        let minimum_base_fee = signed.minimum_base_fee_at(N::CONSENSUS_VERSION(height)?)?;
+        self.finalize_intent(&body.header, minimum_base_fee, &description, balance_after_fee, || {
             self.finalize_signed_call(process, state, body, function, arguments)
         })
     }

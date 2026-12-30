@@ -315,13 +315,18 @@ impl<N: Network> IntentBody<N> {
         intent_storage_cost::<N>(self.to_bytes_le()?.len(), scheme)
     }
 
-    /// Quotes the exact minimum for the authorization the wallet will attach.
+    /// Quotes the exact minimum at the latest consensus version for the authorization the wallet will attach.
     pub fn minimum_base_fee_for(&self, scheme: BuiltinScheme) -> Result<u64> {
+        self.minimum_base_fee_at(scheme, ConsensusVersion::latest())
+    }
+
+    /// Quotes the exact minimum in a block at `consensus_version` for the authorization the wallet will attach.
+    pub fn minimum_base_fee_at(&self, scheme: BuiltinScheme, consensus_version: ConsensusVersion) -> Result<u64> {
         ensure!(
             matches!(self.signer, Identity::Old(_)) == (scheme == BuiltinScheme::Legacy),
             "Signer and signature scheme disagree"
         );
-        intent_minimum_base_fee::<N>(self.to_bytes_le()?.len(), self.finalize_cost()?, scheme)
+        intent_minimum_base_fee::<N>(self.to_bytes_le()?.len(), self.finalize_cost_at(consensus_version)?, scheme)
     }
 
     pub(super) fn header(&self) -> IntentHeader<N> {
@@ -337,14 +342,31 @@ impl<N: Network> IntentBody<N> {
         }
     }
 
+    /// Returns the compute charge at the latest consensus version.
     pub fn finalize_cost(&self) -> Result<u64> {
+        self.finalize_cost_at(ConsensusVersion::latest())
+    }
+
+    /// Returns the compute charge in a block at `consensus_version`.
+    pub fn finalize_cost_at(&self, consensus_version: ConsensusVersion) -> Result<u64> {
         match &self.action {
-            IntentAction::Call(call) => Ok(call.function()?.compute_charge()),
+            IntentAction::Call(call) => Ok(call.function()?.compute_charge_at(consensus_version)),
             IntentAction::ProtocolVote(vote) => {
                 vote.check_entries()?;
                 Ok(vote.compute_charge())
             }
         }
+    }
+
+    /// Returns `true` if the signer, an input of the call or a voter is a short identity.
+    pub fn contains_identity(&self) -> bool {
+        matches!(self.signer, Identity::New(_))
+            || match &self.action {
+                IntentAction::Call(call) => call.inputs.iter().any(Plaintext::contains_identity),
+                IntentAction::ProtocolVote(vote) => {
+                    vote.entries.iter().any(|(voter, _)| matches!(voter, Identity::New(_)))
+                }
+            }
     }
 
     pub fn total_fee(&self) -> Result<u64> {
