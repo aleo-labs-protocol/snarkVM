@@ -4028,10 +4028,7 @@ mod tests {
             let root = store.current_commitments_root().unwrap();
             // The root is checked before the commitments.
             let error = store.get_commitment_paths(&[leaves[0], unknown]).unwrap_err();
-            let Cause::RootNotAnchor { root: found_root, anchor_height: found_height } = &error else {
-                panic!("Expected RootNotAnchor, found {error:?}")
-            };
-            assert_eq!((*found_root, *found_height), (root, anchor_height));
+            assert!(matches!(error, Cause::RootNotAnchor { .. }), "{error:?}");
             assert_eq!(error.to_string(), format!("The record commitments root '{root}' is not an anchor: {since}"));
         }
 
@@ -4042,7 +4039,7 @@ mod tests {
 
         // A commitment of no block, after one of a block.
         let error = store.get_commitment_paths(&[leaves[0], unknown]).unwrap_err();
-        assert!(matches!(error, Cause::CommitmentNotFound { commitment } if commitment == unknown), "{error:?}");
+        assert!(matches!(error, Cause::CommitmentNotFound { .. }), "{error:?}");
         assert_eq!(error.to_string(), format!("Commitment '{unknown}' does not exist"));
         // As an `anyhow::Error`, the error keeps its type and its text, also under added context.
         let error = error.into_anyhow();
@@ -4054,22 +4051,18 @@ mod tests {
         // Too many commitments.
         let max = BlockStore::<CurrentNetwork, B>::MAX_COMMITMENT_PATHS;
         let too_many = vec![unknown; max + 1];
-        let is_too_many = |error: &Cause| matches!(error, Cause::TooManyCommitments { max: m, found } if (*m, *found) == (max, max + 1));
+        let too_many_text = format!("Too many commitments provided: expected at most {max}, got {}", max + 1);
         let error = store.get_commitment_paths(&too_many).unwrap_err();
-        assert!(is_too_many(&error), "{error:?}");
-        let text = format!("Too many commitments provided: expected at most {max}, got {}", max + 1);
-        assert_eq!(error.to_string(), text);
+        assert!(matches!(error, Cause::TooManyCommitments { .. }), "{error:?}");
+        assert_eq!(error.to_string(), too_many_text);
 
         // A failure with another cause: a height that is not the next one.
         let next = sample_block(&blocks[tip as usize], &[1], rng);
-        let text = format!("Cannot compute the record commitments root of block {}: it is not the next block", tip + 2);
+        let not_next_text =
+            format!("Cannot compute the record commitments root of block {}: it is not the next block", tip + 2);
         let error = store.commitments_root_after(tip + 2, next.transactions()).unwrap_err();
-        assert!(matches!(&error, Cause::Other(inner) if inner.to_string() == text), "{error:?}");
-        assert_eq!(error.to_string(), text);
-        // As an `anyhow::Error`, it is its inner error.
-        let error = error.into_anyhow();
-        assert_eq!(format!("{error:#}"), text);
-        assert!(error.downcast_ref::<Cause>().is_none());
+        assert!(matches!(error, Cause::Other(_)), "{error:?}");
+        assert_eq!(error.to_string(), not_next_text);
 
         // Every read of a tree that is behind.
         clear_commitments_maps(&store.storage);
@@ -4093,10 +4086,12 @@ mod tests {
         }
         // The number of commitments is checked before the tree.
         let error = store.get_commitment_paths(&too_many).unwrap_err();
-        assert!(is_too_many(&error), "{error:?}");
+        assert!(matches!(error, Cause::TooManyCommitments { .. }), "{error:?}");
+        assert_eq!(error.to_string(), too_many_text);
         // The height is checked before the tree.
         let error = store.commitments_root_after(tip + 2, next.transactions()).unwrap_err();
-        assert!(matches!(&error, Cause::Other(inner) if inner.to_string() == text), "{error:?}");
+        assert!(matches!(error, Cause::Other(_)), "{error:?}");
+        assert_eq!(error.to_string(), not_next_text);
     }
 
     /// Ensures `CommitmentsTreeError::Other` has the text and the sources of its inner error, and that

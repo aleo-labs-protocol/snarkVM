@@ -1291,7 +1291,6 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     ) -> Result<InclusionVersion> {
         Self::select_inclusion_version(block_height, consensus_version, transitions, || {
             Query::<N, C::BlockStorage>::upgrade_leaf_index_from_block_store(self.block_store())
-                .map_err(CommitmentsTreeError::into_anyhow)
         })
     }
 
@@ -1304,7 +1303,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         block_height: u32,
         consensus_version: ConsensusVersion,
         transitions: impl IntoIterator<Item = &'a Transition<N>>,
-        upgrade_leaf_index: impl FnOnce() -> Result<u32>,
+        upgrade_leaf_index: impl FnOnce() -> Result<u32, CommitmentsTreeError<N>>,
     ) -> Result<InclusionVersion> {
         if InclusionVersion::is_v2_for_next_block::<N>(block_height)? {
             let spends_credits_record = transitions
@@ -4160,7 +4159,7 @@ function add_one:
         let varuna_version = varuna_version_from_consensus(consensus_version);
         let select = |transitions: Vec<&Transition<CurrentNetwork>>| {
             CurrentVM::select_inclusion_version(height, consensus_version, transitions, || {
-                bail!("the index is unreadable in this test")
+                Err(anyhow!("the index is unreadable in this test").into())
             })
         };
         let verify_fee = |transaction: &Transaction<CurrentNetwork>, id: Field<CurrentNetwork>| {

@@ -1680,6 +1680,13 @@ struct Trees<N: Network> {
     removal_epoch: u64,
 }
 
+impl<N: Network> Trees<N> {
+    /// Returns the record commitments tree. Fails with [`CommitmentsTreeError::Behind`] while the tree is behind.
+    fn ready_commitments(&self) -> Result<&CommitmentsTree<N>, CommitmentsTreeError<N>> {
+        self.commitments.as_ref().ok_or(CommitmentsTreeError::Behind)
+    }
+}
+
 /// The rayon pool of [`in_trees_pool`]. Its threads never take `BlockStore::trees`.
 #[cfg(not(target_family = "wasm"))]
 static TREES_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
@@ -2314,20 +2321,15 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     /// Returns the current root of the record commitments tree, which may not be an anchor yet.
     /// Fails with [`CommitmentsTreeError::Behind`] while the tree is behind.
     pub fn current_commitments_root(&self) -> Result<CommitmentsRoot<N>, CommitmentsTreeError<N>> {
-        match &self.trees.read().commitments {
-            Some(tree) => Ok(CommitmentsRoot::from(*tree.root())),
-            None => Err(CommitmentsTreeError::Behind),
-        }
+        Ok(CommitmentsRoot::from(*self.trees.read().ready_commitments()?.root()))
     }
 
     /// Fails with [`CommitmentsTreeError::Behind`] while the record commitments tree is behind. Its maps then
     /// lack blocks the store holds, so the methods that read them call this first. A tree that is ready stays
     /// ready.
     fn ensure_commitments_ready(&self) -> Result<(), CommitmentsTreeError<N>> {
-        match self.trees.read().commitments.is_some() {
-            true => Ok(()),
-            false => Err(CommitmentsTreeError::Behind),
-        }
+        self.trees.read().ready_commitments()?;
+        Ok(())
     }
 
     /// Returns `true` if `root` is an anchor: the record commitments root after a block at or above the
@@ -2404,9 +2406,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     ) -> Result<(Vec<Option<u64>>, u64), CommitmentsTreeError<N>> {
         let removal_epoch = {
             let trees = self.trees.read();
-            if trees.commitments.is_none() {
-                return Err(CommitmentsTreeError::Behind);
-            }
+            trees.ready_commitments()?;
             trees.removal_epoch
         };
         let leaf_indexes = commitments
@@ -2430,7 +2430,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         removal_epoch: u64,
     ) -> Result<(CommitmentsRoot<N>, Vec<CommitmentsPath<N>>), CommitmentsTreeError<N>> {
         let trees = self.trees.read();
-        let Some(tree) = &trees.commitments else { return Err(CommitmentsTreeError::Behind) };
+        let tree = trees.ready_commitments()?;
         let root = CommitmentsRoot::from(*tree.root());
         // Not `contains_commitments_root`: it takes the read lock again, which can deadlock behind a writer.
         if !self.storage.reverse_commitments_root_map().contains_key_confirmed(&root)? {
@@ -2470,7 +2470,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
                 "Cannot compute the record commitments root of block {height}: it is not the next block"
             )));
         }
-        let Some(tree) = &trees.commitments else { return Err(CommitmentsTreeError::Behind) };
+        let tree = trees.ready_commitments()?;
         let leaves = commitment_leaves(transactions);
         Ok(CommitmentsRoot::from(in_trees_pool(|| tree.append_root(&leaves))?))
     }
