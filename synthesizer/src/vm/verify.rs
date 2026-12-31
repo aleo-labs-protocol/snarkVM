@@ -2629,7 +2629,9 @@ finalize verify:
         let execution_id = execution.to_execution_id()?;
         let Some(default_fee) = transaction.fee_transition() else { bail!("Expected a fee") };
         assert!(default_fee.proof().is_some());
-        let base_fee = *default_fee.base_amount()?;
+        // The fees below are also checked in later versions, so they pay the cost at the latest version.
+        let (base_fee, _) = execution_cost(vm.process(), &execution, ConsensusVersion::latest())?;
+        assert!(base_fee >= *default_fee.base_amount()?);
         let authorization = vm.authorize_fee_public(&private_key, base_fee, 0, execution_id, rng)?;
         let proof_fee = test_helpers::prove_fee_authorization(&vm, authorization.replicate(), rng)?;
         let signature_fee = test_helpers::sign_fee_authorization(&vm, authorization, rng)?;
@@ -4803,6 +4805,8 @@ mod inclusion_v2_tests {
         assert_ne!(vm.block_store().current_commitments_root().unwrap(), older_root);
 
         // Record-free calls can still use a known state root after the first V25 block.
+        let public_transfer =
+            vm.execute(&private_key, ("credits.aleo", "transfer_public"), inputs.iter(), None, 0, None, rng).unwrap();
         let public_transfer = with_roots(&public_transfer, state_root, state_root);
         assert!(vm.contains_transaction_roots(&public_transfer).unwrap());
         vm.check_transaction(&public_transfer, None, rng).unwrap();
