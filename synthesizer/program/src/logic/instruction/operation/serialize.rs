@@ -173,6 +173,13 @@ impl<N: Network, const VARIANT: u8> SerializeInstruction<N, VARIANT> {
     pub fn contains_external_struct(&self) -> bool {
         self.operand_type.contains_external_struct()
     }
+
+    /// Returns `true` if the instruction contains an array type with a size that exceeds the given maximum.
+    #[inline]
+    pub fn exceeds_max_array_size(&self, max_array_size: u32) -> bool {
+        self.operand_type.exceeds_max_array_size(max_array_size)
+            || self.destination_type.exceeds_max_array_size(max_array_size)
+    }
 }
 
 /// Evaluate a `serialize` operation.

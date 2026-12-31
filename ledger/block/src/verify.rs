@@ -27,6 +27,12 @@ use rayon::prelude::*;
 impl<N: Network> Block<N> {
     /// Ensures the block is well-formed and consistent with the previous block.
     ///
+    /// # Arguments
+    /// - `current_state_root` is the state root before this block.
+    /// - `expected_commitments_root` is the root of the record commitments tree after the transactions of this block,
+    ///   or `None` if the header must not have one. The caller computes it without the header: a caller that passes
+    ///   the header's own root compares the header with itself.
+    ///
     /// # Returns
     /// - On success, the sets of transaction and solution IDs that existed in this subDAG but were already included in the previous block.
     /// - On failure, the error that caused verification to fail, e.g., invalid block hash, invalid block authority, or invalid transmissions.
@@ -34,6 +40,7 @@ impl<N: Network> Block<N> {
         &self,
         previous_block: &Block<N>,
         current_state_root: N::StateRoot,
+        expected_commitments_root: Option<CommitmentsRoot<N>>,
         previous_committee_lookback: &Committee<N>,
         current_committee_lookback: &Committee<N>,
         current_puzzle: &Puzzle<N>,
@@ -97,6 +104,7 @@ impl<N: Network> Block<N> {
             expected_ratifications_root,
             expected_solutions_root,
             expected_subdag_root,
+            expected_commitments_root,
             expected_round,
             expected_height,
             expected_cumulative_weight,
@@ -326,6 +334,16 @@ impl<N: Network> Block<N> {
     ) -> Result<(u128, u128, u64, u64, u64, i64, u64, u64)> {
         let height = self.height();
         let timestamp = self.timestamp();
+        let consensus_version = N::CONSENSUS_VERSION(height)?;
+
+        // From V25, the prover puzzle is retired, so the block must not accept any solutions.
+        if consensus_version >= ConsensusVersion::V25 {
+            ensure!(
+                self.solutions.is_none(),
+                "Block {height} contains solutions, but the prover puzzle is retired from {}",
+                ConsensusVersion::V25
+            );
+        }
 
         // Ensure the number of solutions is within the allowed range.
         // This check is redundant if the block has been created via `Block::from()`.
@@ -387,7 +405,7 @@ impl<N: Network> Block<N> {
             expected_last_coinbase_target,
             expected_last_coinbase_timestamp,
         ) = to_next_targets::<N>(
-            N::CONSENSUS_VERSION(height)?,
+            consensus_version,
             previous_block.cumulative_proof_target(),
             combined_proof_target,
             previous_block.coinbase_target(),

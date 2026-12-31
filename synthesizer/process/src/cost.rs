@@ -25,8 +25,17 @@ use console::{
 };
 use indexmap::IndexMap;
 use snarkvm_algorithms::snark::varuna::VarunaVersion;
-use snarkvm_ledger_block::{Deployment, Execution, Transaction};
-use snarkvm_synthesizer_program::{CallDynamic, CastType, Command, GetRecordDynamic, Instruction, Operand};
+use snarkvm_ledger_block::{BuiltinAction, Deployment, Execution, InclusionRoot, SignedFunction, Transaction};
+use snarkvm_synthesizer_program::{
+    CallDynamic,
+    CastType,
+    Command,
+    GetRecordDynamic,
+    Instruction,
+    Operand,
+    SignatureVerify,
+    SignatureVerifyVariant,
+};
 use snarkvm_synthesizer_snark::proof_size;
 
 pub type MinimumCost = u64;
@@ -98,7 +107,7 @@ pub fn execution_cost_for_authorization<N: Network>(
     // Reconstruct an Execution from the Authorization. Note that the StateRoot
     // does not affect the fee (it has constant size).
     let reconstructed_execution =
-        Execution::from(authorization.transitions().values().cloned(), N::StateRoot::default(), None)?;
+        Execution::from(authorization.transitions().values().cloned(), InclusionRoot::default(), None)?;
 
     // Compute the size of the proof that will result from proving the
     // Authorization. The first step is to compute the Varuna batch sizes. The
@@ -232,8 +241,39 @@ pub fn transaction_compute_spend_in_microcredits<N: Network>(
             let (_, cost_details) = execution_cost(process, execution, consensus_version)?;
             Ok(execute_compute_cost_in_microcredits(cost_details, consensus_version))
         }
+        Transaction::Builtin(_, signed) => Ok(builtin_compute_spend_in_microcredits(&signed.body.action)),
+        Transaction::SignedExecution(_, signed) => {
+            Ok(signed_execution_compute_spend_in_microcredits(signed.body.call.function()?))
+        }
         Transaction::Fee(id, _) => bail!("Fee transaction '{id}' does not have deployment or execution spend"),
     }
+}
+
+/// Returns the compute spend for a signed execution of `function` in microcredits.
+/// Like the compute spend of an execution, this limits the single-threaded compute of a transaction, a batch
+/// and a block. This does NOT represent the fee of a signed execution, which is
+/// `SignedExecutionBody::minimum_base_fee`. The spend is `SignedFunction::compute_charge`, the part of that fee
+/// that pays for it.
+///
+/// A signed execution runs the finalize scope of the function that it calls. The charge is the finalize cost
+/// of that scope, so the spend equals the compute spend of an execution of one transition of that function.
+pub fn signed_execution_compute_spend_in_microcredits(function: SignedFunction) -> u64 {
+    function.compute_charge()
+}
+
+/// Returns the compute spend for a built-in transaction of `action` in microcredits.
+/// Like the compute spend of an execution, this limits the single-threaded compute of a transaction, a batch
+/// and a block. This does NOT represent the fee of a built-in transaction, which is `BuiltinBody::minimum_base_fee`.
+/// The spend is `BuiltinAction::compute_charge`, the part of that fee that pays for it.
+///
+/// A `protocol_vote` action has no finalize scope. Its charge is the cost that `cost_per_command` assigns to the
+/// commands of an equivalent scope, divided by `N::ARC_0005_COMPUTE_DISCOUNT` like an execution's: each entry is
+/// priced as one signature verification and the reads of its `credits.aleo/committee` and `delegated` values, and
+/// the fixed part is the reads of the nonce and the window of the control, and the writes of both. The signature
+/// verification is priced for the message of a proof switch vote, which has no fewer fields than that of a
+/// deployment freeze vote.
+pub fn builtin_compute_spend_in_microcredits<N: Network>(action: &BuiltinAction<N>) -> u64 {
+    action.compute_charge()
 }
 
 /// Returns the minimum cost in microcredits to publish the given deployment (V5).
@@ -720,6 +760,13 @@ const HASH_PSD_PER_BYTE_COST: u64 = 75;
 
 const ECDSA_VERIFY_BASE_COST: u64 = 60_000;
 const ECDSA_VERIFY_ETH_BASE_COST: u64 = 75_000;
+// `ECDSA_VERIFY_BASE_COST` scaled by the finalize time of `ecdsa.verify.p521.sha512` over that of
+// `ecdsa.verify.digest` (9.00 on an AWS c7i.4xlarge).
+const ECDSA_VERIFY_P521_SHA512_BASE_COST: u64 = 540_000;
+
+// `ECDSA_VERIFY_BASE_COST` scaled by the finalize time of `mldsa65.verify` with a 32-byte message over that of
+// `ecdsa.verify.digest` (1.89 on an AWS c7i.4xlarge), rounded up to a multiple of 5,000.
+const MLDSA65_VERIFY_BASE_COST: u64 = 115_000;
 
 const SNARK_VERIFY_BASE_COST: u64 = 100_000;
 const SNARK_VERIFY_PER_BYTE_COST: u64 = 50;
@@ -803,6 +850,31 @@ fn cost_in_size<'a, N: Network>(
     Ok(base_cost.saturating_add(byte_multiplier.saturating_mul(size_of_operands)))
 }
 
+/// Returns the cost of a `SignatureVerify` instruction: the variant's base cost, plus a per-byte cost on the bytes
+/// of the raw bits of the message and the context, which are what the instruction hashes. The signature and the
+/// public key have fixed sizes, so they are covered by the base cost.
+fn signature_verify_cost<N: Network, const VARIANT: u8>(
+    stack: &Stack<N>,
+    finalize_types: &FinalizeTypes<N>,
+    verify: &SignatureVerify<N, VARIANT>,
+) -> Result<u64> {
+    let base_cost = match SignatureVerifyVariant::new(VARIANT) {
+        SignatureVerifyVariant::P521Sha512 => ECDSA_VERIFY_P521_SHA512_BASE_COST,
+        SignatureVerifyVariant::MLDSA65 | SignatureVerifyVariant::MLDSA65Ctx => MLDSA65_VERIFY_BASE_COST,
+    };
+    let hashed = verify.operands().get(2..).ok_or_else(|| anyhow!("Instruction '{verify}' is missing its message"))?;
+    // Type checking ensures that the raw bits of the message and of the context are whole bytes.
+    let hashed_bits = hashed.iter().try_fold(0usize, |total, operand| {
+        let FinalizeType::Plaintext(plaintext_type) = finalize_types.get_type_from_operand(stack, operand)? else {
+            bail!("Instruction '{verify}' expects plaintext operands");
+        };
+        let size_in_bits = SignatureVerify::<N, VARIANT>::message_size_in_bits(stack, &plaintext_type)?;
+        total.checked_add(size_in_bits).ok_or_else(|| anyhow!("The size of '{verify}' overflowed"))
+    })?;
+    let hashed_bytes = u64::try_from(hashed_bits / 8)?;
+    Ok(base_cost.saturating_add(HASH_PER_BYTE_COST.saturating_mul(hashed_bytes)))
+}
+
 /// Returns the the cost of a command in a finalize scope.
 ///
 /// It is public for other snarkVM crates, but it is not part of the API, and semver does not cover it.
@@ -832,16 +904,7 @@ pub fn cost_per_command<N: Network>(
         let FinalizeType::Plaintext(plaintext_type) = finalize_types.get_type_from_operand(stack, input)? else {
             bail!("Expected a plaintext hash input");
         };
-        let encoded_bits = plaintext_type.size_in_bits_with_context(
-            &StackRef::Internal(stack),
-            &|context| *context.program_id(),
-            &|context, name| context.program().get_struct(name).cloned(),
-            &|context, locator| {
-                let external = context.get_external_stack(locator.program_id())?;
-                let definition = external.program().get_struct(locator.resource())?.clone();
-                Ok((StackRef::External(external), definition))
-            },
-        )?;
+        let encoded_bits = stack.plaintext_type_size_in_bits(&plaintext_type, &mut HashMap::new())?;
         let encoded_bytes = u64::try_from(encoded_bits.div_ceil(8))?;
         let input_cost =
             encoded_bytes.checked_mul(byte_multiplier).ok_or_else(|| anyhow!("Hash input cost overflowed"))?;
@@ -1026,6 +1089,9 @@ pub fn cost_per_command<N: Network>(
         Command::Instruction(Instruction::ECDSAVerifySha3_512Eth(ecdsa)) => {
             cost_in_size(stack, finalize_types, ecdsa.operands(), HASH_PER_BYTE_COST, ECDSA_VERIFY_ETH_BASE_COST)
         }
+        Command::Instruction(Instruction::ECDSAVerifyP521Sha512(verify)) => {
+            signature_verify_cost(stack, finalize_types, verify)
+        }
         Command::Instruction(Instruction::GetRecordDynamic(_)) => {
             bail!("'{}' is not supported in finalize", GetRecordDynamic::<N>::opcode())
         }
@@ -1171,6 +1237,12 @@ pub fn cost_per_command<N: Network>(
         Command::Instruction(Instruction::IsNeq(_)) => Ok(500),
         Command::Instruction(Instruction::LessThan(_)) => Ok(500),
         Command::Instruction(Instruction::LessThanOrEqual(_)) => Ok(500),
+        Command::Instruction(Instruction::MLDSA65Verify(verify)) => {
+            signature_verify_cost(stack, finalize_types, verify)
+        }
+        Command::Instruction(Instruction::MLDSA65VerifyCtx(verify)) => {
+            signature_verify_cost(stack, finalize_types, verify)
+        }
         Command::Instruction(Instruction::Modulo(_)) => Ok(500),
         Command::Instruction(Instruction::Mul(mul)) => {
             // Ensure `mul` has exactly two operands.
@@ -1541,8 +1613,18 @@ mod tests {
     use circuit::{Aleo, AleoTestnetV0, AleoV0};
 
     use console::{
+        account::PrivateKey,
         network::{ConsensusVersion, MainnetV0, TestnetV0, prelude::consensus_config_value_by_version},
-        types::Address,
+        types::{Address, Field},
+    };
+    use snarkvm_ledger_block::{
+        MAX_PROTOCOL_VOTE_ENTRIES,
+        ProofSwitchVote,
+        ProofSystem,
+        ProtocolVote,
+        SIGNED_EXECUTION_CONSENSUS_VERSION,
+        SignedCall,
+        Transition,
     };
     use snarkvm_synthesizer_program::Program;
     use snarkvm_synthesizer_snark::VerifyingKey;
@@ -1711,9 +1793,247 @@ finalize price:
     }
 
     #[test]
+    fn test_signature_verify_cost() -> Result<()> {
+        // Each case is an (opcode, signature type, public key type, context operand, context size, base cost).
+        for (opcode, signature_type, public_key_type, context, context_bytes, base_cost) in [
+            ("ecdsa.verify.p521.sha512", "[u8; 132u32]", "[u8; 67u32]", "", 0, ECDSA_VERIFY_P521_SHA512_BASE_COST),
+            ("mldsa65.verify", "[u8; 3309u32]", "[u8; 1952u32]", "", 0, MLDSA65_VERIFY_BASE_COST),
+            ("mldsa65.verify.ctx", "[u8; 3309u32]", "[u8; 1952u32]", " r2", 6, MLDSA65_VERIFY_BASE_COST),
+        ] {
+            // `outer` holds a struct that only the imported program declares.
+            let shapes = Program::<MainnetV0>::from_str(
+                r"
+program shapes.aleo;
+
+struct inner:
+    byte as u8;
+
+struct outer:
+    item as inner;
+
+function identity:
+    input r0 as outer.public;
+    output r0 as outer.public;
+",
+            )?;
+            let program = Program::<MainnetV0>::from_str(&format!(
+                r"
+import shapes.aleo;
+program verify.aleo;
+
+function verify:
+    input r0 as {signature_type}.public;
+    input r1 as {public_key_type}.public;
+    input r2 as [u8; 6u32].public;
+    input r3 as [[u16; 2u32]; 2u32].public;
+    input r4 as [boolean; 8u32].public;
+    input r5 as shapes.aleo/outer.public;
+    async verify r0 r1 r2 r3 r4 r5 into r6;
+    output r6 as verify.aleo/verify.future;
+
+finalize verify:
+    input r0 as {signature_type}.public;
+    input r1 as {public_key_type}.public;
+    input r2 as [u8; 6u32].public;
+    input r3 as [[u16; 2u32]; 2u32].public;
+    input r4 as [boolean; 8u32].public;
+    input r5 as shapes.aleo/outer.public;
+    {opcode} r0 r1 r2{context} into r6;
+    {opcode} r0 r1 r3{context} into r7;
+    {opcode} r0 r1 r4{context} into r8;
+    {opcode} r0 r1 r5{context} into r9;
+"
+            ))?;
+            let process = Process::<MainnetV0>::load()?;
+            process.lock().add_program(&shapes)?;
+            let stack = Stack::new(&process, &program)?;
+            let function_name = Identifier::from_str("verify")?;
+            let finalize = stack.get_function_ref(&function_name)?.finalize_logic().unwrap();
+            let finalize_types = stack.get_finalize_types(&function_name)?;
+            // Only the message and the context are priced, by the bytes of their raw bits.
+            for (command, message_bytes) in finalize.commands().iter().zip_eq([6, 8, 1, 1]) {
+                let cost = cost_per_command(
+                    &stack,
+                    &finalize_types,
+                    command,
+                    ConsensusFeeVersion::V3,
+                    Some(ConsensusVersion::V25),
+                )?;
+                assert_eq!(cost, base_cost + HASH_PER_BYTE_COST * (message_bytes + context_bytes), "{command}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_storage_cost_bounds_for_all_networks() {
         test_storage_cost_bounds::<MainnetV0>();
         test_storage_cost_bounds::<TestnetV0>();
+    }
+
+    /// Returns one signed call of each function, with random inputs.
+    fn sample_signed_calls(rng: &mut TestRng) -> Vec<SignedCall<MainnetV0>> {
+        use snarkvm_ledger_test_helpers::*;
+        let amount = rng.random_range(1_000_000..u64::MAX);
+        vec![
+            sample_bond_validator_call(Address::rand(rng), amount, 5),
+            sample_bond_public_call(Address::rand(rng), Address::rand(rng), amount),
+            sample_unbond_public_call(Address::rand(rng), rng.random()),
+            sample_claim_unbond_public_call(Address::rand(rng)),
+            sample_set_validator_state_call(rng.random()),
+            sample_transfer_public_call(Address::rand(rng), rng.random()),
+        ]
+    }
+
+    /// Returns every consensus version from the signed execution version to the latest.
+    fn signed_execution_consensus_versions() -> Vec<ConsensusVersion> {
+        (SIGNED_EXECUTION_CONSENSUS_VERSION as u16..=ConsensusVersion::latest() as u16)
+            .map(|version| ConsensusVersion::from_bytes_le(&version.to_le_bytes()).unwrap())
+            .collect()
+    }
+
+    /// Returns the finalize cost that an execution of one transition of `credits.aleo/{function_name}` pays in
+    /// its base fee at `consensus_version`.
+    fn credits_execution_finalize_cost(
+        process: &Process<MainnetV0>,
+        function_name: &str,
+        consensus_version: ConsensusVersion,
+        rng: &mut TestRng,
+    ) -> u64 {
+        let function_name = Identifier::from_str(function_name).unwrap();
+        let transition = Transition::new(
+            ProgramID::credits(),
+            function_name,
+            vec![],
+            vec![],
+            rng.random(),
+            rng.random(),
+            rng.random(),
+        )
+        .unwrap();
+        let execution =
+            Execution::from([transition].into_iter(), InclusionRoot::State(Field::<MainnetV0>::rand(rng).into()), None)
+                .unwrap();
+        let (_, (_, finalize_cost)) = execution_cost(process, &execution, consensus_version).unwrap();
+        finalize_cost
+    }
+
+    /// Returns the cost that `cost_per_command` assigns to the commands of a finalize scope that does what a
+    /// protocol vote with `entries` entries does, divided by `ARC_0005_COMPUTE_DISCOUNT` like an execution's:
+    ///
+    /// ```text
+    /// cost      = (fixed + entries * per_entry) / ARC_0005_COMPUTE_DISCOUNT
+    /// per_entry = sign.verify + 2 * get(address)
+    /// fixed     = 2 * get(u8) + set(u8, 2 * u32) + set(u8, u64)
+    ///
+    /// sign.verify = HASH_PSD_BASE_COST + HASH_PSD_PER_BYTE_COST * (message + signature + address)
+    /// get(key)    = MAPPING_BASE_COST_V2 + MAPPING_PER_BYTE_COST * key
+    /// set(key, v) = SET_BASE_COST + SET_PER_BYTE_COST * (key + v)
+    /// ```
+    ///
+    /// The operands are sizes in bytes, and `message` is the size of the fields that the entries sign.
+    fn protocol_vote_cost_from_commands(entries: u64) -> u64 {
+        let size = |literal_type: LiteralType| literal_type.size_in_bytes::<MainnetV0>() as u64;
+        let (address, key) = (size(LiteralType::Address), size(LiteralType::U8));
+        let get = |key: u64| MAPPING_BASE_COST_V2 + MAPPING_PER_BYTE_COST * key;
+        let set = |bytes: u64| SET_BASE_COST + SET_PER_BYTE_COST * bytes;
+
+        let message = ProofSwitchVote::NUM_FIELDS as u64 * size(LiteralType::Field);
+        let sign_verify =
+            HASH_PSD_BASE_COST + HASH_PSD_PER_BYTE_COST * (message + size(LiteralType::Signature) + address);
+        let per_entry = sign_verify + 2 * get(address);
+
+        let fixed = 2 * get(key) + set(key + 2 * size(LiteralType::U32)) + set(key + size(LiteralType::U64));
+        (fixed + per_entry * entries) / MainnetV0::ARC_0005_COMPUTE_DISCOUNT
+    }
+
+    /// Returns a protocol vote with `entries` copies of one entry.
+    fn sample_protocol_vote(entries: usize, rng: &mut TestRng) -> BuiltinAction<MainnetV0> {
+        let key = PrivateKey::<MainnetV0>::new(rng).unwrap();
+        let entry = (Address::try_from(&key).unwrap(), key.sign(&[Field::one()], rng).unwrap());
+        let vote = ProofSwitchVote {
+            network_id: MainnetV0::ID,
+            system: ProofSystem::Varuna,
+            action: ProofSwitchVote::ACTION_DISABLE,
+            nonce: 0,
+            expires: 10,
+        };
+        BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(vote, vec![entry; entries]).unwrap()))
+    }
+
+    /// The minimum base fee of a signed execution is `1_000` microcredits, plus the execution storage cost of
+    /// its wire size, plus what an execution of one transition of the function pays for its finalize scope. That
+    /// last part is the compute spend of the signed execution, at every consensus version from the signed
+    /// execution version.
+    #[test]
+    fn test_signed_execution_minimum_base_fee_matches_execution_cost() {
+        let rng = &mut TestRng::default();
+        let process = Process::<MainnetV0>::load().unwrap();
+        let genesis = Field::<MainnetV0>::rand(rng).into();
+        let state_root = Field::<MainnetV0>::rand(rng).into();
+        let calls = sample_signed_calls(rng);
+        assert_eq!(calls.iter().map(|call| call.function().unwrap()).collect::<Vec<_>>(), SignedFunction::ALL);
+        for call in calls {
+            let transaction =
+                snarkvm_ledger_test_helpers::sample_signed_execution_transaction_of(genesis, state_root, call, rng);
+            let size = u64::try_from(transaction.to_bytes_le().unwrap().len()).unwrap();
+            let body = &transaction.signed_execution().unwrap().body;
+            let function = body.call.function().unwrap();
+            let function_name = function.name();
+            assert_eq!(body.call.function_name.to_string(), function_name);
+            for consensus_version in signed_execution_consensus_versions() {
+                let finalize_cost = credits_execution_finalize_cost(&process, function_name, consensus_version, rng);
+                assert_eq!(function.compute_charge(), finalize_cost, "{function_name} at {consensus_version}");
+                let spend = signed_execution_compute_spend_in_microcredits(function);
+                assert_eq!(spend, finalize_cost, "{function_name} at {consensus_version}");
+                assert_eq!(
+                    body.minimum_base_fee().unwrap(),
+                    1_000 + execution_storage_cost::<MainnetV0>(size) + spend,
+                    "{function_name} at {consensus_version}"
+                );
+            }
+        }
+    }
+
+    /// The minimum base fee of a built-in transaction is `1_000` microcredits, plus the execution storage cost of
+    /// its wire size, plus its compute spend, on both sides of the storage penalty threshold.
+    #[test]
+    fn test_builtin_minimum_base_fee_is_the_storage_cost_and_the_compute_spend() {
+        let rng = &mut TestRng::default();
+        let genesis = Field::<MainnetV0>::rand(rng).into();
+        let state_root = Field::<MainnetV0>::rand(rng).into();
+        let mut sizes = Vec::with_capacity(3);
+        for entries in [0, 1, MAX_PROTOCOL_VOTE_ENTRIES] {
+            let action = sample_protocol_vote(entries, rng);
+            let transaction =
+                snarkvm_ledger_test_helpers::sample_builtin_transaction_of(genesis, state_root, action, rng);
+            let size = u64::try_from(transaction.to_bytes_le().unwrap().len()).unwrap();
+            let body = &transaction.builtin().unwrap().body;
+            let spend = builtin_compute_spend_in_microcredits(&body.action);
+            assert_eq!(spend, body.action.compute_charge(), "{entries} entries");
+            assert_eq!(spend, protocol_vote_cost_from_commands(entries as u64), "{entries} entries");
+            assert_eq!(
+                body.minimum_base_fee().unwrap(),
+                1_000 + execution_storage_cost::<MainnetV0>(size) + spend,
+                "{entries} entries"
+            );
+            sizes.push(size);
+        }
+        // The largest vote is past the threshold, so the quadratic branch is covered.
+        assert!(sizes.iter().any(|size| *size > MainnetV0::EXECUTION_STORAGE_PENALTY_THRESHOLD));
+    }
+
+    /// The compute charge of a protocol vote, which is its compute spend, is the cost of the commands of an
+    /// equivalent finalize scope, for every number of entries.
+    #[test]
+    fn test_protocol_vote_compute_charge_matches_the_cost_of_its_commands() {
+        let rng = &mut TestRng::default();
+        for entries in 0..=MAX_PROTOCOL_VOTE_ENTRIES {
+            let action = sample_protocol_vote(entries, rng);
+            let cost = protocol_vote_cost_from_commands(entries as u64);
+            assert_eq!(action.compute_charge(), cost, "{entries} entries");
+            assert_eq!(builtin_compute_spend_in_microcredits(&action), cost, "{entries} entries");
+        }
     }
 
     #[test]

@@ -22,5 +22,6 @@ pub use snarkvm_console_algorithms as algorithms;
 #[doc(no_inline)]
 pub use snarkvm_console_types::prelude::*;
 
+pub mod blake2b_merkle_tree;
 pub mod kary_merkle_tree;
 pub mod merkle_tree;

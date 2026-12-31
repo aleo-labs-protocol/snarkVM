@@ -134,6 +134,12 @@ pub mod test_helpers {
         Rejected::new_execution(execution)
     }
 
+    /// Samples a rejected execution that holds a record commitments root.
+    pub(crate) fn sample_rejected_execution_with_commitments_root(rng: &mut TestRng) -> Rejected<CurrentNetwork> {
+        let execution = crate::transaction::test_helpers::sample_execution(rng, 0);
+        Rejected::new_execution(crate::transaction::test_helpers::execution_with_commitments_root(&execution))
+    }
+
     /// Sample a list of randomly rejected transactions.
     pub(crate) fn sample_rejected_transactions() -> Vec<Rejected<CurrentNetwork>> {
         let rng = &mut TestRng::default();
@@ -162,6 +168,8 @@ pub mod test_helpers {
 
         // Sample the execution.
         txs.push(sample_rejected_execution(rng));
+        // Sample the execution with a record commitments root.
+        txs.push(sample_rejected_execution_with_commitments_root(rng));
 
         txs
     }

@@ -1,6 +1,6 @@
 [package]
 name = "snarkvm-synthesizer-snark"
-version = "5.1.0"
+version = "5.2.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "SNARK wrappers for a decentralized virtual machine"
 homepage = "https://aleo.org"
@@ -43,9 +43,6 @@ workspace = true
 [dependencies.snarkvm-utilities]
 workspace = true
 
-[dependencies.bincode]
-workspace = true
-
 [dependencies.serde_json]
 workspace = true
 features = [ "preserve_order" ]
@@ -54,3 +51,6 @@ features = [ "preserve_order" ]
 workspace = true
 default-features = false
 features = [ "types", "test-helpers" ]
+
+[dev-dependencies.bincode]
+workspace = true

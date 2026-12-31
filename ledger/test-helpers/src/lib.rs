@@ -29,18 +29,28 @@ extern crate snarkvm_console as console;
 use console::{
     account::{Address, PrivateKey},
     prelude::*,
-    program::{Ciphertext, Literal, Plaintext, ProgramOwner, Record, Value},
-    types::Field,
+    program::{Ciphertext, Identifier, Literal, Plaintext, ProgramID, ProgramOwner, Record, Value},
+    types::{Boolean, Field, U8, U64},
 };
 use snarkvm_algorithms::snark::varuna::VarunaVersion;
 use snarkvm_ledger_block::{
     Block,
+    BuiltinAction,
+    BuiltinBody,
     Deployment,
     Execution,
     Fee,
+    InclusionRoot,
     Input,
     Output,
+    ProofSwitchVote,
+    ProofSystem,
+    ProtocolVote,
     Rejected,
+    SignedBuiltin,
+    SignedCall,
+    SignedExecution,
+    SignedExecutionBody,
     Transaction,
     Transactions,
     Transition,
@@ -364,6 +374,23 @@ pub fn sample_execution(rng: &mut TestRng, index: usize) -> Execution<CurrentNet
     }
 }
 
+/// Returns `root` as a root of the other kind, with the same field element.
+#[inline]
+pub fn flip_root_kind(root: InclusionRoot<CurrentNetwork>) -> InclusionRoot<CurrentNetwork> {
+    match root {
+        InclusionRoot::State(root) => InclusionRoot::Commitments((*root).into()),
+        InclusionRoot::Commitments(root) => InclusionRoot::State((*root).into()),
+    }
+}
+
+/// Returns `execution` with its root as a root of the other kind with the same field element, and the original
+/// proof.
+#[inline]
+pub fn execution_with_flipped_root_kind(execution: &Execution<CurrentNetwork>) -> Execution<CurrentNetwork> {
+    let root = flip_root_kind(execution.inclusion_root());
+    Execution::from(execution.transitions().cloned(), root, execution.proof().cloned()).unwrap()
+}
+
 /// Samples a rejected execution.
 #[inline]
 pub fn sample_rejected_execution(rng: &mut TestRng) -> Rejected<CurrentNetwork> {
@@ -375,6 +402,13 @@ pub fn sample_rejected_execution(rng: &mut TestRng) -> Rejected<CurrentNetwork> 
 }
 
 /********************************************** Fee ***********************************************/
+
+/// Returns `fee` with its root as a root of the other kind with the same field element, and the original proof or
+/// signature.
+#[inline]
+pub fn fee_with_flipped_root_kind(fee: &Fee<CurrentNetwork>) -> Fee<CurrentNetwork> {
+    Fee::from_unchecked(fee.transition().clone(), flip_root_kind(fee.inclusion_root()), fee.authorization().clone())
+}
 
 /// Returns a private fee for a fixed ID.
 ///
@@ -461,6 +495,54 @@ pub fn sample_fee_public_hardcoded(_rng: &mut TestRng) -> Fee<CurrentNetwork> {
 /// Samples a random public fee.
 #[inline]
 pub fn sample_fee_public(deployment_or_execution_id: Field<CurrentNetwork>, rng: &mut TestRng) -> Fee<CurrentNetwork> {
+    sample_fee_public_pair(deployment_or_execution_id, rng).0
+}
+
+/// Returns a public fee authorized by a signature for a fixed ID.
+///
+/// Every call returns the same fee. It does not depend on `_rng`, and `_rng` is not advanced.
+#[inline]
+pub fn sample_fee_public_signature_hardcoded(_rng: &mut TestRng) -> Fee<CurrentNetwork> {
+    static INSTANCE: OnceLock<Fee<CurrentNetwork>> = OnceLock::new();
+    INSTANCE
+        .get_or_init(|| {
+            sample_fixture("fee-public-signature", &genesis_fixture_key(), |rng| {
+                // Sample a deployment or execution ID.
+                let deployment_or_execution_id = Field::rand(rng);
+                // Sample a fee.
+                sample_fee_public_signature(deployment_or_execution_id, rng)
+            })
+        })
+        .clone()
+}
+
+/// Samples a random public fee authorized by a signature.
+#[inline]
+pub fn sample_fee_public_signature(
+    deployment_or_execution_id: Field<CurrentNetwork>,
+    rng: &mut TestRng,
+) -> Fee<CurrentNetwork> {
+    sample_fee_public_kinds(deployment_or_execution_id, false, rng).1
+}
+
+/// Samples a public fee authorized by a proof and the same fee authorized by a signature, over one transition.
+#[inline]
+pub fn sample_fee_public_pair(
+    deployment_or_execution_id: Field<CurrentNetwork>,
+    rng: &mut TestRng,
+) -> (Fee<CurrentNetwork>, Fee<CurrentNetwork>) {
+    let (proof_fee, signature_fee) = sample_fee_public_kinds(deployment_or_execution_id, true, rng);
+    // The proof fee is present, because the call asks for it.
+    (proof_fee.unwrap(), signature_fee)
+}
+
+/// Samples a public fee authorized by a signature. If `with_proof` is set, also returns the same fee authorized by
+/// a proof, over the same transition.
+fn sample_fee_public_kinds(
+    deployment_or_execution_id: Field<CurrentNetwork>,
+    with_proof: bool,
+    rng: &mut TestRng,
+) -> (Option<Fee<CurrentNetwork>>, Fee<CurrentNetwork>) {
     // Sample the genesis block, transaction, and private key.
     let (block, _, private_key) = crate::sample_genesis_block_and_components(rng);
     // Sample a base fee in microcredits.
@@ -480,6 +562,8 @@ pub fn sample_fee_public(deployment_or_execution_id: Field<CurrentNetwork>, rng:
             rng,
         )
         .unwrap();
+    // Retrieve the signed request.
+    let request = authorization.peek_next().unwrap();
     // Construct the fee trace.
     let (_, mut trace) = process.execute::<CurrentAleo, _>(authorization, rng).unwrap();
 
@@ -491,12 +575,15 @@ pub fn sample_fee_public(deployment_or_execution_id: Field<CurrentNetwork>, rng:
 
     // Prepare the assignments.
     trace.prepare(&Query::from(block_store)).unwrap();
-    // Compute the proof and construct the fee.
-    let fee = trace.prove_fee::<CurrentAleo, _>(VarunaVersion::V1, rng).unwrap();
+    // Compute the proof and construct the fee, if requested.
+    let proof_fee = with_proof.then(|| trace.prove_fee::<CurrentAleo, _>(VarunaVersion::V1, rng).unwrap());
+    // Sign the fee.
+    let signature_fee = trace.sign_fee(&request).unwrap();
 
-    // Convert the fee.
+    // Convert the fees.
     // Note: This is a testing-only hack to adhere to Rust's dependency cycle rules.
-    Fee::from_str(&fee.to_string()).unwrap()
+    let proof_fee = proof_fee.map(|fee| Fee::from_str(&fee.to_string()).unwrap());
+    (proof_fee, Fee::from_str(&signature_fee.to_string()).unwrap())
 }
 
 /******************************************** Program *********************************************/
@@ -634,6 +721,31 @@ fn build_deployment_transaction(
     Transaction::from_deployment(owner, deployment, fee).unwrap()
 }
 
+/// Returns `transaction` with the root of its execution, of its fee, or of both as a root of the other kind with the
+/// same field element, and the original proofs.
+#[inline]
+pub fn execution_transaction_with_flipped_root_kind(
+    transaction: &Transaction<CurrentNetwork>,
+    in_execution: bool,
+    in_fee: bool,
+) -> Transaction<CurrentNetwork> {
+    let Transaction::Execute(_, _, execution, Some(fee)) = transaction else {
+        panic!("Expected an execution with a fee")
+    };
+    let execution = match in_execution {
+        true => crate::execution_with_flipped_root_kind(execution),
+        false => (**execution).clone(),
+    };
+    let fee = match in_fee {
+        true => crate::fee_with_flipped_root_kind(fee),
+        false => fee.clone(),
+    };
+    let flipped = Transaction::from_execution(execution, Some(fee)).unwrap();
+    // The ID of a transaction does not cover its roots.
+    assert_eq!(flipped.id(), transaction.id());
+    flipped
+}
+
 /// Returns an execution transaction with a private or public fee.
 ///
 /// The n-th call on a thread for an index and a fee kind returns the n-th such transaction,
@@ -736,6 +848,154 @@ pub fn sample_fee_public_transaction(rng: &mut TestRng) -> Transaction<CurrentNe
     let fee = crate::sample_fee_public_hardcoded(rng);
     // Construct a fee transaction.
     Transaction::from_fee(fee).unwrap()
+}
+
+/// Returns the fee transaction of `sample_fee_public_signature_hardcoded`.
+#[inline]
+pub fn sample_fee_public_signature_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
+    // Sample a public fee authorized by a signature.
+    let fee = crate::sample_fee_public_signature_hardcoded(rng);
+    // Construct a fee transaction.
+    Transaction::from_fee(fee).unwrap()
+}
+
+/// Returns a signed call of `credits.aleo/{function_name}` at edition `0`, the edition of `credits.aleo`, with
+/// the given inputs.
+#[inline]
+pub fn sample_credits_call(function_name: &str, inputs: Vec<Literal<CurrentNetwork>>) -> SignedCall<CurrentNetwork> {
+    let function_name = Identifier::from_str(function_name).unwrap();
+    let inputs = inputs.into_iter().map(Plaintext::from).collect();
+    SignedCall::new(ProgramID::credits(), 0, function_name, inputs).unwrap()
+}
+
+/// Returns a signed call of `credits.aleo/bond_validator`.
+#[inline]
+pub fn sample_bond_validator_call(
+    withdrawal: Address<CurrentNetwork>,
+    amount: u64,
+    commission: u8,
+) -> SignedCall<CurrentNetwork> {
+    let inputs = vec![Literal::Address(withdrawal), Literal::U64(U64::new(amount)), Literal::U8(U8::new(commission))];
+    crate::sample_credits_call("bond_validator", inputs)
+}
+
+/// Returns a signed call of `credits.aleo/bond_public`.
+#[inline]
+pub fn sample_bond_public_call(
+    validator: Address<CurrentNetwork>,
+    withdrawal: Address<CurrentNetwork>,
+    amount: u64,
+) -> SignedCall<CurrentNetwork> {
+    let inputs = vec![Literal::Address(validator), Literal::Address(withdrawal), Literal::U64(U64::new(amount))];
+    crate::sample_credits_call("bond_public", inputs)
+}
+
+/// Returns a signed call of `credits.aleo/unbond_public`.
+#[inline]
+pub fn sample_unbond_public_call(staker: Address<CurrentNetwork>, amount: u64) -> SignedCall<CurrentNetwork> {
+    crate::sample_credits_call("unbond_public", vec![Literal::Address(staker), Literal::U64(U64::new(amount))])
+}
+
+/// Returns a signed call of `credits.aleo/claim_unbond_public`.
+#[inline]
+pub fn sample_claim_unbond_public_call(staker: Address<CurrentNetwork>) -> SignedCall<CurrentNetwork> {
+    crate::sample_credits_call("claim_unbond_public", vec![Literal::Address(staker)])
+}
+
+/// Returns a signed call of `credits.aleo/set_validator_state`.
+#[inline]
+pub fn sample_set_validator_state_call(is_open: bool) -> SignedCall<CurrentNetwork> {
+    crate::sample_credits_call("set_validator_state", vec![Literal::Boolean(Boolean::new(is_open))])
+}
+
+/// Returns a signed call of `credits.aleo/transfer_public`.
+#[inline]
+pub fn sample_transfer_public_call(recipient: Address<CurrentNetwork>, amount: u64) -> SignedCall<CurrentNetwork> {
+    crate::sample_credits_call("transfer_public", vec![Literal::Address(recipient), Literal::U64(U64::new(amount))])
+}
+
+/// Samples a built-in transaction of `protocol_vote` from a random signer, with two entries, for a random genesis
+/// hash and global state root.
+#[inline]
+pub fn sample_builtin_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
+    let vote = ProofSwitchVote {
+        network_id: CurrentNetwork::ID,
+        system: ProofSystem::Varuna,
+        action: ProofSwitchVote::ACTION_DISABLE,
+        nonce: rng.random(),
+        expires: rng.random(),
+    };
+    let fields = vote.to_fields::<CurrentNetwork>().unwrap();
+    let entries = (0..2)
+        .map(|_| {
+            let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+            (Address::try_from(&key).unwrap(), key.sign(&fields, rng).unwrap())
+        })
+        .collect();
+    let genesis = Field::<CurrentNetwork>::rand(rng).into();
+    let state_root = Field::<CurrentNetwork>::rand(rng).into();
+    let action = BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(vote, entries).unwrap()));
+    crate::sample_builtin_transaction_of(genesis, state_root, action, rng)
+}
+
+/// Samples a built-in transaction of `action` from a random signer, for the given genesis hash and global state
+/// root. It expires at a random height of at least 1,000, and it pays a random priority fee and the minimum base fee.
+#[inline]
+pub fn sample_builtin_transaction_of(
+    genesis: <CurrentNetwork as Network>::BlockHash,
+    state_root: <CurrentNetwork as Network>::StateRoot,
+    action: BuiltinAction<CurrentNetwork>,
+    rng: &mut TestRng,
+) -> Transaction<CurrentNetwork> {
+    let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+    let expires_at = rng.random_range(1_000..u32::MAX);
+    let priority_fee = rng.random_range(0..1_000_000);
+    let body = BuiltinBody::new(
+        genesis,
+        state_root,
+        expires_at,
+        priority_fee,
+        rng.random(),
+        Address::try_from(&key).unwrap(),
+        action,
+    )
+    .unwrap();
+    Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, rng).unwrap()).unwrap()
+}
+
+/// Samples a signed execution of `credits.aleo/transfer_public` from a random signer to a random recipient, for
+/// a random genesis hash and global state root.
+#[inline]
+pub fn sample_signed_execution_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
+    let genesis = Field::<CurrentNetwork>::rand(rng).into();
+    let state_root = Field::<CurrentNetwork>::rand(rng).into();
+    let call = crate::sample_transfer_public_call(Uniform::rand(rng), rng.random());
+    crate::sample_signed_execution_transaction_of(genesis, state_root, call, rng)
+}
+
+/// Samples a signed execution of `call` from a random signer, for the given genesis hash and global state
+/// root. It expires at a random height of at least 1,000, and it pays a random priority fee and the minimum base fee.
+#[inline]
+pub fn sample_signed_execution_transaction_of(
+    genesis: <CurrentNetwork as Network>::BlockHash,
+    state_root: <CurrentNetwork as Network>::StateRoot,
+    call: SignedCall<CurrentNetwork>,
+    rng: &mut TestRng,
+) -> Transaction<CurrentNetwork> {
+    let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+    let expires_at = rng.random_range(1_000..u32::MAX);
+    let priority_fee = rng.random_range(0..1_000_000);
+    let body = SignedExecutionBody::new(
+        genesis,
+        state_root,
+        expires_at,
+        priority_fee,
+        rng.random(),
+        Address::try_from(&key).unwrap(),
+        call,
+    )
+    .unwrap();
+    Transaction::from_signed_execution(SignedExecution::sign_legacy(body, &key, rng).unwrap()).unwrap()
 }
 
 /****************************************** Transactions ******************************************/

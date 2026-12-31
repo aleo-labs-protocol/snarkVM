@@ -23,18 +23,27 @@ impl<const TYPE: u8, const VARIANT: usize> Hash for Keccak<TYPE, VARIANT> {
     /// Returns the Keccak hash of the given input as bits.
     #[inline]
     fn hash(&self, input: &[Self::Input]) -> Result<Self::Output> {
-        let result = match (TYPE, VARIANT) {
-            (0, 224) => bits_from_bytes_le(&keccak_224_native(&bytes_from_bits_le(input))).collect(),
-            (0, 256) => bits_from_bytes_le(&keccak_256_native(&bytes_from_bits_le(input))).collect(),
-            (0, 384) => bits_from_bytes_le(&keccak_384_native(&bytes_from_bits_le(input))).collect(),
-            (0, 512) => bits_from_bytes_le(&keccak_512_native(&bytes_from_bits_le(input))).collect(),
-            (1, 224) => bits_from_bytes_le(&sha3_224_native(&bytes_from_bits_le(input))).collect(),
-            (1, 256) => bits_from_bytes_le(&sha3_256_native(&bytes_from_bits_le(input))).collect(),
-            (1, 384) => bits_from_bytes_le(&sha3_384_native(&bytes_from_bits_le(input))).collect(),
-            (1, 512) => bits_from_bytes_le(&sha3_512_native(&bytes_from_bits_le(input))).collect(),
+        Ok(bits_from_bytes_le(&self.hash_bytes(&bytes_from_bits_le(input))).collect())
+    }
+}
+
+impl<const TYPE: u8, const VARIANT: usize> Keccak<TYPE, VARIANT> {
+    /// Returns the Keccak hash of the given input bytes as bytes.
+    ///
+    /// For any byte string, this equals `hash` over its little-endian bits, packed back into bytes.
+    #[inline]
+    pub fn hash_bytes(&self, input: &[u8]) -> Vec<u8> {
+        match (TYPE, VARIANT) {
+            (0, 224) => keccak_224_native(input).to_vec(),
+            (0, 256) => keccak_256_native(input).to_vec(),
+            (0, 384) => keccak_384_native(input).to_vec(),
+            (0, 512) => keccak_512_native(input).to_vec(),
+            (1, 224) => sha3_224_native(input).to_vec(),
+            (1, 256) => sha3_256_native(input).to_vec(),
+            (1, 384) => sha3_384_native(input).to_vec(),
+            (1, 512) => sha3_512_native(input).to_vec(),
             _ => unreachable!("Invalid Keccak type and variant"),
-        };
-        Ok(result)
+        }
     }
 }
 
@@ -144,6 +153,17 @@ mod tests {
                 // Compute the console hash.
                 let candidate = $console.hash(&input).unwrap();
                 assert_eq!(expected, candidate);
+            }
+
+            for num_bytes in [0, 1, 7, 8, 135, 136, 137, 1000, 4096] {
+                // Prepare the preimage.
+                let input = (0..num_bytes).map(|_| rng.random::<u8>()).collect::<Vec<u8>>();
+
+                // Compare the byte hash with the native hash and with the bit hash of the same bytes.
+                let candidate = $console.hash_bytes(&input);
+                assert_eq!($native(&input).to_vec(), candidate);
+                let from_bits = $console.hash(&bits_from_bytes_le(&input).collect::<Vec<_>>()).unwrap();
+                assert_eq!(bits_from_bytes_le(&candidate).collect::<Vec<_>>(), from_bits);
             }
         };
     }

@@ -32,16 +32,28 @@ use snarkvm_ledger_store::StorageMode;
 use console::{
     account::{Address, PrivateKey, ViewKey},
     network::{MainnetV0, prelude::*},
-    program::{Entry, Identifier, Literal, Plaintext, ProgramID, Value},
-    types::U16,
+    program::{Entry, Identifier, Literal, Plaintext, ProgramID, Record, Value},
+    types::{Field, U16},
 };
 use snarkvm_ledger_authority::Authority;
-use snarkvm_ledger_block::{Block, ConfirmedTransaction, Execution, Ratify, Rejected, Transaction};
+use snarkvm_ledger_block::{
+    Block,
+    ConfirmedTransaction,
+    Execution,
+    Header,
+    InclusionRoot,
+    Ratifications,
+    Ratify,
+    Rejected,
+    Transaction,
+};
 use snarkvm_ledger_committee::{Committee, MIN_VALIDATOR_STAKE};
 use snarkvm_ledger_narwhal::{BatchHeader, Data, Subdag, Transmission, TransmissionID};
 use snarkvm_ledger_store::ConsensusStore;
+use snarkvm_ledger_test_helpers::execution_transaction_with_flipped_root_kind;
 
 use snarkvm_synthesizer::{
+    process::InclusionVersion,
     program::Program,
     vm::{TransactionCacheKey, VM},
 };
@@ -50,6 +62,7 @@ use snarkvm_utilities::try_vm_runtime;
 use anyhow::Context;
 use indexmap::IndexMap;
 use rand::seq::SliceRandom;
+use std::sync::atomic::Ordering::SeqCst;
 
 use crate::test_helpers::{LedgerType, TestChainBuilder, chain_builder::GenerateBlocksOptions};
 
@@ -87,7 +100,13 @@ fn create_cache_key(
     }
     let current_block_height = vm.block_store().current_block_height();
     let consensus_version = CurrentNetwork::CONSENSUS_VERSION(current_block_height)?;
-    VM::<CurrentNetwork, LedgerType>::create_cache_key_with_stacks(transaction, &execution_stacks, consensus_version)
+    let is_inclusion_v2 = InclusionVersion::is_v2_for_next_block::<CurrentNetwork>(current_block_height)?;
+    VM::<CurrentNetwork, LedgerType>::create_cache_key_with_stacks(
+        transaction,
+        &execution_stacks,
+        consensus_version,
+        is_inclusion_v2,
+    )
 }
 
 #[test]
@@ -135,6 +154,351 @@ fn test_load_unchecked() {
     assert_eq!(ledger.latest_block(), genesis);
 }
 
+/// Returns a ledger on a new genesis beacon block, the genesis block, and the private key of the beacon.
+fn sample_beacon_ledger(rng: &mut TestRng) -> (CurrentLedger, Block<CurrentNetwork>, PrivateKey<CurrentNetwork>) {
+    let private_key = PrivateKey::<CurrentNetwork>::new(rng).expect("failed to sample a private key");
+    let store = ConsensusStore::<_, LedgerType>::open(StorageMode::new_test(None)).expect("failed to open the store");
+    let genesis = VM::from(store)
+        .expect("failed to create the VM")
+        .genesis_beacon(&private_key, rng)
+        .expect("failed to create the genesis block");
+    let ledger = CurrentLedger::load(genesis.clone(), StorageMode::new_test(None)).expect("failed to load the ledger");
+    (ledger, genesis, private_key)
+}
+
+/// Pauses the finalize of the next block that `ledger` adds, before the finalize takes the process lock.
+///
+/// Returns a receiver that gets a message once the finalize is paused, and a sender that resumes the finalize.
+/// The finalize also resumes when the sender is dropped.
+fn pause_next_finalize(ledger: &CurrentLedger) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (paused_sender, paused_receiver) = std::sync::mpsc::channel();
+    let (resume_sender, resume_receiver) = std::sync::mpsc::channel::<()>();
+    ledger.vm().set_finalize_entry_hook(move || {
+        // An error means that the test no longer waits for the pause.
+        let _ = paused_sender.send(());
+        // An error means that the resume sender was dropped, which also resumes the finalize.
+        let _ = resume_receiver.recv();
+    });
+    (paused_receiver, resume_sender)
+}
+
+/// Advances `ledger` to `block` on a new thread.
+fn spawn_advance(ledger: &CurrentLedger, block: &Block<CurrentNetwork>) -> std::thread::JoinHandle<Result<()>> {
+    let ledger = ledger.clone();
+    let block = block.clone();
+    std::thread::spawn(move || ledger.advance_to_next_block(&block))
+}
+
+/// Waits until the finalize that [`pause_next_finalize`] paused has started, inside an advance of `ledger`.
+fn wait_for_paused_finalize(ledger: &CurrentLedger, paused: &std::sync::mpsc::Receiver<()>) {
+    paused.recv_timeout(std::time::Duration::from_secs(60)).expect("the finalize of the block did not start");
+    assert!(ledger.advance_lock.try_read().is_none(), "the block is finalized without advance_lock");
+}
+
+/// Calls `getter` on another thread, and panics if it does not return within 60 s.
+fn call_without_waiting<T: Send + 'static>(
+    ledger: &CurrentLedger,
+    getter: impl FnOnce(&CurrentLedger) -> T + Send + 'static,
+) -> T {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let ledger = ledger.clone();
+    std::thread::spawn(move || sender.send(getter(&ledger)).expect("the test stopped receiving"));
+    // The timeout only bounds a failure. On success, the getter returns at once.
+    receiver.recv_timeout(std::time::Duration::from_secs(60)).expect("the getter waited for advance_to_next_block")
+}
+
+#[test]
+fn test_latest_getters_do_not_wait_for_advance() {
+    let rng = &mut TestRng::default();
+    let (ledger, genesis, private_key) = sample_beacon_ledger(rng);
+    let next_block = ledger
+        .prepare_advance_to_next_beacon_block(&private_key, vec![], vec![], vec![], rng)
+        .expect("failed to prepare the next block");
+    let epoch_hash = ledger.latest_epoch_hash().expect("failed to get the epoch hash");
+    let committee = ledger.latest_committee().expect("failed to get the committee");
+
+    let (paused, resume) = pause_next_finalize(&ledger);
+    let advancer = spawn_advance(&ledger, &next_block);
+    wait_for_paused_finalize(&ledger, &paused);
+
+    // While the finalize is paused, the getters return the previous block and its caches.
+    let (hash_and_height, header, latest_epoch_hash, latest_committee) = call_without_waiting(&ledger, |ledger| {
+        (ledger.latest_hash_and_height(), ledger.latest_header(), ledger.latest_epoch_hash(), ledger.latest_committee())
+    });
+    assert_eq!(hash_and_height, (genesis.hash(), genesis.height()));
+    assert_eq!(header, *genesis.header());
+    assert_eq!(latest_epoch_hash.expect("failed to get the epoch hash"), epoch_hash);
+    assert_eq!(latest_committee.expect("failed to get the committee"), committee);
+
+    drop(resume);
+    advancer.join().expect("the advancing thread panicked").expect("failed to advance to the next block");
+    assert_eq!(ledger.latest_hash_and_height(), (next_block.hash(), next_block.height()));
+}
+
+#[test]
+fn test_failed_advance_leaves_the_ledger_at_the_previous_block() {
+    let rng = &mut TestRng::default();
+    let (ledger, genesis, private_key) = sample_beacon_ledger(rng);
+    let next_block = ledger
+        .prepare_advance_to_next_beacon_block(&private_key, vec![], vec![], vec![], rng)
+        .expect("failed to prepare the next block");
+    // The finalize rejects a genesis ratification above height 0. The VM inserts the block before the finalize.
+    let ratifications =
+        Ratifications::try_from_iter(genesis.ratifications().iter().chain(next_block.ratifications().iter()).cloned())
+            .expect("failed to construct the ratifications");
+    let failing_block = Block::new_beacon(
+        &private_key,
+        next_block.previous_hash(),
+        *next_block.header(),
+        ratifications,
+        next_block.solutions().clone(),
+        next_block.aborted_solution_ids().clone(),
+        next_block.transactions().clone(),
+        next_block.aborted_transaction_ids().clone(),
+        rng,
+    )
+    .expect("failed to construct the failing block");
+    assert_eq!(failing_block.hash(), next_block.hash());
+
+    let state_root = ledger.latest_state_root();
+    let epoch_hash = ledger.latest_epoch_hash().expect("failed to get the epoch hash");
+    let committee = ledger.latest_committee().expect("failed to get the committee");
+    let epoch_provers = ledger.epoch_provers_cache.read().clone();
+
+    let (paused, resume) = pause_next_finalize(&ledger);
+    let advancer = spawn_advance(&ledger, &failing_block);
+    wait_for_paused_finalize(&ledger, &paused);
+
+    // While the finalize is paused, the getters return the previous block.
+    let hash_and_height = call_without_waiting(&ledger, |ledger| ledger.latest_hash_and_height());
+    assert_eq!(hash_and_height, (genesis.hash(), genesis.height()));
+    // The in-memory block store already holds the new block. RocksDB writes the block in one batch with the finalize.
+    let contains_block = ledger.contains_block_hash(&next_block.hash()).expect("failed to check the block store");
+    assert_eq!(contains_block, !cfg!(feature = "rocks"));
+
+    drop(resume);
+    let error = advancer
+        .join()
+        .expect("the advancing thread panicked")
+        .expect_err("the advance to a block with a genesis ratification succeeded");
+    assert!(format!("{error:#}").contains("Ratify::Genesis(..) expected a genesis block"), "{error:#}");
+
+    // The ledger, its caches, and its stores stay at the previous block.
+    assert_eq!(ledger.latest_block(), genesis);
+    assert_eq!(ledger.latest_state_root(), state_root);
+    assert_eq!(ledger.latest_epoch_hash().expect("failed to get the epoch hash"), epoch_hash);
+    assert_eq!(ledger.latest_committee().expect("failed to get the committee"), committee);
+    assert_eq!(*ledger.epoch_provers_cache.read(), epoch_provers);
+    assert!(!ledger.contains_block_hash(&next_block.hash()).expect("failed to check the block store"));
+    assert!(!ledger.contains_block_height(next_block.height()).expect("failed to check the block store"));
+
+    // The ledger then advances to a valid block of the same height.
+    ledger.advance_to_next_block(&next_block).expect("failed to advance to the next block");
+    assert_eq!(ledger.latest_block(), next_block);
+}
+
+#[test]
+fn test_epoch_boundary_publishes_the_epoch_hash_with_the_block() {
+    let rng = &mut TestRng::default();
+    let crate::test_helpers::TestEnv { ledger, validators, .. } = crate::test_helpers::sample_test_env(rng);
+    let boundary = CurrentNetwork::NUM_BLOCKS_PER_EPOCH;
+    crate::test_helpers::advance_to_height(&ledger, &validators, boundary - 1, rng);
+    let previous_block = ledger.latest_block();
+    let previous_epoch_hash = ledger.latest_epoch_hash().expect("failed to get the epoch hash");
+    let boundary_block = prepare_quorum_block(&ledger, &validators, vec![], vec![], rng).expect("failed to prepare");
+    assert_eq!(boundary_block.height(), boundary);
+
+    let (paused, resume) = pause_next_finalize(&ledger);
+    let advancer = spawn_advance(&ledger, &boundary_block);
+    wait_for_paused_finalize(&ledger, &paused);
+
+    // While the finalize is paused, the getters return the previous block and the previous epoch hash.
+    let (hash_and_height, epoch_hash) =
+        call_without_waiting(&ledger, |ledger| (ledger.latest_hash_and_height(), ledger.latest_epoch_hash()));
+    assert_eq!(hash_and_height, (previous_block.hash(), previous_block.height()));
+    assert_eq!(epoch_hash.expect("failed to get the epoch hash"), previous_epoch_hash);
+
+    // From the resume to the end of the advance, the epoch hash changes together with the latest block.
+    // Two getter calls can straddle the swap, so each order checks one direction.
+    let advance_ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observer = {
+        let ledger = ledger.clone();
+        let advance_ended = advance_ended.clone();
+        std::thread::spawn(move || {
+            loop {
+                let ended = advance_ended.load(std::sync::atomic::Ordering::Acquire);
+                // A reader that sees the boundary block also sees the new epoch hash.
+                let height = ledger.latest_height();
+                let epoch_hash = ledger.latest_epoch_hash().expect("failed to get the epoch hash");
+                if height == boundary {
+                    assert_ne!(
+                        epoch_hash, previous_epoch_hash,
+                        "the boundary block is visible with the previous epoch"
+                    );
+                }
+                // A reader that sees the new epoch hash also sees the boundary block.
+                let epoch_hash = ledger.latest_epoch_hash().expect("failed to get the epoch hash");
+                let height = ledger.latest_height();
+                if epoch_hash != previous_epoch_hash {
+                    assert_eq!(height, boundary, "the new epoch hash is visible before the boundary block");
+                }
+                if ended {
+                    break;
+                }
+            }
+        })
+    };
+    drop(resume);
+    advancer.join().expect("the advancing thread panicked").expect("failed to advance to the boundary block");
+    advance_ended.store(true, std::sync::atomic::Ordering::Release);
+    observer.join().expect("the observer saw the epoch hash and the latest block out of step");
+
+    assert_eq!(ledger.latest_hash_and_height(), (boundary_block.hash(), boundary));
+    let epoch_hash = ledger.latest_epoch_hash().expect("failed to get the epoch hash");
+    assert_ne!(epoch_hash, previous_epoch_hash);
+    assert_eq!(epoch_hash, ledger.get_epoch_hash(boundary).expect("failed to get the epoch hash"));
+    assert_eq!(ledger.latest_proof_target(), boundary_block.proof_target());
+}
+
+/// Advances `ledger` to `block`, while another thread checks that `read` changes together with the latest block.
+///
+/// `read` must return a different value at the height of `block` than at the previous height.
+fn advance_and_check_that_it_changes_with_the_block<T: Clone + PartialEq + std::fmt::Debug + Send + 'static>(
+    ledger: &CurrentLedger,
+    block: &Block<CurrentNetwork>,
+    read: fn(&CurrentLedger) -> T,
+) {
+    let previous = read(ledger);
+    let height = block.height();
+    let advance_ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observer = {
+        let ledger = ledger.clone();
+        let advance_ended = advance_ended.clone();
+        let previous = previous.clone();
+        std::thread::spawn(move || {
+            // Two getter calls can straddle the swap, so each order checks one direction.
+            loop {
+                let ended = advance_ended.load(std::sync::atomic::Ordering::Acquire);
+                // A reader that sees the new block also sees the new value.
+                let latest_height = ledger.latest_height();
+                let value = read(&ledger);
+                if latest_height == height {
+                    assert_ne!(value, previous, "the new block is visible with the previous value");
+                }
+                // A reader that sees the new value also sees the new block.
+                let value = read(&ledger);
+                let latest_height = ledger.latest_height();
+                if value != previous {
+                    assert_eq!(latest_height, height, "the new value is visible before the new block");
+                }
+                if ended {
+                    break;
+                }
+            }
+        })
+    };
+    let result = ledger.advance_to_next_block(block);
+    advance_ended.store(true, std::sync::atomic::Ordering::Release);
+    observer.join().expect("the observer saw the value and the latest block out of step");
+    result.expect("failed to advance to the block");
+    assert_ne!(read(ledger), previous);
+}
+
+/// Asserts that the latest block, committee and epoch hash of `ledger` are those that its stores hold.
+fn assert_latest_block_matches_the_stores(ledger: &CurrentLedger) {
+    let height = ledger.vm().block_store().max_height().expect("the block store is empty");
+    assert_eq!(ledger.latest_block(), ledger.get_block(height).expect("failed to read the latest block"));
+    let committee =
+        ledger.vm().finalize_store().committee_store().current_committee().expect("failed to read the committee");
+    assert_eq!(ledger.latest_committee().expect("failed to get the committee"), committee);
+    let epoch_hash = ledger.get_epoch_hash(height).expect("failed to read the epoch hash");
+    assert_eq!(ledger.latest_epoch_hash().expect("failed to get the epoch hash"), epoch_hash);
+}
+
+#[test]
+fn test_advance_to_genesis_again_fails() {
+    let rng = &mut TestRng::default();
+    let (ledger, genesis, _) = sample_beacon_ledger(rng);
+    assert_latest_block_matches_the_stores(&ledger);
+    let state_root = ledger.latest_state_root();
+
+    let error = ledger.advance_to_next_block(&genesis).expect_err("advanced to the genesis block again");
+    assert!(format!("{error:#}").contains("not the direct successor"), "{error:#}");
+    assert_eq!(ledger.latest_block(), genesis);
+    assert_eq!(ledger.vm().block_store().max_height(), Some(0));
+    assert_eq!(ledger.latest_state_root(), state_root);
+    assert_latest_block_matches_the_stores(&ledger);
+}
+
+/// Returns `block` with `previous_hash` in place of its previous hash.
+fn with_previous_hash(
+    block: &Block<CurrentNetwork>,
+    previous_hash: <CurrentNetwork as Network>::BlockHash,
+) -> Block<CurrentNetwork> {
+    Block::from_unchecked(
+        block.hash(),
+        previous_hash,
+        *block.header(),
+        block.authority().clone(),
+        block.ratifications().clone(),
+        block.solutions().clone(),
+        block.aborted_solution_ids().clone(),
+        block.transactions().clone(),
+        block.aborted_transaction_ids().clone(),
+    )
+    .expect("failed to rebuild the block")
+}
+
+#[test]
+fn test_load_rejects_an_invalid_genesis_block() {
+    let rng = &mut TestRng::default();
+    let (ledger, genesis, private_key) = sample_beacon_ledger(rng);
+
+    // A block at the genesis round with a previous hash fails `Block::is_genesis`.
+    let invalid_genesis = with_previous_hash(&genesis, Field::<CurrentNetwork>::one().into());
+    let error = match CurrentLedger::load(invalid_genesis, StorageMode::new_test(None)) {
+        Ok(_) => panic!("loaded a ledger from an invalid genesis block"),
+        Err(error) => error,
+    };
+    assert!(format!("{error:#}").contains("Invalid previous hash"), "{error:#}");
+
+    // A block that is not at the genesis round is not a genesis block.
+    let next_block = ledger
+        .prepare_advance_to_next_beacon_block(&private_key, vec![], vec![], vec![], rng)
+        .expect("failed to prepare the next block");
+    let error = match CurrentLedger::load(next_block, StorageMode::new_test(None)) {
+        Ok(_) => panic!("loaded a ledger from a block that is not a genesis block"),
+        Err(error) => error,
+    };
+    assert!(format!("{error:#}").contains("is not a genesis block"), "{error:#}");
+}
+
+#[cfg(feature = "rocks")]
+#[test]
+fn test_reload_keeps_the_latest_block() {
+    let rng = &mut TestRng::default();
+    let crate::test_helpers::TestEnv { ledger, validators, .. } = crate::test_helpers::sample_test_env(rng);
+    let genesis = ledger.get_block(0).expect("failed to read the genesis block");
+    let storage_mode = ledger.vm().block_store().storage_mode().clone();
+    for _ in 0..2 {
+        let next_block = prepare_quorum_block(&ledger, &validators, vec![], vec![], rng).expect("failed to prepare");
+        ledger.advance_to_next_block(&next_block).expect("failed to advance to the next block");
+    }
+    assert_latest_block_matches_the_stores(&ledger);
+    let block = ledger.latest_block();
+    let committee = ledger.latest_committee().expect("failed to get the committee");
+    let epoch_hash = ledger.latest_epoch_hash().expect("failed to get the epoch hash");
+    let epoch_provers = ledger.epoch_provers_cache.read().clone();
+    drop(ledger);
+
+    let ledger = CurrentLedger::load(genesis, storage_mode).expect("failed to load the ledger again");
+    assert_eq!(ledger.latest_block(), block);
+    assert_eq!(ledger.latest_committee().expect("failed to get the committee"), committee);
+    assert_eq!(ledger.latest_epoch_hash().expect("failed to get the epoch hash"), epoch_hash);
+    assert_eq!(*ledger.epoch_provers_cache.read(), epoch_provers);
+    assert_latest_block_matches_the_stores(&ledger);
+}
+
 /// Loads a ledger whose genesis state root is `Field::one()`.
 #[cfg(feature = "dev-network")]
 #[test]
@@ -170,8 +534,2370 @@ fn test_check_next_block_rejects_a_beacon_block() {
     let rng = &mut TestRng::default();
     let crate::test_helpers::TestEnv { ledger, private_key, .. } = crate::test_helpers::sample_test_env(rng);
     let block = ledger.prepare_advance_to_next_beacon_block(&private_key, vec![], vec![], vec![], rng).unwrap();
-    let error = ledger.check_next_block(&block, rng).unwrap_err();
-    assert!(format!("{error:#}").contains("must be a quorum block"), "{error:#}");
+    assert!(ledger.check_next_block(&block, rng).is_err());
+    let error = ledger.check_block_subdag(block, &[]).unwrap_err();
+    assert!(matches!(error, crate::CheckBlockError::NotQuorumBlock), "{error:?}");
+}
+
+/// Returns a copy of `block`, a quorum block, with `commitments_root` in its header and the block hash of
+/// that header.
+fn with_commitments_root(
+    block: &Block<CurrentNetwork>,
+    commitments_root: Option<CommitmentsRoot<CurrentNetwork>>,
+) -> Result<Block<CurrentNetwork>> {
+    with_finalize_and_commitments_roots(block, block.header().finalize_root(), commitments_root)
+}
+
+/// Returns a copy of `block`, a quorum block, with `finalize_root` and `commitments_root` in its header and
+/// the block hash of that header.
+fn with_finalize_and_commitments_roots(
+    block: &Block<CurrentNetwork>,
+    finalize_root: Field<CurrentNetwork>,
+    commitments_root: Option<CommitmentsRoot<CurrentNetwork>>,
+) -> Result<Block<CurrentNetwork>> {
+    let Authority::Quorum(subdag) = block.authority() else { bail!("The block is not a quorum block") };
+    let header = Header::from(
+        block.header().previous_state_root(),
+        block.header().transactions_root(),
+        finalize_root,
+        block.header().ratifications_root(),
+        block.header().solutions_root(),
+        block.header().subdag_root(),
+        commitments_root,
+        *block.header().metadata(),
+    )?;
+    Block::new_quorum(
+        block.previous_hash(),
+        header,
+        subdag.clone(),
+        block.ratifications().clone(),
+        block.solutions().clone(),
+        block.aborted_solution_ids().clone(),
+        block.transactions().clone(),
+        block.aborted_transaction_ids().clone(),
+    )
+}
+
+/// Returns a transaction of `private_key` that creates one record.
+fn sample_transfer_public_to_private(
+    ledger: &CurrentLedger,
+    private_key: &PrivateKey<CurrentNetwork>,
+    rng: &mut TestRng,
+) -> Transaction<CurrentNetwork> {
+    let address = Address::try_from(private_key).unwrap();
+    let inputs = [Value::from_str(&address.to_string()).unwrap(), Value::from_str("1_000_000u64").unwrap()];
+    let locator = ("credits.aleo", "transfer_public_to_private");
+    ledger.vm.execute(private_key, locator, inputs.into_iter(), None, 0, None, rng).unwrap()
+}
+
+#[test]
+fn test_check_next_block_rejects_a_commitments_root() -> Result<()> {
+    let rng = &mut TestRng::default();
+    let mut builder = TestChainBuilder::<CurrentNetwork>::new()?;
+    let ledger = builder.instantiate_ledger();
+
+    // The next block is valid.
+    let block = builder.generate_block(rng)?;
+    ledger.check_next_block(&block, rng)?;
+
+    // The copy with the block's own commitments root, none, is the block.
+    assert_eq!(with_commitments_root(&block, block.header().commitments_root())?, block);
+
+    // The copy with a version 2 header that differs only in its commitments root is rejected.
+    let block_with_root = with_commitments_root(&block, Some(CommitmentsRoot::from(Field::from_u64(1))))?;
+    assert_eq!(block_with_root.header().version(), 2);
+    let error = ledger.check_next_block(&block_with_root, rng).unwrap_err();
+    assert!(format!("{error:#}").contains("Commitments root is present in block 1"), "{error:#}");
+    // The ledger rejects it before the VM checks the block.
+    assert!(!format!("{error:#}").contains("VerificationFailed"), "{error:#}");
+    assert_eq!(ledger.latest_height(), 0);
+
+    // An advance without the check rejects the copy too, and stores nothing.
+    let error = ledger.advance_to_next_block(&block_with_root).unwrap_err();
+    assert!(format!("{error:#}").contains("Commitments root is present in block 1"), "{error:#}");
+    assert_eq!(ledger.latest_height(), 0);
+    assert!(!ledger.contains_block_hash(&block_with_root.hash())?);
+    assert_eq!(ledger.vm().block_store().max_height(), Some(0));
+
+    // The block itself is added.
+    ledger.advance_to_next_block(&block)?;
+    assert_eq!(ledger.latest_height(), 1);
+    Ok(())
+}
+
+/// Ensures no header below `ConsensusVersion::V25` has a commitments root, and that each header from that
+/// version on has the root of the record commitments tree after its block.
+#[test]
+fn test_header_has_the_commitments_root_from_v25() -> Result<()> {
+    let rng = &mut TestRng::default();
+    let crate::test_helpers::TestEnv { ledger, private_key, validators, .. } =
+        crate::test_helpers::sample_test_env(rng);
+    let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+    let store = ledger.vm().block_store();
+    assert_eq!(store.commitments_anchor_height(), Some(v25_height - 1));
+
+    crate::test_helpers::advance_to_height(&ledger, &validators, v25_height - 1, rng);
+    for height in 0..v25_height {
+        let header = ledger.get_header(height)?;
+        assert_eq!((header.commitments_root(), header.version()), (None, 1), "block {height}");
+    }
+    let root_below = store.current_commitments_root()?;
+
+    // The block at V25 creates a record.
+    let transaction = sample_transfer_public_to_private(&ledger, &private_key, rng);
+    let block = prepare_quorum_block(&ledger, &validators, vec![], vec![transaction], rng)?;
+    assert_eq!((block.height(), block.transactions().num_accepted()), (v25_height, 1));
+    assert_eq!(block.header().version(), 2);
+    let root = block.header().commitments_root().unwrap();
+    assert_ne!(root, root_below);
+    assert_eq!(root, store.commitments_root_after(v25_height, block.transactions())?);
+    ledger.check_next_block(&block, rng)?;
+    ledger.advance_to_next_block(&block)?;
+    assert_eq!(store.current_commitments_root()?, root);
+    assert_eq!(ledger.get_header(v25_height)?.commitments_root(), Some(root));
+
+    // The root after the block below V25 is the first anchor.
+    assert_eq!(store.get_commitments_root(v25_height - 2)?, None);
+    assert_eq!(store.get_commitments_root(v25_height - 1)?, Some(root_below));
+    assert_eq!(store.get_commitments_root(v25_height)?, Some(root));
+
+    // A block without record commitments repeats the root.
+    let block = prepare_quorum_block(&ledger, &validators, vec![], vec![], rng)?;
+    assert_eq!(block.header().commitments_root(), Some(root));
+    ledger.check_next_block(&block, rng)?;
+    ledger.advance_to_next_block(&block)?;
+    assert_eq!(store.current_commitments_root()?, root);
+    Ok(())
+}
+
+/// Ensures a transaction for the last block below `ConsensusVersion::V25` proves inclusion V1 against a global
+/// state root, and a transaction for a block from that version on proves inclusion V2 against a record
+/// commitments root. The first `V25` block accepts the V1 transaction, and a V2 transaction that spends a record
+/// from below `V25`, and keeps the kind of each root. The next block spends a record that the first `V25` block
+/// created.
+#[test]
+fn test_inclusion_v2_in_blocks_from_v25() -> Result<()> {
+    let rng = &mut TestRng::default();
+    let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+    let funded_version = CurrentNetwork::CONSENSUS_VERSION(v25_height - 3)?;
+    let crate::test_helpers::TestEnv { ledger, private_key, validators, view_key, address } =
+        crate::test_helpers::sample_funded_test_env(funded_version, rng);
+    assert_eq!(ledger.latest_height(), v25_height - 2);
+    let store = ledger.vm().block_store();
+    let transfer_private = |record: &Record<CurrentNetwork, Plaintext<CurrentNetwork>>, rng: &mut TestRng| {
+        let inputs = [
+            Value::Record(record.clone()),
+            Value::from_str(&address.to_string()).unwrap(),
+            Value::from_str("1u64").unwrap(),
+        ];
+        ledger.vm.execute(&private_key, ("credits.aleo", "transfer_private"), inputs.into_iter(), None, 0, None, rng)
+    };
+    let roots = |transaction: &Transaction<CurrentNetwork>| {
+        (transaction.execution().unwrap().inclusion_root(), transaction.fee_transition().unwrap().inclusion_root())
+    };
+    let records = ledger.find_unspent_credits_records(&view_key)?.into_values().collect::<Vec<_>>();
+    assert_eq!(records.len(), 2);
+
+    // For the last block below `V25`, a transaction proves against a global state root.
+    let v1_transfer = transfer_private(&records[0], rng)?;
+    let (InclusionRoot::State(execution_root), InclusionRoot::State(fee_root)) = roots(&v1_transfer) else {
+        bail!("Expected global state roots")
+    };
+    assert!(store.contains_state_root(&execution_root)? && store.contains_state_root(&fee_root)?);
+    assert!(ledger.contains_transaction_roots(&v1_transfer)?);
+    ledger.check_transaction_basic(&v1_transfer, None, rng)?;
+
+    // For the first `V25` block, that transaction is valid with its global state roots, and a transaction proves
+    // against the record commitments root after the block below.
+    crate::test_helpers::advance_to_height(&ledger, &validators, v25_height - 1, rng);
+    assert!(ledger.contains_transaction_roots(&v1_transfer)?);
+    ledger.check_transaction_basic(&v1_transfer, None, rng)?;
+    let root_below = store.current_commitments_root()?;
+    let transfer = transfer_private(&records[1], rng)?;
+    let anchor = InclusionRoot::Commitments(root_below);
+    assert_eq!(roots(&transfer), (anchor, anchor));
+    assert!(ledger.contains_transaction_roots(&transfer)?);
+    ledger.check_transaction_basic(&transfer, None, rng)?;
+
+    // The first `V25` block accepts the V1 transaction and the V2 transaction.
+    let transactions = vec![v1_transfer.clone(), transfer.clone()];
+    let block = prepare_quorum_block(&ledger, &validators, vec![], transactions.clone(), rng)?;
+    assert_eq!(block.height(), v25_height);
+    assert!(block.aborted_transaction_ids().is_empty());
+    assert_eq!(block.transactions().num_accepted(), 2);
+    ledger.check_next_block(&block, rng)?;
+    ledger.advance_to_next_block(&block)?;
+
+    // The next block spends a record that the first `V25` block created, against the root after that block.
+    let created = ledger.find_unspent_credits_records(&view_key)?;
+    let (_, record) = created.iter().find(|(commitment, _)| transfer.commitments().any(|c| c == *commitment)).unwrap();
+    let transfer = transfer_private(record, rng)?;
+    let anchor = InclusionRoot::Commitments(store.current_commitments_root()?);
+    assert_eq!(roots(&transfer), (anchor, anchor));
+    let block = prepare_quorum_block(&ledger, &validators, vec![], vec![transfer], rng)?;
+    assert_eq!(block.transactions().num_accepted(), 1);
+    ledger.check_next_block(&block, rng)?;
+    ledger.advance_to_next_block(&block)?;
+
+    // The ledger returns the transactions of the first `V25` block with the kind of each root, also when it is
+    // loaded again.
+    #[cfg(feature = "rocks")]
+    let ledger = {
+        let genesis = ledger.get_block(0)?;
+        let storage_mode = ledger.vm().block_store().storage_mode().clone();
+        drop(ledger);
+        CurrentLedger::load(genesis, storage_mode)?
+    };
+    let stored = ledger.get_block(v25_height)?;
+    let stored = stored.transactions().iter().map(|confirmed| confirmed.transaction().clone()).collect::<Vec<_>>();
+    assert_eq!(stored, transactions);
+    assert_eq!(stored.iter().map(root_kinds).collect::<Vec<_>>(), [[false, false], [true, true]]);
+    Ok(())
+}
+
+/// The error of a block whose transactions are not the transactions that speculation confirms.
+const SPECULATION_ERROR: &str = "The transactions after speculation do not match the transactions in the block";
+
+/// The three ways to flip the kind of a root of a transaction: in the execution, in the fee, and in both.
+const KIND_FLIPS: [(bool, bool); 3] = [(true, false), (false, true), (true, true)];
+
+/// Returns whether each root of `transaction` is a record commitments root: the root of the execution, and then
+/// the root of the fee.
+fn root_kinds(transaction: &Transaction<CurrentNetwork>) -> Vec<bool> {
+    transaction.inclusion_roots().map(|root| root.is_commitments()).collect()
+}
+
+/// Returns `block`, a quorum block, with `replacement` in place of the transaction that has its ID, and with the
+/// subdag of `subdag_block`, which must certify `replacement`. An accepted execution holds `replacement`. A rejected
+/// execution holds the execution of `replacement`, whose fee must be the fee of the block.
+fn with_transaction_and_subdag(
+    block: &Block<CurrentNetwork>,
+    replacement: &Transaction<CurrentNetwork>,
+    subdag_block: &Block<CurrentNetwork>,
+) -> Result<Block<CurrentNetwork>> {
+    let Authority::Quorum(subdag) = subdag_block.authority() else { bail!("The block is not a quorum block") };
+    let Transaction::Execute(_, _, execution, Some(fee)) = replacement else {
+        bail!("Expected an execution with a fee")
+    };
+    let transactions = block
+        .transactions()
+        .iter()
+        .map(|confirmed| match confirmed {
+            _ if confirmed.to_unconfirmed_transaction_id()? != replacement.id() => Ok(confirmed.clone()),
+            ConfirmedTransaction::AcceptedExecute(index, _, finalize) => {
+                ConfirmedTransaction::accepted_execute(*index, replacement.clone(), finalize.clone())
+            }
+            ConfirmedTransaction::RejectedExecute(index, fee_transaction, _, finalize) => {
+                ensure!(*fee_transaction == Transaction::from_fee(fee.clone())?, "Expected the fee of the block");
+                let rejected = Rejected::new_execution((**execution).clone());
+                ConfirmedTransaction::rejected_execute(*index, fee_transaction.clone(), rejected, finalize.clone())
+            }
+            _ => bail!("Expected an execution"),
+        })
+        .collect::<Result<snarkvm_ledger_block::Transactions<_>>>()?;
+    let header = Header::from(
+        block.header().previous_state_root(),
+        transactions.to_transactions_root()?,
+        block.header().finalize_root(),
+        block.header().ratifications_root(),
+        block.header().solutions_root(),
+        subdag_block.header().subdag_root(),
+        block.header().commitments_root(),
+        *block.header().metadata(),
+    )?;
+    Block::new_quorum(
+        block.previous_hash(),
+        header,
+        subdag.clone(),
+        block.ratifications().clone(),
+        block.solutions().clone(),
+        block.aborted_solution_ids().clone(),
+        transactions,
+        block.aborted_transaction_ids().clone(),
+    )
+}
+
+/// Ensures blocks keep the kind of each inclusion root across `ConsensusVersion::V25`. The copy of a transaction with
+/// a root as the other kind has the same ID: the ledger rejects it, and speculation aborts it. A ledger that is loaded
+/// again returns the same blocks, and a second ledger reaches the same verdicts.
+#[test]
+fn test_inclusion_v2_root_kind_in_blocks() -> Result<()> {
+    let rng = &mut TestRng::default();
+    let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+    let funded_version = CurrentNetwork::CONSENSUS_VERSION(v25_height - 3)?;
+    let crate::test_helpers::TestEnv { ledger, private_key, validators, view_key, address } =
+        crate::test_helpers::sample_funded_test_env(funded_version, rng);
+    assert_eq!(ledger.latest_height(), v25_height - 2);
+    let execute = |function: &str, inputs: Vec<Value<CurrentNetwork>>, rng: &mut TestRng| {
+        ledger.vm.execute(&private_key, ("credits.aleo", function), inputs.into_iter(), None, 0, None, rng)
+    };
+    let recipient = Value::from_str(&address.to_string())?;
+    let public_inputs = vec![recipient.clone(), Value::from_str("1u64")?];
+    let records = ledger.find_unspent_credits_records(&view_key)?.into_values().collect::<Vec<_>>();
+    let private_inputs = |index: usize| {
+        Ok::<_, Error>(vec![Value::Record(records[index].clone()), recipient.clone(), Value::from_str("1u64")?])
+    };
+
+    // For the last block below `V25`, the prover returns global state roots. The block aborts the copy of a
+    // transaction with record commitments roots.
+    let public_transfer = execute("transfer_public", public_inputs.clone(), rng)?;
+    assert_eq!(root_kinds(&public_transfer), [false, false]);
+    ledger.check_transaction_basic(&public_transfer, None, rng)?;
+    let early = execution_transaction_with_flipped_root_kind(&public_transfer, true, true);
+    assert!(!ledger.contains_transaction_roots(&early)?);
+    assert!(ledger.check_transaction_basic(&early, None, rng).is_err());
+    // Two transactions that stay in the memory pool until the first `V25` block: a record spend and a public
+    // transfer.
+    let v1_spend = execute("transfer_private", private_inputs(1)?, rng)?;
+    let v1_public_transfer = execute("transfer_public", public_inputs.clone(), rng)?;
+    for transaction in [&v1_spend, &v1_public_transfer] {
+        assert_eq!(root_kinds(transaction), [false, false]);
+        ledger.check_transaction_basic(transaction, None, rng)?;
+    }
+    // The finalize of a public transfer of more than the balance fails, so a block rejects its execution.
+    let overdraft_inputs = vec![recipient.clone(), Value::from_str("2_000_000_000_000u64")?];
+    let overdraft_below = execute("transfer_public", overdraft_inputs.clone(), rng)?;
+    let prepare = |transactions: Vec<Transaction<CurrentNetwork>>, timestamp: i64, rng: &mut TestRng| {
+        crate::test_helpers::prepare_quorum_block_at(&ledger, &validators, vec![], transactions, timestamp, rng)
+    };
+    let timestamp = time::OffsetDateTime::now_utc().unix_timestamp();
+    let block_below = prepare(vec![early.clone(), overdraft_below.clone()], timestamp, rng)?;
+    assert_eq!(block_below.height(), v25_height - 1);
+    assert_eq!((block_below.transactions().num_accepted(), block_below.transactions().num_rejected()), (0, 1));
+    assert_eq!(block_below.aborted_transaction_ids(), &vec![early.id()]);
+    ledger.check_next_block(&block_below, rng)?;
+
+    // The same block is not valid with a record commitments root in its rejected execution, and with a subdag that
+    // certifies that copy: speculation aborts the copy. The block that is built from that subdag aborts it too.
+    let early_overdraft = execution_transaction_with_flipped_root_kind(&overdraft_below, true, false);
+    assert_eq!(root_kinds(&early_overdraft), [true, false]);
+    assert!(ledger.check_transaction_basic(&early_overdraft, None, rng).is_err());
+    let block_of_copy = prepare(vec![early.clone(), early_overdraft.clone()], timestamp, rng)?;
+    assert_eq!(block_of_copy.transactions().len(), 0);
+    assert_eq!(block_of_copy.aborted_transaction_ids(), &vec![early.id(), early_overdraft.id()]);
+    ledger.check_next_block(&block_of_copy, rng)?;
+    let invalid_block_below = with_transaction_and_subdag(&block_below, &early_overdraft, &block_of_copy)?;
+    let error = ledger.check_next_block(&invalid_block_below, rng).unwrap_err();
+    assert!(format!("{error:#}").contains(SPECULATION_ERROR), "{error:#}");
+    assert_eq!(with_transaction_and_subdag(&block_below, &overdraft_below, &block_below)?, block_below);
+    ledger.advance_to_next_block(&block_below)?;
+
+    // For the first `V25` block, the prover returns record commitments roots: for a record spend, for a public
+    // transfer, and for a public transfer of more than the balance, whose finalize fails.
+    let spend = execute("transfer_private", private_inputs(0)?, rng)?;
+    let transfer = execute("transfer_public", public_inputs, rng)?;
+    let overdraft = execute("transfer_public", overdraft_inputs, rng)?;
+    for transaction in [&spend, &transfer, &overdraft] {
+        assert_eq!(root_kinds(transaction), [true, true]);
+        assert!(ledger.contains_transaction_roots(transaction)?);
+        ledger.check_transaction_basic(transaction, None, rng)?;
+    }
+    // The public transfer and the record spend from below `V25` are valid with their global state roots.
+    for transaction in [&v1_public_transfer, &v1_spend] {
+        assert!(ledger.contains_transaction_roots(transaction)?);
+        ledger.check_transaction_basic(transaction, None, rng)?;
+    }
+
+    let candidates =
+        vec![spend.clone(), transfer.clone(), v1_public_transfer.clone(), overdraft.clone(), v1_spend.clone()];
+
+    // The ledger rejects each copy with a root as the other kind, and a block that is built from the copies aborts
+    // them. A block holds each transaction ID once, so it is built from one copy of each transaction.
+    let timestamp = time::OffsetDateTime::now_utc().unix_timestamp();
+    let mut blocks_of_copies = Vec::with_capacity(KIND_FLIPS.len());
+    for (in_execution, in_fee) in KIND_FLIPS {
+        let copies = candidates
+            .iter()
+            .map(|transaction| execution_transaction_with_flipped_root_kind(transaction, in_execution, in_fee))
+            .collect::<Vec<_>>();
+        for copy in &copies {
+            assert!(!ledger.contains_transaction_roots(copy)?);
+            assert!(ledger.check_transaction_basic(copy, None, rng).is_err());
+        }
+        let block = prepare(copies.clone(), timestamp, rng)?;
+        assert_eq!(block.height(), v25_height);
+        assert_eq!(block.transactions().len(), 0);
+        assert_eq!(block.aborted_transaction_ids(), &copies.iter().map(Transaction::id).collect::<Vec<_>>());
+        ledger.check_next_block(&block, rng)?;
+        blocks_of_copies.push(block);
+    }
+
+    // The first `V25` block accepts the transactions with the roots of their provers, and rejects the execution of
+    // the overdraft.
+    let block = prepare(candidates.clone(), timestamp, rng)?;
+    assert_eq!(block.height(), v25_height);
+    assert_eq!((block.transactions().num_accepted(), block.transactions().num_rejected()), (4, 1));
+    assert!(block.aborted_transaction_ids().is_empty());
+    ledger.check_next_block(&block, rng)?;
+
+    // The same block with a copy in place of its transaction, and with a subdag that certifies the copy, is not
+    // valid.
+    let mut invalid_blocks = Vec::new();
+    for (index, transaction) in [(0, &spend), (1, &transfer), (2, &v1_public_transfer), (4, &v1_spend)] {
+        assert_eq!(candidates[index].id(), transaction.id());
+        for (in_execution, in_fee) in KIND_FLIPS {
+            let copy = execution_transaction_with_flipped_root_kind(transaction, in_execution, in_fee);
+            let mut candidates = candidates.clone();
+            candidates[index] = copy.clone();
+            let block_of_copy = prepare(candidates, timestamp, rng)?;
+            assert_eq!(block_of_copy.aborted_transaction_ids(), &vec![copy.id()]);
+
+            let invalid = with_transaction_and_subdag(&block, &copy, &block_of_copy)?;
+            let error = ledger.check_next_block(&invalid, rng).unwrap_err();
+            assert!(format!("{error:#}").contains("Invalid transaction found in the transactions list"), "{error:#}");
+            invalid_blocks.push(invalid);
+        }
+        assert_eq!(with_transaction_and_subdag(&block, transaction, &block)?, block);
+    }
+
+    ledger.advance_to_next_block(&block)?;
+    // The copy of a transaction in the ledger has the ID of that transaction.
+    let error = ledger
+        .check_transaction_basic(&execution_transaction_with_flipped_root_kind(&spend, true, true), None, rng)
+        .unwrap_err();
+    assert!(error.to_string().contains("already exists in the ledger"), "{error}");
+    crate::test_helpers::advance_to_height(&ledger, &validators, v25_height + 1, rng);
+
+    let tip = ledger.latest_height();
+    let blocks = (0..=tip).map(|height| ledger.get_block(height)).collect::<Result<Vec<_>>>()?;
+    let unconfirmed = blocks[v25_height as usize]
+        .transactions()
+        .iter()
+        .map(|confirmed| confirmed.to_unconfirmed_transaction())
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(unconfirmed, candidates);
+    let kinds = unconfirmed.iter().map(root_kinds).collect::<Vec<_>>();
+    assert_eq!(kinds, [[true, true], [true, true], [false, false], [true, true], [false, false]]);
+
+    // The ledger returns the same blocks when it is loaded again.
+    #[cfg(feature = "rocks")]
+    let ledger = {
+        let storage_mode = ledger.vm().block_store().storage_mode().clone();
+        drop(ledger);
+        CurrentLedger::load(blocks[0].clone(), storage_mode)?
+    };
+    let stored = (0..=tip).map(|height| ledger.get_block(height)).collect::<Result<Vec<_>>>()?;
+    assert_eq!(stored, blocks);
+    for (stored, block) in stored.iter().zip_eq(&blocks) {
+        assert_eq!(stored.to_bytes_le()?, block.to_bytes_le()?);
+    }
+
+    // A second ledger verifies the stored blocks from the last block below `V25` on, and reaches the same verdicts on
+    // the other blocks.
+    let other = CurrentLedger::load(stored[0].clone(), StorageMode::new_test(None))?;
+    for block in &stored[1..] {
+        if block.height() == v25_height - 1 {
+            let error = other.check_next_block(&invalid_block_below, rng).unwrap_err();
+            assert!(format!("{error:#}").contains(SPECULATION_ERROR), "{error:#}");
+        }
+        if block.height() == v25_height {
+            for block_of_copies in &blocks_of_copies {
+                other.check_next_block(block_of_copies, rng)?;
+            }
+            for invalid in &invalid_blocks {
+                let error = other.check_next_block(invalid, rng).unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("Invalid transaction found in the transactions list"),
+                    "{error:#}"
+                );
+            }
+        }
+        if block.height() >= v25_height - 1 {
+            other.check_next_block(block, rng)?;
+        }
+        other.advance_to_next_block(block)?;
+    }
+    assert_eq!(other.latest_hash(), ledger.latest_hash());
+    Ok(())
+}
+
+/// Ensures the kind of a root alone selects the inclusion version, also when the store holds the field element of
+/// the root as a root of both kinds. The copy of a transaction with a root as the other kind then passes the lookup
+/// of its roots, and the proof check rejects it: a proof of inclusion V1 does not verify as a proof of inclusion V2,
+/// and the reverse. The test writes each root to the map of the other kind in RocksDB.
+#[cfg(feature = "rocks")]
+#[test]
+fn test_inclusion_root_of_both_kinds_selects_the_inclusion_version_by_its_kind() -> Result<()> {
+    use snarkvm_ledger_store::{
+        BlockStorage,
+        helpers::{Map, rocksdb::BlockDB},
+    };
+
+    let rng = &mut TestRng::default();
+    let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+    let funded_version = CurrentNetwork::CONSENSUS_VERSION(v25_height - 3)?;
+    let crate::test_helpers::TestEnv { ledger, private_key, validators, view_key, address } =
+        crate::test_helpers::sample_funded_test_env(funded_version, rng);
+    assert_eq!(ledger.latest_height(), v25_height - 2);
+    let spend = |records: &[Record<CurrentNetwork, Plaintext<CurrentNetwork>>], rng: &mut TestRng| {
+        let inputs = [
+            Value::Record(records[0].clone()),
+            Value::from_str(&address.to_string()).unwrap(),
+            Value::from_str("1u64").unwrap(),
+        ];
+        let locator = ("credits.aleo", "transfer_private");
+        ledger.vm.execute(&private_key, locator, inputs.into_iter(), Some(records[1].clone()), 0, None, rng)
+    };
+
+    // A record spend with a private fee, proven with inclusion V1 for the last block below `V25`.
+    let records = ledger.find_unspent_credits_records(&view_key)?;
+    assert_eq!(records.len(), 2);
+    let v1_spend = spend(&records.values().cloned().collect::<Vec<_>>(), rng)?;
+    // The last block below `V25` creates two records.
+    let mints = (0..2).map(|_| sample_transfer_public_to_private(&ledger, &private_key, rng)).collect::<Vec<_>>();
+    let block = prepare_quorum_block(&ledger, &validators, vec![], mints, rng)?;
+    assert_eq!((block.height(), block.transactions().num_accepted()), (v25_height - 1, 2));
+    ledger.advance_to_next_block(&block)?;
+    // A record spend with a private fee, proven with inclusion V2 for the first `V25` block.
+    let minted = ledger.find_unspent_credits_records(&view_key)?;
+    let minted = minted.into_iter().filter(|(commitment, _)| !records.contains_key(commitment));
+    let v2_spend = spend(&minted.map(|(_, record)| record).collect::<Vec<_>>(), rng)?;
+
+    let roots = |transaction: &Transaction<CurrentNetwork>| {
+        (transaction.execution().unwrap().inclusion_root(), transaction.fee_transition().unwrap().inclusion_root())
+    };
+    let (InclusionRoot::State(state_root), InclusionRoot::State(fee_state_root)) = roots(&v1_spend) else {
+        bail!("Expected global state roots")
+    };
+    let (InclusionRoot::Commitments(anchor), InclusionRoot::Commitments(fee_anchor)) = roots(&v2_spend) else {
+        bail!("Expected record commitments roots")
+    };
+    assert_eq!((state_root, anchor), (fee_state_root, fee_anchor));
+    for transaction in [&v1_spend, &v2_spend] {
+        assert!(transaction.fee_transition().unwrap().is_fee_private());
+        ledger.check_transaction_basic(transaction, None, rng)?;
+    }
+
+    // The store holds the field element of each root as a root of its kind alone.
+    let state_root_as_anchor = CommitmentsRoot::<CurrentNetwork>::from(*state_root);
+    let anchor_as_state_root = <CurrentNetwork as Network>::StateRoot::from(*anchor);
+    let store = ledger.vm().block_store();
+    assert!(store.contains_state_root(&state_root)? && store.contains_commitments_root(&anchor)?);
+    assert!(
+        !store.contains_commitments_root(&state_root_as_anchor)?
+            && !store.contains_state_root(&anchor_as_state_root)?
+    );
+    let copies = [&v1_spend, &v2_spend].map(|transaction| {
+        KIND_FLIPS.map(|(in_execution, in_fee)| {
+            (execution_transaction_with_flipped_root_kind(transaction, in_execution, in_fee), in_fee)
+        })
+    });
+    for (copy, _) in copies.iter().flatten() {
+        assert!(!ledger.contains_transaction_roots(copy)?);
+        assert!(ledger.check_transaction_basic(copy, None, rng).is_err());
+    }
+
+    // Write each root to the map of the other kind.
+    let storage = BlockDB::<CurrentNetwork>::open(store.storage_mode().clone())?;
+    let height = ledger.latest_height();
+    storage.reverse_commitments_root_map().insert(state_root_as_anchor, height)?;
+    storage.reverse_state_root_map().insert(anchor_as_state_root, height)?;
+    assert!(
+        store.contains_commitments_root(&state_root_as_anchor)? && store.contains_state_root(&anchor_as_state_root)?
+    );
+
+    // Each copy passes the lookup of its roots, and the root check if its proofs are taken as verified. The proof
+    // check rejects it, for the fee first, and a block aborts it.
+    for (copy, in_fee) in copies.iter().flatten() {
+        assert!(ledger.contains_transaction_roots(copy)?);
+        ledger.vm().check_fee(copy, None, true)?;
+        let error = ledger.check_transaction_basic(copy, None, rng).unwrap_err();
+        let side = if *in_fee { "Fee" } else { "Execution" };
+        assert!(format!("{error:#}").contains(&format!("{side} is invalid - Failed to verify proof")), "{error:#}");
+    }
+    for copies in &copies {
+        let (copy, _) = &copies[2];
+        let block = prepare_quorum_block(&ledger, &validators, vec![], vec![copy.clone()], rng)?;
+        assert_eq!(block.transactions().len(), 0);
+        assert_eq!(block.aborted_transaction_ids(), &vec![copy.id()]);
+    }
+    // The transactions stay valid.
+    for transaction in [&v1_spend, &v2_spend] {
+        ledger.check_transaction_basic(transaction, None, rng)?;
+    }
+
+    // Without the two map entries, the first `V25` block accepts the transactions.
+    storage.reverse_commitments_root_map().remove(&state_root_as_anchor)?;
+    storage.reverse_state_root_map().remove(&anchor_as_state_root)?;
+    let block = prepare_quorum_block(&ledger, &validators, vec![], vec![v1_spend, v2_spend], rng)?;
+    assert_eq!((block.height(), block.transactions().num_accepted()), (v25_height, 2));
+    ledger.check_next_block(&block, rng)?;
+    ledger.advance_to_next_block(&block)?;
+    Ok(())
+}
+
+/// Ensures `check_next_block` rejects a block below `ConsensusVersion::V25` whose header has a commitments
+/// root, and a block from that version on whose header has none, or another root than the root of the
+/// record commitments tree after the block. The block store also rejects the other root.
+#[test]
+fn test_check_next_block_checks_the_commitments_root_from_v25() -> Result<()> {
+    let rng = &mut TestRng::default();
+    let crate::test_helpers::TestEnv { ledger, private_key, validators, .. } =
+        crate::test_helpers::sample_test_env(rng);
+    let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+    let store = ledger.vm().block_store();
+
+    // The block below V25 is valid without a root, and rejected with the root of the tree after it.
+    crate::test_helpers::advance_to_height(&ledger, &validators, v25_height - 2, rng);
+    let transaction = sample_transfer_public_to_private(&ledger, &private_key, rng);
+    let block = prepare_quorum_block(&ledger, &validators, vec![], vec![transaction], rng)?;
+    assert_eq!((block.height(), block.header().commitments_root()), (v25_height - 1, None));
+    ledger.check_next_block(&block, rng)?;
+    let root = store.commitments_root_after(block.height(), block.transactions())?;
+    let error = ledger.check_next_block(&with_commitments_root(&block, Some(root))?, rng).unwrap_err();
+    let expected = format!("Commitments root is present in block {}", v25_height - 1);
+    assert!(format!("{error:#}").contains(&expected), "{error:#}");
+    // The ledger rejects it before the VM checks the block.
+    assert!(!format!("{error:#}").contains("VerificationFailed"), "{error:#}");
+    // A caller that skips the check cannot store the block.
+    let error = ledger.advance_to_next_block(&with_commitments_root(&block, Some(root))?).unwrap_err();
+    assert!(format!("{error:#}").contains(&expected), "{error:#}");
+    assert_eq!((ledger.latest_height(), store.max_height()), (v25_height - 2, Some(v25_height - 2)));
+    ledger.advance_to_next_block(&block)?;
+
+    for height in [v25_height, v25_height + 1] {
+        let root_below = store.current_commitments_root()?;
+        let transaction = sample_transfer_public_to_private(&ledger, &private_key, rng);
+        let block = prepare_quorum_block(&ledger, &validators, vec![], vec![transaction], rng)?;
+        assert_eq!((block.height(), block.transactions().num_accepted()), (height, 1));
+        let root = block.header().commitments_root().unwrap();
+        assert_ne!(root, root_below);
+        ledger.check_next_block(&block, rng)?;
+
+        let error = ledger.check_next_block(&with_commitments_root(&block, None)?, rng).unwrap_err();
+        let expected = format!("Commitments root is missing in block {height}");
+        assert!(format!("{error:#}").contains(&expected), "{error:#}");
+        // The ledger rejects it before the VM checks the block.
+        assert!(!format!("{error:#}").contains("VerificationFailed"), "{error:#}");
+        // A caller that skips the check cannot store the block.
+        let error = ledger.advance_to_next_block(&with_commitments_root(&block, None)?).unwrap_err();
+        assert!(format!("{error:#}").contains(&expected), "{error:#}");
+        assert_eq!((ledger.latest_height(), store.max_height()), (height - 1, Some(height - 1)));
+
+        // The root of the tree before the block, and a root of no tree.
+        for wrong_root in [root_below, CommitmentsRoot::from(Field::from_u64(1))] {
+            let wrong = with_commitments_root(&block, Some(wrong_root))?;
+            let error = ledger.check_next_block(&wrong, rng).unwrap_err();
+            let expected = format!("Commitments root is incorrect in block {height}");
+            assert!(format!("{error:#}").contains(&expected), "{error:#}");
+            // The ledger rejects it with the error of the VM's check of the header.
+            assert!(format!("{error:#}").contains("VerificationFailed"), "{error:#}");
+            // The ledger rejects it before the VM checks the block: the VM compares the finalize root, which
+            // only speculation gives, before the commitments root.
+            let wrong_finalize_root = block.header().finalize_root() + Field::from_u64(1);
+            let both_wrong = with_finalize_and_commitments_roots(&block, wrong_finalize_root, Some(wrong_root))?;
+            let error = ledger.check_next_block(&both_wrong, rng).unwrap_err();
+            assert!(format!("{error:#}").contains(&expected), "{error:#}");
+            assert!(format!("{error:#}").contains("VerificationFailed"), "{error:#}");
+            let right_root = with_finalize_and_commitments_roots(&block, wrong_finalize_root, Some(root))?;
+            let error = ledger.check_next_block(&right_root, rng).unwrap_err();
+            let wrong_finalize = format!("Finalize root is incorrect in block {height}");
+            assert!(format!("{error:#}").contains(&wrong_finalize), "{error:#}");
+            // A caller that skips the check cannot store the block.
+            let error = ledger.advance_to_next_block(&wrong).unwrap_err();
+            let expected = "is not the root of the record commitments tree after the block";
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert_eq!(ledger.latest_height(), height - 1);
+            assert_eq!(store.current_commitments_root()?, root_below);
+            assert_eq!(store.max_height(), Some(height - 1));
+        }
+
+        ledger.check_next_block(&block, rng)?;
+        ledger.advance_to_next_block(&block)?;
+        assert_eq!(store.current_commitments_root()?, root);
+    }
+    Ok(())
+}
+
+/// Ensures the headers keep their commitments roots when the ledger is loaded again, and that the next
+/// block has the root that follows them.
+#[cfg(feature = "rocks")]
+#[test]
+fn test_headers_keep_their_commitments_roots_after_a_reload() -> Result<()> {
+    let rng = &mut TestRng::default();
+    let (validators, genesis) = crate::test_helpers::sample_genesis_committee();
+    let private_key = validators[0];
+    let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+    let storage_mode = StorageMode::new_test(None);
+
+    let ledger = CurrentLedger::load(genesis.clone(), storage_mode.clone())?;
+    crate::test_helpers::advance_to_height(&ledger, &validators, v25_height - 1, rng);
+    for _ in 0..2 {
+        let transaction = sample_transfer_public_to_private(&ledger, &private_key, rng);
+        let block = prepare_quorum_block(&ledger, &validators, vec![], vec![transaction], rng)?;
+        ledger.advance_to_next_block(&block)?;
+    }
+    let tip = v25_height + 1;
+    let headers = (0..=tip).map(|height| ledger.get_header(height)).collect::<Result<Vec<_>>>()?;
+    let root = ledger.vm().block_store().current_commitments_root()?;
+    assert_eq!(headers[tip as usize].commitments_root(), Some(root));
+    assert_ne!(headers[tip as usize - 1].commitments_root(), Some(root));
+    drop(ledger);
+
+    let ledger = CurrentLedger::load(genesis, storage_mode)?;
+    assert_eq!(ledger.latest_height(), tip);
+    let reloaded = (0..=tip).map(|height| ledger.get_header(height)).collect::<Result<Vec<_>>>()?;
+    assert_eq!(reloaded, headers);
+    let store = ledger.vm().block_store();
+    assert_eq!(store.current_commitments_root()?, root);
+
+    let transaction = sample_transfer_public_to_private(&ledger, &private_key, rng);
+    let block = prepare_quorum_block(&ledger, &validators, vec![], vec![transaction], rng)?;
+    ledger.check_next_block(&block, rng)?;
+    ledger.advance_to_next_block(&block)?;
+    let next_root = store.current_commitments_root()?;
+    assert_ne!(next_root, root);
+    assert_eq!(block.header().commitments_root(), Some(next_root));
+    Ok(())
+}
+
+/// Ensures a ledger whose store holds maps of another anchor height builds the record commitments tree
+/// again by itself, and then checks, prepares, and adds a block from `ConsensusVersion::V25` on.
+///
+/// The test runs itself as two child processes over one store. The first writes blocks with the default
+/// test heights. The second starts `ConsensusVersion::V25` one block later, so the store's root maps do
+/// not match its anchor height, and the tree opens behind.
+#[cfg(feature = "rocks")]
+#[test]
+fn test_behind_commitments_tree_from_v25() -> Result<()> {
+    use std::{env, path::PathBuf, process::Command};
+
+    const ROLE: &str = "BEHIND_COMMITMENTS_TREE_TEST_ROLE";
+    const DIRECTORY: &str = "BEHIND_COMMITMENTS_TREE_TEST_DIRECTORY";
+    const HEIGHTS: &str = "CONSENSUS_VERSION_HEIGHTS";
+
+    let default_v25_height = TEST_CONSENSUS_VERSION_HEIGHTS[ConsensusVersion::V25 as usize - 1].1;
+    let tip = default_v25_height + 2;
+
+    if let Ok(role) = env::var(ROLE) {
+        let rng = &mut TestRng::default();
+        let directory = PathBuf::from(env::var(DIRECTORY)?);
+        let block_file = directory.join("block");
+        let (validators, genesis) = crate::test_helpers::sample_genesis_committee();
+        let ledger = CurrentLedger::load(genesis, StorageMode::Custom(directory.join("ledger"), None))?;
+        let store = ledger.vm().block_store();
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        let prepare = |rng: &mut TestRng| prepare_quorum_block(&ledger, &validators, vec![], vec![], rng);
+
+        if role == "write" {
+            assert_eq!(v25_height, default_v25_height);
+            crate::test_helpers::advance_to_height(&ledger, &validators, tip, rng);
+            let block = prepare(rng)?;
+            ledger.check_next_block(&block, rng)?;
+            std::fs::write(block_file, block.to_bytes_le()?)?;
+            return Ok(());
+        }
+
+        // The anchor height follows the heights of this process, and the store's maps do not match it, so
+        // the ledger builds the tree.
+        assert_eq!(v25_height, default_v25_height + 1);
+        assert_eq!(store.commitments_anchor_height(), Some(default_v25_height));
+        assert_eq!(ledger.latest_height(), tip);
+        assert!(ledger.commitments_build.thread.lock().is_some());
+
+        // The check waits for the build, if it still runs.
+        let block = Block::<CurrentNetwork>::from_bytes_le(&std::fs::read(block_file)?)?;
+        assert_eq!(block.height(), tip + 1);
+        ledger.check_next_block(&block, rng)?;
+        assert!(store.commitments_progress()?.ready);
+        assert_eq!(prepare(rng)?.header().commitments_root(), block.header().commitments_root());
+        ledger.advance_to_next_block(&block)?;
+        assert_eq!(block.header().commitments_root(), Some(store.current_commitments_root()?));
+        return Ok(());
+    }
+
+    let StorageMode::Test(Some(directory)) = StorageMode::new_test(None) else {
+        unreachable!("`StorageMode::new_test` returns a test mode with a directory")
+    };
+    let later_heights = TEST_CONSENSUS_VERSION_HEIGHTS
+        .iter()
+        .map(|(version, height)| (height + u32::from(*version == ConsensusVersion::V25)).to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    for (role, heights) in [("write", None), ("read", Some(&later_heights))] {
+        let mut command = Command::new(env::current_exe()?);
+        command.args(["tests::test_behind_commitments_tree_from_v25", "--exact"]);
+        command.env(ROLE, role).env(DIRECTORY, directory.path());
+        match heights {
+            Some(heights) => command.env(HEIGHTS, heights),
+            None => command.env_remove(HEIGHTS),
+        };
+        let output = command.output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{role} failed: {stdout}");
+        // A test name that matches nothing also exits successfully.
+        assert!(stdout.contains("1 passed"), "{role} ran no test: {stdout}");
+    }
+    Ok(())
+}
+
+/// Ensures the upgrade leaf index of a block store is its number of record commitments up to the inclusion
+/// upgrade height, and that a store below that height fails with `CommitmentsTreeError::NoBlockAtUpgradeHeight`.
+#[test]
+fn test_upgrade_leaf_index_from_block_store() -> Result<()> {
+    use crate::query::Query;
+    use snarkvm_ledger_store::CommitmentsTreeError;
+
+    let rng = &mut TestRng::default();
+    let crate::test_helpers::TestEnv { ledger, validators, .. } = crate::test_helpers::sample_test_env(rng);
+    let store = ledger.vm().block_store();
+    let height = CurrentNetwork::INCLUSION_UPGRADE_HEIGHT()?;
+    assert!(height > 0);
+
+    crate::test_helpers::advance_to_height(&ledger, &validators, height - 1, rng);
+    let error = Query::upgrade_leaf_index_from_block_store(store).unwrap_err();
+    assert!(
+        matches!(error, CommitmentsTreeError::NoBlockAtUpgradeHeight { height: found } if found == height),
+        "{error:?}"
+    );
+
+    crate::test_helpers::advance_to_height(&ledger, &validators, height, rng);
+    let upgrade_leaf_index = Query::upgrade_leaf_index_from_block_store(store)?;
+    assert_eq!(Some(u64::from(upgrade_leaf_index)), store.get_commitment_count(height)?);
+    Ok(())
+}
+
+/// Ensures a ledger over a store whose record commitments tree is ready starts no thread to build it.
+#[test]
+fn test_ready_commitments_tree_starts_no_thread() -> Result<()> {
+    let rng = &mut TestRng::default();
+    let crate::test_helpers::TestEnv { ledger, validators, .. } = crate::test_helpers::sample_test_env(rng);
+    let build = &ledger.commitments_build;
+    assert!(build.thread.lock().is_none());
+    assert_eq!(*build.signal.state.lock(), crate::CommitmentsBuildState::Idle);
+    assert!(build.signal.ready.load(SeqCst));
+    assert!(ledger.vm().block_store().commitments_progress()?.ready);
+
+    crate::test_helpers::advance_to_height(&ledger, &validators, 2, rng);
+    assert!(build.thread.lock().is_none());
+    assert_eq!(build.signal.waits.load(SeqCst), 0);
+
+    // A ledger that has not seen the tree ready, and has no thread, asks the store.
+    build.signal.ready.store(false, SeqCst);
+    let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+    assert_eq!(ledger.next_height_without_commitments_tree(None)?, None);
+    ledger.wait_for_commitments_tree(v25_height)?;
+    assert!(build.signal.ready.load(SeqCst));
+    assert_eq!(build.signal.waits.load(SeqCst), 0);
+    Ok(())
+}
+
+/// Ensures [`Ledger::stop_commitments_build`] changes nothing on a ledger that started no thread, also when
+/// it is called twice: the ledger advances, and a wait still reads the state of the tree from the store.
+#[test]
+fn test_stop_without_a_commitments_build_changes_nothing() -> Result<()> {
+    let rng = &mut TestRng::default();
+    let crate::test_helpers::TestEnv { ledger, validators, .. } = crate::test_helpers::sample_test_env(rng);
+    let build = &ledger.commitments_build;
+    for _ in 0..2 {
+        ledger.stop_commitments_build();
+        assert!(build.thread.lock().is_none());
+        assert_eq!(*build.signal.state.lock(), crate::CommitmentsBuildState::Idle);
+        assert!(build.signal.ready.load(SeqCst));
+    }
+    crate::test_helpers::advance_to_height(&ledger, &validators, 2, rng);
+
+    build.signal.ready.store(false, SeqCst);
+    ledger.wait_for_commitments_tree(CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?)?;
+    assert!(build.signal.ready.load(SeqCst));
+    assert_eq!(build.signal.waits.load(SeqCst), 0);
+    Ok(())
+}
+
+/// Tests of the thread that builds the record commitments tree, and of the functions that wait for it.
+/// Only a store that holds blocks opens with the tree behind, so the tests use RocksDB.
+#[cfg(feature = "rocks")]
+mod commitments_build {
+    use super::*;
+    use crate::{CheckBlockError, CommitmentsBuildError, CommitmentsBuildGate, CommitmentsBuildState};
+
+    use snarkvm_ledger_store::{
+        BlockMetadataKey,
+        BlockStorage,
+        CommitmentsTreeError,
+        CommitmentsTreeProgress,
+        aleo_ledger_dir,
+        helpers::{Map, MapRead, rocksdb::BlockDB},
+    };
+
+    use std::{sync::Arc, thread, time::Instant};
+
+    /// A chain in a RocksDB store: what a test needs to load its ledger again, and to add its blocks to
+    /// another ledger.
+    struct Chain {
+        storage_mode: StorageMode,
+        genesis: Block<CurrentNetwork>,
+        validators: Vec<PrivateKey<CurrentNetwork>>,
+        /// The blocks above genesis.
+        blocks: Vec<Block<CurrentNetwork>>,
+    }
+
+    /// The root of the record commitments tree of a ledger's store, its number of leaves, and its progress.
+    type Snapshot = (CommitmentsRoot<CurrentNetwork>, Option<u64>, CommitmentsTreeProgress);
+
+    /// The first height at which a block of the test chain accepts the transaction of [`prepare_block`].
+    const FIRST_RECORD_HEIGHT: u32 = 12;
+
+    /// Returns the next block of `ledger`, with a transaction that creates a record if `with_record`. The
+    /// block must be at [`FIRST_RECORD_HEIGHT`] or above.
+    fn prepare_block(
+        ledger: &CurrentLedger,
+        validators: &[PrivateKey<CurrentNetwork>],
+        with_record: bool,
+        rng: &mut TestRng,
+    ) -> Result<Block<CurrentNetwork>> {
+        let transactions = match with_record {
+            true => vec![sample_transfer_public_to_private(ledger, &validators[0], rng)],
+            false => vec![],
+        };
+        let block = prepare_quorum_block(ledger, validators, vec![], transactions, rng)?;
+        assert_eq!(block.transactions().num_accepted(), usize::from(with_record));
+        Ok(block)
+    }
+
+    /// Adds blocks to `ledger` up to `tip`, and records them in `chain`. The blocks at `record_heights`
+    /// each create a record.
+    fn extend(ledger: &CurrentLedger, chain: &mut Chain, tip: u32, record_heights: &[u32], rng: &mut TestRng) {
+        while ledger.latest_height() < tip {
+            let with_record = record_heights.contains(&(ledger.latest_height() + 1));
+            let block = prepare_block(ledger, &chain.validators, with_record, rng).unwrap();
+            ledger.advance_to_next_block(&block).unwrap();
+            chain.blocks.push(block);
+        }
+    }
+
+    /// Returns a new ledger in RocksDB, with blocks up to `tip`, and its chain. Inserts write the maps of
+    /// its record commitments tree.
+    fn sample_chain(tip: u32, record_heights: &[u32], rng: &mut TestRng) -> (CurrentLedger, Chain) {
+        let (validators, genesis) = crate::test_helpers::sample_genesis_committee();
+        let storage_mode = StorageMode::new_test(None);
+        let ledger = CurrentLedger::load(genesis.clone(), storage_mode.clone()).unwrap();
+        assert!(ledger.commitments_build.thread.lock().is_none());
+        let mut chain = Chain { storage_mode, genesis, validators, blocks: Vec::new() };
+        extend(&ledger, &mut chain, tip, record_heights, rng);
+        (ledger, chain)
+    }
+
+    /// Returns a new ledger in another RocksDB store, to which the genesis block of `chain` and `blocks`
+    /// were added. Inserts write the maps of its record commitments tree.
+    fn inserted_ledger(chain: &Chain, blocks: &[Block<CurrentNetwork>]) -> CurrentLedger {
+        let ledger = CurrentLedger::load(chain.genesis.clone(), StorageMode::new_test(None)).unwrap();
+        for block in blocks {
+            ledger.advance_to_next_block(block).unwrap();
+        }
+        ledger
+    }
+
+    /// Returns the snapshot of the record commitments tree of `ledger`, which is ready.
+    fn snapshot(ledger: &CurrentLedger) -> Snapshot {
+        let store = ledger.vm().block_store();
+        let progress = store.commitments_progress().unwrap();
+        let leaves = store.get_commitment_count(progress.tip_height.unwrap()).unwrap();
+        (store.current_commitments_root().unwrap(), leaves, progress)
+    }
+
+    /// Returns the progress of the record commitments tree of `ledger`.
+    fn progress(ledger: &CurrentLedger) -> CommitmentsTreeProgress {
+        ledger.vm().block_store().commitments_progress().unwrap()
+    }
+
+    /// Removes the watermark of the record commitments tree from the store of `chain`, which is closed.
+    fn remove_watermark(chain: &Chain) {
+        let storage = BlockDB::<CurrentNetwork>::open(chain.storage_mode.clone()).unwrap();
+        storage.block_metadata_map().remove(&BlockMetadataKey::CommitmentsTree).unwrap();
+    }
+
+    /// Returns the watermark of the record commitments tree in the store of `chain`, which is closed, and the
+    /// numbers of entries of its count map and of its leaf map.
+    fn stored_maps(chain: &Chain) -> (Option<Vec<u8>>, usize, usize) {
+        let storage = BlockDB::<CurrentNetwork>::open(chain.storage_mode.clone()).unwrap();
+        let watermark = storage.block_metadata_map().get_confirmed(&BlockMetadataKey::CommitmentsTree).unwrap();
+        let watermark = watermark.map(|watermark| watermark.into_owned());
+        (watermark, storage.commitment_count_map().len_confirmed(), storage.commitment_leaf_map().len_confirmed())
+    }
+
+    /// Closes `ledger`, removes the watermark of its record commitments tree, and loads the ledger again.
+    /// Its tree opens behind, as in a store that an earlier version wrote, and its steps clear the maps and
+    /// build them from every block. With `hold`, the build waits at the returned gate.
+    fn reload_behind(
+        ledger: CurrentLedger,
+        chain: &Chain,
+        hold: bool,
+    ) -> (CurrentLedger, Option<Arc<CommitmentsBuildGate>>) {
+        drop(ledger);
+        remove_watermark(chain);
+        let gate = hold.then(CommitmentsBuildGate::hold_next_build);
+        let ledger = CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone()).unwrap();
+        assert!(ledger.commitments_build.thread.lock().is_some());
+        if hold {
+            // The thread holds `running` from before the load returns.
+            assert!(ledger.commitments_build.signal.running.try_read().is_none());
+            assert_eq!(*ledger.commitments_build.signal.state.lock(), CommitmentsBuildState::Running);
+            assert!(!progress(&ledger).ready);
+        }
+        (ledger, gate)
+    }
+
+    /// Waits until the thread that builds the record commitments tree of `ledger` ends.
+    fn wait_for_build(ledger: &CurrentLedger) {
+        drop(ledger.commitments_build.signal.running.read());
+    }
+
+    /// Waits until `condition` holds.
+    fn wait_until(condition: impl Fn() -> bool) {
+        let timer = Instant::now();
+        while !condition() {
+            assert!(timer.elapsed().as_secs() < 120, "The condition does not hold after 120 s");
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// Returns the number of waits for the build of `ledger` that have begun.
+    fn waits(ledger: &CurrentLedger) -> usize {
+        ledger.commitments_build.signal.waits.load(SeqCst)
+    }
+
+    /// Runs `call` on another thread, and returns its result. Fails as soon as a wait for the build of
+    /// `ledger` begins, so a call that waits for a build that a test holds does not hang the test.
+    fn without_wait<T: Send + 'static>(ledger: &CurrentLedger, call: impl FnOnce() -> T + Send + 'static) -> T {
+        let before = waits(ledger);
+        let call = thread::spawn(call);
+        wait_until(|| call.is_finished() || waits(ledger) > before);
+        assert_eq!(waits(ledger), before, "The call waits for the build of the record commitments tree");
+        call.join().unwrap()
+    }
+
+    /// Checks and adds blocks to `ledger` up to `tip`, as [`extend`] adds them, on another thread. Fails as
+    /// soon as one of its calls waits for the build of `ledger`.
+    fn extend_without_wait(ledger: &CurrentLedger, chain: &mut Chain, tip: u32, record_heights: &[u32]) {
+        let blocks = without_wait(ledger, {
+            let (ledger, validators) = (ledger.clone(), chain.validators.clone());
+            let record_heights = record_heights.to_vec();
+            move || {
+                let rng = &mut TestRng::default();
+                let mut blocks = Vec::new();
+                while ledger.latest_height() < tip {
+                    let with_record = record_heights.contains(&(ledger.latest_height() + 1));
+                    let block = prepare_block(&ledger, &validators, with_record, rng).unwrap();
+                    ledger.check_next_block(&block, rng).unwrap();
+                    ledger.advance_to_next_block(&block).unwrap();
+                    blocks.push(block);
+                }
+                blocks
+            }
+        });
+        chain.blocks.extend(blocks);
+    }
+
+    /// Ensures a ledger loaded over a store whose record commitments tree is behind builds the tree without
+    /// a call from outside, to the root, the number of leaves, and the watermark that inserts gave it, and
+    /// that the next load starts no thread.
+    #[test]
+    fn test_load_builds_a_behind_commitments_tree() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        let tip = v25_height + 1;
+        let record_heights = [FIRST_RECORD_HEIGHT, v25_height - 1, v25_height, tip];
+        let (ledger, chain) = sample_chain(tip, &record_heights, rng);
+        let expected = snapshot(&ledger);
+        let ready = CommitmentsTreeProgress { ready: true, watermark_height: Some(tip), tip_height: Some(tip) };
+        assert_eq!(expected.2, ready);
+        let genesis_leaves = ledger.vm().block_store().get_commitment_count(0)?.unwrap();
+        assert_eq!(expected.1, Some(genesis_leaves + 4));
+
+        let (ledger, _) = reload_behind(ledger, &chain, false);
+        wait_for_build(&ledger);
+        assert_eq!(*ledger.commitments_build.signal.state.lock(), CommitmentsBuildState::Idle);
+        assert!(ledger.commitments_build.signal.ready.load(SeqCst));
+        assert_eq!(snapshot(&ledger), expected);
+
+        // The ledger checks and adds the next block, without a wait.
+        let block = prepare_block(&ledger, &chain.validators, true, rng)?;
+        ledger.check_next_block(&block, rng)?;
+        ledger.advance_to_next_block(&block)?;
+        let store = ledger.vm().block_store();
+        assert_eq!(block.header().commitments_root(), Some(store.current_commitments_root()?));
+        assert_eq!(waits(&ledger), 0);
+        let expected = snapshot(&ledger);
+
+        // The tree is ready at the next load.
+        drop(ledger);
+        let ledger = CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone())?;
+        assert!(ledger.commitments_build.thread.lock().is_none());
+        assert_eq!(snapshot(&ledger), expected);
+        Ok(())
+    }
+
+    /// Ensures a load that fails its integrity checks starts no thread, and leaves the watermark and the
+    /// maps of a behind tree as they were, and that an unchecked load starts the thread.
+    #[test]
+    fn test_failed_load_does_not_start_the_commitments_build() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let tip = 4;
+        let (ledger, chain) = sample_chain(tip, &[], rng);
+        drop(ledger);
+        remove_watermark(&chain);
+        let before = stored_maps(&chain);
+        assert_eq!((before.0.as_ref(), before.1), (None, tip as usize + 1));
+
+        // The store holds another genesis block than the one of the load.
+        let store = ConsensusStore::<CurrentNetwork, LedgerType>::open(StorageMode::new_test(None))?;
+        let other_genesis = VM::from(store)?.genesis_beacon(&PrivateKey::new(rng)?, rng)?;
+        let gate = CommitmentsBuildGate::hold_next_build();
+        let error = CurrentLedger::load(other_genesis, chain.storage_mode.clone()).err().unwrap();
+        assert!(error.to_string().contains("Incorrect genesis block"), "{error}");
+
+        // A thread takes the gate when it starts.
+        assert!(crate::COMMITMENTS_BUILD_GATE.with(|next| next.borrow_mut().take()).is_some());
+        assert_eq!(gate.started.load(SeqCst), 0);
+        assert_eq!(stored_maps(&chain), before);
+        // The load failed after it had built the ledger, whose drop cached the block tree. The record
+        // commitments tree is behind, and has no file.
+        let files = cache_files(&chain);
+        assert!(files[0].exists() && !files[1].exists());
+
+        let ledger = CurrentLedger::load_unchecked(chain.genesis.clone(), chain.storage_mode.clone())?;
+        assert!(ledger.commitments_build.thread.lock().is_some());
+        wait_for_build(&ledger);
+        assert!(progress(&ledger).ready);
+        Ok(())
+    }
+
+    /// Ensures a load that fails after it has built the ledger, as with another genesis block, leaves the
+    /// cache files of both trees: the drop of that ledger writes them, for the state that the load opened.
+    /// The watermark stays, and the next load, with the genesis block of the store, takes both trees from
+    /// the files and is ready.
+    #[test]
+    fn test_failed_load_after_the_ledger_is_built_writes_the_tree_cache_files() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let tip = FIRST_RECORD_HEIGHT;
+        let (ledger, chain) = sample_chain(tip, &[tip], rng);
+        let expected = snapshot(&ledger);
+        drop(ledger);
+        let watermark = stored_watermark(&chain);
+        assert!(watermark.is_some());
+
+        // The store holds another genesis block than the one of the load. The load opens the store, which
+        // takes both trees from their files and removes the files, and fails after that.
+        let files = cache_files(&chain);
+        assert!(files.iter().all(|file| file.exists()));
+        let store = ConsensusStore::<CurrentNetwork, LedgerType>::open(StorageMode::new_test(None))?;
+        let other_genesis = VM::from(store)?.genesis_beacon(&PrivateKey::new(rng)?, rng)?;
+        let (ledger, logged) = with_logs(|| CurrentLedger::load(other_genesis, chain.storage_mode.clone()));
+        let error = ledger.err().expect("The load must fail on the genesis block").to_string();
+        assert!(error.contains("Incorrect genesis block"), "{error}");
+        assert!(logged.contains(BLOCK_TREE_CACHED) && logged.contains(COMMITMENTS_TREE_CACHED), "{logged}");
+
+        // The drop of the ledger that the load built wrote both files again.
+        assert!(files.iter().all(|file| file.exists()));
+        assert_eq!(stored_watermark(&chain), watermark);
+
+        // They are the files of the state that the load opened: the next load uses both.
+        let (ledger, logged) = with_logs(|| CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone()));
+        let ledger = ledger?;
+        assert!(logged.contains(BLOCK_TREE_CACHED) && !logged.contains(BLOCK_TREE_CACHE_FAILED), "{logged}");
+        assert!(logged.contains(COMMITMENTS_TREE_CACHED) && !logged.contains(COMMITMENTS_TREE_REBUILT), "{logged}");
+        assert!(files.iter().all(|file| !file.exists()));
+        assert!(ledger.commitments_build.thread.lock().is_none());
+        assert!(progress(&ledger).ready);
+        assert_eq!(snapshot(&ledger), expected);
+        Ok(())
+    }
+
+    /// Ensures a drop of the ledger stops the thread between two steps and joins it, and that the next load
+    /// goes on from the watermark, to the tree that inserts gave.
+    #[test]
+    fn test_drop_stops_the_commitments_build_and_a_reload_resumes_it() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let tip = FIRST_RECORD_HEIGHT + 2;
+        let (ledger, chain) = sample_chain(tip, &[FIRST_RECORD_HEIGHT, tip], rng);
+        let expected = snapshot(&ledger);
+
+        let (ledger, gate) = reload_behind(ledger, &chain, true);
+        let gate = gate.unwrap();
+        assert_eq!(progress(&ledger).watermark_height, None);
+        // The steps clear the maps, then write a few heights each.
+        while progress(&ledger).watermark_height.is_none_or(|height| height < 4) {
+            gate.run(1);
+        }
+        let stopped_at = progress(&ledger);
+        assert!(!stopped_at.ready);
+        assert!(stopped_at.watermark_height.is_some_and(|height| height < tip));
+        let steps = gate.started.load(SeqCst);
+        // The thread does not pause after a step that cleared entries or moved the watermark.
+        assert!(steps >= 3);
+        assert_eq!(gate.pauses.load(SeqCst), 0);
+
+        // The drop returns once the thread has ended, however long the thread takes to stop.
+        let signal = ledger.commitments_build.signal.clone();
+        gate.stop_millis.store(500, SeqCst);
+        drop(ledger);
+        assert!(gate.stopped.load(SeqCst));
+        assert_eq!(Arc::strong_count(&signal), 1);
+        assert_eq!(*signal.state.lock(), CommitmentsBuildState::Stopped);
+        assert!(!signal.ready.load(SeqCst));
+        assert_eq!(gate.started.load(SeqCst), steps);
+
+        // The next load goes on from the watermark.
+        let gate = CommitmentsBuildGate::hold_next_build();
+        let ledger = CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone())?;
+        assert!(ledger.commitments_build.thread.lock().is_some());
+        assert_eq!(progress(&ledger), stopped_at);
+        gate.run(1);
+        assert!(progress(&ledger).watermark_height > stopped_at.watermark_height);
+
+        // A drop beside the steps that run waits for the step in progress.
+        let signal = ledger.commitments_build.signal.clone();
+        gate.open();
+        drop(ledger);
+        assert_eq!(Arc::strong_count(&signal), 1);
+        // The step in progress made the tree ready, or the thread stopped after it.
+        let stopped = *signal.state.lock() == CommitmentsBuildState::Stopped;
+        assert!(stopped || *signal.state.lock() == CommitmentsBuildState::Idle);
+        assert_ne!(signal.ready.load(SeqCst), stopped);
+        let ledger = CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone())?;
+        wait_for_build(&ledger);
+        assert_eq!(snapshot(&ledger), expected);
+        Ok(())
+    }
+
+    /// Ensures [`Ledger::stop_commitments_build`] stops the thread while functions that wait for the build
+    /// each hold a clone of the ledger. The waits end with an error that says the build was stopped, and a
+    /// later call returns that error without a wait. The ledger does not advance, and the watermark stays.
+    /// The next load goes on from the watermark, and the same block passes once the tree is ready.
+    #[test]
+    fn test_stop_ends_the_commitments_build_and_its_waits() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        let (ledger, chain) = sample_chain(v25_height - 1, &[FIRST_RECORD_HEIGHT], rng);
+        let expected = snapshot(&ledger);
+        let block = prepare_block(&ledger, &chain.validators, true, rng)?;
+        assert_eq!(block.height(), v25_height);
+
+        // The thread is held between two steps, with the watermark below the latest block.
+        let (ledger, gate) = reload_behind(ledger, &chain, true);
+        let gate = gate.unwrap();
+        while progress(&ledger).watermark_height.is_none_or(|height| height < 4) {
+            gate.run(1);
+        }
+        let stopped_at = progress(&ledger);
+        assert!(stopped_at.watermark_height.is_some_and(|height| height < v25_height - 1));
+        let steps = gate.started.load(SeqCst);
+
+        // The check, the preparation, and the advance of the first block of V25 wait, each with a clone of
+        // the ledger.
+        let check = thread::spawn({
+            let (ledger, block) = (ledger.clone(), block.clone());
+            move || ledger.check_next_block(&block, &mut TestRng::default())
+        });
+        let prepare = thread::spawn({
+            let (ledger, validators) = (ledger.clone(), chain.validators.clone());
+            move || prepare_block(&ledger, &validators, false, &mut TestRng::default()).map(|_| ())
+        });
+        let advance = thread::spawn({
+            let (ledger, block) = (ledger.clone(), block.clone());
+            move || ledger.advance_to_next_block(&block)
+        });
+        let waiters = [check, prepare, advance];
+        wait_until(|| waits(&ledger) == 3 || waiters.iter().any(|waiter| waiter.is_finished()));
+        assert!(waiters.iter().all(|waiter| !waiter.is_finished()));
+        assert!(!ledger.commitments_build.signal.stop.load(SeqCst));
+
+        // The stop returns once the thread has ended, with the gate closed.
+        ledger.stop_commitments_build();
+        assert!(gate.stopped.load(SeqCst));
+        assert!(ledger.commitments_build.signal.running.try_read().is_some());
+        assert_eq!(*ledger.commitments_build.signal.state.lock(), CommitmentsBuildState::Stopped);
+        assert!(!ledger.commitments_build.signal.ready.load(SeqCst));
+
+        // The waits end with the error of a stopped build, which is not the error of a build that failed
+        // or that no thread runs.
+        let no_root = format!("This node cannot compute the commitments root of block {v25_height}");
+        let check_error = |error: anyhow::Error| {
+            assert_eq!(error.to_string(), no_root);
+            let stopped = format!("{no_root}: The build of the record commitments tree was stopped");
+            assert_eq!(format!("{error:#}"), stopped);
+            // The error keeps its type and its cause, and is no fault of the block.
+            let Some(typed) = error.downcast_ref::<CheckBlockError<CurrentNetwork>>() else {
+                panic!("The error lost its type: {error:#}")
+            };
+            assert!(!typed.is_block_fault());
+            assert!(matches!(
+                typed,
+                CheckBlockError::CommitmentsTreeUnavailable { height, cause: CommitmentsBuildError::Stopped }
+                    if *height == v25_height
+            ));
+        };
+        for waiter in waiters {
+            check_error(waiter.join().unwrap().unwrap_err());
+        }
+
+        // A call after the stop returns the error without a wait.
+        let later = without_wait(&ledger, {
+            let (ledger, block, validators) = (ledger.clone(), block.clone(), chain.validators.clone());
+            move || {
+                let rng = &mut TestRng::default();
+                [
+                    ledger.check_next_block(&block, rng).unwrap_err(),
+                    prepare_block(&ledger, &validators, false, rng).unwrap_err(),
+                    ledger.advance_to_next_block(&block).unwrap_err(),
+                ]
+            }
+        });
+        later.into_iter().for_each(check_error);
+        assert_eq!(waits(&ledger), 3);
+
+        // The thread ran no step after the stop, and the ledger did not advance.
+        assert_eq!(gate.started.load(SeqCst), steps);
+        assert_eq!(progress(&ledger), stopped_at);
+        assert_eq!(ledger.latest_height(), v25_height - 1);
+
+        // The drop after the stop has no thread to join.
+        let signal = ledger.commitments_build.signal.clone();
+        drop(ledger);
+        assert_eq!(Arc::strong_count(&signal), 1);
+
+        // The next load goes on from the watermark, and the block passes once the tree is ready.
+        let gate = CommitmentsBuildGate::hold_next_build();
+        let ledger = CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone())?;
+        assert!(ledger.commitments_build.thread.lock().is_some());
+        assert_eq!(progress(&ledger), stopped_at);
+        gate.run(1);
+        assert!(progress(&ledger).watermark_height > stopped_at.watermark_height);
+        gate.open();
+        wait_for_build(&ledger);
+        assert_eq!(snapshot(&ledger), expected);
+        ledger.check_next_block(&block, rng)?;
+        ledger.advance_to_next_block(&block)?;
+        assert_eq!((ledger.latest_height(), waits(&ledger)), (v25_height, 0));
+        Ok(())
+    }
+
+    /// Ensures each of two concurrent stops returns only once the thread has ended, and that a stopped
+    /// build leaves the rest of the ledger as it is: the ledger checks and adds blocks below
+    /// `ConsensusVersion::V25` without a wait, its drop caches the block tree, and the next load builds
+    /// the tree with those blocks.
+    #[test]
+    fn test_stopped_commitments_build_leaves_the_ledger_below_v25_as_it_is() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let first = FIRST_RECORD_HEIGHT;
+        let (ledger, mut chain) = sample_chain(first, &[first], rng);
+        let (ledger, gate) = reload_behind(ledger, &chain, true);
+        let gate = gate.unwrap();
+        gate.run(2);
+        let stopped_at = progress(&ledger);
+        assert!(!stopped_at.ready);
+
+        // The thread takes 500 ms to stop, and neither stop returns before it has.
+        gate.stop_millis.store(500, SeqCst);
+        let other = thread::spawn({
+            let (ledger, gate) = (ledger.clone(), gate.clone());
+            move || {
+                ledger.stop_commitments_build();
+                gate.stopped.load(SeqCst)
+            }
+        });
+        wait_until(|| ledger.commitments_build.signal.stop.load(SeqCst));
+        ledger.stop_commitments_build();
+        assert!(gate.stopped.load(SeqCst));
+        assert!(other.join().unwrap());
+        ledger.stop_commitments_build();
+        assert_eq!(*ledger.commitments_build.signal.state.lock(), CommitmentsBuildState::Stopped);
+        assert_eq!(progress(&ledger), stopped_at);
+
+        // Below V25 no block needs the tree, and no step follows the latest block.
+        extend_without_wait(&ledger, &mut chain, first + 2, &[first + 1]);
+        assert_eq!(waits(&ledger), 0);
+        let after = CommitmentsTreeProgress { tip_height: Some(first + 2), ..stopped_at };
+        assert_eq!(progress(&ledger), after);
+        assert_eq!(gate.started.load(SeqCst), 2);
+
+        // The load removed the cache file of the block tree, and the drop writes it.
+        let block_tree = aleo_ledger_dir(CurrentNetwork::ID, &chain.storage_mode).join("block_tree");
+        assert!(!block_tree.exists());
+        let signal = ledger.commitments_build.signal.clone();
+        drop(ledger);
+        assert_eq!(Arc::strong_count(&signal), 1);
+        assert!(block_tree.exists());
+
+        // The next load builds the tree, with the blocks that the ledger added after the stop.
+        let ledger = CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone())?;
+        assert!(ledger.commitments_build.thread.lock().is_some());
+        wait_for_build(&ledger);
+        let reference = inserted_ledger(&chain, &chain.blocks);
+        assert_eq!(snapshot(&ledger), snapshot(&reference));
+        Ok(())
+    }
+
+    /// Ensures a stop after the thread has made the record commitments tree ready changes nothing, also
+    /// when it is called twice: the ledger checks and adds the first block of `ConsensusVersion::V25`.
+    #[test]
+    fn test_stop_after_the_commitments_build_changes_nothing() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        let (ledger, chain) = sample_chain(v25_height - 1, &[FIRST_RECORD_HEIGHT], rng);
+        let expected = snapshot(&ledger);
+
+        let (ledger, _) = reload_behind(ledger, &chain, false);
+        wait_for_build(&ledger);
+        for _ in 0..2 {
+            ledger.stop_commitments_build();
+            assert_eq!(*ledger.commitments_build.signal.state.lock(), CommitmentsBuildState::Idle);
+            assert!(ledger.commitments_build.signal.ready.load(SeqCst));
+            assert_eq!(snapshot(&ledger), expected);
+        }
+
+        let block = prepare_block(&ledger, &chain.validators, true, rng)?;
+        ledger.check_next_block(&block, rng)?;
+        ledger.advance_to_next_block(&block)?;
+        let store = ledger.vm().block_store();
+        assert_eq!(block.header().commitments_root(), Some(store.current_commitments_root()?));
+        assert_eq!((ledger.latest_height(), waits(&ledger)), (v25_height, 0));
+        Ok(())
+    }
+
+    /// Ensures a ledger whose record commitments tree is behind adds the last block below
+    /// `ConsensusVersion::V25` without a wait, and that the check, the preparation, and the advance of
+    /// the first block of that version wait for the build, and succeed once the tree is ready. No function
+    /// holds `advance_lock` while it waits: a writer takes the lock beside the waiting readers, and readers
+    /// take it beside the waiting advance.
+    #[test]
+    fn test_blocks_from_v25_wait_for_the_commitments_build() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        let (ledger, mut chain) = sample_chain(v25_height - 2, &[FIRST_RECORD_HEIGHT], rng);
+
+        // The block below V25 needs no root, so nothing waits for the tree.
+        let (ledger, gate) = reload_behind(ledger, &chain, true);
+        extend_without_wait(&ledger, &mut chain, v25_height - 1, &[v25_height - 1]);
+        assert_eq!((ledger.latest_height(), waits(&ledger)), (v25_height - 1, 0));
+        assert!(!progress(&ledger).ready);
+
+        // A ledger whose tree is ready prepares the block at V25.
+        let reference = inserted_ledger(&chain, &chain.blocks);
+        let root_below = reference.vm().block_store().current_commitments_root()?;
+        let block = prepare_block(&reference, &chain.validators, true, rng)?;
+        let root = block.header().commitments_root().unwrap();
+        assert_eq!(block.height(), v25_height);
+        assert_ne!(root, root_below);
+
+        // The check and the preparation wait. The subDAG check needs no root, and does not.
+        let check = thread::spawn({
+            let (ledger, block) = (ledger.clone(), block.clone());
+            move || ledger.check_next_block(&block, &mut TestRng::default())
+        });
+        let prepare = thread::spawn({
+            let (ledger, validators) = (ledger.clone(), chain.validators.clone());
+            move || prepare_block(&ledger, &validators, false, &mut TestRng::default())
+        });
+        let prepare_beacon = thread::spawn({
+            let (ledger, private_key) = (ledger.clone(), chain.validators[0]);
+            move || {
+                let rng = &mut TestRng::default();
+                let block = ledger.prepare_advance_to_next_beacon_block(&private_key, vec![], vec![], vec![], rng);
+                block.map_err(|error| error.into_anyhow())
+            }
+        });
+        let finished = || check.is_finished() || prepare.is_finished() || prepare_beacon.is_finished();
+        wait_until(|| waits(&ledger) == 3 || finished());
+        assert!(!finished());
+        // A wait begins after its function has released `advance_lock`, so a writer can take the lock.
+        assert!(ledger.advance_lock.try_write().is_some(), "A wait for the build holds advance_lock");
+        ledger.check_block_subdag(block.clone(), &[]).map_err(|error| error.into_anyhow())?;
+        assert_eq!(waits(&ledger), 3);
+
+        // They succeed once the tree is ready.
+        gate.unwrap().open();
+        check.join().unwrap()?;
+        let prepared = prepare.join().unwrap()?;
+        let prepared_beacon = prepare_beacon.join().unwrap()?;
+        assert!(progress(&ledger).ready);
+        assert_eq!(prepared.header().commitments_root(), Some(root_below));
+        assert_eq!(prepared_beacon.header().commitments_root(), Some(root_below));
+        assert_eq!(ledger.latest_height(), v25_height - 1);
+
+        // The advance waits too, and the store checks the root of the block it adds.
+        let (ledger, gate) = reload_behind(ledger, &chain, true);
+        let advance = thread::spawn({
+            let (ledger, block) = (ledger.clone(), block.clone());
+            move || ledger.advance_to_next_block(&block)
+        });
+        wait_until(|| waits(&ledger) == 1 || advance.is_finished());
+        assert!(!advance.is_finished());
+        // The advance waits without `advance_lock`, so the calls that read the lock go on.
+        assert!(ledger.advance_lock.try_read().is_some(), "The wait of an advance holds advance_lock");
+        ledger.check_block_subdag(block.clone(), &[]).map_err(|error| error.into_anyhow())?;
+        let error = ledger.check_next_block(chain.blocks.last().unwrap(), rng).unwrap_err();
+        assert!(format!("{error:#}").contains("BlockAlreadyExists"), "{error:#}");
+        assert_eq!((ledger.latest_height(), waits(&ledger)), (v25_height - 1, 1));
+        gate.unwrap().open();
+        advance.join().unwrap()?;
+        assert_eq!(ledger.latest_height(), v25_height);
+        assert_eq!(ledger.vm().block_store().current_commitments_root()?, root);
+        assert_eq!(ledger.get_header(v25_height)?.commitments_root(), Some(root));
+        Ok(())
+    }
+
+    /// Ensures a block that is not the next block of the ledger does not wait for the build of the record
+    /// commitments tree: the content check and the advance reject it at once, with the errors of a ledger
+    /// whose tree is ready.
+    #[test]
+    fn test_block_at_another_height_does_not_wait_for_the_commitments_build() -> Result<()> {
+        /// Returns the errors of `ledger` for `above` and `stale`, which are not its next block, `next`.
+        fn errors(
+            ledger: &CurrentLedger,
+            next: &Block<CurrentNetwork>,
+            above: &Block<CurrentNetwork>,
+            stale: &Block<CurrentNetwork>,
+        ) -> Vec<String> {
+            let rng = &mut TestRng::default();
+            let pending = ledger.check_block_subdag(next.clone(), &[]).unwrap();
+            let pending = ledger.check_block_subdag(above.clone(), &[pending]).unwrap();
+            vec![
+                format!("{:#}", ledger.check_next_block(above, rng).unwrap_err()),
+                format!("{:#}", ledger.check_next_block(stale, rng).unwrap_err()),
+                format!("{:?}", ledger.check_block_content(pending, rng).unwrap_err()),
+                format!("{:#}", ledger.advance_to_next_block(above).unwrap_err()),
+                format!("{:#}", ledger.advance_to_next_block(stale).unwrap_err()),
+            ]
+        }
+
+        let rng = &mut TestRng::default();
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        let (ledger, chain) = sample_chain(v25_height - 1, &[FIRST_RECORD_HEIGHT], rng);
+        let stale = chain.blocks.last().unwrap().clone();
+
+        // A ledger whose tree is ready prepares the block at V25, and the block above it.
+        let reference = inserted_ledger(&chain, &chain.blocks);
+        let next = prepare_block(&reference, &chain.validators, false, rng)?;
+        reference.advance_to_next_block(&next)?;
+        let above = prepare_block(&reference, &chain.validators, false, rng)?;
+        assert_eq!((stale.height(), next.height(), above.height()), (v25_height - 1, v25_height, v25_height + 1));
+
+        // The errors of a ledger at the same block whose tree is ready.
+        let ready = inserted_ledger(&chain, &chain.blocks);
+        let expected = errors(&ready, &next, &above, &stale);
+        let invalid_height = format!("InvalidHeight {{ expected: {v25_height}, actual: {} }}", v25_height + 1);
+        assert!(expected[0].contains(&invalid_height), "{}", expected[0]);
+        assert!(expected[1].contains("BlockAlreadyExists"), "{}", expected[1]);
+        assert_eq!(expected[2], invalid_height);
+        for error in &expected[3..] {
+            assert!(error.contains("The given block is not the direct successor of the latest block"), "{error}");
+        }
+
+        // The tree is behind and the thread is held, and the errors are the same.
+        let (ledger, gate) = reload_behind(ledger, &chain, true);
+        let found = without_wait(&ledger, {
+            let (ledger, next, above, stale) = (ledger.clone(), next.clone(), above, stale);
+            move || errors(&ledger, &next, &above, &stale)
+        });
+        assert_eq!(found, expected);
+        assert_eq!((ledger.latest_height(), waits(&ledger)), (v25_height - 1, 0));
+        assert!(!progress(&ledger).ready);
+
+        gate.unwrap().open();
+        ledger.check_next_block(&next, rng)?;
+        ledger.advance_to_next_block(&next)?;
+        Ok(())
+    }
+
+    /// Ensures a ledger below the last block before `ConsensusVersion::V25` checks, prepares, and adds
+    /// blocks without a wait while the thread builds the record commitments tree, and that those blocks are
+    /// in the tree when it is ready.
+    #[test]
+    fn test_ledger_advances_below_v25_during_the_commitments_build() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let first = FIRST_RECORD_HEIGHT;
+        let (ledger, mut chain) = sample_chain(first, &[first], rng);
+
+        let (ledger, gate) = reload_behind(ledger, &chain, true);
+        let gate = gate.unwrap();
+        // Before the first step, between two steps, and while the steps run.
+        for (tip, steps) in [(first + 2, 2), (first + 4, 1), (first + 6, 0)] {
+            let before = chain.blocks.len();
+            extend_without_wait(&ledger, &mut chain, tip, &[tip]);
+            for block in &chain.blocks[before..] {
+                assert_eq!(ledger.get_block(block.height())?, *block);
+            }
+            match steps {
+                0 => gate.open(),
+                steps => gate.run(steps),
+            }
+        }
+        extend_without_wait(&ledger, &mut chain, first + 8, &[first + 7]);
+        assert_eq!(waits(&ledger), 0);
+
+        wait_for_build(&ledger);
+        let reference = inserted_ledger(&chain, &chain.blocks);
+        assert_eq!(snapshot(&ledger), snapshot(&reference));
+        assert_eq!(progress(&ledger).watermark_height, Some(first + 8));
+
+        // Each step ran on the pool of the thread, which is as large as the global pool.
+        let pools = gate.pools.lock().clone();
+        assert!(pools.len() >= 4);
+        for (name, num_threads) in pools {
+            assert!(name.is_some_and(|name| name.starts_with("commitments-tree-")));
+            assert_eq!(num_threads, rayon::current_num_threads());
+        }
+        Ok(())
+    }
+
+    /// Ensures the functions that wait for the build of the record commitments tree return its error when
+    /// the build fails, and that the thread does not build again.
+    #[test]
+    fn test_failed_commitments_build_fails_the_waits() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        let (ledger, chain) = sample_chain(v25_height - 1, &[FIRST_RECORD_HEIGHT], rng);
+        let block = prepare_block(&ledger, &chain.validators, true, rng)?;
+
+        // A record of no block is in the transition store, so the size check of the steps fails.
+        let transaction = sample_transfer_public_to_private(&ledger, &chain.validators[0], rng);
+        let transition = transaction.transitions().find(|transition| transition.commitments().next().is_some());
+        ledger.vm().transition_store().insert(transition.unwrap())?;
+
+        let (ledger, gate) = reload_behind(ledger, &chain, true);
+        let check = thread::spawn({
+            let (ledger, block) = (ledger.clone(), block.clone());
+            move || ledger.check_next_block(&block, &mut TestRng::default())
+        });
+        let prepare = thread::spawn({
+            let (ledger, validators) = (ledger.clone(), chain.validators.clone());
+            move || prepare_block(&ledger, &validators, false, &mut TestRng::default()).map(|_| ())
+        });
+        let advance = thread::spawn({
+            let (ledger, block) = (ledger.clone(), block.clone());
+            move || ledger.advance_to_next_block(&block)
+        });
+        let waiters = [check, prepare, advance];
+        wait_until(|| waits(&ledger) == 3 || waiters.iter().any(|waiter| waiter.is_finished()));
+        assert!(waiters.iter().all(|waiter| !waiter.is_finished()));
+
+        gate.unwrap().open();
+        let check_error = |error: anyhow::Error| {
+            let error = format!("{error:#}");
+            for expected in [
+                format!("This node cannot compute the commitments root of block {v25_height}"),
+                "The build of the record commitments tree failed".to_string(),
+                "The transition store and the blocks disagree on the record commitments".to_string(),
+            ] {
+                assert!(error.contains(&expected), "'{expected}' is missing from: {error}");
+            }
+        };
+        for waiter in waiters {
+            check_error(waiter.join().unwrap().unwrap_err());
+        }
+
+        // The thread has ended, and a later call fails at once.
+        let thread = ledger.commitments_build.thread.lock().take().unwrap();
+        thread.join().unwrap();
+        assert!(matches!(*ledger.commitments_build.signal.state.lock(), CommitmentsBuildState::Failed(_)));
+        check_error(ledger.check_next_block(&block, rng).unwrap_err());
+        check_error(ledger.advance_to_next_block(&block).unwrap_err());
+        // A stop keeps the error of the build.
+        ledger.stop_commitments_build();
+        check_error(ledger.check_next_block(&block, rng).unwrap_err());
+        assert_eq!(waits(&ledger), 3);
+        assert_eq!(ledger.latest_height(), v25_height - 1);
+        let progress = progress(&ledger);
+        assert_eq!((progress.ready, progress.watermark_height), (false, None));
+        Ok(())
+    }
+
+    /// Returns a ledger at the last block below `ConsensusVersion::V25` whose build of the record commitments
+    /// tree has failed, its chain, and a valid next block.
+    fn sample_failed_build(rng: &mut TestRng) -> (CurrentLedger, Chain, Block<CurrentNetwork>) {
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25).unwrap();
+        let (ledger, chain) = sample_chain(v25_height - 1, &[FIRST_RECORD_HEIGHT], rng);
+        let block = prepare_block(&ledger, &chain.validators, true, rng).unwrap();
+
+        // A record of no block is in the transition store, so the size check of the steps fails.
+        let transaction = sample_transfer_public_to_private(&ledger, &chain.validators[0], rng);
+        let transition = transaction.transitions().find(|transition| transition.commitments().next().is_some());
+        ledger.vm().transition_store().insert(transition.unwrap()).unwrap();
+
+        let (ledger, _) = reload_behind(ledger, &chain, false);
+        wait_for_build(&ledger);
+        assert!(matches!(*ledger.commitments_build.signal.state.lock(), CommitmentsBuildState::Failed(_)));
+        (ledger, chain, block)
+    }
+
+    /// Ensures each function that waits for the record commitments tree gives a valid next block
+    /// `CheckBlockError::CommitmentsTreeUnavailable` with the error of the failed build, that the functions
+    /// that return an `anyhow::Error` keep that type in it, and that the error is no fault of the block.
+    #[test]
+    fn test_failed_commitments_build_is_not_a_block_fault() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let (ledger, chain, block) = sample_failed_build(rng);
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        assert_eq!(block.height(), v25_height);
+
+        let pending = ledger.check_block_subdag(block.clone(), &[]).map_err(|error| error.into_anyhow())?;
+        let content = ledger.check_block_content(pending, rng).unwrap_err();
+        assert!(matches!(content, CheckBlockError::CommitmentsTreeUnavailable { .. }), "{content:?}");
+        let key = chain.validators[0];
+        let beacon = ledger.prepare_advance_to_next_beacon_block(&key, vec![], vec![], vec![], rng).unwrap_err();
+        assert!(matches!(beacon, CheckBlockError::CommitmentsTreeUnavailable { .. }), "{beacon:?}");
+
+        let errors = [
+            content.into_anyhow(),
+            beacon.into_anyhow(),
+            ledger.check_next_block(&block, rng).unwrap_err(),
+            prepare_block(&ledger, &chain.validators, false, rng).unwrap_err(),
+            ledger.advance_to_next_block(&block).unwrap_err(),
+        ];
+        for (call, error) in errors.iter().enumerate() {
+            let Some(typed) = error.downcast_ref::<CheckBlockError<CurrentNetwork>>() else {
+                panic!("Call {call} lost the type of its error: {error:#}")
+            };
+            assert!(!typed.is_block_fault(), "call {call}");
+            let CheckBlockError::CommitmentsTreeUnavailable { height, cause } = typed else {
+                panic!("Call {call}: expected CommitmentsTreeUnavailable, found {typed:?}")
+            };
+            assert_eq!(*height, v25_height, "call {call}");
+            let CommitmentsBuildError::Failed { error: build_error } = cause else {
+                panic!("Call {call}: expected a failed build, found {cause:?}")
+            };
+            let disagree = "The transition store and the blocks disagree on the record commitments";
+            assert!(build_error.contains(disagree), "call {call}: {build_error}");
+            // The error prints its first line, and its chain adds the cause and the error of the build.
+            let no_root = format!("This node cannot compute the commitments root of block {v25_height}");
+            assert_eq!(error.to_string(), no_root, "call {call}");
+            let chain = format!("{no_root}: The build of the record commitments tree failed: {build_error}");
+            assert_eq!(format!("{error:#}"), chain, "call {call}");
+        }
+        assert_eq!((ledger.latest_height(), waits(&ledger)), (v25_height - 1, 0));
+        Ok(())
+    }
+
+    /// Ensures the lookups of the record commitments tree of a block store whose build failed fail with
+    /// `CommitmentsTreeError::Behind`: as the error of the store, and through a query as an `anyhow::Error`
+    /// of that type.
+    #[test]
+    fn test_lookups_after_a_failed_commitments_build_are_behind() -> Result<()> {
+        use crate::query::{Query, QueryTrait};
+
+        let rng = &mut TestRng::default();
+        let (ledger, _, block) = sample_failed_build(rng);
+        let store = ledger.vm().block_store();
+        let query = Query::from(store);
+        let commitment = *block.commitments().next().unwrap();
+        let errors = [
+            store.current_commitments_root().err(),
+            store.get_commitment_paths(&[commitment]).err(),
+            Query::upgrade_leaf_index_from_block_store(store).err(),
+        ];
+        for (lookup, error) in errors.into_iter().enumerate() {
+            let Some(error) = error else { panic!("Lookup {lookup} of the store succeeded") };
+            assert!(matches!(error, CommitmentsTreeError::Behind), "lookup {lookup} of the store: {error:?}");
+        }
+        let errors = [
+            query.current_commitments_root().err(),
+            query.get_commitment_paths(&[commitment]).err(),
+            query.upgrade_leaf_index().err(),
+        ];
+        for (lookup, error) in errors.into_iter().enumerate() {
+            let Some(error) = error else { panic!("Lookup {lookup} of the query succeeded") };
+            let cause = error.downcast_ref::<CommitmentsTreeError<CurrentNetwork>>();
+            assert!(matches!(cause, Some(CommitmentsTreeError::Behind)), "lookup {lookup} of the query: {error:#}");
+        }
+        Ok(())
+    }
+
+    /// Ensures the functions of the ledger and the VM that read a record commitments tree that is behind keep
+    /// `CommitmentsTreeError::Behind` in their `anyhow::Error`, that a read which fails for another reason
+    /// gives the error of that reason alone, and that the verification of a transaction names the cause.
+    #[test]
+    fn test_errors_of_a_behind_commitments_tree_through_the_ledger() -> Result<()> {
+        type Cause = CommitmentsTreeError<CurrentNetwork>;
+
+        let rng = &mut TestRng::default();
+        let (ledger, _, block) = sample_failed_build(rng);
+        let height = block.height();
+        let behind = Cause::Behind.to_string();
+
+        let error = ledger.next_commitments_root(height, block.transactions()).unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(Cause::Behind)), "{error:?}");
+        let context = format!("This node cannot compute the commitments root of block {height}");
+        assert_eq!(format!("{error:#}"), format!("{context}: {behind}"));
+
+        // The height after the next one.
+        let height = height + 1;
+        let error = ledger.next_commitments_root(height, block.transactions()).unwrap_err();
+        assert!(error.downcast_ref::<Cause>().is_none(), "{error:?}");
+        let context = format!("This node cannot compute the commitments root of block {height}");
+        let reason = format!("Cannot compute the record commitments root of block {height}: it is not the next block");
+        assert_eq!(format!("{error:#}"), format!("{context}: {reason}"));
+
+        // The roots of the transaction are record commitments roots.
+        let transaction = block.transactions().iter().next().unwrap().transaction();
+        let error = ledger.contains_transaction_roots(transaction).unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(Cause::Behind)), "{error:?}");
+        assert_eq!(format!("{error:#}"), behind);
+        let error = ledger.check_transaction_basic(transaction, None, rng).unwrap_err();
+        assert!(
+            format!("{error:#}").contains(&format!("Fee verification failed - Storage error - {behind}")),
+            "{error:#}"
+        );
+        Ok(())
+    }
+
+    /// Ensures a ledger whose record commitments tree is behind verifies, for a block from
+    /// `ConsensusVersion::V25` on, a record spend that is proven with inclusion V1: the check of a global state
+    /// root reads no part of the tree. The same spend proven with inclusion V2 fails while the tree is behind.
+    #[test]
+    fn test_inclusion_v1_spend_is_verified_with_a_behind_commitments_tree() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        let (ledger, mut chain) = sample_chain(v25_height - 2, &[FIRST_RECORD_HEIGHT], rng);
+        let private_key = chain.validators[0];
+        let address = Address::try_from(&private_key)?;
+        let commitment = *chain.blocks[FIRST_RECORD_HEIGHT as usize - 1].commitments().next().unwrap();
+        let record = ledger.find_unspent_credits_records(&ViewKey::try_from(&private_key)?)?.swap_remove(&commitment);
+        let spend = |ledger: &CurrentLedger, rng: &mut TestRng| {
+            let inputs = [
+                Value::Record(record.clone().unwrap()),
+                Value::from_str(&address.to_string()).unwrap(),
+                Value::from_str("1u64").unwrap(),
+            ];
+            let locator = ("credits.aleo", "transfer_private");
+            ledger.vm.execute(&private_key, locator, inputs.into_iter(), None, 0, None, rng)
+        };
+
+        // The record spend, proven with inclusion V1 for the last block below `V25`, and with inclusion V2 for
+        // the first `V25` block.
+        let v1_spend = spend(&ledger, rng)?;
+        assert_eq!(root_kinds(&v1_spend), [false, false]);
+        extend(&ledger, &mut chain, v25_height - 1, &[], rng);
+        let v2_spend = spend(&ledger, rng)?;
+        assert_eq!(root_kinds(&v2_spend), [true, true]);
+        for transaction in [&v1_spend, &v2_spend] {
+            ledger.check_transaction_basic(transaction, None, rng)?;
+        }
+
+        // While the tree is behind, the V1 spend is valid, and the V2 spend is not verified.
+        let (ledger, gate) = reload_behind(ledger, &chain, true);
+        let behind = CommitmentsTreeError::<CurrentNetwork>::Behind.to_string();
+        assert!(matches!(ledger.vm().block_store().current_commitments_root(), Err(CommitmentsTreeError::Behind)));
+        assert!(ledger.contains_transaction_roots(&v1_spend)?);
+        ledger.check_transaction_basic(&v1_spend, None, rng)?;
+        let error = ledger.check_transaction_basic(&v2_spend, None, rng).unwrap_err();
+        assert!(format!("{error:#}").contains(&behind), "{error:#}");
+
+        // When the tree is ready, both are valid.
+        gate.unwrap().open();
+        wait_for_build(&ledger);
+        for transaction in [&v1_spend, &v2_spend] {
+            ledger.check_transaction_basic(transaction, None, rng)?;
+        }
+        Ok(())
+    }
+
+    /// Returns a copy of `block`, a quorum block, with `round` in its header and the block hash of that header.
+    fn with_round(block: &Block<CurrentNetwork>, round: u64) -> Result<Block<CurrentNetwork>> {
+        let Authority::Quorum(subdag) = block.authority() else { bail!("The block is not a quorum block") };
+        let header = block.header();
+        let metadata = snarkvm_ledger_block::Metadata::new(
+            header.network(),
+            round,
+            header.height(),
+            header.cumulative_weight(),
+            header.cumulative_proof_target(),
+            header.coinbase_target(),
+            header.proof_target(),
+            header.last_coinbase_target(),
+            header.last_coinbase_timestamp(),
+            header.timestamp(),
+        )?;
+        let header = Header::from(
+            header.previous_state_root(),
+            header.transactions_root(),
+            header.finalize_root(),
+            header.ratifications_root(),
+            header.solutions_root(),
+            header.subdag_root(),
+            header.commitments_root(),
+            metadata,
+        )?;
+        Block::new_quorum(
+            block.previous_hash(),
+            header,
+            subdag.clone(),
+            block.ratifications().clone(),
+            block.solutions().clone(),
+            block.aborted_solution_ids().clone(),
+            block.transactions().clone(),
+            block.aborted_transaction_ids().clone(),
+        )
+    }
+
+    /// Ensures a block at the next height that the content check rejects without the record commitments
+    /// tree gets the error of that check: after a failed build in place of the error of the build, and
+    /// without a wait while the build runs. A block whose header has another root than the root of the tree
+    /// needs the tree, and gets the error of the build.
+    #[test]
+    fn test_invalid_block_is_rejected_without_the_commitments_tree() -> Result<()> {
+        /// Returns the errors of the subDAG check and the content check of `ledger` for each of `blocks`.
+        fn check_errors(ledger: &CurrentLedger, blocks: &[Block<CurrentNetwork>]) -> Vec<String> {
+            let rng = &mut TestRng::default();
+            let check = |block: &Block<CurrentNetwork>| {
+                let pending = ledger.check_block_subdag(block.clone(), &[]).unwrap();
+                format!("{:?}", ledger.check_block_content(pending, rng).unwrap_err())
+            };
+            blocks.iter().map(check).collect()
+        }
+
+        let rng = &mut TestRng::default();
+        let (ledger, chain, block) = sample_failed_build(rng);
+        let v25_height = block.height();
+        let latest_round = ledger.latest_round();
+        let wrong_root = with_commitments_root(&block, Some(CommitmentsRoot::from(Field::from_u64(1))))?;
+        let invalid = [with_commitments_root(&block, None)?, with_round(&block, latest_round)?];
+        let expected = [
+            format!("Other(Commitments root is missing in block {v25_height})"),
+            format!("InvalidRound {{ new: {latest_round}, previous: {latest_round} }}"),
+        ];
+
+        // After the failed build.
+        assert_eq!(check_errors(&ledger, &invalid), expected);
+        let error = ledger.check_next_block(&invalid[0], rng).unwrap_err();
+        assert_eq!(error.to_string(), format!("Commitments root is missing in block {v25_height}"));
+        for block in [&block, &wrong_root] {
+            let error = check_errors(&ledger, std::slice::from_ref(block)).remove(0);
+            assert!(error.starts_with("CommitmentsTreeUnavailable"), "{error}");
+        }
+
+        // While the build runs.
+        let (ledger, gate) = reload_behind(ledger, &chain, true);
+        let found = without_wait(&ledger, {
+            let ledger = ledger.clone();
+            move || check_errors(&ledger, &invalid)
+        });
+        assert_eq!(found, expected);
+        assert_eq!(waits(&ledger), 0);
+
+        // The block with another root waits for the build, which fails again.
+        let check = thread::spawn({
+            let ledger = ledger.clone();
+            move || check_errors(&ledger, &[wrong_root]).remove(0)
+        });
+        wait_until(|| waits(&ledger) == 1 || check.is_finished());
+        assert!(!check.is_finished());
+        gate.unwrap().open();
+        let error = check.join().unwrap();
+        assert!(error.starts_with("CommitmentsTreeUnavailable"), "{error}");
+        assert_eq!(ledger.latest_height(), v25_height - 1);
+        Ok(())
+    }
+
+    /// Ensures the thread pauses between its steps while the store holds a block between its insert and its
+    /// commit: with the maps at the latest block, no step can make the tree ready before that commit. The tree
+    /// is ready after it.
+    #[test]
+    fn test_commitments_build_pauses_while_a_block_is_added() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let tip = FIRST_RECORD_HEIGHT;
+        let (ledger, mut chain) = sample_chain(tip, &[tip], rng);
+        let (ledger, gate) = reload_behind(ledger, &chain, true);
+        let gate = gate.unwrap();
+
+        // The finalize of the next block is held, so the store holds the block without its commit.
+        let block = without_wait(&ledger, {
+            let (ledger, validators) = (ledger.clone(), chain.validators.clone());
+            move || prepare_block(&ledger, &validators, true, &mut TestRng::default())
+        })?;
+        let (paused, resume) = pause_next_finalize(&ledger);
+        let advance = spawn_advance(&ledger, &block);
+        wait_for_paused_finalize(&ledger, &paused);
+
+        // The maps reach the latest block, and the tree stays behind.
+        gate.open();
+        wait_until(|| progress(&ledger).watermark_height == Some(tip));
+        let (steps, timer) = (gate.finished.load(SeqCst), Instant::now());
+        thread::sleep(std::time::Duration::from_millis(500));
+        let steps = gate.finished.load(SeqCst) - steps;
+        let elapsed = timer.elapsed().as_millis();
+        assert!(!progress(&ledger).ready);
+        assert!(!advance.is_finished());
+        // A thread that does not pause runs tens of steps per millisecond.
+        assert!((steps as u128) < elapsed, "The thread ran {steps} steps in {elapsed} ms");
+        assert!(gate.pauses.load(SeqCst) > 0);
+
+        // The tree is ready once the block is committed.
+        drop(resume);
+        advance.join().unwrap()?;
+        chain.blocks.push(block);
+        wait_for_build(&ledger);
+        let reference = inserted_ledger(&chain, &chain.blocks);
+        assert_eq!(snapshot(&ledger), snapshot(&reference));
+        assert_eq!(progress(&ledger).watermark_height, Some(tip + 1));
+        Ok(())
+    }
+
+    /// Ensures removals of blocks from the block store while the thread builds the record commitments tree,
+    /// above the watermark, below it, and beside a running step, leave the build to finish, with the tree
+    /// that inserts of the remaining blocks give.
+    #[test]
+    fn test_block_removal_during_the_commitments_build() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let first = FIRST_RECORD_HEIGHT;
+        let tip = first + 10;
+        let (ledger, chain) = sample_chain(tip, &[first, first + 1, first + 2, first + 3], rng);
+
+        let (ledger, gate) = reload_behind(ledger, &chain, true);
+        let gate = gate.unwrap();
+        let store = ledger.vm().block_store();
+        let watermark = || progress(&ledger).watermark_height;
+        // Runs steps until the watermark is at `height` or above, and returns it.
+        let build_to = |height: u32| {
+            while watermark().is_none_or(|watermark| watermark < height) {
+                gate.run(1);
+            }
+            watermark().unwrap()
+        };
+
+        // Above the watermark, the maps stay.
+        let before = build_to(4);
+        assert!(before < tip - 1);
+        store.remove_last_n(1)?;
+        assert_eq!(watermark(), Some(before));
+
+        // Below the watermark, the removal rolls the maps back.
+        let before = build_to(first + 4);
+        assert!(!progress(&ledger).ready);
+        let remaining = before - 2;
+        store.remove_last_n(store.current_block_height() - remaining)?;
+        assert_eq!((watermark(), store.max_height()), (Some(remaining), Some(remaining)));
+
+        // Beside the steps that run.
+        gate.open();
+        store.remove_last_n(1)?;
+        wait_for_build(&ledger);
+        assert_eq!(*ledger.commitments_build.signal.state.lock(), CommitmentsBuildState::Idle);
+        let remaining = remaining - 1;
+        assert!(remaining >= first + 3);
+        let reference = inserted_ledger(&chain, &chain.blocks[..remaining as usize]);
+        assert_eq!(snapshot(&ledger), snapshot(&reference));
+        assert_eq!(watermark(), Some(remaining));
+        Ok(())
+    }
+
+    /// Ensures a ledger on a secondary instance whose record commitments tree is behind starts no thread,
+    /// and fails at once to check and to prepare a block from `ConsensusVersion::V25` on, with an error
+    /// that names the tree of this node, and says that a secondary instance cannot build it.
+    ///
+    /// Only one database that is not a test database can be open per process, so the test runs itself as
+    /// two child processes: the primary, which writes the blocks and removes the watermark, and the
+    /// secondary.
+    #[test]
+    fn test_secondary_with_a_behind_commitments_tree_fails_at_once() -> Result<()> {
+        use std::{env, path::PathBuf, process::Command};
+
+        const ROLE: &str = "SECONDARY_BEHIND_TEST_ROLE";
+        const DIRECTORY: &str = "SECONDARY_BEHIND_TEST_DIRECTORY";
+
+        if let Ok(role) = env::var(ROLE) {
+            let rng = &mut TestRng::default();
+            let directory = PathBuf::from(env::var(DIRECTORY)?);
+            let block_file = directory.join("block");
+            let primary = directory.join("ledger");
+            let (validators, genesis) = crate::test_helpers::sample_genesis_committee();
+            let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+
+            if role == "primary" {
+                let storage_mode = StorageMode::Custom(primary, None);
+                let ledger = CurrentLedger::load(genesis, storage_mode.clone())?;
+                crate::test_helpers::advance_to_height(&ledger, &validators, v25_height - 1, rng);
+                let block = prepare_block(&ledger, &validators, false, rng)?;
+                ledger.check_next_block(&block, rng)?;
+                std::fs::write(block_file, block.to_bytes_le()?)?;
+                drop(ledger);
+                let storage = BlockDB::<CurrentNetwork>::open(storage_mode)?;
+                storage.block_metadata_map().remove(&BlockMetadataKey::CommitmentsTree)?;
+                return Ok(());
+            }
+
+            let storage_mode = StorageMode::Custom(primary, Some(directory.join("secondary")));
+            let ledger = CurrentLedger::load(genesis, storage_mode)?;
+            assert_eq!(ledger.latest_height(), v25_height - 1);
+            assert!(!progress(&ledger).ready);
+            assert!(ledger.commitments_build.thread.lock().is_none());
+            assert_eq!(*ledger.commitments_build.signal.state.lock(), CommitmentsBuildState::Idle);
+
+            let block = Block::<CurrentNetwork>::from_bytes_le(&std::fs::read(block_file)?)?;
+            assert_eq!(block.height(), v25_height);
+            let errors = [
+                ledger.check_next_block(&block, rng).unwrap_err(),
+                prepare_block(&ledger, &validators, false, rng).unwrap_err(),
+                ledger.advance_to_next_block(&block).unwrap_err(),
+            ];
+            for error in errors {
+                let expected = format!("This node cannot compute the commitments root of block {v25_height}");
+                assert!(error.to_string().contains(&expected), "{error}");
+                let chain = format!("{error:#}");
+                assert!(chain.contains("The record commitments tree is still being built"), "{chain}");
+                // The error says that this instance does not build the tree, and what to do.
+                assert!(chain.contains("This secondary instance cannot build the record commitments tree"), "{chain}");
+                assert!(chain.contains("must be reopened after its primary has built it"), "{chain}");
+                // The error keeps its type, names no build, and is no fault of the block.
+                let typed = error.downcast_ref::<CheckBlockError<CurrentNetwork>>().expect(&chain);
+                let CheckBlockError::CommitmentsTreeUnavailable { height, cause } = typed else {
+                    panic!("Expected CommitmentsTreeUnavailable, found {typed:?}")
+                };
+                assert_eq!(*height, v25_height);
+                let CommitmentsBuildError::NotRunning { error: store_error } = cause else {
+                    panic!("Expected NotRunning, found {cause:?}")
+                };
+                let store_cause = store_error.downcast_ref::<CommitmentsTreeError<CurrentNetwork>>();
+                assert!(matches!(store_cause, Some(CommitmentsTreeError::Behind)), "{store_error:#}");
+                assert!(!typed.is_block_fault());
+            }
+            assert_eq!(waits(&ledger), 0);
+            assert!(!ledger.commitments_build.signal.ready.load(SeqCst));
+
+            // A stop has no thread to end, and the error stays that of a secondary instance.
+            ledger.stop_commitments_build();
+            assert_eq!(*ledger.commitments_build.signal.state.lock(), CommitmentsBuildState::Idle);
+            let chain = format!("{:#}", ledger.check_next_block(&block, rng).unwrap_err());
+            assert!(chain.contains("This secondary instance cannot build the record commitments tree"), "{chain}");
+            assert_eq!(waits(&ledger), 0);
+            return Ok(());
+        }
+
+        let StorageMode::Test(Some(directory)) = StorageMode::new_test(None) else {
+            unreachable!("`StorageMode::new_test` returns a test mode with a directory")
+        };
+        for role in ["primary", "secondary"] {
+            let output = Command::new(env::current_exe()?)
+                .args([
+                    "tests::commitments_build::test_secondary_with_a_behind_commitments_tree_fails_at_once",
+                    "--exact",
+                ])
+                .env(ROLE, role)
+                .env(DIRECTORY, directory.path())
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{role} failed: {stdout}");
+            // A test name that matches nothing also exits successfully.
+            assert!(stdout.contains("1 passed"), "{role} ran no test: {stdout}");
+        }
+        Ok(())
+    }
+
+    /// The line the block store logs when it loads the block tree from its cache file.
+    const BLOCK_TREE_CACHED: &str = "Loading the cached block tree from";
+    /// The line the block store logs when the block tree in its cache file fails to load.
+    const BLOCK_TREE_CACHE_FAILED: &str = "Failed to load the cached block tree";
+    /// The line the block store logs when it loads the record commitments tree from its cache file.
+    const COMMITMENTS_TREE_CACHED: &str = "Loaded the cached record commitments tree of";
+    /// The line the block store logs when it rebuilds the record commitments tree from its leaf map.
+    const COMMITMENTS_TREE_REBUILT: &str = "Loaded the record commitments tree of";
+
+    /// Returns the result of `load`, and the lines it logged on this thread at the debug level and above.
+    fn with_logs<T>(load: impl FnOnce() -> T) -> (T, String) {
+        #[derive(Clone, Default)]
+        struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                // The lock is not poisoned: no holder panics.
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        // With two dispatchers registered, a callsite that another thread reaches first still logs on this thread.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let result = tracing::subscriber::with_default(subscriber, load);
+        // The lock is not poisoned: no holder panics.
+        let logged = String::from_utf8_lossy(&lines.0.lock().unwrap()).into_owned();
+        (result, logged)
+    }
+
+    /// Ensures [`with_logs`] returns a line that another thread, which has no subscriber, logs first.
+    #[test]
+    fn test_with_logs_returns_a_line_another_thread_logs_first() {
+        fn log() {
+            debug!("A line of two threads");
+        }
+
+        let ((), logged) = with_logs(|| {
+            thread::spawn(log).join().unwrap();
+            log();
+        });
+        assert_eq!(logged.matches("A line of two threads").count(), 1);
+    }
+
+    /// Returns the paths of the cache files of the block tree and of the record commitments tree of `chain`.
+    fn cache_files(chain: &Chain) -> [std::path::PathBuf; 2] {
+        let directory = snarkvm_ledger_store::aleo_ledger_dir(CurrentNetwork::ID, &chain.storage_mode);
+        ["block_tree", "commitments_tree"].map(|name| directory.join(name))
+    }
+
+    /// Returns the stored watermark of the record commitments tree of `chain`, whose ledger is closed.
+    fn stored_watermark(chain: &Chain) -> Option<Vec<u8>> {
+        let storage = BlockDB::<CurrentNetwork>::open(chain.storage_mode.clone()).unwrap();
+        storage
+            .block_metadata_map()
+            .get_confirmed(&BlockMetadataKey::CommitmentsTree)
+            .unwrap()
+            .map(|bytes| bytes.to_vec())
+    }
+
+    /// Ensures a ledger caches the block tree alone on request, and the block tree and the record
+    /// commitments tree, each in its own file, when it is dropped, and that the next load takes both trees
+    /// from the files, removes the files, and starts no build.
+    #[test]
+    fn test_drop_caches_both_trees_and_a_reload_uses_them() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let tip = FIRST_RECORD_HEIGHT + 2;
+        let (ledger, mut chain) = sample_chain(tip, &[FIRST_RECORD_HEIGHT, tip], rng);
+        let expected = snapshot(&ledger);
+        let block_root = ledger.vm().block_store().get_block_tree_root();
+        let files = cache_files(&chain);
+        assert!(files.iter().all(|file| !file.exists()));
+
+        // On request, the block tree alone.
+        ledger.cache_block_tree()?;
+        assert!(files[0].exists() && !files[1].exists());
+        std::fs::remove_file(&files[0])?;
+        // On drop, both trees.
+        drop(ledger);
+        assert!(files.iter().all(|file| file.exists()));
+
+        let (ledger, logged) = with_logs(|| CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone()));
+        let ledger = ledger?;
+        assert!(logged.contains(BLOCK_TREE_CACHED) && !logged.contains(BLOCK_TREE_CACHE_FAILED), "{logged}");
+        assert!(logged.contains(COMMITMENTS_TREE_CACHED) && !logged.contains(COMMITMENTS_TREE_REBUILT), "{logged}");
+        assert!(files.iter().all(|file| !file.exists()));
+        assert!(ledger.commitments_build.thread.lock().is_none());
+        assert_eq!(snapshot(&ledger), expected);
+        assert_eq!(ledger.vm().block_store().get_block_tree_root(), block_root);
+
+        // The ledger checks and adds blocks over the cached trees.
+        extend(&ledger, &mut chain, tip + 2, &[tip + 1], rng);
+        let expected = snapshot(&ledger);
+        assert_eq!(expected.1, Some(ledger.vm().block_store().get_commitment_count(tip)?.unwrap() + 1));
+        drop(ledger);
+
+        // Without the file of the record commitments tree, the load takes the block tree from its file
+        // and rebuilds the record commitments tree, to the same tree.
+        std::fs::remove_file(&files[1])?;
+        let (ledger, logged) = with_logs(|| CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone()));
+        let ledger = ledger?;
+        assert!(logged.contains(BLOCK_TREE_CACHED) && !logged.contains(BLOCK_TREE_CACHE_FAILED), "{logged}");
+        assert!(!logged.contains(COMMITMENTS_TREE_CACHED) && logged.contains(COMMITMENTS_TREE_REBUILT), "{logged}");
+        assert!(ledger.commitments_build.thread.lock().is_none());
+        assert_eq!(snapshot(&ledger), expected);
+        Ok(())
+    }
+
+    /// The line the drop of a ledger logs when it fails to write the cache file of the block tree.
+    const BLOCK_TREE_NOT_CACHED: &str = "Couldn't cache the block tree";
+    /// The line the drop of a ledger logs when it fails to write the cache file of the record commitments tree.
+    const COMMITMENTS_TREE_NOT_CACHED: &str = "Couldn't cache the record commitments tree";
+
+    /// Ensures a drop of the ledger that fails to write the cache file of one tree, as with a directory in
+    /// its place, logs that failure alone and writes the file of the other tree, the same file as without
+    /// the failure. The next load takes that tree from its file and rebuilds the other one, to the same
+    /// trees.
+    #[test]
+    fn test_drop_caches_each_tree_when_the_other_fails() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let tip = FIRST_RECORD_HEIGHT + 2;
+        let (ledger, chain) = sample_chain(tip, &[FIRST_RECORD_HEIGHT, tip], rng);
+        let expected = snapshot(&ledger);
+        let block_root = ledger.vm().block_store().get_block_tree_root();
+        let files = cache_files(&chain);
+        // The files of this state, which the load below removes.
+        drop(ledger);
+        let written = files.clone().map(|file| std::fs::read(file).unwrap());
+        let mut ledger = CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone())?;
+
+        // The file that cannot be written: the record commitments tree's, then the block tree's.
+        for blocked in [1, 0] {
+            assert!(files.iter().all(|file| !file.exists()));
+            std::fs::create_dir(&files[blocked])?;
+            let ((), logged) = with_logs(|| drop(ledger));
+            assert_eq!(logged.contains(BLOCK_TREE_NOT_CACHED), blocked == 0, "{logged}");
+            assert_eq!(logged.contains(COMMITMENTS_TREE_NOT_CACHED), blocked == 1, "{logged}");
+            assert!(std::fs::read_dir(&files[blocked])?.next().is_none());
+            assert_eq!(std::fs::read(&files[1 - blocked])?, written[1 - blocked]);
+
+            let (loaded, logged) = with_logs(|| CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone()));
+            ledger = loaded?;
+            assert_eq!(logged.contains(BLOCK_TREE_CACHED), blocked == 1, "{logged}");
+            assert!(!logged.contains(BLOCK_TREE_CACHE_FAILED), "{logged}");
+            assert_eq!(logged.contains(COMMITMENTS_TREE_CACHED), blocked == 0, "{logged}");
+            assert_eq!(logged.contains(COMMITMENTS_TREE_REBUILT), blocked == 1, "{logged}");
+            assert!(ledger.commitments_build.thread.lock().is_none());
+            assert_eq!(snapshot(&ledger), expected);
+            assert_eq!(ledger.vm().block_store().get_block_tree_root(), block_root);
+            std::fs::remove_dir(&files[blocked])?;
+        }
+        Ok(())
+    }
+
+    /// Ensures cache files of both trees from an earlier height, as a ledger has after it cached its trees,
+    /// added blocks, and stopped without its drop, do not cost the maps of the record commitments tree.
+    /// The load fails on the block tree, as it does without the record commitments tree, and writes nothing
+    /// to the maps or the watermark. The load after it rebuilds the tree from the leaf map, and starts no
+    /// build from the blocks.
+    #[test]
+    fn test_stale_tree_cache_files_keep_the_commitments_maps() -> Result<()> {
+        let rng = &mut TestRng::default();
+        let tip = FIRST_RECORD_HEIGHT + 2;
+        let (ledger, mut chain) = sample_chain(tip, &[FIRST_RECORD_HEIGHT, tip], rng);
+        let files = cache_files(&chain);
+        ledger.cache_block_tree()?;
+        ledger.vm().block_store().cache_commitments_tree()?;
+        let stale = files.clone().map(|file| std::fs::read(file).unwrap());
+        extend(&ledger, &mut chain, tip + 2, &[tip + 1], rng);
+        let expected = snapshot(&ledger);
+        // The drop writes files of the latest block, which the files from before replace.
+        drop(ledger);
+        for (file, bytes) in files.iter().zip_eq(&stale) {
+            std::fs::write(file, bytes)?;
+        }
+        let watermark = stored_watermark(&chain);
+        assert!(watermark.is_some());
+
+        let (ledger, logged) = with_logs(|| CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone()));
+        let error = ledger.err().expect("The load must fail on the block tree").to_string();
+        assert!(error.contains("remove the `block_tree` file"), "{error}");
+        assert!(logged.contains(BLOCK_TREE_CACHED), "{logged}");
+        assert!(!logged.contains(COMMITMENTS_TREE_CACHED) && !logged.contains(COMMITMENTS_TREE_REBUILT), "{logged}");
+        // The watermark and its mark are as they were, and the file of the record commitments tree is gone.
+        assert_eq!(stored_watermark(&chain), watermark);
+        assert!(!files[1].exists());
+
+        // This load failed in `load_unchecked_inner`, on the height of the block tree, before it built the
+        // ledger. So no drop of a ledger wrote the files again: the open removed the file of the block tree,
+        // and the next load builds that tree from the storage. A load that fails after it has built the
+        // ledger, as with another genesis block, leaves both files.
+        assert!(!files[0].exists());
+        let (ledger, logged) = with_logs(|| CurrentLedger::load(chain.genesis.clone(), chain.storage_mode.clone()));
+        let ledger = ledger?;
+        assert!(!logged.contains(COMMITMENTS_TREE_CACHED) && logged.contains(COMMITMENTS_TREE_REBUILT), "{logged}");
+        assert!(ledger.commitments_build.thread.lock().is_none());
+        assert_eq!(snapshot(&ledger), expected);
+
+        // The ledger checks and adds the next block.
+        extend(&ledger, &mut chain, tip + 3, &[tip + 3], rng);
+        assert_eq!(waits(&ledger), 0);
+        Ok(())
+    }
 }
 
 #[test]
@@ -855,8 +3581,11 @@ fn test_bond_and_unbond_validator() {
     // Check that the next block is valid.
     ledger.check_next_block(&bond_validator_block, rng).unwrap();
 
-    // Add the bond public block to the ledger.
-    ledger.advance_to_next_block(&bond_validator_block).unwrap();
+    // Add the bond public block to the ledger. The new committee is published with the block.
+    advance_and_check_that_it_changes_with_the_block(&ledger, &bond_validator_block, |ledger| {
+        ledger.latest_committee().expect("failed to get the committee")
+    });
+    assert_latest_block_matches_the_stores(&ledger);
 
     // Check that the committee is updated with the new member.
     let committee = ledger.latest_committee().unwrap();
@@ -1135,7 +3864,7 @@ finalize foo:
     // Create a mutated execution.
     let mutated_execution = Execution::from(
         mutated_transitions,
-        execution_to_mutate.global_state_root(),
+        execution_to_mutate.inclusion_root(),
         execution_to_mutate.proof().cloned(),
     )
     .unwrap();
@@ -2667,9 +5396,10 @@ function foo:
 #[cfg(feature = "dev-network")]
 mod valid_solutions {
     use super::*;
-    use crate::is_solution_limit_reached::stake_requirements_per_solution;
+    use crate::{CheckBlockError, is_solution_limit_reached::stake_requirements_per_solution};
     use rand::prelude::SliceRandom;
-    use snarkvm_ledger_puzzle::Solution;
+    use snarkvm_ledger_block::{Header, Metadata, Solutions, block_reward, to_next_targets};
+    use snarkvm_ledger_puzzle::{PuzzleSolutions, Solution};
     use std::collections::HashSet;
 
     // Helper function to set up a prover's account with sufficient balance to generate solutions.
@@ -3330,6 +6060,274 @@ mod valid_solutions {
         let block_aborted_solution_id = block.aborted_solution_ids().first().unwrap();
         assert_eq!(*block_aborted_solution_id, invalid_solution.id(), "Aborted solutions do not match");
     }
+
+    /// Returns a solution by the given prover that meets the latest proof target of the ledger.
+    fn sample_valid_solution(
+        ledger: &CurrentLedger,
+        prover_address: Address<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Result<Solution<CurrentNetwork>> {
+        let epoch_hash = ledger.latest_epoch_hash()?;
+        let proof_target = ledger.latest_proof_target();
+        loop {
+            if let Ok(solution) = ledger.puzzle().prove(epoch_hash, prover_address, rng.random(), Some(proof_target)) {
+                return Ok(solution);
+            }
+        }
+    }
+
+    /// Returns a chain builder, its ledger, the address of its first validator and the V25 height,
+    /// with the ledger advanced until its latest height is `num_blocks` below the V25 height.
+    fn advance_to_before_v25(
+        num_blocks: u32,
+        rng: &mut TestRng,
+    ) -> Result<(TestChainBuilder<CurrentNetwork>, CurrentLedger, Address<CurrentNetwork>, u32)> {
+        let mut builder = TestChainBuilder::<CurrentNetwork>::new()?;
+        let ledger = builder.instantiate_ledger();
+        let prover_address = builder.validator_address(0);
+
+        let v25_height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V25)?;
+        while ledger.latest_height() + num_blocks < v25_height {
+            let block = builder.generate_block(rng)?;
+            ledger.advance_to_next_block(&block)?;
+        }
+
+        Ok((builder, ledger, prover_address, v25_height))
+    }
+
+    /// Adds the next block, which accepts a valid solution by the given prover, and returns the solution.
+    fn accept_valid_solution(
+        builder: &mut TestChainBuilder<CurrentNetwork>,
+        ledger: &CurrentLedger,
+        prover_address: Address<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Result<Solution<CurrentNetwork>> {
+        let solution = sample_valid_solution(ledger, prover_address, rng)?;
+        let block = builder
+            .generate_block_with_opts(GenerateBlockOptions { solutions: vec![solution], ..Default::default() }, rng)?;
+        ledger.check_next_block(&block, rng)?;
+        ledger.advance_to_next_block(&block)?;
+        assert_eq!(block.solutions().solution_ids().collect::<Vec<_>>(), [&solution.id()]);
+        assert!(block.aborted_solution_ids().is_empty());
+        Ok(solution)
+    }
+
+    #[test]
+    fn test_solutions_aborted_from_v25() -> Result<()> {
+        let rng = &mut TestRng::default();
+        // Advance to the second-to-last block before V25.
+        let (mut builder, ledger, prover_address, v25_height) = advance_to_before_v25(2, rng)?;
+
+        // Before V25, a valid solution is accepted.
+        accept_valid_solution(&mut builder, &ledger, prover_address, rng)?;
+
+        // From V25, every solution is aborted, including a valid one and a second transmission of it.
+        let previous_block = ledger.latest_block();
+        let solution = sample_valid_solution(&ledger, prover_address, rng)?;
+        let malleated_solution = Solution::new(*solution.partial_solution(), solution.target().wrapping_sub(1));
+        let block = builder.generate_block_with_opts(
+            GenerateBlockOptions { solutions: vec![solution, malleated_solution], ..Default::default() },
+            rng,
+        )?;
+        assert_eq!(block.height(), v25_height);
+        ledger.check_next_block(&block, rng)?;
+        ledger.advance_to_next_block(&block)?;
+        assert!(block.solutions().is_none());
+        assert_eq!(block.aborted_solution_ids(), &vec![solution.id()]);
+
+        // The puzzle reward is zero and remains the second ratification.
+        let expected_block_reward = block_reward::<CurrentNetwork>(
+            block.height(),
+            CurrentNetwork::STARTING_SUPPLY,
+            CurrentNetwork::BLOCK_TIME,
+            block.timestamp().saturating_sub(previous_block.timestamp()),
+            0,
+            0,
+        )?;
+        assert_eq!(block.ratifications().iter().collect::<Vec<_>>(), [
+            &Ratify::BlockReward(expected_block_reward),
+            &Ratify::PuzzleReward(0)
+        ]);
+        assert_eq!(block.cumulative_weight(), previous_block.cumulative_weight());
+
+        Ok(())
+    }
+
+    /// From V25, a solution in the committed subdag is listed as aborted unless the ledger already
+    /// contains it, whether as accepted or as aborted. Block construction and verification agree
+    /// on this, as they do before V25.
+    #[test]
+    fn test_solutions_in_ledger_are_not_aborted_from_v25() -> Result<()> {
+        let rng = &mut TestRng::default();
+        // Advance to the second-to-last block before V25.
+        let (mut builder, ledger, prover_address, v25_height) = advance_to_before_v25(2, rng)?;
+
+        // Before V25, a valid solution is accepted.
+        let accepted_solution = accept_valid_solution(&mut builder, &ledger, prover_address, rng)?;
+
+        // Constructs the next block from a subdag with the given solutions, leaving out the
+        // transmissions that the ledger contains, as a validator does when it commits a subdag.
+        let mut next_block = |solutions: Vec<Solution<CurrentNetwork>>, rng: &mut TestRng| -> Result<_> {
+            let (subdag, mut transmissions, leader_certificate) = builder
+                .build_quorum_subdag_and_transmissions_for_next_block(
+                    GenerateBlockOptions { solutions, ..Default::default() },
+                    rng,
+                )?;
+            for transmission_id in transmissions.keys().copied().collect::<Vec<_>>() {
+                if let TransmissionID::Solution(solution_id, _) = transmission_id
+                    && ledger.contains_solution_id(&solution_id)?
+                {
+                    transmissions.shift_remove(&transmission_id);
+                }
+            }
+            let block = ledger.prepare_advance_to_next_quorum_block(subdag, transmissions, rng)?;
+            ledger.check_next_block(&block, rng)?;
+            ledger.advance_to_next_block(&block)?;
+            builder.apply_prepared_quorum_block(&block, leader_certificate)?;
+            Ok(block)
+        };
+        // Returns a solution, which from V25 need not meet the proof target.
+        let sample_solution = |rng: &mut TestRng| -> Result<_> {
+            ledger.puzzle().prove(ledger.latest_epoch_hash()?, prover_address, rng.random(), None)
+        };
+
+        // The first V25 block commits the solution that the previous block accepted, and a new one.
+        // Only the new one is aborted.
+        let aborted_solution = sample_solution(rng)?;
+        let block = next_block(vec![accepted_solution, aborted_solution], rng)?;
+        assert_eq!(block.height(), v25_height);
+        assert!(block.solutions().is_none());
+        assert_eq!(block.aborted_solution_ids(), &vec![aborted_solution.id()]);
+
+        // The next block commits the solution that the previous block aborted, and a new one.
+        // Only the new one is aborted.
+        let solution = sample_solution(rng)?;
+        let block = next_block(vec![aborted_solution, solution], rng)?;
+        assert_eq!(block.height(), v25_height + 1);
+        assert!(block.solutions().is_none());
+        assert_eq!(block.aborted_solution_ids(), &vec![solution.id()]);
+
+        // A block whose subdag has no new solution aborts none.
+        let block = next_block(vec![accepted_solution, aborted_solution, solution], rng)?;
+        assert!(block.solutions().is_none());
+        assert!(block.aborted_solution_ids().is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_v25_block_with_solutions_is_rejected() -> Result<()> {
+        let rng = &mut TestRng::default();
+        // Advance to the last block before V25.
+        let (mut builder, ledger, prover_address, v25_height) = advance_to_before_v25(1, rng)?;
+
+        // Construct the first V25 block, with a valid solution in its subdag.
+        let previous_block = ledger.latest_block();
+        let solution = sample_valid_solution(&ledger, prover_address, rng)?;
+        let (subdag, transmissions, leader_certificate) = builder
+            .build_quorum_subdag_and_transmissions_for_next_block(
+                GenerateBlockOptions { solutions: vec![solution], ..Default::default() },
+                rng,
+            )?;
+        let block = ledger.prepare_advance_to_next_quorum_block(subdag.clone(), transmissions, rng)?;
+        assert_eq!(block.height(), v25_height);
+        assert_eq!(block.aborted_solution_ids(), &vec![solution.id()]);
+
+        // Returns a variant of the block with the given header and solutions, and no aborted solution IDs.
+        let forge_block = |header, solutions| {
+            Block::new_quorum(
+                block.previous_hash(),
+                header,
+                subdag.clone(),
+                block.ratifications().clone(),
+                solutions,
+                vec![],
+                block.transactions().clone(),
+                block.aborted_transaction_ids().clone(),
+            )
+        };
+
+        // Forge a variant of the block that accepts the solution, with a header consistent with it.
+        let solutions = PuzzleSolutions::new(vec![solution])?;
+        let (
+            coinbase_target,
+            proof_target,
+            cumulative_proof_target,
+            cumulative_weight,
+            last_coinbase_target,
+            last_coinbase_timestamp,
+        ) = to_next_targets::<CurrentNetwork>(
+            ConsensusVersion::V25,
+            previous_block.cumulative_proof_target(),
+            ledger.puzzle().get_combined_proof_target(&solutions)?,
+            previous_block.coinbase_target(),
+            previous_block.cumulative_weight(),
+            previous_block.last_coinbase_target(),
+            previous_block.last_coinbase_timestamp(),
+            block.timestamp(),
+        )?;
+        let metadata = Metadata::new(
+            CurrentNetwork::ID,
+            block.round(),
+            block.height(),
+            cumulative_weight,
+            cumulative_proof_target,
+            coinbase_target,
+            proof_target,
+            last_coinbase_target,
+            last_coinbase_timestamp,
+            block.timestamp(),
+        )?;
+        let header = Header::from(
+            block.header().previous_state_root(),
+            block.header().transactions_root(),
+            block.header().finalize_root(),
+            block.header().ratifications_root(),
+            solutions.to_accumulator_point()?,
+            block.header().subdag_root(),
+            block.header().commitments_root(),
+            metadata,
+        )?;
+        let block_with_solutions = forge_block(header, Solutions::from(Some(solutions)))?;
+        // The ledger rejects it before speculating on it.
+        let pending_block = ledger.check_block_subdag(block_with_solutions.clone(), &[])?;
+        let error = ledger.check_block_content(pending_block, rng).unwrap_err();
+        assert!(
+            matches!(error, CheckBlockError::SolutionsAfterPuzzleRetirement { height } if height == v25_height),
+            "{error}"
+        );
+        let error = ledger.check_next_block(&block_with_solutions, rng).unwrap_err();
+        assert!(error.to_string().contains("SolutionsAfterPuzzleRetirement"), "{error}");
+        // `Block::verify` rejects it as well, for callers that do not go through the ledger.
+        let committee_lookback = ledger.get_committee_lookback_for_round(block.round())?.unwrap();
+        let previous_committee_lookback = ledger.get_committee_lookback_for_round(block.round() - 1)?.unwrap();
+        let error = block_with_solutions
+            .verify(
+                &previous_block,
+                ledger.latest_state_root(),
+                block.header().commitments_root(),
+                &previous_committee_lookback,
+                &committee_lookback,
+                ledger.puzzle(),
+                ledger.latest_epoch_hash()?,
+                block.timestamp(),
+                vec![],
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("the prover puzzle is retired"), "{error}");
+
+        // Forge a variant of the block that omits the solution from the aborted solution IDs.
+        let block_without_aborted_solution = forge_block(*block.header(), block.solutions().clone())?;
+        let error = ledger.check_next_block(&block_without_aborted_solution, rng).unwrap_err();
+        assert!(error.to_string().contains("PreviousSolutionNotFound"), "{error}");
+
+        // The block itself is valid.
+        ledger.check_next_block(&block, rng)?;
+        ledger.advance_to_next_block(&block)?;
+        builder.apply_prepared_quorum_block(&block, leader_certificate)?;
+
+        Ok(())
+    }
 }
 
 /// Tests multiple attacks where the subDAG of a block is invalid
@@ -3924,4 +6922,208 @@ fn test_store_open_error_advice() {
 
     let error = crate::store_open_error(anyhow::anyhow!("Corruption: bad block")).to_string();
     assert!(error.contains("snarkos clean"), "{error}");
+}
+
+/// Checks the `CheckBlockError` variant of a rejected next block, and whether the error is a fault of the block.
+mod check_block_errors {
+    use super::*;
+    use crate::{
+        CheckBlockError,
+        test_helpers::{TestEnv, advance_to_height, prepare_quorum_block_at, sample_test_env},
+    };
+    use snarkvm_ledger_block::{Header, Metadata};
+    use snarkvm_ledger_narwhal::BatchCertificate;
+
+    use indexmap::IndexSet;
+    use std::collections::BTreeMap;
+    use time::OffsetDateTime;
+
+    type N = CurrentNetwork;
+
+    /// Runs the typed checks that `Ledger::check_next_block` runs, and returns their error.
+    fn check_error(ledger: &CurrentLedger, block: Block<N>, rng: &mut TestRng) -> Option<CheckBlockError<N>> {
+        match ledger.check_block_subdag(block, &[]) {
+            Ok(pending) => ledger.check_block_content(pending, rng).err(),
+            Err(error) => Some(error),
+        }
+    }
+
+    /// Returns a ledger at height 4, whose latest block is a quorum block in round 8, and its validator keys.
+    fn sample_env(rng: &mut TestRng) -> (CurrentLedger, Vec<PrivateKey<N>>) {
+        let TestEnv { ledger, validators, .. } = sample_test_env(rng);
+        advance_to_height(&ledger, &validators, 4, rng);
+        assert_eq!((ledger.latest_height(), ledger.latest_round()), (4, 8));
+        (ledger, validators)
+    }
+
+    /// Returns `template` as a beacon block that `key` signs, in round `round`.
+    fn beacon_block(template: &Block<N>, key: &PrivateKey<N>, round: u64, rng: &mut TestRng) -> Block<N> {
+        let header = template.header();
+        let m = header.metadata();
+        let metadata = Metadata::<N>::new(
+            m.network(),
+            round,
+            m.height(),
+            m.cumulative_weight(),
+            m.cumulative_proof_target(),
+            m.coinbase_target(),
+            m.proof_target(),
+            m.last_coinbase_target(),
+            m.last_coinbase_timestamp(),
+            m.timestamp(),
+        )
+        .unwrap();
+        let header = Header::from(
+            header.previous_state_root(),
+            header.transactions_root(),
+            header.finalize_root(),
+            header.ratifications_root(),
+            header.solutions_root(),
+            header.subdag_root(),
+            header.commitments_root(),
+            metadata,
+        )
+        .unwrap();
+        Block::new_beacon(
+            key,
+            template.previous_hash(),
+            header,
+            template.ratifications().clone(),
+            template.solutions().clone(),
+            template.aborted_solution_ids().clone(),
+            template.transactions().clone(),
+            template.aborted_transaction_ids().clone(),
+            rng,
+        )
+        .unwrap()
+    }
+
+    /// Returns `template` with a subdag of one certificate in `round`, which the first forger authors and the
+    /// others sign.
+    fn far_round_block(
+        ledger: &CurrentLedger,
+        template: &Block<N>,
+        forgers: &[PrivateKey<N>],
+        round: u64,
+        rng: &mut TestRng,
+    ) -> Block<N> {
+        let Authority::Quorum(latest_subdag) = ledger.latest_block().authority().clone() else {
+            panic!("Expected a quorum block")
+        };
+        let previous_ids = IndexSet::from([latest_subdag.leader_certificate().id()]);
+        let committee_id = ledger.latest_committee().unwrap().id();
+        let batch_header = BatchHeader::new(
+            &forgers[0],
+            round,
+            template.timestamp(),
+            committee_id,
+            IndexSet::new(),
+            previous_ids,
+            rng,
+        )
+        .unwrap();
+        let signatures = forgers[1..].iter().map(|key| key.sign(&[batch_header.batch_id()], rng).unwrap()).collect();
+        let certificate = BatchCertificate::from(batch_header, signatures).unwrap();
+        let subdag = Subdag::from(BTreeMap::from([(round, IndexSet::from([certificate]))])).unwrap();
+        let header = template.header();
+        let header = Header::from(
+            header.previous_state_root(),
+            header.transactions_root(),
+            header.finalize_root(),
+            header.ratifications_root(),
+            header.solutions_root(),
+            subdag.to_subdag_root().unwrap(),
+            header.commitments_root(),
+            *header.metadata(),
+        )
+        .unwrap();
+        Block::new_quorum(
+            template.previous_hash(),
+            header,
+            subdag,
+            template.ratifications().clone(),
+            template.solutions().clone(),
+            template.aborted_solution_ids().clone(),
+            template.transactions().clone(),
+            template.aborted_transaction_ids().clone(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_timestamp_in_future() {
+        let rng = &mut TestRng::default();
+        let (ledger, validators) = sample_env(rng);
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+
+        let block = prepare_quorum_block_at(&ledger, &validators, vec![], vec![], now + 120, rng).unwrap();
+        assert_eq!(block.timestamp(), now + 120);
+        let error = check_error(&ledger, block, rng).expect("The block was accepted");
+        let CheckBlockError::TimestampInFuture { timestamp, current_timestamp } = error else {
+            panic!("Expected TimestampInFuture, found {error:?}")
+        };
+        assert_eq!(timestamp, now + 120);
+        assert!(current_timestamp < timestamp, "{current_timestamp}");
+        assert!(!error.is_block_fault());
+        assert!(error.to_string().starts_with("Timestamp is in the future"), "{error}");
+
+        // A block is valid once the clock reaches its timestamp. The check runs in the first second that
+        // the clock shows `timestamp`, unless the block took more than two seconds to build.
+        let timestamp = OffsetDateTime::now_utc().unix_timestamp() + 2;
+        let block = prepare_quorum_block_at(&ledger, &validators, vec![], vec![], timestamp, rng).unwrap();
+        while OffsetDateTime::now_utc().unix_timestamp() < timestamp {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(check_error(&ledger, block, rng).is_none());
+    }
+
+    #[test]
+    fn test_forged_quorum_block() {
+        let rng = &mut TestRng::default();
+        let (ledger, validators) = sample_env(rng);
+        let forgers: Vec<_> = (0..4).map(|_| PrivateKey::<N>::new(rng).unwrap()).collect();
+        let template = prepare_quorum_block(&ledger, &validators, vec![], vec![], rng).unwrap();
+
+        let block = far_round_block(&ledger, &template, &forgers, ledger.latest_round() + 2, rng);
+        let error = check_error(&ledger, block, rng).unwrap();
+        assert!(matches!(error, CheckBlockError::SubdagQuorumNotMet { .. }), "{error:?}");
+        assert!(error.is_block_fault());
+        assert!(error.to_string().ends_with("does not meet quorum requirements"), "{error}");
+
+        // A subdag in a round with no committee lookback stays `Other`.
+        let block = far_round_block(&ledger, &template, &forgers, ledger.latest_round() + 1000, rng);
+        let error = check_error(&ledger, block, rng).unwrap();
+        assert!(
+            matches!(&error, CheckBlockError::Other(error) if error.to_string().starts_with("No committee lookback")),
+            "{error:?}"
+        );
+        assert!(!error.is_block_fault());
+    }
+
+    #[test]
+    fn test_beacon_block_after_genesis() {
+        let rng = &mut TestRng::default();
+        let (ledger, _) = sample_env(rng);
+        let key = PrivateKey::<N>::new(rng).unwrap();
+        let template = ledger.prepare_advance_to_next_beacon_block(&key, vec![], vec![], vec![], rng).unwrap();
+        let latest_round = ledger.latest_round();
+
+        for round in [latest_round, latest_round + 1, latest_round + 1000] {
+            let block = beacon_block(&template, &key, round, rng);
+            let error = check_error(&ledger, block, rng).unwrap();
+            assert!(matches!(error, CheckBlockError::NotQuorumBlock), "{round}: {error:?}");
+            assert!(error.is_block_fault());
+            assert_eq!(error.to_string(), "The next block must be a quorum block");
+        }
+
+        // A beacon block that the ledger holds, or that is not at the next height, keeps its error.
+        let error = check_error(&ledger, ledger.get_block(0).unwrap(), rng).unwrap();
+        assert!(matches!(error, CheckBlockError::BlockAlreadyExists { .. }), "{error:?}");
+        assert!(!error.is_block_fault());
+        let TestEnv { ledger: other, private_key, .. } = sample_test_env(rng);
+        let block = other.prepare_advance_to_next_beacon_block(&private_key, vec![], vec![], vec![], rng).unwrap();
+        let error = check_error(&ledger, block, rng).unwrap();
+        assert!(matches!(error, CheckBlockError::InvalidHeight { expected: 5, actual: 1 }), "{error:?}");
+        assert!(!error.is_block_fault());
+    }
 }

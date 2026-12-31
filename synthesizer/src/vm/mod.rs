@@ -17,10 +17,15 @@ mod helpers;
 pub use helpers::*;
 
 mod authorize;
+mod builtin;
+mod signed_execution;
+pub use snarkvm_ledger_block::SIGNED_EXECUTION_CONSENSUS_VERSION;
 mod deploy;
 mod deployment_freeze;
 mod execute;
 mod finalize;
+use finalize::BlockControls;
+mod proof_switch;
 mod verify;
 
 #[cfg(test)]
@@ -54,6 +59,7 @@ use snarkvm_ledger_block::{
     Execution,
     Fee,
     Header,
+    InclusionRoot,
     Output,
     Ratifications,
     Ratify,
@@ -82,10 +88,12 @@ use snarkvm_synthesizer_process::{
     InclusionVersion,
     Process,
     Trace,
+    builtin_compute_spend_in_microcredits,
     deploy_compute_cost_in_microcredits,
     deployment_cost,
     execute_compute_cost_in_microcredits,
     execution_cost,
+    signed_execution_compute_spend_in_microcredits,
     transaction_compute_spend_in_microcredits,
 };
 use snarkvm_synthesizer_program::{
@@ -113,9 +121,18 @@ use std::{
 use rayon::prelude::*;
 
 // The key for the partially-verified transactions cache.
-// The key is a tuple of the transaction ID and a list of `(program checksum, edition, amendment count, consensus version)` for each transition.
-// This is because program upgrades, amendments and consensus version changes can change verification behavior.
-pub type TransactionCacheKey<N> = (<N as Network>::TransactionID, Vec<([U8<N>; 32], u16, u64, ConsensusVersion)>);
+// The key is a tuple of the transaction ID, a list of `(program checksum, edition, amendment count, consensus version)` for each transition,
+// and whether a record commitments root selects inclusion V2 for the transaction.
+// This is because program upgrades, amendments, consensus version changes and inclusion version changes can change verification behavior.
+// A record commitments root selects inclusion V2 when the next block is at `ConsensusVersion::V25`, so the consensus version of the tip does not cover it.
+// The checksum that the cache stores for the key covers the kind of each root of the transaction.
+pub type TransactionCacheKey<N> = (<N as Network>::TransactionID, Vec<([U8<N>; 32], u16, u64, ConsensusVersion)>, bool);
+
+// The key for the verified-fees cache.
+// The key is a tuple of the SHA-256 hash of the fee, of its verifying key and of the public inputs of its proof,
+// the consensus version and the inclusion version. These fix every argument of `Trace::verify_fee_proof`.
+// The consensus version fixes the Varuna version.
+type FeeCacheKey = ([u8; 32], ConsensusVersion, InclusionVersion);
 
 #[derive(Clone)]
 pub struct VM<N: Network, C: ConsensusStorage<N>> {
@@ -127,6 +144,8 @@ pub struct VM<N: Network, C: ConsensusStorage<N>> {
     store: ConsensusStore<N, C>,
     /// A cache containing the list of recent partially-verified transactions.
     partially_verified_transactions: Arc<RwLock<LruCache<TransactionCacheKey<N>, N::TransmissionChecksum>>>,
+    /// A cache containing the list of recent fees whose proof is verified.
+    verified_fees: Arc<RwLock<LruCache<FeeCacheKey, ()>>>,
     /// The restrictions list.
     restrictions: Restrictions<N>,
     /// The list of rejection reasons for pending confirmed transactions.
@@ -139,7 +158,18 @@ pub struct VM<N: Network, C: ConsensusStorage<N>> {
     /// The block transaction cap. Shared, because the sequential worker speculates on its own clone of the VM.
     #[cfg(any(test, feature = "test-helpers"))]
     maximum_confirmed_transactions: Arc<std::sync::atomic::AtomicUsize>,
+    /// The number of committees that proof switch tallies have built from committed state. Shared,
+    /// because the sequential worker speculates on its own clone of the VM.
+    #[cfg(test)]
+    protocol_vote_committee_builds: Arc<std::sync::atomic::AtomicUsize>,
+    /// Runs once, before the VM finalizes the next block that it adds. Shared with the sequential worker.
+    #[cfg(any(test, feature = "test-helpers"))]
+    finalize_entry_hook: Arc<snarkvm_utilities::locks::Mutex<Option<FinalizeEntryHook>>>,
 }
+
+/// A hook that [`VM::set_finalize_entry_hook`] sets.
+#[cfg(any(test, feature = "test-helpers"))]
+type FinalizeEntryHook = Box<dyn FnOnce() + Send>;
 
 impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// Initializes the VM from storage.
@@ -231,12 +261,20 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             partially_verified_transactions: Arc::new(RwLock::new(LruCache::new(
                 NonZeroUsize::new(Transactions::<N>::MAX_TRANSACTIONS).unwrap(),
             ))),
+            verified_fees: Arc::new(RwLock::new(LruCache::new(
+                // `MAX_TRANSACTIONS` is `2^TRANSACTIONS_DEPTH - 1`, which is not zero.
+                NonZeroUsize::new(Transactions::<N>::MAX_TRANSACTIONS).unwrap(),
+            ))),
             restrictions: Restrictions::load()?,
             sequential_ops_tx: Default::default(),
             pending_rejected_reasons: Default::default(),
             sequential_ops_thread_id: Default::default(),
             #[cfg(any(test, feature = "test-helpers"))]
             maximum_confirmed_transactions: Arc::new(Self::MAXIMUM_CONFIRMED_TRANSACTIONS.into()),
+            #[cfg(test)]
+            protocol_vote_committee_builds: Default::default(),
+            #[cfg(any(test, feature = "test-helpers"))]
+            finalize_entry_hook: Default::default(),
         };
 
         // Spawn a thread for sequential operations.
@@ -278,6 +316,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         &self,
     ) -> Arc<RwLock<LruCache<TransactionCacheKey<N>, N::TransmissionChecksum>>> {
         self.partially_verified_transactions.clone()
+    }
+
+    /// Clears the verified fees.
+    #[inline]
+    pub fn clear_verified_fees(&self) {
+        self.verified_fees.write().clear();
     }
 
     /// Returns the restrictions.
@@ -515,6 +559,15 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             block_synthesis_limit,
         )?;
 
+        // Check the built-in transactions and the signed executions while their IDs are not yet in the ledger.
+        self.check_builtins_for_finalize(block.height(), block.transactions())?;
+        self.check_signed_executions_for_finalize(block.height(), block.transactions())?;
+
+        // While proofs are disabled, refuse a block that confirms a transaction on the strength of a proof.
+        if self.are_proofs_disabled_at(block.height())? {
+            BlockControls::ensure_no_proof_is_confirmed(block.height(), block.transactions())?;
+        }
+
         // Pause the atomic writes, so that both the insertion and finalization belong to a single batch.
         #[cfg(feature = "rocks")]
         self.block_store().pause_atomic_writes()?;
@@ -539,6 +592,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             return Err(insert_error);
         };
 
+        #[cfg(any(test, feature = "test-helpers"))]
+        {
+            let finalize_entry_hook = self.finalize_entry_hook.lock().take();
+            if let Some(finalize_entry_hook) = finalize_entry_hook {
+                finalize_entry_hook();
+            }
+        }
+
         // Next, finalize the transactions.
         let finalize_result =
             self.finalize(state, block.ratifications(), block.solutions(), block.transactions()).and_then(|_| {
@@ -553,7 +614,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 // Append the block to the live block tree and write the paused batch.
                 #[cfg(feature = "rocks")]
                 self.block_store().commit_paused_writes_and_publish_block_tree(&block)?;
-                // If the block advances to a new consensus version, clear the partial verification cache.
+                // If the block advances to a new consensus version, clear the verification caches.
                 if N::CONSENSUS_VERSION_HEIGHTS().iter().rev().any(|(_, height)| {
                     if block.height() < *height {
                         // If the block height is less than the consensus version height, break early.
@@ -562,6 +623,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     height == &block.height()
                 }) {
                     self.partially_verified_transactions().write().clear();
+                    self.clear_verified_fees();
                 }
                 Ok(())
             }
@@ -600,7 +662,7 @@ pub(crate) mod test_helpers {
         program::{DynamicRecord, Entry, InputID, Request, Signature, Value, ValueType, compute_function_id},
         types::{Field, Scalar, U16},
     };
-    use snarkvm_ledger_block::{Block, Header, Input, Metadata, Transition};
+    use snarkvm_ledger_block::{Block, FeeAuthorization, Header, Input, Metadata, Transition};
     use snarkvm_ledger_store::StorageMode;
     use snarkvm_ledger_test_helpers::{large_transaction_program, small_transaction_program};
     use snarkvm_synthesizer_process::{execution_cost_for_authorization, execution_cost_for_call};
@@ -653,6 +715,40 @@ pub(crate) mod test_helpers {
             let block = sample_next_block(vm, &genesis_private_key, &[], rng).unwrap();
             vm.add_next_block(&block).unwrap();
         }
+    }
+
+    /// Returns the fee of the given `fee_public` authorization, authorized by the signature of its request, at the
+    /// tip of the VM and at any consensus version.
+    pub(crate) fn sign_fee_authorization(
+        vm: &VM<CurrentNetwork, LedgerType>,
+        authorization: Authorization<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Result<Fee<CurrentNetwork>> {
+        let request = authorization.peek_next()?;
+        prepare_fee_trace(vm, authorization, rng)?.sign_fee(&request)
+    }
+
+    /// Returns the fee of the given fee authorization, authorized by a proof, at the tip of the VM and at any
+    /// consensus version.
+    pub(crate) fn prove_fee_authorization(
+        vm: &VM<CurrentNetwork, LedgerType>,
+        authorization: Authorization<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Result<Fee<CurrentNetwork>> {
+        let consensus_version = CurrentNetwork::CONSENSUS_VERSION(vm.block_store().current_block_height())?;
+        prepare_fee_trace(vm, authorization, rng)?
+            .prove_fee::<AleoV0, _>(console::network::varuna_version_from_consensus(consensus_version), rng)
+    }
+
+    /// Executes the given fee authorization and prepares its trace at the tip of the VM.
+    fn prepare_fee_trace(
+        vm: &VM<CurrentNetwork, LedgerType>,
+        authorization: Authorization<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> Result<Trace<CurrentNetwork>> {
+        let (_, mut trace) = vm.process().execute::<AleoV0, _>(authorization, rng)?;
+        trace.prepare(&Query::VM(vm.block_store().clone()))?;
+        Ok(trace)
     }
 
     /// The seed of the RNG that builds the chain of `sample_vm_past_v8`.
@@ -1074,6 +1170,7 @@ function compute:
             ratifications.to_ratifications_root().unwrap(),
             Field::zero(),
             Field::zero(),
+            None,
             metadata,
         )?;
 
@@ -2785,6 +2882,8 @@ finalize transfer_public_to_private:
         // Check that the transaction is valid.
         vm.check_transaction(&transaction, None, rng).unwrap();
 
+        // Get the root of the execution.
+        let inclusion_root = transaction.execution().unwrap().inclusion_root();
         // Check that the transaction is as expected.
         let transaction_string = transaction.to_string();
         // Parse the transaction string as a JSON map.
@@ -2854,12 +2953,8 @@ finalize transfer_public_to_private:
             let string = serde_json::to_string(value).unwrap();
             Transition::from_str(&string).unwrap()
         }));
-        let global_state_root = <CurrentNetwork as Network>::StateRoot::from_str(
-            execution.get("global_state_root").unwrap().as_str().unwrap(),
-        )
-        .unwrap();
         let proof = Proof::<CurrentNetwork>::from_str(execution.get("proof").unwrap().as_str().unwrap()).unwrap();
-        let new_execution = Execution::from(new_transitions.into_iter(), global_state_root, Some(proof)).unwrap();
+        let new_execution = Execution::from(new_transitions.into_iter(), inclusion_root, Some(proof)).unwrap();
         let authorization = vm
             .authorize_fee_public(&caller_private_key, 10_000_000, 0, new_execution.to_execution_id().unwrap(), rng)
             .unwrap();
@@ -2906,6 +3001,8 @@ finalize transfer_public_to_private:
         // Check that the transaction is valid.
         vm.check_transaction(&transaction, None, rng).unwrap();
 
+        // Get the root of the fee.
+        let inclusion_root = transaction.fee_transition().unwrap().inclusion_root();
         // Check that the transaction is as expected.
         let transaction_string = transaction.to_string();
         // Parse the transaction string as a JSON map.
@@ -2973,14 +3070,10 @@ finalize transfer_public_to_private:
             scm,
         )
         .unwrap();
-        // Get the state root.
-        let global_state_root =
-            <CurrentNetwork as Network>::StateRoot::from_str(fee.get("global_state_root").unwrap().as_str().unwrap())
-                .unwrap();
         // Get the proof.
         let proof = Proof::<CurrentNetwork>::from_str(fee.get("proof").unwrap().as_str().unwrap()).unwrap();
         // Construct the new fee.
-        let fee = Fee::from(transition, global_state_root, Some(proof)).unwrap();
+        let fee = Fee::from(transition, inclusion_root, FeeAuthorization::Proof(Box::new(proof))).unwrap();
 
         // Construct the new transaction.
         let new_transaction = Transaction::from_execution(execution, Some(fee)).unwrap();
@@ -3042,6 +3135,8 @@ function add_thrice:
         // Check that the transaction is valid.
         vm.check_transaction(&transaction, None, rng).unwrap();
 
+        // Get the root of the execution.
+        let inclusion_root = transaction.execution().unwrap().inclusion_root();
         // Get the transaction string.
         let transaction_string = transaction.to_string();
         // Parse the transaction string as a JSON map.
@@ -3115,12 +3210,8 @@ function add_thrice:
             let string = serde_json::to_string(value).unwrap();
             Transition::from_str(&string).unwrap()
         }));
-        let global_state_root = <CurrentNetwork as Network>::StateRoot::from_str(
-            execution.get("global_state_root").unwrap().as_str().unwrap(),
-        )
-        .unwrap();
         let proof = Proof::<CurrentNetwork>::from_str(execution.get("proof").unwrap().as_str().unwrap()).unwrap();
-        let new_execution = Execution::from(new_transitions.into_iter(), global_state_root, Some(proof)).unwrap();
+        let new_execution = Execution::from(new_transitions.into_iter(), inclusion_root, Some(proof)).unwrap();
         let authorization = vm
             .authorize_fee_public(&caller_private_key, 10_000_000, 0, new_execution.to_execution_id().unwrap(), rng)
             .unwrap();

@@ -22,6 +22,18 @@ pub use execution::*;
 mod fee;
 pub use fee::*;
 
+mod inclusion_root;
+pub use inclusion_root::*;
+
+mod builtin;
+pub use builtin::*;
+
+mod intent;
+pub use intent::IntentHeader;
+
+mod signed_execution;
+pub use signed_execution::*;
+
 mod bytes;
 mod merkle;
 mod serialize;
@@ -55,6 +67,12 @@ pub enum Transaction<N: Network> {
     Execute(N::TransactionID, ExecutionID<N>, Box<Execution<N>>, Option<Fee<N>>),
     /// The fee transaction represents a fee paid to the network, used for rejected transactions.
     Fee(N::TransactionID, Fee<N>),
+    /// The built-in transaction authorizes an action that the node runs in its own code, and its fee, with one
+    /// account signature.
+    Builtin(N::TransactionID, Box<SignedBuiltin<N>>),
+    /// The signed execution authorizes a call of a program function and its fee with one account signature,
+    /// in place of a proof.
+    SignedExecution(N::TransactionID, Box<SignedExecution<N>>),
 }
 
 impl<N: Network> Transaction<N> {
@@ -106,6 +124,25 @@ impl<N: Network> Transaction<N> {
         // Construct the execution transaction.
         Ok(Self::Fee(id.into(), fee))
     }
+
+    /// Initializes a new built-in transaction from a signed intent, verifying it and its signature.
+    pub fn from_builtin(signed: SignedBuiltin<N>) -> Result<Self> {
+        signed.verify()?;
+        // Compute the transaction ID.
+        let id = *Self::builtin_tree(&signed.body)?.root();
+        // Construct the built-in transaction.
+        Ok(Self::Builtin(id.into(), Box::new(signed)))
+    }
+
+    /// Initializes a new signed execution from a signed intent, verifying its signature. This does not
+    /// check the call (see `SignedExecution::verify_authorization`); `VM::check_transaction` does.
+    pub fn from_signed_execution(signed: SignedExecution<N>) -> Result<Self> {
+        signed.verify_authorization()?;
+        // Compute the transaction ID.
+        let id = *Self::signed_execution_tree(&signed.body)?.root();
+        // Construct the signed execution.
+        Ok(Self::SignedExecution(id.into(), Box::new(signed)))
+    }
 }
 
 impl<N: Network> Transaction<N> {
@@ -125,6 +162,18 @@ impl<N: Network> Transaction<N> {
     #[inline]
     pub const fn is_fee(&self) -> bool {
         matches!(self, Self::Fee(..))
+    }
+
+    /// Returns `true` if the transaction is a built-in transaction.
+    #[inline]
+    pub const fn is_builtin(&self) -> bool {
+        matches!(self, Self::Builtin(..))
+    }
+
+    /// Returns `true` if the transaction is a signed execution.
+    #[inline]
+    pub const fn is_signed_execution(&self) -> bool {
+        matches!(self, Self::SignedExecution(..))
     }
 }
 
@@ -181,6 +230,60 @@ impl<N: Network> Transaction<N> {
             _ => None,
         }
     }
+
+    /// Returns `Some(signed)` if the transaction is a built-in transaction. Otherwise, returns `None`.
+    #[inline]
+    pub fn builtin(&self) -> Option<&SignedBuiltin<N>> {
+        match self {
+            Self::Builtin(_, signed) => Some(signed),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(signed)` if the transaction is a signed execution. Otherwise, returns `None`.
+    #[inline]
+    pub fn signed_execution(&self) -> Option<&SignedExecution<N>> {
+        match self {
+            Self::SignedExecution(_, signed) => Some(signed),
+            _ => None,
+        }
+    }
+
+    /// Returns the protocol vote if the transaction is a `protocol_vote` built-in transaction. Otherwise, returns
+    /// `None`.
+    #[inline]
+    pub fn protocol_vote(&self) -> Option<&ProtocolVote<N>> {
+        match self {
+            Self::Builtin(_, signed) => match &signed.body.action {
+                BuiltinAction::ProtocolVote(vote) => Some(vote),
+            },
+            _ => None,
+        }
+    }
+
+    /// Returns the roots that the transaction refers to: the inclusion roots of its execution and of its fee, or
+    /// the global state root in the body of its built-in transaction or signed execution.
+    pub fn inclusion_roots(&self) -> impl Iterator<Item = InclusionRoot<N>> + use<N> {
+        let roots = match self {
+            Self::Deploy(_, _, _, _, fee) | Self::Fee(_, fee) => [Some(fee.inclusion_root()), None],
+            Self::Execute(_, _, execution, fee) => {
+                [Some(execution.inclusion_root()), fee.as_ref().map(Fee::inclusion_root)]
+            }
+            Self::Builtin(_, signed) => [Some(InclusionRoot::State(signed.body.header.state_root)), None],
+            Self::SignedExecution(_, signed) => [Some(InclusionRoot::State(signed.body.header.state_root)), None],
+        };
+        roots.into_iter().flatten()
+    }
+
+    /// Returns the header of the body, if the transaction is a signed transaction: one that an account
+    /// signature authorizes in place of a proof.
+    pub fn intent_header(&self) -> Option<&IntentHeader<N>> {
+        match self {
+            Self::Deploy(..) | Self::Execute(..) | Self::Fee(..) => None,
+            Self::Builtin(_, signed) => Some(&signed.body.header),
+            Self::SignedExecution(_, signed) => Some(&signed.body.header),
+        }
+    }
 }
 
 /// A helper enum for iterators and consuming iterators over a transaction.
@@ -220,7 +323,7 @@ impl<N: Network> Transaction<N> {
         match self {
             Self::Deploy(id, ..) => *id,
             Self::Execute(id, ..) => *id,
-            Self::Fee(id, ..) => *id,
+            Self::Fee(id, ..) | Self::Builtin(id, ..) | Self::SignedExecution(id, ..) => *id,
         }
     }
 
@@ -231,6 +334,8 @@ impl<N: Network> Transaction<N> {
             Self::Execute(_, _, _, Some(fee)) => fee.amount(),
             Self::Execute(_, _, _, None) => Ok(U64::zero()),
             Self::Fee(_, fee) => fee.amount(),
+            Self::Builtin(_, signed) => Ok(U64::new(signed.body.header.total_fee()?)),
+            Self::SignedExecution(_, signed) => Ok(U64::new(signed.body.header.total_fee()?)),
         }
     }
 
@@ -241,6 +346,8 @@ impl<N: Network> Transaction<N> {
             Self::Execute(_, _, _, Some(fee)) => fee.base_amount(),
             Self::Execute(_, _, _, None) => Ok(U64::zero()),
             Self::Fee(_, fee) => fee.base_amount(),
+            Self::Builtin(_, signed) => Ok(U64::new(signed.body.header.base_fee)),
+            Self::SignedExecution(_, signed) => Ok(U64::new(signed.body.header.base_fee)),
         }
     }
 
@@ -251,15 +358,19 @@ impl<N: Network> Transaction<N> {
             Self::Execute(_, _, _, Some(fee)) => fee.priority_amount(),
             Self::Execute(_, _, _, None) => Ok(U64::zero()),
             Self::Fee(_, fee) => fee.priority_amount(),
+            Self::Builtin(_, signed) => Ok(U64::new(signed.body.header.priority_fee)),
+            Self::SignedExecution(_, signed) => Ok(U64::new(signed.body.header.priority_fee)),
         }
     }
 
-    /// Returns the fee transition.
+    /// Returns the fee transition. A built-in transaction and a signed execution pay their fee without a
+    /// transition.
     pub fn fee_transition(&self) -> Option<Fee<N>> {
         match self {
             Self::Deploy(_, _, _, _, fee) => Some(fee.clone()),
             Self::Execute(_, _, _, fee) => fee.clone(),
             Self::Fee(_, fee) => Some(fee.clone()),
+            Self::Builtin(..) | Self::SignedExecution(..) => None,
         }
     }
 }
@@ -277,6 +388,8 @@ impl<N: Network> Transaction<N> {
             }
             // Check the fee.
             Self::Fee(_, fee) => fee.id() == transition_id,
+            // A built-in transaction and a signed execution have no transitions.
+            Self::Builtin(..) | Self::SignedExecution(..) => false,
         }
     }
 
@@ -312,6 +425,8 @@ impl<N: Network> Transaction<N> {
                 true => Some(fee.transition()),
                 false => None,
             },
+            // A built-in transaction and a signed execution have no transitions.
+            Self::Builtin(..) | Self::SignedExecution(..) => None,
         }
     }
 
@@ -345,6 +460,7 @@ impl<N: Network> Transaction<N> {
                 IterWrap::Execute(execution.transitions().chain(fee.as_ref().map(|fee| fee.transition())))
             }
             Self::Fee(_, fee) => IterWrap::Fee(Some(fee.transition()).into_iter()),
+            Self::Builtin(..) | Self::SignedExecution(..) => IterWrap::Fee(None.into_iter()),
         }
     }
 
@@ -412,6 +528,7 @@ impl<N: Network> Transaction<N> {
                 IterWrap::Execute(execution.into_transitions().chain(fee.map(|fee| fee.into_transition())))
             }
             Self::Fee(_, fee) => IterWrap::Fee(Some(fee.into_transition()).into_iter()),
+            Self::Builtin(..) | Self::SignedExecution(..) => IterWrap::Fee(None.into_iter()),
         }
     }
 
@@ -449,9 +566,17 @@ impl<N: Network> Transaction<N> {
 #[cfg(test)]
 pub mod test_helpers {
     use super::*;
-    use console::{account::PrivateKey, network::MainnetV0, program::ProgramOwner, types::Address};
+    use console::{
+        account::PrivateKey,
+        network::MainnetV0,
+        program::{Identifier, Literal, Plaintext, ProgramID, ProgramOwner},
+        types::Address,
+    };
 
-    pub(crate) use super::execution::test_helpers::sample_execution;
+    pub(crate) use super::{
+        execution::test_helpers::{sample_execution, with_commitments_root as execution_with_commitments_root},
+        fee::test_helpers::with_commitments_root as fee_with_commitments_root,
+    };
 
     type CurrentNetwork = MainnetV0;
 
@@ -594,6 +719,58 @@ pub mod test_helpers {
         // Construct a fee transaction.
         Transaction::from_fee(fee).unwrap()
     }
+
+    /// Samples a built-in transaction of `protocol_vote` from a random signer, with two entries.
+    pub fn sample_builtin_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
+        let vote = ProofSwitchVote {
+            network_id: CurrentNetwork::ID,
+            system: ProofSystem::Varuna,
+            action: ProofSwitchVote::ACTION_DISABLE,
+            nonce: rng.random(),
+            expires: rng.random(),
+        };
+        let fields = vote.to_fields::<CurrentNetwork>().unwrap();
+        let entries = (0..2)
+            .map(|_| {
+                let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+                (Address::try_from(&key).unwrap(), key.sign(&fields, rng).unwrap())
+            })
+            .collect();
+        let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+        let body = BuiltinBody::new(
+            Field::<CurrentNetwork>::rand(rng).into(),
+            Field::<CurrentNetwork>::rand(rng).into(),
+            rng.random_range(1..u32::MAX),
+            rng.random_range(0..1_000_000),
+            rng.random(),
+            Address::try_from(&key).unwrap(),
+            BuiltinAction::ProtocolVote(Box::new(ProtocolVote::new(vote, entries).unwrap())),
+        )
+        .unwrap();
+        Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, rng).unwrap()).unwrap()
+    }
+
+    /// Samples a signed execution of `credits.aleo/transfer_public` from a random signer to a random
+    /// recipient.
+    pub fn sample_signed_execution_transaction(rng: &mut TestRng) -> Transaction<CurrentNetwork> {
+        let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+        let inputs = vec![
+            Plaintext::from(Literal::Address(Uniform::rand(rng))),
+            Plaintext::from(Literal::U64(U64::new(rng.random()))),
+        ];
+        let function_name = Identifier::from_str("transfer_public").unwrap();
+        let body = SignedExecutionBody::new(
+            Field::<CurrentNetwork>::rand(rng).into(),
+            Field::<CurrentNetwork>::rand(rng).into(),
+            rng.random_range(1..u32::MAX),
+            rng.random_range(0..1_000_000),
+            rng.random(),
+            Address::try_from(&key).unwrap(),
+            SignedCall::new(ProgramID::credits(), 0, function_name, inputs).unwrap(),
+        )
+        .unwrap();
+        Transaction::from_signed_execution(SignedExecution::sign_legacy(body, &key, rng).unwrap()).unwrap()
+    }
 }
 
 #[cfg(test)]
@@ -670,6 +847,81 @@ mod tests {
             };
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_inclusion_roots() {
+        let rng = &mut TestRng::default();
+
+        let builtin = test_helpers::sample_builtin_transaction(rng);
+        let roots: Vec<_> = builtin.inclusion_roots().collect();
+        assert_eq!(roots, [InclusionRoot::State(builtin.builtin().unwrap().body.header.state_root)]);
+
+        let signed_execution = test_helpers::sample_signed_execution_transaction(rng);
+        let roots: Vec<_> = signed_execution.inclusion_roots().collect();
+        assert_eq!(roots, [InclusionRoot::State(signed_execution.signed_execution().unwrap().body.header.state_root)]);
+
+        for transaction in [
+            test_helpers::sample_deployment_transaction(1, 0, false, false, rng),
+            test_helpers::sample_execution_transaction_with_fee(false, rng, 0),
+            test_helpers::sample_fee_public_transaction(rng),
+        ] {
+            let expected: Vec<_> = transaction
+                .execution()
+                .map(|execution| execution.inclusion_root())
+                .into_iter()
+                .chain(transaction.fee_transition().map(|fee| fee.inclusion_root()))
+                .collect();
+            assert_eq!(transaction.inclusion_roots().collect::<Vec<_>>(), expected);
+        }
+    }
+
+    /// The bytes, the JSON and the bincode encoding of a transaction record the kind of the root of its execution and
+    /// of its fee. The transaction ID does not cover the root, so it is the ID of the transaction with the global
+    /// state root.
+    #[test]
+    fn test_bytes_and_serde_with_commitments_root() -> Result<()> {
+        use test_helpers::{execution_with_commitments_root, fee_with_commitments_root};
+
+        let rng = &mut TestRng::default();
+
+        // Each pair is a transaction, and the same transaction with one record commitments root.
+        let mut pairs = Vec::new();
+        let transaction = test_helpers::sample_deployment_transaction(1, 0, false, false, rng);
+        let Transaction::Deploy(_, _, owner, deployment, fee) = &transaction else { bail!("Expected a deployment") };
+        let mutated = Transaction::from_deployment(*owner, (**deployment).clone(), fee_with_commitments_root(fee))?;
+        pairs.push((transaction, mutated));
+        let transaction = test_helpers::sample_execution_transaction_with_fee(false, rng, 0);
+        let Transaction::Execute(_, _, execution, Some(fee)) = &transaction else { bail!("Expected an execution") };
+        let mutated = Transaction::from_execution((**execution).clone(), Some(fee_with_commitments_root(fee)))?;
+        pairs.push((transaction.clone(), mutated));
+        let mutated = Transaction::from_execution(execution_with_commitments_root(execution), Some(fee.clone()))?;
+        pairs.push((transaction, mutated));
+        let transaction = test_helpers::sample_fee_public_transaction(rng);
+        let Transaction::Fee(_, fee) = &transaction else { bail!("Expected a fee") };
+        let mutated = Transaction::from_fee(fee_with_commitments_root(fee))?;
+        pairs.push((transaction, mutated));
+
+        for (transaction, mutated) in pairs {
+            assert_ne!(transaction, mutated);
+            assert_eq!(transaction.id(), mutated.id());
+
+            // The bytes differ in one byte: the version of the execution or of the fee.
+            let bytes = transaction.to_bytes_le()?;
+            let mutated_bytes = mutated.to_bytes_le()?;
+            assert_eq!(bytes.len(), mutated_bytes.len());
+            let differences: Vec<_> =
+                bytes.iter().zip_eq(&mutated_bytes).filter(|(byte, mutated_byte)| byte != mutated_byte).collect();
+            assert_eq!(differences, [(&1u8, &2u8)]);
+
+            // Each encoding reads back as the transaction with the record commitments root.
+            assert_eq!(mutated, Transaction::read_le(&mutated_bytes[..])?);
+            assert_eq!(mutated, Transaction::read_le_unchecked(&mutated_bytes[..])?);
+            assert_eq!(mutated, serde_json::from_str(&serde_json::to_string(&mutated)?)?);
+            assert_eq!(mutated, Transaction::from_str(&mutated.to_string())?);
+            assert_eq!(mutated, bincode::deserialize(&bincode::serialize(&mutated)?)?);
+        }
         Ok(())
     }
 }

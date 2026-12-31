@@ -430,30 +430,7 @@ impl<
     ///
     fn len_confirmed(&self) -> usize {
         // A raw iterator doesn't allocate.
-        let mut iter = self.database.raw_iterator();
-        // Find the first key with the map prefix.
-        iter.seek(&self.context);
-
-        // Count the number of keys belonging to the map.
-        let mut len = 0usize;
-        while iter.valid() {
-            if let Some(key) = iter.key() {
-                // Only compare the map ID - the network ID is guaranteed to
-                // remain the same as long as there is more than a single map.
-                if key[2..][..2] != self.context[2..][..2] {
-                    // If the map ID is different, it's the end of iteration.
-                    break;
-                }
-
-                // Increment the length and go to the next record.
-                len += 1;
-                iter.next();
-            } else {
-                break;
-            }
-        }
-
-        len
+        count_entries(self.database.raw_iterator(), &self.context)
     }
 
     ///
@@ -836,6 +813,33 @@ fn slice_bounds(i: usize, slices: usize) -> ([u8; 2], Option<[u8; 2]>) {
     (start(i), (i + 1 < slices).then(|| start(i + 1)))
 }
 
+/// Counts the entries of the map whose prefix is `context`, which `iter` reads.
+fn count_entries(mut iter: rocksdb::DBRawIterator<'_>, context: &[u8]) -> usize {
+    // Find the first key with the map prefix.
+    iter.seek(context);
+
+    // Count the number of keys belonging to the map.
+    let mut len = 0usize;
+    while iter.valid() {
+        if let Some(key) = iter.key() {
+            // Only compare the map ID - the network ID is guaranteed to
+            // remain the same as long as there is more than a single map.
+            if key[2..][..2] != context[2..][..2] {
+                // If the map ID is different, it's the end of iteration.
+                break;
+            }
+
+            // Increment the length and go to the next record.
+            len += 1;
+            iter.next();
+        } else {
+            break;
+        }
+    }
+
+    len
+}
+
 impl<K: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> DataMap<K, V> {
     /// Compacts this map's keys. See `RocksDB::compact_prefix`.
     pub fn compact(&self) -> Result<()> {
@@ -855,10 +859,47 @@ impl<K: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> DataMap<K
         Ok(compaction_slices(self.database.live_files()?.iter().filter(|file| overlaps(file)).count()))
     }
 
+    /// Takes a snapshot of the database now, and returns a function that counts the entries the map holds
+    /// in that snapshot: the confirmed entries when this was called, whatever is written later.
+    pub(crate) fn len_at_snapshot(&self) -> impl FnOnce() -> usize + '_ {
+        let snapshot = self.database.snapshot();
+        move || count_entries(snapshot.raw_iterator(), &self.context)
+    }
+
+    /// Returns the leading part of the confirmed value for `key`, decoded as `T`, without decoding
+    /// the rest. `T` must encode as a prefix of `V`, such as the first field of a tuple.
+    pub(crate) fn get_confirmed_prefix<T: DeserializeOwned>(&self, key: &K) -> Result<Option<T>> {
+        // `bincode::deserialize`, which `unchecked_deserialize` calls, accepts trailing bytes.
+        self.get_raw(key)?.map(|bytes| Ok(unchecked_deserialize::<T>(&bytes)?)).transpose()
+    }
+
     /// Writes the row now, outside the atomic batch, whether or not one is in progress.
     pub(crate) fn put_outside_batch(&self, key: &K, value: &V) -> Result<()> {
         let raw_key = self.create_prefixed_key(key)?;
         Ok(self.database.put(raw_key, bincode::serialize(value)?)?)
+    }
+
+    /// Adds `operations` to `batch`: each writes its value, or removes its key if the value is `None`.
+    /// [`Self::write_outside_batch`] writes `batch`, which may hold the operations of several maps.
+    pub(crate) fn add_to_write_batch(
+        &self,
+        batch: &mut rocksdb::WriteBatch,
+        operations: impl IntoIterator<Item = (K, Option<V>)>,
+    ) -> Result<()> {
+        for (key, value) in operations {
+            let raw_key = self.create_prefixed_key(&key)?;
+            match value {
+                Some(value) => batch.put(raw_key, bincode::serialize(&value)?),
+                None => batch.delete(raw_key),
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes `batch` now, as one atomic write, outside the atomic batch, whether or not one is in
+    /// progress or paused.
+    pub(crate) fn write_outside_batch(&self, batch: rocksdb::WriteBatch) -> Result<()> {
+        Ok(self.database.write(batch)?)
     }
 
     /// Compacts slice `i` of `slices` of this map's keys (see [`slice_bounds`]), rewriting

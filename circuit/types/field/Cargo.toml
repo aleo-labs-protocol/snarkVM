@@ -1,6 +1,6 @@
 [package]
 name = "snarkvm-circuit-types-field"
-version = "5.1.0"
+version = "5.2.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "Field circuit for a decentralized virtual machine"
 homepage = "https://aleo.org"
@@ -20,3 +20,6 @@ workspace = true
 [dev-dependencies.snarkvm-circuit-environment]
 workspace = true
 features = [ "test-helpers" ]
+
+[dev-dependencies.snarkvm-utilities]
+workspace = true

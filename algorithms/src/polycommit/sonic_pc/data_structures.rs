@@ -580,7 +580,7 @@ impl<E: PairingEngine> BatchProof<E> {
 pub type PolynomialLabel = String;
 
 /// A commitment along with information about its degree bound (if any).
-#[derive(Clone, Debug, CanonicalSerialize, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LabeledCommitment<C: CanonicalSerialize + 'static> {
     label: PolynomialLabel,
     commitment: C,

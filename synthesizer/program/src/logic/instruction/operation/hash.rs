@@ -490,6 +490,12 @@ impl<N: Network, const VARIANT: u8> HashInstruction<N, VARIANT> {
     pub fn contains_external_struct(&self) -> bool {
         self.destination_type.contains_external_struct()
     }
+
+    /// Returns `true` if the instruction contains an array type with a size that exceeds the given maximum.
+    #[inline]
+    pub fn exceeds_max_array_size(&self, max_array_size: u32) -> bool {
+        self.destination_type.exceeds_max_array_size(max_array_size)
+    }
 }
 
 // This code is nearly identical in `execute` and `evaluate`; we

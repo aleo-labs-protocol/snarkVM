@@ -18,8 +18,10 @@ use crate::{
     DeploymentStore,
     ExecutionStorage,
     ExecutionStore,
+    FeeRow,
     FeeStorage,
     FeeStore,
+    InclusionRow,
     TransactionStorage,
     TransactionType,
     TransitionStore,
@@ -30,14 +32,17 @@ use console::{
     program::{Identifier, ProgramID, ProgramOwner},
     types::U8,
 };
+use snarkvm_ledger_block::Transaction;
 use snarkvm_synthesizer_program::Program;
-use snarkvm_synthesizer_snark::{Certificate, Proof, VerifyingKey};
+use snarkvm_synthesizer_snark::{Certificate, VerifyingKey};
 
 /// An in-memory transaction storage.
 #[derive(Clone)]
 pub struct TransactionMemory<N: Network> {
     /// The mapping of `transaction ID` to `transaction type`.
     id_map: MemoryMap<N::TransactionID, TransactionType>,
+    /// The mapping of `transaction ID` to `signed transaction`.
+    signed_transaction_map: MemoryMap<N::TransactionID, Transaction<N>>,
     /// The deployment store.
     deployment_store: DeploymentStore<N, DeploymentMemory<N>>,
     /// The execution store.
@@ -51,6 +56,7 @@ impl<N: Network> crate::sealed::Sealed for TransactionMemory<N> {}
 #[rustfmt::skip]
 impl<N: Network> TransactionStorage<N> for TransactionMemory<N> {
     type IDMap = MemoryMap<N::TransactionID, TransactionType>;
+    type SignedTransactionMap = MemoryMap<N::TransactionID, Transaction<N>>;
     type DeploymentStorage = DeploymentMemory<N>;
     type ExecutionStorage = ExecutionMemory<N>;
     type FeeStorage = FeeMemory<N>;
@@ -65,12 +71,17 @@ impl<N: Network> TransactionStorage<N> for TransactionMemory<N> {
         // Initialize the execution store.
         let execution_store = ExecutionStore::<N, ExecutionMemory<N>>::open(fee_store.clone())?;
         // Return the transaction storage.
-        Ok(Self { id_map: MemoryMap::default(), deployment_store, execution_store, fee_store })
+        Ok(Self { id_map: MemoryMap::default(), signed_transaction_map: MemoryMap::default(), deployment_store, execution_store, fee_store })
     }
 
     /// Returns the ID map.
     fn id_map(&self) -> &Self::IDMap {
         &self.id_map
+    }
+
+    /// Returns the signed transaction map.
+    fn signed_transaction_map(&self) -> &Self::SignedTransactionMap {
+        &self.signed_transaction_map
     }
 
     /// Returns the deployment store.
@@ -260,7 +271,7 @@ pub struct ExecutionMemory<N: Network> {
     /// The reverse ID map.
     reverse_id_map: MemoryMap<N::TransitionID, N::TransactionID>,
     /// The inclusion map.
-    inclusion_map: MemoryMap<N::TransactionID, (N::StateRoot, Option<Proof<N>>)>,
+    inclusion_map: MemoryMap<N::TransactionID, InclusionRow<N>>,
     /// The fee store.
     fee_store: FeeStore<N, FeeMemory<N>>,
 }
@@ -271,7 +282,7 @@ impl<N: Network> crate::sealed::Sealed for ExecutionMemory<N> {}
 impl<N: Network> ExecutionStorage<N> for ExecutionMemory<N> {
     type IDMap = MemoryMap<N::TransactionID, (Vec<N::TransitionID>, bool)>;
     type ReverseIDMap = MemoryMap<N::TransitionID, N::TransactionID>;
-    type InclusionMap = MemoryMap<N::TransactionID, (N::StateRoot, Option<Proof<N>>)>;
+    type InclusionMap = MemoryMap<N::TransactionID, InclusionRow<N>>;
     type FeeStorage = FeeMemory<N>;
 
     /// Initializes the execution storage.
@@ -307,10 +318,9 @@ impl<N: Network> ExecutionStorage<N> for ExecutionMemory<N> {
 
 /// An in-memory fee storage.
 #[derive(Clone)]
-#[allow(clippy::type_complexity)]
 pub struct FeeMemory<N: Network> {
     /// The fee map.
-    fee_map: MemoryMap<N::TransactionID, (N::TransitionID, N::StateRoot, Option<Proof<N>>)>,
+    fee_map: MemoryMap<N::TransactionID, FeeRow<N>>,
     /// The reverse fee map.
     reverse_fee_map: MemoryMap<N::TransitionID, N::TransactionID>,
     /// The transition store.
@@ -321,7 +331,7 @@ impl<N: Network> crate::sealed::Sealed for FeeMemory<N> {}
 
 #[rustfmt::skip]
 impl<N: Network> FeeStorage<N> for FeeMemory<N> {
-    type FeeMap = MemoryMap<N::TransactionID, (N::TransitionID, N::StateRoot, Option<Proof<N>>)>;
+    type FeeMap = MemoryMap<N::TransactionID, FeeRow<N>>;
     type ReverseFeeMap = MemoryMap<N::TransitionID, N::TransactionID>;
     type TransitionStorage = TransitionMemory<N>;
 

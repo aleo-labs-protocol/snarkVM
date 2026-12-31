@@ -20,6 +20,24 @@ mod authority_compaction;
 use authority_compaction::CompactionState;
 mod cache;
 use cache::BlockCache;
+mod commitments_tree;
+pub(crate) use commitments_tree::CommitmentsMapsWrite;
+use commitments_tree::{
+    BuildingTree,
+    UpgradeLeafIndex,
+    check_header_commitments_root,
+    commitment_leaves,
+    find_upgrade_leaf_index,
+    insert_block_commitments,
+    open_commitments_tree,
+    remove_block_commitments,
+};
+pub use commitments_tree::{
+    CommitmentsTreeError,
+    CommitmentsTreeProgress,
+    CommitmentsTreeUpdate,
+    commitments_anchor_height,
+};
 
 use crate::{
     TransactionStorage,
@@ -31,7 +49,7 @@ use crate::{
 };
 use console::{
     network::prelude::*,
-    program::{BlockTree, HeaderLeaf, ProgramID, StatePath},
+    program::{BlockTree, CommitmentsPath, CommitmentsTree, HeaderLeaf, ProgramID, StatePath},
     types::Field,
 };
 use snarkvm_ledger_authority::Authority;
@@ -87,6 +105,22 @@ fn to_confirmed_tuple<N: Network>(
             // Return the confirmed tuple.
             Ok((ConfirmedTxType::RejectedExecute(index, rejected), tx, finalize_operations))
         }
+        ConfirmedTransaction::AcceptedBuiltin(index, tx, finalize_operations) => {
+            // Return the confirmed tuple.
+            Ok((ConfirmedTxType::AcceptedBuiltin(index), tx, finalize_operations))
+        }
+        ConfirmedTransaction::RejectedBuiltin(index, tx, finalize_operations) => {
+            // Return the confirmed tuple.
+            Ok((ConfirmedTxType::RejectedBuiltin(index), tx, finalize_operations))
+        }
+        ConfirmedTransaction::AcceptedSignedExecution(index, tx, finalize_operations) => {
+            // Return the confirmed tuple.
+            Ok((ConfirmedTxType::AcceptedSignedExecution(index), tx, finalize_operations))
+        }
+        ConfirmedTransaction::RejectedSignedExecution(index, tx, finalize_operations) => {
+            // Return the confirmed tuple.
+            Ok((ConfirmedTxType::RejectedSignedExecution(index), tx, finalize_operations))
+        }
     }
 }
 
@@ -112,6 +146,22 @@ fn to_confirmed_transaction<N: Network>(
             // Return the confirmed transaction.
             ConfirmedTransaction::rejected_execute(index, transaction, rejected, finalize_operations)
         }
+        ConfirmedTxType::AcceptedBuiltin(index) => {
+            // Return the confirmed transaction.
+            ConfirmedTransaction::accepted_builtin(index, transaction, finalize_operations)
+        }
+        ConfirmedTxType::RejectedBuiltin(index) => {
+            // Return the confirmed transaction.
+            ConfirmedTransaction::rejected_builtin(index, transaction, finalize_operations)
+        }
+        ConfirmedTxType::AcceptedSignedExecution(index) => {
+            // Return the confirmed transaction.
+            ConfirmedTransaction::accepted_signed_execution(index, transaction, finalize_operations)
+        }
+        ConfirmedTxType::RejectedSignedExecution(index) => {
+            // Return the confirmed transaction.
+            ConfirmedTransaction::rejected_signed_execution(index, transaction, finalize_operations)
+        }
     }
 }
 
@@ -124,6 +174,25 @@ pub(crate) const BLOCK_TREE_CACHE_PREFIX: &[u8; 12] = b"aleo.tree.01";
 
 /// Returns the path to the block tree cache file, or `None` if the block tree is not to be cached.
 pub(crate) fn block_tree_cache_path<N: Network, B: BlockStorage<N>>(storage: &B) -> Option<std::path::PathBuf> {
+    tree_cache_path::<N, B>(storage, "block_tree")
+}
+
+/// Returns the path to the cache file of the record commitments tree, or `None` if the tree is not to be
+/// cached. The file is beside the block tree cache file, and independent of it.
+///
+/// Only a store whose storage keeps the file has a path, so no other store reads, writes or removes a
+/// file in its ledger directory, which may be the directory of a node.
+fn commitments_tree_cache_path<N: Network, B: BlockStorage<N>>(storage: &B) -> Option<std::path::PathBuf> {
+    match storage.keeps_commitments_tree_cache() {
+        true => tree_cache_path::<N, B>(storage, "commitments_tree"),
+        false => None,
+    }
+}
+
+/// Returns the path to the cache file `file_name` of a tree, in the ledger directory, or `None` if the
+/// trees are not to be cached.
+#[cfg_attr(not(feature = "rocks"), allow(unused_variables))]
+fn tree_cache_path<N: Network, B: BlockStorage<N>>(storage: &B, file_name: &str) -> Option<std::path::PathBuf> {
     #[cfg(feature = "rocks")]
     {
         // A secondary instance must not touch the primary's cache, and it can't keep one of its own
@@ -133,12 +202,11 @@ pub(crate) fn block_tree_cache_path<N: Network, B: BlockStorage<N>>(storage: &B)
         }
 
         let mut path = aleo_ledger_dir(N::ID, storage.storage_mode());
-        path.push("block_tree");
+        path.push(file_name);
         Some(path)
     }
     #[cfg(not(feature = "rocks"))]
     {
-        let _ = storage;
         None
     }
 }
@@ -202,6 +270,9 @@ pub enum BlockMetadataKey {
     AuthorityCompaction,
     /// The watermark the certificate map was last compacted at. Advisory, as `AuthorityCompaction`.
     CertificateCompaction,
+    /// How far the record commitments tree's maps reach, and whether they are checked. See
+    /// `commitments_tree::CommitmentsWatermark`.
+    CommitmentsTree,
 }
 
 /// Returns the lowest block height whose authority data a node pruning with `retention_blocks` retains
@@ -456,6 +527,17 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
     /// the compaction keys (see `put_compaction_state`). Values are raw bytes so that later keys can
     /// hold other types than the watermark's `u32`.
     type BlockMetadataMap: for<'a> Map<'a, BlockMetadataKey, Vec<u8>>;
+    /// The mapping of `leaf index` to `record commitment`, for the leaves of the record commitments tree.
+    type CommitmentLeafMap: for<'a> Map<'a, u64, Field<N>>;
+    /// The mapping of `block height` to the number of leaves of the record commitments tree after that block.
+    type CommitmentCountMap: for<'a> Map<'a, u32, u64>;
+    /// The mapping of `block height` to the record commitments root after that block, for the heights whose
+    /// roots are anchors.
+    type CommitmentsRootMap: for<'a> Map<'a, u32, CommitmentsRoot<N>>;
+    /// The mapping of an anchor `record commitments root` to the first block height after which it is the root.
+    type ReverseCommitmentsRootMap: for<'a> Map<'a, CommitmentsRoot<N>, u32>;
+    /// The mapping of `record commitment` to its `leaf index` in the record commitments tree.
+    type ReverseCommitmentLeafMap: for<'a> Map<'a, Field<N>, u64>;
     /// The transaction storage.
     type TransactionStorage: TransactionStorage<N, TransitionStorage = Self::TransitionStorage>;
     /// The transition storage.
@@ -500,6 +582,16 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
     fn rejected_deployment_or_execution_map(&self) -> &Self::RejectedDeploymentOrExecutionMap;
     /// Returns the block metadata map.
     fn block_metadata_map(&self) -> &Self::BlockMetadataMap;
+    /// Returns the commitment leaf map.
+    fn commitment_leaf_map(&self) -> &Self::CommitmentLeafMap;
+    /// Returns the commitment count map.
+    fn commitment_count_map(&self) -> &Self::CommitmentCountMap;
+    /// Returns the commitments root map.
+    fn commitments_root_map(&self) -> &Self::CommitmentsRootMap;
+    /// Returns the reverse commitments root map.
+    fn reverse_commitments_root_map(&self) -> &Self::ReverseCommitmentsRootMap;
+    /// Returns the reverse commitment leaf map.
+    fn reverse_commitment_leaf_map(&self) -> &Self::ReverseCommitmentLeafMap;
 
     /// Compacts the certificate map's storage, so its deleted rows stop costing reads. Storage
     /// without deferred compaction does nothing.
@@ -532,6 +624,30 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
     /// calls it, and only with the compaction keys. Storage that does not compact does nothing.
     fn put_compaction_state(&self, _key: BlockMetadataKey, _value: Vec<u8>) -> Result<()> {
         Ok(())
+    }
+
+    /// Writes `write` to the record commitments tree's maps and its watermark now, as one write, outside
+    /// any atomic batch: a batch in progress or paused neither holds the write back nor discards it. Only
+    /// the open of a `BlockStore` and `BlockStore::advance_commitments_tree` call it, and only while no
+    /// insert writes those maps.
+    #[doc(hidden)]
+    fn write_commitments_outside_batch(&self, write: CommitmentsMapsWrite<N>) -> Result<()>;
+
+    /// Takes a point-in-time view of the record commitments in the transition store now, and returns a
+    /// function that counts the record commitments in that view, whatever is written later. Storage whose
+    /// count takes constant time counts now.
+    #[doc(hidden)]
+    fn record_commitments_counter(&self) -> Box<dyn FnOnce() -> usize + '_> {
+        let num_commitments = self.transition_store().num_commitments();
+        Box::new(move || num_commitments)
+    }
+
+    /// Returns `true` if a store over this storage keeps the cache file of the record commitments tree:
+    /// if it loads the file when it opens, and so may write and remove it. Storage that opens without
+    /// blocks has no tree to load, and its store leaves the file of its ledger directory alone.
+    #[doc(hidden)]
+    fn keeps_commitments_tree_cache(&self) -> bool {
+        false
     }
 
     /// Returns the number of background jobs of the storage engine that have failed since it opened.
@@ -588,6 +704,13 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         Ok(())
     }
 
+    /// Marks the storage as one that may hold a rejected execution with a record commitments root, so that
+    /// builds which cannot read such an execution refuse to open it. Storage without a schema version does
+    /// nothing.
+    fn allow_commitments_roots(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Starts an atomic batch write operation.
     fn start_atomic(&self) {
         self.state_root_map().start_atomic();
@@ -608,6 +731,11 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         self.confirmed_transactions_map().start_atomic();
         self.rejected_deployment_or_execution_map().start_atomic();
         self.block_metadata_map().start_atomic();
+        self.commitment_leaf_map().start_atomic();
+        self.commitment_count_map().start_atomic();
+        self.commitments_root_map().start_atomic();
+        self.reverse_commitments_root_map().start_atomic();
+        self.reverse_commitment_leaf_map().start_atomic();
         self.transaction_store().start_atomic();
     }
 
@@ -631,6 +759,11 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
             || self.confirmed_transactions_map().is_atomic_in_progress()
             || self.rejected_deployment_or_execution_map().is_atomic_in_progress()
             || self.block_metadata_map().is_atomic_in_progress()
+            || self.commitment_leaf_map().is_atomic_in_progress()
+            || self.commitment_count_map().is_atomic_in_progress()
+            || self.commitments_root_map().is_atomic_in_progress()
+            || self.reverse_commitments_root_map().is_atomic_in_progress()
+            || self.reverse_commitment_leaf_map().is_atomic_in_progress()
             || self.transaction_store().is_atomic_in_progress()
     }
 
@@ -654,6 +787,11 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         self.confirmed_transactions_map().atomic_checkpoint();
         self.rejected_deployment_or_execution_map().atomic_checkpoint();
         self.block_metadata_map().atomic_checkpoint();
+        self.commitment_leaf_map().atomic_checkpoint();
+        self.commitment_count_map().atomic_checkpoint();
+        self.commitments_root_map().atomic_checkpoint();
+        self.reverse_commitments_root_map().atomic_checkpoint();
+        self.reverse_commitment_leaf_map().atomic_checkpoint();
         self.transaction_store().atomic_checkpoint();
     }
 
@@ -677,6 +815,11 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         self.confirmed_transactions_map().clear_latest_checkpoint();
         self.rejected_deployment_or_execution_map().clear_latest_checkpoint();
         self.block_metadata_map().clear_latest_checkpoint();
+        self.commitment_leaf_map().clear_latest_checkpoint();
+        self.commitment_count_map().clear_latest_checkpoint();
+        self.commitments_root_map().clear_latest_checkpoint();
+        self.reverse_commitments_root_map().clear_latest_checkpoint();
+        self.reverse_commitment_leaf_map().clear_latest_checkpoint();
         self.transaction_store().clear_latest_checkpoint();
     }
 
@@ -700,6 +843,11 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         self.confirmed_transactions_map().atomic_rewind();
         self.rejected_deployment_or_execution_map().atomic_rewind();
         self.block_metadata_map().atomic_rewind();
+        self.commitment_leaf_map().atomic_rewind();
+        self.commitment_count_map().atomic_rewind();
+        self.commitments_root_map().atomic_rewind();
+        self.reverse_commitments_root_map().atomic_rewind();
+        self.reverse_commitment_leaf_map().atomic_rewind();
         self.transaction_store().atomic_rewind();
     }
 
@@ -723,6 +871,11 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         self.confirmed_transactions_map().abort_atomic();
         self.rejected_deployment_or_execution_map().abort_atomic();
         self.block_metadata_map().abort_atomic();
+        self.commitment_leaf_map().abort_atomic();
+        self.commitment_count_map().abort_atomic();
+        self.commitments_root_map().abort_atomic();
+        self.reverse_commitments_root_map().abort_atomic();
+        self.reverse_commitment_leaf_map().abort_atomic();
         self.transaction_store().abort_atomic();
     }
 
@@ -733,8 +886,15 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         self.id_map().finish_atomic()?;
         self.reverse_id_map().finish_atomic()?;
         self.header_map().finish_atomic()?;
-        // The in-memory maps commit one by one. The watermark goes before the authorities, so a reader
-        // that finds a pruned authority gone also finds the watermark.
+        // The in-memory maps commit one by one. The leaves go before their indexes, the counts and the roots,
+        // so a reader that finds an index, a count or a root also finds its leaves.
+        self.commitment_leaf_map().finish_atomic()?;
+        self.reverse_commitment_leaf_map().finish_atomic()?;
+        self.commitment_count_map().finish_atomic()?;
+        self.commitments_root_map().finish_atomic()?;
+        self.reverse_commitments_root_map().finish_atomic()?;
+        // The watermark goes before the authorities, so a reader that finds a pruned authority gone also
+        // finds the watermark.
         self.block_metadata_map().finish_atomic()?;
         self.authority_map().finish_atomic()?;
         self.certificate_map().finish_atomic()?;
@@ -765,9 +925,16 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         self.state_root_map().unpause_atomic_writes::<DISCARD_BATCH>()
     }
 
-    /// Stores the given `(state root, block)` pair into storage. With `authority_retention`, also prunes
-    /// the authority that expires with this block.
-    fn insert(&self, state_root: N::StateRoot, block: &Block<N>, authority_retention: Option<u32>) -> Result<()> {
+    /// Stores the given `(state root, block)` pair into storage and, with `commitments`, the block's record
+    /// commitments as the leaves of the commitments tree that it describes. With `authority_retention`, also
+    /// prunes the authority that expires with this block.
+    fn insert(
+        &self,
+        state_root: N::StateRoot,
+        block: &Block<N>,
+        commitments: Option<&CommitmentsTreeUpdate<N>>,
+        authority_retention: Option<u32>,
+    ) -> Result<()> {
         // Prepare the confirmed transactions.
         let confirmed = block
             .transactions()
@@ -785,12 +952,25 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         };
 
         // Prepare the rejected transaction IDs and their corresponding unconfirmed transaction IDs.
+        // A rejected built-in transaction or signed execution has no rejected object: it keeps its ID, which the
+        // confirmed transactions map indexes.
         let rejected_transaction_ids: Vec<_> = block
             .transactions()
             .iter()
-            .filter(|tx| tx.is_rejected())
+            .filter(|tx| tx.to_rejected().is_some())
             .map(|tx| tx.to_unconfirmed_transaction_id())
             .collect::<Result<Vec<_>>>()?;
+
+        // Mark the storage before it holds the first rejected execution with a record commitments root. The
+        // fee of such an execution may hold a global state root, and then the transaction store does not mark it.
+        let rejects_commitments_root = block.transactions().iter().any(|tx| {
+            tx.to_rejected()
+                .and_then(Rejected::execution)
+                .is_some_and(|execution| execution.inclusion_root().is_commitments())
+        });
+        if rejects_commitments_root {
+            self.allow_commitments_roots()?;
+        }
 
         atomic_batch_scope!(self, {
             // Prune from the watermark through the height that expires with this block: one height, unless
@@ -851,13 +1031,13 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
 
             // Store the aborted transaction IDs.
             self.aborted_transaction_ids_map().insert(block.hash(), block.aborted_transaction_ids().clone())?;
-            for aborted_transaction_id in block.aborted_transaction_ids() {
-                self.rejected_or_aborted_transaction_id_map().insert(*aborted_transaction_id, block.hash())?;
-            }
 
-            // Store the rejected transactions IDs.
-            for rejected_transaction_id in rejected_transaction_ids {
-                self.rejected_or_aborted_transaction_id_map().insert(rejected_transaction_id, block.hash())?;
+            // Index the aborted and the rejected transaction IDs. An ID that a stored block already rejects or
+            // aborts keeps the entry of that block, so the removal of this block leaves it.
+            for transaction_id in block.aborted_transaction_ids().iter().chain(&rejected_transaction_ids) {
+                if !self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)? {
+                    self.rejected_or_aborted_transaction_id_map().insert(*transaction_id, block.hash())?;
+                }
             }
 
             // Store the confirmed transactions.
@@ -873,6 +1053,11 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
                 }
                 // Store the transaction.
                 self.transaction_store().insert(&transaction)?;
+            }
+
+            // Store the block's leaves of the commitments tree.
+            if let Some(commitments) = commitments {
+                insert_block_commitments(self, block, commitments)?;
             }
 
             Ok(())
@@ -905,13 +1090,22 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
         let aborted_transaction_ids = self.get_block_aborted_transaction_ids(block_hash)?.unwrap_or_default();
 
         // Retrieve the rejected transaction IDs, and the deployment or execution ID.
+        // A rejected built-in transaction or signed execution has no rejected object: it keeps its ID, which the
+        // confirmed transactions map indexes.
         let rejected_transaction_ids_and_deployment_or_execution_id = match self.get_block_transactions(block_hash)? {
             Some(transactions) => transactions
                 .iter()
-                .filter(|tx| tx.is_rejected())
+                .filter(|tx| tx.to_rejected().is_some())
                 .map(|tx| Ok((tx.to_unconfirmed_transaction_id()?, tx.to_rejected_id()?)))
                 .collect::<Result<Vec<_>>>()?,
             None => Vec::new(),
+        };
+
+        // Returns `true` if the index of rejected and aborted transaction IDs names this block for the ID. It
+        // names the first stored block that rejects or aborts the ID, which may be an earlier block.
+        let is_indexed_to_this_block = |transaction_id: &N::TransactionID| -> Result<bool> {
+            let indexed = self.rejected_or_aborted_transaction_id_map().get_confirmed(transaction_id)?;
+            Ok(indexed.is_some_and(|indexed_hash| *indexed_hash == *block_hash))
         };
 
         // Determine the certificate IDs to remove.
@@ -971,13 +1165,17 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
             // Remove the aborted transaction IDs.
             self.aborted_transaction_ids_map().remove(block_hash)?;
             for aborted_transaction_id in aborted_transaction_ids {
-                self.rejected_or_aborted_transaction_id_map().remove(&aborted_transaction_id)?;
+                if is_indexed_to_this_block(&aborted_transaction_id)? {
+                    self.rejected_or_aborted_transaction_id_map().remove(&aborted_transaction_id)?;
+                }
             }
 
             // Remove the rejected state.
             for (rejected_transaction_id, rejected_id) in rejected_transaction_ids_and_deployment_or_execution_id {
                 // Remove the rejected transaction ID.
-                self.rejected_or_aborted_transaction_id_map().remove(&rejected_transaction_id)?;
+                if is_indexed_to_this_block(&rejected_transaction_id)? {
+                    self.rejected_or_aborted_transaction_id_map().remove(&rejected_transaction_id)?;
+                }
                 // Remove the rejected deployment or execution.
                 if let Some(rejected_id) = rejected_id {
                     self.rejected_deployment_or_execution_map().remove(&rejected_id)?;
@@ -992,19 +1190,33 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
                 self.transaction_store().remove(transaction_id)?;
             }
 
+            // Remove the block's leaves of the commitments tree.
+            remove_block_commitments(self, block_height)?;
+
             Ok(())
         })
     }
 
     /// Returns `true` if the given transaction ID exists.
     fn contains_transaction_id(&self, transaction_id: &N::TransactionID) -> Result<bool> {
+        // The transaction store holds every confirmed transaction, a rejected built-in transaction and a
+        // rejected signed execution included, so the index of rejected and aborted IDs answers for the
+        // other IDs.
         Ok(self.transaction_store().contains_transaction_id(transaction_id)?
-            || self.contains_rejected_or_aborted_transaction_id(transaction_id)?)
+            || self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)?)
     }
 
     /// Returns `true` if the given rejected transaction ID or aborted transaction ID exists.
     fn contains_rejected_or_aborted_transaction_id(&self, transaction_id: &N::TransactionID) -> Result<bool> {
-        self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)
+        if self.rejected_or_aborted_transaction_id_map().contains_key_confirmed(transaction_id)? {
+            return Ok(true);
+        }
+        // A rejected built-in transaction and a rejected signed execution keep their IDs, so the index does
+        // not hold them: the confirmed type tells.
+        Ok(matches!(
+            self.confirmed_transactions_map().get_confirmed(transaction_id)?.as_deref(),
+            Some((_, ConfirmedTxType::RejectedBuiltin(_) | ConfirmedTxType::RejectedSignedExecution(_), _))
+        ))
     }
 
     /// Returns `true` if the given rejected deployment or execution ID.
@@ -1315,10 +1527,16 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
 
     /// Returns the transaction for the given `TransactionID`, or `None` if no transaction of this ID exists.
     fn get_transaction(&self, transaction_id: &N::TransactionID) -> Result<Option<Transaction<N>>> {
+        // Retrieve the transaction that a block confirms under this ID. The transaction store answers before
+        // the index of rejected and aborted IDs: a later block may abort the ID of a confirmed transaction, and
+        // the index then names that block.
+        if let Some(transaction) = self.transaction_store().get_transaction(transaction_id)? {
+            return Ok(Some(transaction));
+        }
         // Check if the transaction was rejected or aborted.
         // Note: We can only retrieve accepted or rejected transactions. We cannot retrieve aborted transactions.
         let Some(block_hash) = self.rejected_or_aborted_transaction_id_map().get_confirmed(transaction_id)? else {
-            return self.transaction_store().get_transaction(transaction_id);
+            return Ok(None);
         };
         let Some(transactions) = self.get_block_transactions(&block_hash)? else {
             bail!("Missing transactions for block '{block_hash}' in block storage")
@@ -1366,44 +1584,42 @@ pub trait BlockStorage<N: Network>: crate::sealed::Sealed + 'static + Clone + Se
     /// - `Ok(None)` if no such unconfirmed transaction exist
     /// - `Err(_)` if any other error occured (most likely a storage corruption)
     fn get_unconfirmed_transaction(&self, transaction_id: &N::TransactionID) -> Result<Option<Transaction<N>>> {
+        // Retrieve the transaction that a block confirms under this ID. The transaction store answers before
+        // the index of rejected and aborted IDs, as in `get_transaction`.
+        if let Some(txn) = self.transaction_store().get_transaction(transaction_id)? {
+            // If the transaction is a fee transaction, return the original execution/deployment instead.
+            let Transaction::Fee(_, fee) = txn else {
+                return Ok(Some(txn));
+            };
+            // Look up the original transaction in its block.
+            let Some(block_hash) = self.find_block_hash(transaction_id)? else {
+                // This is an error, because a fee transaction must always have an original transaction associated with it.
+                bail!("Transaction {transaction_id} is a fee transaction with no associated block");
+            };
+            return match self.get_block_transactions(&block_hash)? {
+                Some(transactions) => transactions.find_unconfirmed_transaction_for_transition_id(fee.id()),
+                None => bail!(
+                    "Transaction {transaction_id} is associated with block '{block_hash}' but no transacitons entry exists for it"
+                ),
+            };
+        }
+
         // Check if the transaction was rejected or aborted.
         // Note: We can only retrieve accepted or rejected transactions. We cannot retrieve aborted transactions.
-        match self.rejected_or_aborted_transaction_id_map().get_confirmed(transaction_id)? {
-            Some(block_hash) => match self.get_block_transactions(&block_hash)? {
-                Some(transactions) => {
-                    match transactions.find_confirmed_transaction_for_unconfirmed_transaction_id(transaction_id) {
-                        Some(confirmed) => Ok(Some(confirmed.to_unconfirmed_transaction()?)),
-                        None => Ok(None),
-                    }
-                }
-                // This is an error, because there must always be a transactions entry for a known block hash.
-                None => bail!(
-                    "Transaction '{transaction_id}' is associated with a block '{block_hash}', but no transactions entry exists for it"
-                ),
-            },
-            None => {
-                let Some(txn) = self.transaction_store().get_transaction(transaction_id)? else {
-                    return Ok(None);
-                };
-
-                // If the transaction is a fee transaction, return the original execution/deployment instead.
-                if let Transaction::Fee(_, fee) = txn {
-                    // Look up the original transaction in its block.
-                    let Some(block_hash) = self.find_block_hash(transaction_id)? else {
-                        // This is an error, because a fee transaction must always have an original transaction associated with it.
-                        bail!("Transaction {transaction_id} is a fee transaction with no associated block");
-                    };
-
-                    match self.get_block_transactions(&block_hash)? {
-                        Some(transactions) => transactions.find_unconfirmed_transaction_for_transition_id(fee.id()),
-                        None => bail!(
-                            "Transaction {transaction_id} is associated with block '{block_hash}' but no transacitons entry exists for it"
-                        ),
-                    }
-                } else {
-                    Ok(Some(txn))
+        let Some(block_hash) = self.rejected_or_aborted_transaction_id_map().get_confirmed(transaction_id)? else {
+            return Ok(None);
+        };
+        match self.get_block_transactions(&block_hash)? {
+            Some(transactions) => {
+                match transactions.find_confirmed_transaction_for_unconfirmed_transaction_id(transaction_id) {
+                    Some(confirmed) => Ok(Some(confirmed.to_unconfirmed_transaction()?)),
+                    None => Ok(None),
                 }
             }
+            // This is an error, because there must always be a transactions entry for a known block hash.
+            None => bail!(
+                "Transaction '{transaction_id}' is associated with a block '{block_hash}', but no transactions entry exists for it"
+            ),
         }
     }
 
@@ -1470,15 +1686,115 @@ fn stored_state_root<N: Network>(block_height: u32, root: Field<N>) -> N::StateR
     root.into()
 }
 
+/// The Merkle trees of a `BlockStore`. One lock guards both, so a reader sees both at the same height.
+#[derive(Clone)]
+struct Trees<N: Network> {
+    /// The block tree.
+    block: BlockTree<N>,
+    /// The record commitments tree: the record commitments of every block, in the order of
+    /// `Block::commitments`, block by block from genesis. `None` while the tree is behind: its maps do not
+    /// reach the latest block yet, or are not checked yet. See the `commitments_tree` module.
+    commitments: Option<CommitmentsTree<N>>,
+    /// The number of calls to `remove_last_n`. A step of `advance_commitments_tree` writes what it read only
+    /// if no removal ran since it began.
+    removal_epoch: u64,
+}
+
+impl<N: Network> Trees<N> {
+    /// Returns the record commitments tree. Fails with [`CommitmentsTreeError::Behind`] while the tree is behind.
+    fn ready_commitments(&self) -> Result<&CommitmentsTree<N>, CommitmentsTreeError<N>> {
+        self.commitments.as_ref().ok_or(CommitmentsTreeError::Behind)
+    }
+}
+
+/// The rayon pool of [`in_trees_pool`]. Its threads never take `BlockStore::trees`.
+#[cfg(not(target_family = "wasm"))]
+static TREES_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+
+/// The most threads of [`TREES_POOL`]. The pool has no more threads than the rayon pool of its first caller.
+#[cfg(not(target_family = "wasm"))]
+const TREES_POOL_MAX_THREADS: usize = 16;
+
+/// The stack size of a thread of [`TREES_POOL`]. A thread that waits for its own parallel work runs the work
+/// of other callers on the same stack.
+#[cfg(not(target_family = "wasm"))]
+const TREES_POOL_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+/// Runs `work` in a rayon pool whose threads never take `BlockStore::trees`, and blocks the caller until it
+/// returns. A caller that holds that lock runs its parallel work here.
+///
+/// Parallel work that such a caller runs in the global pool never returns once every worker of that pool
+/// waits for the lock. A caller that is a worker of another pool waits on a new thread: a worker that waits
+/// in `ThreadPool::install` runs other tasks of its own pool meanwhile, and such a task may take the lock.
+#[cfg(not(target_family = "wasm"))]
+fn in_trees_pool<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+    let is_worker = rayon::current_thread_index().is_some();
+    // The only worker of a pool runs all of `work` itself, and no other task until it returns.
+    if is_worker && rayon::current_num_threads() == 1 {
+        return work();
+    }
+    let pool = match TREES_POOL.get() {
+        Some(pool) => pool,
+        None => {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(rayon::current_num_threads().min(TREES_POOL_MAX_THREADS))
+                .stack_size(TREES_POOL_STACK_SIZE)
+                .thread_name(|index| format!("store-trees-{index}"))
+                .build()?;
+            // If another caller set the pool first, this one is dropped.
+            TREES_POOL.get_or_init(|| pool)
+        }
+    };
+    match is_worker {
+        false => pool.install(work),
+        true => std::thread::scope(|scope| {
+            let waiter = std::thread::Builder::new().spawn_scoped(scope, || pool.install(work))?;
+            waiter.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        }),
+    }
+}
+
+/// Runs `work` on the calling thread. On wasm, rayon runs parallel work there and cannot build a pool.
+#[cfg(target_family = "wasm")]
+fn in_trees_pool<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+    work()
+}
+
+/// The roots after the block stored by `insert_deferring_block_tree`.
+#[derive(Clone, Copy, Debug)]
+struct PreparedRoots<N: Network> {
+    /// The block tree root.
+    block: Field<N>,
+    /// The record commitments root, or `None` if the record commitments tree was behind.
+    commitments: Option<Field<N>>,
+}
+
+/// A function that a test runs after each count of the steps' size check.
+#[cfg(test)]
+type CommitmentsCountHook<N, B> = Box<dyn FnMut(&BlockStore<N, B>) + Send>;
+
 /// The `BlockStore` is the user facing API that either uses `BlockMemory` or `BlockDB` as its storae backend.
 #[derive(Clone)]
 pub struct BlockStore<N: Network, B: BlockStorage<N>> {
     /// The block storage.
     storage: B,
-    /// The block tree.
-    tree: Arc<RwLock<BlockTree<N>>>,
-    /// The block tree root after the block stored by `insert_deferring_block_tree`, not yet installed.
-    prepared_block_tree_root: Arc<Mutex<Option<Field<N>>>>,
+    /// The block tree and the record commitments tree.
+    trees: Arc<RwLock<Trees<N>>>,
+    /// The tree roots after the block stored by `insert_deferring_block_tree`, not yet installed.
+    prepared_roots: Arc<Mutex<Option<PreparedRoots<N>>>>,
+    /// The first height whose record commitments root is an anchor, see [`commitments_anchor_height`].
+    commitments_anchor_height: Option<u32>,
+    /// The upgrade leaf index of the network, or `None` if it has none, see [`find_upgrade_leaf_index`].
+    upgrade_leaf_index: Option<UpgradeLeafIndex>,
+    /// The record commitments tree that `advance_commitments_tree` builds while the tree is behind. The lock
+    /// lets one step run at a time.
+    commitments_step: Arc<Mutex<Option<BuildingTree<N>>>>,
+    /// The number of times the steps counted the record commitments in the store for their size check.
+    #[cfg(test)]
+    commitments_size_checks: Arc<std::sync::atomic::AtomicUsize>,
+    /// Runs after each count of the steps' size check, before the step installs its tree.
+    #[cfg(test)]
+    after_commitments_count: Arc<Mutex<Option<CommitmentsCountHook<N, B>>>>,
     /// Cache of the most recent blocks.
     block_cache: Arc<Option<RwLock<BlockCache<N>>>>,
     /// The authority retention window in blocks if this store prunes authority data.
@@ -1509,7 +1825,23 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             check_authority_retention_blocks::<N>(retention_blocks)?;
         }
         let storage = B::open(storage)?;
+        let upgrade_leaf_index = find_upgrade_leaf_index(N::ID, N::INCLUSION_UPGRADE_HEIGHT()?);
+        Self::from_storage(storage, authority_retention, commitments_anchor_height::<N>()?, upgrade_leaf_index)
+    }
 
+    /// Initializes the block store over `storage`, which [`Self::open_with_authority_retention`]
+    /// describes. The record commitments roots from `commitments_anchor_height` on are anchors, and
+    /// `upgrade_leaf_index` is the upgrade leaf index of the network.
+    ///
+    /// Reads the record commitments tree's watermark, but no block: the record commitments tree opens
+    /// behind if its maps do not reach the latest block, are not checked, or have another count than
+    /// `upgrade_leaf_index` at its height, and [`Self::advance_commitments_tree`] builds and checks them.
+    fn from_storage(
+        storage: B,
+        authority_retention: Option<u32>,
+        commitments_anchor_height: Option<u32>,
+        upgrade_leaf_index: Option<UpgradeLeafIndex>,
+    ) -> Result<Self> {
         let tree = storage.create_block_tree()?;
         let block_tree_cache_path = block_tree_cache_path::<N, _>(&storage);
 
@@ -1550,10 +1882,27 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             prune_expired_authorities(&storage, latest_height, retention_blocks).context(AUTHORITY_PRUNING_FAILED)?;
         }
 
+        // A secondary instance cannot write, so it leaves maps that do not match the blocks as they are.
+        let writable = aleo_secondary_ledger_dir(N::ID, storage.storage_mode()).is_none();
+        let commitments = open_commitments_tree(
+            &storage,
+            cache_end_height.checked_sub(1),
+            commitments_anchor_height,
+            upgrade_leaf_index,
+            writable,
+        )?;
+
         let store = Self {
             storage,
-            tree: Arc::new(RwLock::new(tree)),
-            prepared_block_tree_root: Arc::new(Mutex::new(None)),
+            trees: Arc::new(RwLock::new(Trees { block: tree, commitments, removal_epoch: 0 })),
+            prepared_roots: Arc::new(Mutex::new(None)),
+            commitments_anchor_height,
+            upgrade_leaf_index,
+            commitments_step: Default::default(),
+            #[cfg(test)]
+            commitments_size_checks: Default::default(),
+            #[cfg(test)]
+            after_commitments_count: Default::default(),
             block_cache: Arc::new(Some(block_cache)),
             authority_retention,
             authority_compaction: Default::default(),
@@ -1565,87 +1914,211 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
     }
 
     /// Stores the given block into storage.
+    ///
+    /// While the record commitments tree is ready, fails, and changes nothing, if the block's header has
+    /// a commitments root other than the tree's root after the block. Fails in the same way, with
+    /// [`CommitmentsTreeError::UpgradeLeafIndexMismatch`], if the block is at the inclusion upgrade height
+    /// and leaves the tree with another number of leaves than the upgrade leaf index of the network.
     pub fn insert(&self, block: &Block<N>) -> Result<()> {
-        let prepared = self.prepared_block_tree_root.lock();
+        let prepared = self.prepared_roots.lock();
         ensure!(prepared.is_none(), "Cannot insert a block while a block tree root is waiting to be installed");
-        // Acquire the write lock on the block tree.
-        let mut tree = self.tree.write();
-        Self::ensure_next_height(&tree, block)?;
-        // Append the block hash to the block tree in place.
-        tree.append(&[block.hash().to_bits_le()])?;
-        // Insert the (state root, block height) pair, removing the block hash again if that fails.
+        // Acquire the write lock on the trees.
+        let mut trees = self.trees.write();
+        Self::ensure_next_height(&trees, block)?;
+        // While the record commitments tree is behind, the block adds nothing to it or to its maps.
+        let leaves = match trees.commitments {
+            Some(_) => commitment_leaves(block.transactions()),
+            None => Vec::new(),
+        };
+        let leaves_before = trees.commitments.as_ref().map(|tree| tree.number_of_leaves());
+        // Append the block hash and record commitments to the trees in place.
+        Self::append(&mut trees, block, &leaves, None)?;
+        // Check the tree after the block, removing the appended leaves again if the check fails.
+        if let Some((root, leaves_after)) =
+            trees.commitments.as_ref().map(|tree| (*tree.root(), tree.number_of_leaves()))
+            && let Err(error) = self.check_commitments_after(block.header(), root, leaves_after)
+        {
+            return Self::undo_append(&mut trees, leaves.len(), error);
+        }
+        let commitments = match (leaves_before, &trees.commitments) {
+            (Some(leaves_before), Some(tree)) => {
+                Some(self.commitments_update(block.height(), leaves_before, leaves.len(), *tree.root())?)
+            }
+            _ => None,
+        };
+        // Insert the (state root, block height) pair, removing the appended leaves again if that fails.
         self.storage
-            .insert(stored_state_root(block.height(), *tree.root()), block, self.authority_retention)
-            .or_else(|error| Self::undo_append(&mut tree, error))?;
+            .insert(
+                stored_state_root(block.height(), *trees.block.root()),
+                block,
+                commitments.as_ref(),
+                self.authority_retention,
+            )
+            .or_else(|error| Self::undo_append(&mut trees, leaves.len(), error))?;
         self.compact_if_due(block.height());
         // Add the block to the block cache.
         self.cache_block(block)
     }
 
-    /// Stores `block` and retains the block tree root that contains it.
+    /// Stores `block` and retains the block tree root and the record commitments root that contain it.
+    /// Fails as [`Self::insert`] does for a header with another commitments root, and for a number of leaves other
+    /// than the upgrade leaf index.
     ///
-    /// The live block tree is unchanged, and `insert` and `remove_last_n` fail until the root is
+    /// The live trees are unchanged, and `insert` and `remove_last_n` fail until the roots are
     /// installed or dropped. `commit_paused_writes_and_publish_block_tree` appends
-    /// `block` to it. `discard_prepared_block_tree` drops the retained root.
+    /// `block` to them. `discard_prepared_block_tree` drops the retained roots.
     ///
     /// Appending `block` before its state root is readable from storage makes
     /// `get_state_path_for_commitment` fail for every commitment.
     pub fn insert_deferring_block_tree(&self, block: &Block<N>) -> Result<()> {
-        let mut prepared = self.prepared_block_tree_root.lock();
+        let mut prepared = self.prepared_roots.lock();
         ensure!(prepared.is_none(), "A block tree root is already waiting to be installed");
-        // Compute the block tree root containing the new block hash.
-        let root = {
-            let tree = self.tree.read();
-            Self::ensure_next_height(&tree, block)?;
-            tree.append_root(&[block.hash().to_bits_le()])?
+        // Compute the roots containing the new block hash and, unless the record commitments tree
+        // is behind, its record commitments.
+        let (roots, commitments) = {
+            let trees = self.trees.read();
+            Self::ensure_next_height(&trees, block)?;
+            let block_root = trees.block.append_root(&[block.hash().to_bits_le()])?;
+            match &trees.commitments {
+                Some(tree) => {
+                    let leaves = commitment_leaves(block.transactions());
+                    let root = in_trees_pool(|| tree.append_root(&leaves))?;
+                    self.check_commitments_after(block.header(), root, tree.number_of_leaves() + leaves.len())?;
+                    let update =
+                        self.commitments_update(block.height(), tree.number_of_leaves(), leaves.len(), root)?;
+                    (PreparedRoots { block: block_root, commitments: Some(root) }, Some(update))
+                }
+                None => (PreparedRoots { block: block_root, commitments: None }, None),
+            }
         };
         // Insert the (state root, block height) pair.
-        self.storage.insert(stored_state_root(block.height(), root), block, self.authority_retention)?;
-        // Retain the root until the caller installs or drops it.
-        *prepared = Some(root);
+        self.storage.insert(
+            stored_state_root(block.height(), roots.block),
+            block,
+            commitments.as_ref(),
+            self.authority_retention,
+        )?;
+        // Retain the roots until the caller installs or drops them.
+        *prepared = Some(roots);
         Ok(())
     }
 
-    /// Appends `block` to the live block tree in place and writes the paused atomic batch.
+    /// Appends `block` to the live trees in place and writes the paused atomic batch.
     ///
-    /// The retained root and the block-tree write lock are held across the batch write, so no other
-    /// tree change can land in between. If the live tree no longer extends to the retained root,
+    /// The retained roots and the trees' write lock are held across the batch write, so no other
+    /// tree change can land in between. If the live trees no longer extend to the retained roots,
     /// the paused batch is discarded.
     pub fn commit_paused_writes_and_publish_block_tree(&self, block: &Block<N>) -> Result<()> {
-        let mut prepared = self.prepared_block_tree_root.lock();
-        let root = prepared.take().context("No block tree root is waiting to be installed")?;
-        // Hold the live tree exclusive until the batch write returns.
-        let mut tree = self.tree.write();
-        // Append the block hash to the block tree in place, removing it again if the batch write fails.
-        if let Err(error) = tree.append_if_matches(&[block.hash().to_bits_le()], &root) {
+        let mut prepared = self.prepared_roots.lock();
+        let roots = prepared.take().context("No block tree root is waiting to be installed")?;
+        // Hold the live trees exclusive until the batch write returns.
+        let mut trees = self.trees.write();
+        let leaves = match roots.commitments {
+            Some(_) => commitment_leaves(block.transactions()),
+            None => Vec::new(),
+        };
+        // Append the block to the trees in place, removing it again if the batch write fails.
+        if let Err(error) = Self::append(&mut trees, block, &leaves, Some(&roots)) {
             self.storage
                 .unpause_atomic_writes::<true>()
                 .with_context(|| format!("Failed to discard the paused batch after: {error}"))?;
             return Err(error);
         }
-        self.storage.unpause_atomic_writes::<false>().or_else(|error| Self::undo_append(&mut tree, error))?;
+        self.storage
+            .unpause_atomic_writes::<false>()
+            .or_else(|error| Self::undo_append(&mut trees, leaves.len(), error))?;
         self.compact_if_due(block.height());
         // Add the block to the block cache.
         self.cache_block(block)
     }
 
-    /// Drops a block tree root retained by `insert_deferring_block_tree`.
+    /// Drops the roots retained by `insert_deferring_block_tree`.
     pub fn discard_prepared_block_tree(&self) {
-        self.prepared_block_tree_root.lock().take();
+        self.prepared_roots.lock().take();
     }
 
-    /// Removes the block hash appended before `error`, and returns `error`.
-    fn undo_append(tree: &mut BlockTree<N>, error: anyhow::Error) -> Result<()> {
-        tree.remove_last_n(1).with_context(|| format!("Failed to remove the block hash after: {error}"))?;
+    /// Appends the hash of `block` to the block tree and, unless the record commitments tree is
+    /// behind, `leaves`, its record commitments, to the commitments tree, in place. With `expected`, fails
+    /// unless the trees reach those roots, and unless the commitments tree is behind exactly when it was
+    /// for `expected`. On failure both trees are unchanged.
+    fn append(
+        trees: &mut Trees<N>,
+        block: &Block<N>,
+        leaves: &[Vec<bool>],
+        expected: Option<&PreparedRoots<N>>,
+    ) -> Result<()> {
+        if let Some(roots) = expected {
+            ensure!(
+                roots.commitments.is_some() == trees.commitments.is_some(),
+                "The record commitments tree changed state while a block tree root was waiting to be installed"
+            );
+        }
+        let block_leaf = [block.hash().to_bits_le()];
+        match expected {
+            Some(roots) => trees.block.append_if_matches(&block_leaf, &roots.block)?,
+            None => trees.block.append(&block_leaf)?,
+        }
+        let appended = match (&mut trees.commitments, expected.and_then(|roots| roots.commitments)) {
+            (None, _) => Ok(()),
+            (Some(tree), Some(root)) => in_trees_pool(|| tree.append_if_matches(leaves, &root)),
+            (Some(tree), None) => in_trees_pool(|| tree.append(leaves)),
+        };
+        if let Err(error) = appended {
+            trees.block.remove_last_n(1).with_context(|| format!("Failed to remove the block hash after: {error}"))?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Removes the block hash and the `num_leaves` record commitments appended before `error`, and
+    /// returns `error`.
+    fn undo_append(trees: &mut Trees<N>, num_leaves: usize, error: anyhow::Error) -> Result<()> {
+        trees.block.remove_last_n(1).with_context(|| format!("Failed to remove the block hash after: {error}"))?;
+        // The tree rejects removing zero leaves.
+        if let Some(tree) = trees.commitments.as_mut()
+            && num_leaves > 0
+        {
+            in_trees_pool(|| tree.remove_last_n(num_leaves))
+                .with_context(|| format!("Failed to remove the record commitments after: {error}"))?;
+        }
         Err(error)
     }
 
-    /// Ensures `block` is the next block for `tree`.
-    fn ensure_next_height(tree: &BlockTree<N>, block: &Block<N>) -> Result<()> {
-        if block.height() != u32::try_from(tree.number_of_leaves())? {
+    /// Checks the record commitments tree after the block with `header`, where it has `root` and `leaves` leaves:
+    /// the root against the header's, and, at the inclusion upgrade height, the leaves against the upgrade leaf
+    /// index of the network.
+    fn check_commitments_after(&self, header: &Header<N>, root: Field<N>, leaves: usize) -> Result<()> {
+        check_header_commitments_root(header, root)?;
+        self.check_upgrade_leaf_index(header.height(), u64::try_from(leaves)?)
+            .map_err(CommitmentsTreeError::into_anyhow)
+    }
+
+    /// Ensures `block` is the next block for `trees`.
+    fn ensure_next_height(trees: &Trees<N>, block: &Block<N>) -> Result<()> {
+        if block.height() != u32::try_from(trees.block.number_of_leaves())? {
             bail!("Attempted to insert a block at the incorrect height into storage")
         }
         Ok(())
+    }
+
+    /// Returns how inserting a block at `height`, with `num_leaves` record commitments, changes the maps
+    /// of the commitments tree, which has `leaves_before` leaves before the block and `root` after it.
+    fn commitments_update(
+        &self,
+        height: u32,
+        leaves_before: usize,
+        num_leaves: usize,
+        root: Field<N>,
+    ) -> Result<CommitmentsTreeUpdate<N>> {
+        let is_anchor = self.commitments_anchor_height.is_some_and(|anchor_height| height >= anchor_height);
+        // A block without record commitments repeats the root of the block below, which already points
+        // the root at an earlier height, unless the block is the first anchor.
+        let first_height_of_anchor = is_anchor && (num_leaves > 0 || Some(height) == self.commitments_anchor_height);
+        Ok(CommitmentsTreeUpdate {
+            leaves_before: u64::try_from(leaves_before)?,
+            anchor: is_anchor.then_some(CommitmentsRoot::from(root)),
+            first_height_of_anchor,
+        })
     }
 
     /// Adds the block to the block cache.
@@ -1670,10 +2143,12 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         // Ensure 'n' is non-zero.
         ensure!(n > 0, "Cannot remove zero blocks");
 
-        let prepared = self.prepared_block_tree_root.lock();
+        let prepared = self.prepared_roots.lock();
         ensure!(prepared.is_none(), "Cannot remove blocks while a block tree root is waiting to be installed");
-        // Acquire the write lock on the block tree.
-        let mut tree = self.tree.write();
+        // Acquire the write lock on the trees.
+        let mut trees = self.trees.write();
+        // A step of `advance_commitments_tree` that read blocks before this removal writes nothing.
+        trees.removal_epoch = trees.removal_epoch.wrapping_add(1);
 
         // Determine the block heights to remove.
         let heights = match self.max_height() {
@@ -1683,22 +2158,52 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
                     .checked_sub(n - 1)
                     .ok_or_else(|| anyhow!("Failed to remove last '{n}' blocks: block height underflow"))?;
                 // Ensure the block height matches the number of leaves in the Merkle tree.
-                ensure!(end_height == u32::try_from(tree.number_of_leaves())? - 1, "Block height mismatch");
+                ensure!(end_height == u32::try_from(trees.block.number_of_leaves())? - 1, "Block height mismatch");
                 // Output the block heights.
                 start_height..=end_height
             }
             None => bail!("Failed to remove last '{n}' blocks: no blocks in storage"),
         };
+        let start_height = *heights.start();
         // Fetch the block hashes to remove.
-        let hashes = cfg_into_iter!(heights)
-            .map(|height| match self.storage.get_block_hash(height)? {
-                Some(hash) => Ok(hash),
-                None => bail!("Failed to remove last '{n}' blocks: missing block hash for block {height}"),
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let hashes = in_trees_pool(|| {
+            cfg_into_iter!(heights)
+                .map(|height| match self.storage.get_block_hash(height)? {
+                    Some(hash) => Ok(hash),
+                    None => bail!("Failed to remove last '{n}' blocks: missing block hash for block {height}"),
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
 
-        // Prepare an updated Merkle tree removing the last 'n' block hashes.
-        let updated_tree = tree.prepare_remove_last_n(usize::try_from(n)?)?;
+        // Prepare updated Merkle trees removing the last 'n' block hashes and, unless the record commitments
+        // tree is behind, their record commitments. Behind, the removal rolls back only the maps.
+        let block_tree = &trees.block;
+        let updated_tree = in_trees_pool(|| block_tree.prepare_remove_last_n(usize::try_from(n)?))?;
+        let updated_commitments = match &trees.commitments {
+            Some(tree) => {
+                // The record commitments of the remaining blocks.
+                let remaining_leaves = match start_height.checked_sub(1) {
+                    Some(height) => {
+                        self.storage.commitment_count_map().get_confirmed(&height)?.map(|count| *count).with_context(
+                            || format!("Failed to remove last '{n}' blocks: missing leaf count for block {height}"),
+                        )?
+                    }
+                    None => 0,
+                };
+                let leaves_to_remove = u64::try_from(tree.number_of_leaves())?
+                    .checked_sub(remaining_leaves)
+                    .with_context(|| format!("Failed to remove last '{n}' blocks: leaf count mismatch"))?;
+                // The tree rejects removing zero leaves.
+                match leaves_to_remove {
+                    0 => None,
+                    leaves => {
+                        let leaves = usize::try_from(leaves)?;
+                        Some(in_trees_pool(|| tree.prepare_remove_last_n(leaves))?)
+                    }
+                }
+            }
+            None => None,
+        };
 
         atomic_batch_scope!(self, {
             // Remove the blocks, in descending order.
@@ -1708,8 +2213,11 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
             Ok(())
         })?;
 
-        // Update the block tree.
-        *tree = updated_tree;
+        // Update the trees.
+        trees.block = updated_tree;
+        if let Some(updated_commitments) = updated_commitments {
+            trees.commitments = Some(updated_commitments);
+        }
         // Also remove the last n blocks from the cache.
         if let Some(block_cache) = &*self.block_cache {
             block_cache.write().remove_last_n(n)?;
@@ -1795,7 +2303,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         self.storage.catch_up_with_primary()
     }
 
-    /// Serializes and persists the current block tree.
+    /// Serializes and persists the current block tree. The record commitments tree has its own cache file,
+    /// which [`Self::cache_commitments_tree`] writes.
     #[cfg(feature = "rocks")]
     pub fn cache_block_tree(&self) -> Result<()> {
         // Prepare the path for the target file.
@@ -1809,7 +2318,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
         // which can take seconds - and `Self::insert` needs the write lock for every block, so that
         // is a stall in block processing. The cost is one extra copy of the tree's nodes, held only
         // until the write concludes.
-        let state = self.tree.read().to_state().into_owned();
+        let state = self.trees.read().block.to_state().into_owned();
 
         // Create the target file. Truncating the previous cache in place is fine: it is consumed
         // and deleted on startup (see `BlockStorage::create_block_tree`), so a cache from an older
@@ -1838,7 +2347,176 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 
     /// Returns the root of the block tree.
     pub fn get_block_tree_root(&self) -> Field<N> {
-        *self.tree.read().root()
+        *self.trees.read().block.root()
+    }
+}
+
+impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
+    /// The most commitments one call to [`Self::get_commitment_paths`] accepts: the most records one
+    /// execution can spend, which all prove against one root. An execution has at most
+    /// `Transaction::MAX_TRANSITIONS` transitions, each with at most `N::MAX_INPUTS` inputs.
+    pub const MAX_COMMITMENT_PATHS: usize = Transaction::<N>::MAX_TRANSITIONS * N::MAX_INPUTS;
+
+    /// Returns the first height whose record commitments root is an anchor, or `None` if no root is.
+    pub fn commitments_anchor_height(&self) -> Option<u32> {
+        self.commitments_anchor_height
+    }
+
+    /// Returns the current root of the record commitments tree, which may not be an anchor yet.
+    /// Fails with [`CommitmentsTreeError::Behind`] while the tree is behind.
+    pub fn current_commitments_root(&self) -> Result<CommitmentsRoot<N>, CommitmentsTreeError<N>> {
+        Ok(CommitmentsRoot::from(*self.trees.read().ready_commitments()?.root()))
+    }
+
+    /// Fails with [`CommitmentsTreeError::Behind`] while the record commitments tree is behind. Its maps then
+    /// lack blocks the store holds, so the methods that read them call this first. A tree that is ready stays
+    /// ready.
+    fn ensure_commitments_ready(&self) -> Result<(), CommitmentsTreeError<N>> {
+        self.trees.read().ready_commitments()?;
+        Ok(())
+    }
+
+    /// Returns `true` if `root` is an anchor: the record commitments root after a block at or above the
+    /// anchor height.
+    /// Fails with [`CommitmentsTreeError::Behind`] while the tree is behind.
+    pub fn contains_commitments_root(&self, root: &CommitmentsRoot<N>) -> Result<bool, CommitmentsTreeError<N>> {
+        self.ensure_commitments_ready()?;
+        Ok(self.storage.reverse_commitments_root_map().contains_key_confirmed(root)?)
+    }
+
+    /// Returns the record commitments root after the block at `height`, if that root is an anchor.
+    /// Fails with [`CommitmentsTreeError::Behind`] while the tree is behind.
+    pub fn get_commitments_root(&self, height: u32) -> Result<Option<CommitmentsRoot<N>>, CommitmentsTreeError<N>> {
+        self.ensure_commitments_ready()?;
+        Ok(self.storage.commitments_root_map().get_confirmed(&height)?.map(|root| *root))
+    }
+
+    /// Returns the first block height after which the anchor `root` is the record commitments root.
+    /// Fails with [`CommitmentsTreeError::Behind`] while the tree is behind.
+    pub fn find_block_height_from_commitments_root(
+        &self,
+        root: &CommitmentsRoot<N>,
+    ) -> Result<Option<u32>, CommitmentsTreeError<N>> {
+        self.ensure_commitments_ready()?;
+        Ok(self.storage.reverse_commitments_root_map().get_confirmed(root)?.map(|height| *height))
+    }
+
+    /// Returns the number of leaves of the record commitments tree after the block at `height`: the
+    /// number of record commitments in blocks `0..=height`.
+    /// Fails with [`CommitmentsTreeError::Behind`] while the tree is behind.
+    pub fn get_commitment_count(&self, height: u32) -> Result<Option<u64>, CommitmentsTreeError<N>> {
+        self.ensure_commitments_ready()?;
+        Ok(self.storage.commitment_count_map().get_confirmed(&height)?.map(|count| *count))
+    }
+
+    /// Returns the leaf index of `commitment` in the record commitments tree, or `None` if no block
+    /// holds it. A commitment that occurs more than once has the index of its first leaf.
+    /// Fails with [`CommitmentsTreeError::Behind`] while the tree is behind.
+    pub fn find_commitment_leaf_index(&self, commitment: &Field<N>) -> Result<Option<u64>, CommitmentsTreeError<N>> {
+        self.ensure_commitments_ready()?;
+        Ok(commitments_tree::find_commitment_leaf_index(&self.storage, commitment)?)
+    }
+
+    /// Returns the current record commitments root and, for each of `commitments`, its Merkle path to
+    /// that root. One read lock covers every path, so a block inserted meanwhile cannot give them
+    /// different roots. The leaf indexes are read before that lock, so the lock is held for the paths
+    /// only.
+    ///
+    /// Accepts at most [`Self::MAX_COMMITMENT_PATHS`] commitments, and fails with
+    /// [`CommitmentsTreeError::TooManyCommitments`] for more. Fails with [`CommitmentsTreeError::Behind`]
+    /// while the tree is behind, with [`CommitmentsTreeError::RootNotAnchor`] if the root is not an anchor,
+    /// and with [`CommitmentsTreeError::CommitmentNotFound`] if a commitment is in no block.
+    #[allow(clippy::type_complexity)]
+    pub fn get_commitment_paths(
+        &self,
+        commitments: &[Field<N>],
+    ) -> Result<(CommitmentsRoot<N>, Vec<CommitmentsPath<N>>), CommitmentsTreeError<N>> {
+        if commitments.len() > Self::MAX_COMMITMENT_PATHS {
+            return Err(CommitmentsTreeError::TooManyCommitments {
+                max: Self::MAX_COMMITMENT_PATHS,
+                found: commitments.len(),
+            });
+        }
+        let (leaf_indexes, removal_epoch) = self.find_commitment_leaf_indexes(commitments)?;
+        self.prove_commitment_paths(commitments, &leaf_indexes, removal_epoch)
+    }
+
+    /// Returns the leaf index of each of `commitments`, `None` for one that no block holds, and
+    /// `Trees::removal_epoch` from before the first read. Holds no lock during the reads.
+    /// Fails with [`CommitmentsTreeError::Behind`] while the record commitments tree is behind.
+    fn find_commitment_leaf_indexes(
+        &self,
+        commitments: &[Field<N>],
+    ) -> Result<(Vec<Option<u64>>, u64), CommitmentsTreeError<N>> {
+        let removal_epoch = {
+            let trees = self.trees.read();
+            trees.ready_commitments()?;
+            trees.removal_epoch
+        };
+        let leaf_indexes = commitments
+            .iter()
+            .map(|commitment| commitments_tree::find_commitment_leaf_index(&self.storage, commitment))
+            .collect::<Result<Vec<_>>>()?;
+        Ok((leaf_indexes, removal_epoch))
+    }
+
+    /// Returns the current record commitments root and the path of each of `commitments`, from the
+    /// `leaf_indexes` and the `removal_epoch` that [`Self::find_commitment_leaf_indexes`] returned for them.
+    ///
+    /// An insert only adds leaves, so a leaf index from before the lock is still right unless a removal ran
+    /// since. A commitment without a leaf index, and every commitment after a removal, is read again under
+    /// the lock.
+    #[allow(clippy::type_complexity)]
+    fn prove_commitment_paths(
+        &self,
+        commitments: &[Field<N>],
+        leaf_indexes: &[Option<u64>],
+        removal_epoch: u64,
+    ) -> Result<(CommitmentsRoot<N>, Vec<CommitmentsPath<N>>), CommitmentsTreeError<N>> {
+        let trees = self.trees.read();
+        let tree = trees.ready_commitments()?;
+        let root = CommitmentsRoot::from(*tree.root());
+        // Not `contains_commitments_root`: it takes the read lock again, which can deadlock behind a writer.
+        if !self.storage.reverse_commitments_root_map().contains_key_confirmed(&root)? {
+            return Err(CommitmentsTreeError::RootNotAnchor { root, anchor_height: self.commitments_anchor_height });
+        }
+        let removed = trees.removal_epoch != removal_epoch;
+        let paths = commitments
+            .iter()
+            .zip_eq(leaf_indexes)
+            .map(|(commitment, leaf_index)| {
+                let leaf_index = match leaf_index {
+                    Some(leaf_index) if !removed => Some(*leaf_index),
+                    _ => commitments_tree::find_commitment_leaf_index(&self.storage, commitment)?,
+                };
+                let Some(leaf_index) = leaf_index else {
+                    return Err(CommitmentsTreeError::CommitmentNotFound { commitment: *commitment });
+                };
+                let leaf_index = usize::try_from(leaf_index).map_err(anyhow::Error::from)?;
+                Ok(tree.prove(leaf_index, &commitment.to_bits_le())?)
+            })
+            .collect::<Result<Vec<_>, CommitmentsTreeError<N>>>()?;
+        Ok((root, paths))
+    }
+
+    /// Returns the record commitments root after a block at `height` with `transactions`, without
+    /// changing the tree. Fails with [`CommitmentsTreeError::Other`] unless `height` is the next height, and
+    /// with [`CommitmentsTreeError::Behind`] while the tree is behind.
+    pub fn commitments_root_after(
+        &self,
+        height: u32,
+        transactions: &Transactions<N>,
+    ) -> Result<CommitmentsRoot<N>, CommitmentsTreeError<N>> {
+        let trees = self.trees.read();
+        let num_blocks = u64::try_from(trees.block.number_of_leaves()).map_err(anyhow::Error::from)?;
+        if u64::from(height) != num_blocks {
+            return Err(CommitmentsTreeError::Other(anyhow!(
+                "Cannot compute the record commitments root of block {height}: it is not the next block"
+            )));
+        }
+        let tree = trees.ready_commitments()?;
+        let leaves = commitment_leaves(transactions);
+        Ok(CommitmentsRoot::from(in_trees_pool(|| tree.append_root(&leaves))?))
     }
 }
 
@@ -1871,7 +2549,8 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 
     /// Returns the current state root.
     pub fn current_state_root(&self) -> N::StateRoot {
-        let tree = self.tree.read();
+        let trees = self.trees.read();
+        let tree = &trees.block;
         // Height 0 stores `Field::one()` as its state root.
         #[cfg(feature = "dev_genesis_state_root")]
         if tree.number_of_leaves() == 1 {
@@ -1882,7 +2561,7 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 
     /// Returns the current block height.
     pub fn current_block_height(&self) -> u32 {
-        u32::try_from(self.tree.read().number_of_leaves()).unwrap().saturating_sub(1)
+        u32::try_from(self.trees.read().block.number_of_leaves()).unwrap().saturating_sub(1)
     }
 
     /// Returns the state root that contains the given `block height`.
@@ -1892,12 +2571,16 @@ impl<N: Network, B: BlockStorage<N>> BlockStore<N, B> {
 
     /// Returns a state path for the given `commitment`.
     pub fn get_state_path_for_commitment(&self, commitment: &Field<N>) -> Result<StatePath<N>> {
-        self.storage.get_state_path_for_commitment(commitment, &self.tree.read())
+        let trees = self.trees.read();
+        let block_tree = &trees.block;
+        in_trees_pool(|| self.storage.get_state_path_for_commitment(commitment, block_tree))
     }
 
     /// Returns a list of state paths for the given list of `commitment`s.
     pub fn get_state_paths_for_commitments(&self, commitments: &[Field<N>]) -> Result<Vec<StatePath<N>>> {
-        self.storage.get_state_paths_for_commitments(commitments, &self.tree.read())
+        let trees = self.trees.read();
+        let block_tree = &trees.block;
+        in_trees_pool(|| self.storage.get_state_paths_for_commitments(commitments, block_tree))
     }
 
     /// Returns the previous block hash of the given `block height`.
@@ -2200,6 +2883,7 @@ pub(crate) mod test_chain {
                         ratifications.to_ratifications_root().unwrap(),
                         Field::zero(),
                         Field::zero(),
+                        None,
                         Metadata::genesis().unwrap(),
                     )
                     .unwrap()
@@ -2225,6 +2909,7 @@ pub(crate) mod test_chain {
                         Field::from_u32(1),
                         Field::from_u32(1),
                         Field::from_u32(1),
+                        None,
                         metadata,
                     )
                     .unwrap()
@@ -2248,6 +2933,27 @@ pub(crate) mod test_chain {
             })
             .collect()
     }
+
+    /// Samples a block after `previous` that rejects `rejected` and confirms `fee`, and returns it with the ID
+    /// of the rejected transaction. The block is not a valid successor.
+    pub(crate) fn sample_block_with_rejected_execution(
+        previous: &Block<CurrentNetwork>,
+        fee: Transaction<CurrentNetwork>,
+        rejected: Rejected<CurrentNetwork>,
+        rng: &mut TestRng,
+    ) -> (Block<CurrentNetwork>, <CurrentNetwork as Network>::TransactionID) {
+        let rejected_id = rejected.to_unconfirmed_id(&fee.fee_transition()).unwrap().into();
+        let confirmed = ConfirmedTransaction::rejected_execute(0, fee, rejected, vec![]).unwrap();
+        let transactions = Transactions::from_iter([confirmed]);
+        (super::tests::sample_successor_block_with_transactions(previous, transactions, vec![], rng), rejected_id)
+    }
+
+    /// Returns `rejected` with a record commitments root in place of the root of its execution, with the same
+    /// field element.
+    pub(crate) fn with_commitments_root(rejected: &Rejected<CurrentNetwork>) -> Rejected<CurrentNetwork> {
+        let execution = rejected.execution().unwrap();
+        Rejected::new_execution(snarkvm_ledger_test_helpers::execution_with_flipped_root_kind(execution))
+    }
 }
 
 #[cfg(test)]
@@ -2258,10 +2964,14 @@ mod tests {
     use crate::helpers::rocksdb::BlockDB;
     use std::path::Path;
 
-    type CurrentNetwork = console::network::MainnetV0;
+    pub(super) type CurrentNetwork = console::network::MainnetV0;
 
     /// The retention window of the pruning tests: the smallest one allowed.
     pub(super) const TEST_RETENTION: u32 = 100;
+
+    /// The commitments tree update of a block without record commitments in a chain without any.
+    const NO_COMMITMENTS: CommitmentsTreeUpdate<CurrentNetwork> =
+        CommitmentsTreeUpdate { leaves_before: 0, anchor: None, first_height_of_anchor: false };
 
     /// Opens a block store that prunes with [`TEST_RETENTION`].
     pub(super) fn open_pruning<B: BlockStorage<CurrentNetwork>>(storage: StorageMode) -> BlockStore<CurrentNetwork, B> {
@@ -2299,7 +3009,7 @@ mod tests {
         retention: Option<u32>,
     ) {
         let state_root = <CurrentNetwork as Network>::StateRoot::from(Field::from_u32(block.height()));
-        storage.insert(state_root, block, retention).unwrap();
+        storage.insert(state_root, block, Some(&NO_COMMITMENTS), retention).unwrap();
     }
 
     /// Returns a block hash derived from a height, for tests that fill the maps directly.
@@ -2471,7 +3181,7 @@ mod tests {
 
         for block in blocks.iter().take(101) {
             let state_root = <CurrentNetwork as Network>::StateRoot::from(Field::from_u32(block.height()));
-            storage.insert(state_root, block, Some(TEST_RETENTION)).unwrap();
+            storage.insert(state_root, block, Some(&NO_COMMITMENTS), Some(TEST_RETENTION)).unwrap();
         }
 
         let expired_hash = blocks[1].hash();
@@ -2479,7 +3189,7 @@ mod tests {
         let candidate_hash = candidate.hash();
         let candidate_state_root = <CurrentNetwork as Network>::StateRoot::from(Field::from_u32(candidate.height()));
         let result: Result<()> = atomic_batch_scope!(storage, {
-            storage.insert(candidate_state_root, candidate, Some(TEST_RETENTION))?;
+            storage.insert(candidate_state_root, candidate, Some(&NO_COMMITMENTS), Some(TEST_RETENTION))?;
             bail!("Injected failure after block insertion")
         });
 
@@ -2491,7 +3201,7 @@ mod tests {
         assert!(!storage.reverse_id_map().contains_key_confirmed(&candidate_hash).unwrap());
         assert!(!storage.authority_map().contains_key_confirmed(&candidate_hash).unwrap());
         assert!(!storage.reverse_state_root_map().contains_key_confirmed(&candidate_state_root).unwrap());
-        storage.insert(candidate_state_root, candidate, Some(TEST_RETENTION)).unwrap();
+        storage.insert(candidate_state_root, candidate, Some(&NO_COMMITMENTS), Some(TEST_RETENTION)).unwrap();
         assert!(speculative_authority_pruned_below(&storage).unwrap().is_some());
         assert!(!storage.authority_map().contains_key_confirmed(&expired_hash).unwrap());
         // The certificate row stays until the next startup that prunes, and reads as absent.
@@ -2793,6 +3503,7 @@ mod tests {
         assert_eq!(bincode::serialize(&BlockMetadataKey::AuthorityPruned).unwrap(), 0u32.to_le_bytes());
         assert_eq!(bincode::serialize(&BlockMetadataKey::AuthorityCompaction).unwrap(), 1u32.to_le_bytes());
         assert_eq!(bincode::serialize(&BlockMetadataKey::CertificateCompaction).unwrap(), 2u32.to_le_bytes());
+        assert_eq!(bincode::serialize(&BlockMetadataKey::CommitmentsTree).unwrap(), 3u32.to_le_bytes());
     }
 
     /// Ensures readers see only the committed watermark, not one pending in a batch.
@@ -2886,7 +3597,7 @@ mod tests {
             }
             let metadata = block_store.storage.block_metadata_map();
             metadata.insert(BlockMetadataKey::AuthorityPruned, vec![1, 2, 3]).unwrap();
-            let before = block_store.tree.read().clone();
+            let before = block_store.trees.read().block.clone();
             let insert = |block| match deferred {
                 true => block_store
                     .insert_deferring_block_tree(block)
@@ -2895,14 +3606,14 @@ mod tests {
             };
 
             assert!(insert(&blocks[101]).is_err());
-            let tree = block_store.tree.read().clone();
+            let tree = block_store.trees.read().block.clone();
             assert_eq!((tree.tree(), tree.root()), (before.tree(), before.root()));
             assert!(!block_store.storage.reverse_id_map().contains_key_confirmed(&blocks[101].hash()).unwrap());
 
             // Without the bad watermark, the same block inserts.
             metadata.remove(&BlockMetadataKey::AuthorityPruned).unwrap();
             insert(&blocks[101]).unwrap();
-            assert_eq!(block_store.tree.read().number_of_leaves(), 102);
+            assert_eq!(block_store.trees.read().block.number_of_leaves(), 102);
         }
     }
 
@@ -3304,6 +4015,143 @@ mod tests {
         assert_eq!(txn3, txn4);
     }
 
+    #[test]
+    fn test_rejected_execution_keeps_its_commitments_root() {
+        let block_store = BlockStore::<CurrentNetwork, BlockMemory<_>>::open(StorageMode::new_test(None)).unwrap();
+        check_rejected_execution_keeps_its_commitments_root(|| block_store.clone());
+    }
+
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_rejected_execution_keeps_its_commitments_root_rocksdb() {
+        let storage = StorageMode::new_test(Some(Arc::new(tempfile::tempdir().unwrap())));
+        check_rejected_execution_keeps_its_commitments_root(|| {
+            BlockStore::<CurrentNetwork, BlockDB<_>>::open(storage.clone()).unwrap()
+        });
+    }
+
+    /// A block rejects an execution that holds a record commitments root, with a fee that holds a global state
+    /// root. Each read is from a store that `open` returns anew, and returns the root with its kind.
+    fn check_rejected_execution_keeps_its_commitments_root<B: BlockStorage<CurrentNetwork>>(
+        open: impl Fn() -> BlockStore<CurrentNetwork, B>,
+    ) {
+        use super::test_chain::{sample_block_with_rejected_execution, with_commitments_root};
+
+        let rng = &mut TestRng::default();
+        let genesis = snarkvm_ledger_test_helpers::sample_genesis_block(rng);
+        open().insert(&genesis).unwrap();
+
+        let fee = snarkvm_ledger_test_helpers::sample_fee_public_transaction(rng);
+        let rejected = with_commitments_root(&snarkvm_ledger_test_helpers::sample_rejected_execution(rng));
+        let (block, rejected_id) = sample_block_with_rejected_execution(&genesis, fee.clone(), rejected.clone(), rng);
+        assert!(!fee.fee_transition().unwrap().inclusion_root().is_commitments());
+        open().insert(&block).unwrap();
+
+        let block_store = open();
+        let unconfirmed = block_store.get_unconfirmed_transaction(&rejected_id).unwrap().unwrap();
+        assert!(unconfirmed.execution().unwrap().inclusion_root().is_commitments());
+        assert_eq!(unconfirmed.execution(), rejected.execution());
+        let confirmed = block_store.get_confirmed_transaction(&fee.id()).unwrap().unwrap();
+        assert_eq!(confirmed.to_rejected(), Some(&rejected));
+        assert_eq!(block_store.storage.get_block(&block.hash()).unwrap(), Some(block.clone()));
+        let transactions = block_store.get_block_transactions(&block.hash()).unwrap().unwrap();
+        assert_eq!(transactions.to_bytes_le().unwrap(), block.transactions().to_bytes_le().unwrap());
+        drop(block_store);
+
+        open().remove_last_n(1).unwrap();
+        assert_eq!(open().get_unconfirmed_transaction(&rejected_id).unwrap(), None);
+    }
+
+    #[test]
+    fn test_rejected_or_aborted_id_keeps_its_first_block() {
+        check_rejected_or_aborted_id_keeps_its_first_block(
+            BlockStore::<CurrentNetwork, BlockMemory<_>>::open(StorageMode::new_test(None)).unwrap(),
+        );
+    }
+
+    #[cfg(feature = "rocks")]
+    #[test]
+    fn test_rejected_or_aborted_id_keeps_its_first_block_rocksdb() {
+        let temp_dir = Arc::new(tempfile::tempdir().unwrap());
+        check_rejected_or_aborted_id_keeps_its_first_block(
+            BlockStore::<CurrentNetwork, BlockDB<_>>::open(StorageMode::new_test(Some(temp_dir))).unwrap(),
+        );
+    }
+
+    /// One block rejects an execution and aborts another ID, and two later blocks abort both IDs. Each ID
+    /// stays with the first block until that block is removed.
+    fn check_rejected_or_aborted_id_keeps_its_first_block<B: BlockStorage<CurrentNetwork>>(
+        block_store: BlockStore<CurrentNetwork, B>,
+    ) {
+        use snarkvm_console::prelude::Rng;
+
+        let rng = &mut TestRng::default();
+        let genesis = snarkvm_ledger_test_helpers::sample_genesis_block(rng);
+        block_store.insert(&genesis).unwrap();
+
+        let fee = snarkvm_ledger_test_helpers::sample_fee_public_transaction(rng);
+        let rejected = snarkvm_ledger_test_helpers::sample_rejected_execution(rng);
+        let confirmed = ConfirmedTransaction::rejected_execute(0, fee.clone(), rejected, vec![]).unwrap();
+        let unconfirmed = confirmed.to_unconfirmed_transaction().unwrap();
+        let rejected_id = confirmed.to_unconfirmed_transaction_id().unwrap();
+        assert_ne!(rejected_id, fee.id());
+        let aborted_id: Field<CurrentNetwork> = rng.random();
+        let aborted_id: <CurrentNetwork as Network>::TransactionID = aborted_id.into();
+
+        let first =
+            sample_successor_block_with_transactions(&genesis, Transactions::from(&[confirmed]), vec![aborted_id], rng);
+        let both = vec![rejected_id, aborted_id];
+        let second = sample_successor_block_with_transactions(&first, Transactions::from(&[]), both.clone(), rng);
+        let third = sample_successor_block_with_transactions(&second, Transactions::from(&[]), both.clone(), rng);
+
+        // Asserts that both IDs are known, and that the readers answer from the first block.
+        let assert_first_block = || {
+            for id in &both {
+                assert!(block_store.contains_transaction_id(id).unwrap());
+                assert!(block_store.contains_rejected_or_aborted_transaction_id(id).unwrap());
+                assert_eq!(block_store.find_block_hash(id).unwrap(), Some(first.hash()));
+            }
+            assert_eq!(block_store.get_transaction(&rejected_id).unwrap().as_ref(), Some(&fee));
+            assert_eq!(block_store.get_unconfirmed_transaction(&rejected_id).unwrap().as_ref(), Some(&unconfirmed));
+            let error = block_store.get_transaction(&aborted_id).unwrap_err().to_string();
+            assert!(error.contains(&format!("was aborted in block '{}'", first.hash())), "{error}");
+        };
+        // Asserts that no reader knows either ID.
+        let assert_absent = || {
+            for id in &both {
+                assert!(!block_store.contains_transaction_id(id).unwrap());
+                assert!(!block_store.contains_rejected_or_aborted_transaction_id(id).unwrap());
+                assert_eq!(block_store.find_block_hash(id).unwrap(), None);
+                assert_eq!(block_store.get_transaction(id).unwrap(), None);
+                assert_eq!(block_store.get_unconfirmed_transaction(id).unwrap(), None);
+            }
+        };
+
+        // Later blocks that abort the IDs do not take them from the first block.
+        block_store.insert(&first).unwrap();
+        assert_first_block();
+        block_store.insert(&second).unwrap();
+        assert_first_block();
+        block_store.insert(&third).unwrap();
+        assert_first_block();
+
+        // Neither does the removal of those blocks, one at a time.
+        block_store.remove_last_n(1).unwrap();
+        assert_first_block();
+        block_store.remove_last_n(1).unwrap();
+        assert_first_block();
+        block_store.remove_last_n(1).unwrap();
+        assert_absent();
+
+        // The removal of all three blocks in one batch removes both IDs.
+        for block in [&first, &second, &third] {
+            block_store.insert(block).unwrap();
+        }
+        assert_first_block();
+        block_store.remove_last_n(3).unwrap();
+        assert_absent();
+    }
+
     /// The stored genesis state root is the fixed value when `dev_genesis_state_root` is enabled.
     #[cfg(feature = "dev_genesis_state_root")]
     #[test]
@@ -3361,12 +4209,12 @@ mod tests {
     }
 
     /// Builds a block at `previous.height() + 1`. The block is not a valid successor.
-    fn sample_successor_block(previous: &Block<CurrentNetwork>, rng: &mut TestRng) -> Block<CurrentNetwork> {
+    pub(super) fn sample_successor_block(previous: &Block<CurrentNetwork>, rng: &mut TestRng) -> Block<CurrentNetwork> {
         sample_successor_block_with_transactions(previous, Transactions::from(&[]), vec![], rng)
     }
 
     /// Builds a block at `previous.height() + 1` with the given transactions. The block is not a valid successor.
-    fn sample_successor_block_with_transactions(
+    pub(super) fn sample_successor_block_with_transactions(
         previous: &Block<CurrentNetwork>,
         transactions: Transactions<CurrentNetwork>,
         aborted_transaction_ids: Vec<<CurrentNetwork as Network>::TransactionID>,
@@ -3398,6 +4246,7 @@ mod tests {
             Field::from_u32(1),
             Field::from_u32(1),
             Field::from_u32(1),
+            None,
             metadata,
         )
         .unwrap();
@@ -3460,7 +4309,8 @@ mod tests {
         let rng = &mut TestRng::default();
         let assert_tree = |hashes: &[Vec<bool>]| {
             let expected: BlockTree<CurrentNetwork> = CurrentNetwork::merkle_tree_bhp(hashes).unwrap();
-            let tree = block_store.tree.read();
+            let trees = block_store.trees.read();
+            let tree = &trees.block;
             assert_eq!((tree.tree(), tree.root()), (expected.tree(), expected.root()));
             let height = u32::try_from(hashes.len() - 1).unwrap();
             let state_root = stored_state_root::<CurrentNetwork>(height, *expected.root());
@@ -3515,10 +4365,10 @@ mod tests {
             block_store.pause_atomic_writes().unwrap();
         }
         block_store.insert_deferring_block_tree(&next).unwrap();
-        block_store.tree.write().append(&[taken.hash().to_bits_le()]).unwrap();
-        let tree = block_store.tree.read().clone();
+        block_store.trees.write().block.append(&[taken.hash().to_bits_le()]).unwrap();
+        let tree = block_store.trees.read().block.clone();
         assert!(block_store.commit_paused_writes_and_publish_block_tree(&next).is_err());
-        assert_eq!(block_store.tree.read().tree(), tree.tree());
+        assert_eq!(block_store.trees.read().block.tree(), tree.tree());
         if pause_atomic_writes {
             assert!(block_store.get_state_root(next.height()).unwrap().is_none());
             block_store.pause_atomic_writes().unwrap();
@@ -3562,10 +4412,11 @@ mod tests {
             let store =
                 BlockStore::<CurrentNetwork, BlockDB<_>>::open(StorageMode::Custom(primary, Some(secondary))).unwrap();
             let next = chain(n + 1).pop().unwrap();
-            let before = store.tree.read().clone();
+            let before = store.trees.read().block.clone();
             assert_eq!(before.number_of_leaves(), n);
             let assert_unchanged = || {
-                let tree = store.tree.read();
+                let trees = store.trees.read();
+                let tree = &trees.block;
                 assert_eq!((tree.tree(), tree.root()), (before.tree(), before.root()));
             };
 

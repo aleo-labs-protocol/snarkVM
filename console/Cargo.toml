@@ -1,6 +1,6 @@
 [package]
 name = "snarkvm-console"
-version = "5.1.0"
+version = "5.2.0"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "Console environment for a decentralized virtual machine"
 homepage = "https://aleo.org"
@@ -56,6 +56,7 @@ dev_skip_checks = [ ]
 # Helpers for tests. They are not part of the API, and semver does not cover them.
 test-helpers = [
   "snarkvm-console-account?/test-helpers",
+  "snarkvm-console-algorithms?/test-helpers",
   "snarkvm-console-network/test-helpers",
   "snarkvm-console-program?/test-helpers"
 ]

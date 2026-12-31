@@ -15,6 +15,7 @@
 
 use super::*;
 use snarkvm_synthesizer_error::*;
+use snarkvm_utilities::try_vm_runtime;
 
 use std::sync::OnceLock;
 
@@ -124,6 +125,123 @@ impl<N: Network> Stack<N> {
 
         drop(timer);
         outputs
+    }
+
+    /// Evaluates the body of the function `function_name` for a call by `signer` that no request
+    /// authorizes and no proof covers, and returns the future that the body creates for its finalize
+    /// scope. The caller of this method is responsible for the authorization of `signer`.
+    ///
+    /// `inputs` holds the inputs of the function in order, each public. The call is a root call:
+    /// `self.signer` and `self.caller` are `signer`. The registers hold no transition view key, so an
+    /// instruction that reads it fails.
+    ///
+    /// This refuses a function that cannot run this way: one with an input or an output that is not
+    /// public (its future aside), with a `call` or a `call.dynamic` instruction, without a finalize
+    /// scope, or without exactly one `async` instruction.
+    ///
+    /// An error is either such a refusal, inputs that do not match the inputs of the function in
+    /// number, order or type, or an instruction that fails or halts, such as an assertion or an overflow.
+    pub fn evaluate_function_without_request<A: circuit::Aleo<Network = N>>(
+        &self,
+        function_name: &Identifier<N>,
+        signer: Address<N>,
+        inputs: &[Plaintext<N>],
+    ) -> Result<Future<N>, StackEvalError> {
+        let timer = timing_span!("Stack::evaluate_function_without_request").entered();
+
+        let program_id = self.program.id();
+        let function = self.get_function_ref(function_name)?;
+
+        // Ensure the function has a finalize scope: the effect of a call without a transition is its finalize.
+        if function.finalize_logic().is_none() {
+            return Err(anyhow!("Function '{program_id}/{function_name}' has no finalize scope").into());
+        }
+        // Ensure the inputs are public and match the input types, in number, order and type.
+        let input_types = function.input_types();
+        if input_types.len() != inputs.len() {
+            return Err(anyhow!(
+                "Function '{program_id}/{function_name}' expects {} inputs, but {} were provided.",
+                input_types.len(),
+                inputs.len()
+            )
+            .into());
+        }
+        for (index, (input, input_type)) in inputs.iter().zip_eq(&input_types).enumerate() {
+            let ValueType::Public(plaintext_type) = input_type else {
+                return Err(anyhow!(
+                    "Function '{program_id}/{function_name}' takes input {index} as '{input_type}', which is not public"
+                )
+                .into());
+            };
+            self.matches_plaintext(input, plaintext_type).map_err(|error| {
+                anyhow!("Function '{program_id}/{function_name}' expects input {index} as '{input_type}': {error}")
+            })?;
+        }
+        // Ensure each output is public, or is the future of the function.
+        if let Some(output_type) = function
+            .output_types()
+            .into_iter()
+            .find(|output_type| !matches!(output_type, ValueType::Public(_) | ValueType::Future(_)))
+        {
+            return Err(anyhow!(
+                "Function '{program_id}/{function_name}' has the output '{output_type}', which is not public"
+            )
+            .into());
+        }
+        // Ensure the body calls no function, and creates exactly one future.
+        let mut futures = Vec::with_capacity(1);
+        for instruction in function.instructions() {
+            match instruction {
+                Instruction::Call(_) | Instruction::CallDynamic(_) => {
+                    return Err(anyhow!("Function '{program_id}/{function_name}' calls another function").into());
+                }
+                Instruction::Async(async_) => futures.extend(async_.destinations()),
+                _ => (),
+            }
+        }
+        let [future] = futures.as_slice() else {
+            return Err(anyhow!(
+                "Function '{program_id}/{function_name}' has {} 'async' instructions, and must have one",
+                futures.len()
+            )
+            .into());
+        };
+        timing_event!("Check the function and the inputs");
+
+        // Initialize the registers. No instruction of a function without a call reads the call stack.
+        let call_stack = CallStack::Evaluate(Authorization::try_from((vec![], vec![]))?);
+        let mut registers = Registers::<N, A>::new(call_stack, self.get_register_types(function.name())?.clone());
+        registers.set_signer(signer);
+        registers.set_caller(signer);
+
+        // Store the inputs.
+        function
+            .inputs()
+            .iter()
+            .map(|i| i.register())
+            .zip_eq(inputs)
+            .try_for_each(|(register, input)| registers.store(self, register, Value::Plaintext(input.clone())))?;
+
+        // Evaluate the instructions. A console operation halts by panicking, for example on an overflow. No
+        // request was checked against a circuit here, so a halt is an error of the call, as a failed instruction is.
+        for (ix, instruction) in function.instructions().iter().enumerate() {
+            match try_vm_runtime(|| instruction.evaluate(self, &mut registers)) {
+                Ok(Ok(())) => (),
+                Ok(Err(error)) => {
+                    return Err(IndexedInstructionError::new(ix, format!("{instruction}"), error.into()).into());
+                }
+                Err(_) => return Err(anyhow!("Instruction ({instruction}) at index {ix} halted").into()),
+            }
+        }
+        timing_event!("Evaluate the instructions");
+
+        // Load the future that the `async` instruction stored.
+        let result = match registers.load(self, &Operand::Register(future.clone()))? {
+            Value::Future(future) => Ok(future),
+            _ => Err(anyhow!("Function '{program_id}/{function_name}' did not create a future").into()),
+        };
+        drop(timer);
+        result
     }
 
     /// Evaluates a program function on the given inputs.
@@ -411,5 +529,184 @@ impl<N: Network> Stack<N> {
         }
 
         Ok(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use console::account::PrivateKey;
+
+    type CurrentNetwork = console::network::MainnetV0;
+    type CurrentAleo = circuit::network::AleoV0;
+
+    /// A program whose functions are each of one kind that `Stack::evaluate_function_without_request` accepts
+    /// or refuses.
+    const PROGRAM: &str = r"
+program evaluate_without_request.aleo;
+
+record token:
+    owner as address.private;
+    amount as u64.private;
+
+closure twice:
+    input r0 as u64;
+    add r0 r0 into r1;
+    output r1 as u64;
+
+function accepted:
+    input r0 as address.public;
+    input r1 as u64.public;
+    assert.neq self.signer r0;
+    gte r1 10u64 into r2;
+    assert.eq r2 true;
+    add r1 1u64 into r3;
+    async accepted self.signer self.caller r0 r3 into r4;
+    output r3 as u64.public;
+    output r4 as evaluate_without_request.aleo/accepted.future;
+finalize accepted:
+    input r0 as address.public;
+    input r1 as address.public;
+    input r2 as address.public;
+    input r3 as u64.public;
+    assert.eq r0 r1;
+
+function private_input:
+    input r0 as u64.private;
+    async private_input r0 into r1;
+    output r1 as evaluate_without_request.aleo/private_input.future;
+finalize private_input:
+    input r0 as u64.public;
+    assert.eq r0 r0;
+
+function record_input:
+    input r0 as token.record;
+    async record_input r0.amount into r1;
+    output r1 as evaluate_without_request.aleo/record_input.future;
+finalize record_input:
+    input r0 as u64.public;
+    assert.eq r0 r0;
+
+function record_output:
+    input r0 as u64.public;
+    cast self.signer r0 into r1 as token.record;
+    async record_output r0 into r2;
+    output r1 as token.record;
+    output r2 as evaluate_without_request.aleo/record_output.future;
+finalize record_output:
+    input r0 as u64.public;
+    assert.eq r0 r0;
+
+function private_output:
+    input r0 as u64.public;
+    async private_output r0 into r1;
+    output r0 as u64.private;
+    output r1 as evaluate_without_request.aleo/private_output.future;
+finalize private_output:
+    input r0 as u64.public;
+    assert.eq r0 r0;
+
+function with_closure_call:
+    input r0 as u64.public;
+    call twice r0 into r1;
+    async with_closure_call r1 into r2;
+    output r2 as evaluate_without_request.aleo/with_closure_call.future;
+finalize with_closure_call:
+    input r0 as u64.public;
+    assert.eq r0 r0;
+
+function without_finalize:
+    input r0 as u64.public;
+    add r0 r0 into r1;
+    output r1 as u64.public;
+";
+
+    /// A program with a function that calls a function of another program.
+    const CALLER_PROGRAM: &str = r"
+import credits.aleo;
+
+program evaluate_with_call.aleo;
+
+function with_call:
+    input r0 as address.public;
+    input r1 as u64.public;
+    call credits.aleo/transfer_public r0 r1 into r2;
+    async with_call r2 into r3;
+    output r3 as evaluate_with_call.aleo/with_call.future;
+finalize with_call:
+    input r0 as credits.aleo/transfer_public.future;
+    await r0;
+";
+
+    fn u64_input(value: u64) -> Plaintext<CurrentNetwork> {
+        Plaintext::from(Literal::U64(console::types::U64::new(value)))
+    }
+
+    fn address_input(address: Address<CurrentNetwork>) -> Plaintext<CurrentNetwork> {
+        Plaintext::from(Literal::Address(address))
+    }
+
+    #[test]
+    fn test_evaluate_function_without_request() {
+        let rng = &mut TestRng::default();
+        let process = Process::<CurrentNetwork>::load().unwrap();
+        let program = Program::<CurrentNetwork>::from_str(PROGRAM).unwrap();
+        let caller_program = Program::<CurrentNetwork>::from_str(CALLER_PROGRAM).unwrap();
+        process.lock().add_program(&program).unwrap();
+        process.lock().add_program(&caller_program).unwrap();
+        let stack = process.get_stack(program.id()).unwrap();
+
+        let signer = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap();
+        let other = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap();
+        let evaluate = |stack: &Stack<CurrentNetwork>, function: &str, inputs: &[Plaintext<CurrentNetwork>]| {
+            let function_name = Identifier::from_str(function).unwrap();
+            stack
+                .evaluate_function_without_request::<CurrentAleo>(&function_name, signer, inputs)
+                .map_err(|error| error.to_string())
+        };
+        let refuse =
+            |stack: &Stack<CurrentNetwork>, function: &str, inputs: &[Plaintext<CurrentNetwork>], why: &str| {
+                let error = evaluate(stack, function, inputs).unwrap_err();
+                assert!(error.contains(why), "'{function}' was refused with: {error}");
+            };
+
+        // The body runs: `self.signer` and `self.caller` are the signer, and the future holds the operands of
+        // the `async` instruction. A public output besides the future is allowed.
+        let future = evaluate(&stack, "accepted", &[address_input(other), u64_input(10)]).unwrap();
+        assert_eq!(future.program_id(), program.id());
+        assert_eq!(future.function_name().to_string(), "accepted");
+        let expected = [address_input(signer), address_input(signer), address_input(other), u64_input(11)];
+        let arguments: Vec<_> = future.arguments().iter().map(Value::from).collect();
+        assert_eq!(arguments, expected.map(Value::Plaintext));
+
+        // An instruction of the body fails or halts: an assertion, and an addition that overflows.
+        refuse(&stack, "accepted", &[address_input(signer), u64_input(10)], "assert.neq self.signer r0");
+        refuse(&stack, "accepted", &[address_input(other), u64_input(9)], "assert.eq r2 true");
+        refuse(&stack, "accepted", &[address_input(other), u64_input(u64::MAX)], "add r1 1u64 into r3");
+
+        // The inputs do not match the inputs of the function in number, order or type.
+        let two_inputs = "expects 2 inputs";
+        refuse(&stack, "accepted", &[], two_inputs);
+        refuse(&stack, "accepted", &[address_input(other)], two_inputs);
+        refuse(&stack, "accepted", &[address_input(other), u64_input(10), u64_input(10)], two_inputs);
+        refuse(&stack, "accepted", &[u64_input(10), address_input(other)], "expects input 0 as 'address.public'");
+        refuse(&stack, "accepted", &[address_input(other), address_input(other)], "expects input 1 as 'u64.public'");
+        let other_type = Plaintext::from(Literal::U32(console::types::U32::new(10)));
+        refuse(&stack, "accepted", &[address_input(other), other_type], "expects input 1 as 'u64.public'");
+        let array = Plaintext::from_str("[10u64, 10u64]").unwrap();
+        refuse(&stack, "accepted", &[address_input(other), array], "expects input 1 as 'u64.public'");
+
+        // A function that this path cannot run.
+        let input = [u64_input(1)];
+        refuse(&stack, "private_input", &input, "takes input 0 as 'u64.private', which is not public");
+        refuse(&stack, "record_input", &input, "takes input 0 as 'token.record', which is not public");
+        refuse(&stack, "record_output", &input, "has the output 'token.record', which is not public");
+        refuse(&stack, "private_output", &input, "has the output 'u64.private', which is not public");
+        refuse(&stack, "with_closure_call", &input, "calls another function");
+        refuse(&stack, "without_finalize", &input, "has no finalize scope");
+        let caller_stack = process.get_stack(caller_program.id()).unwrap();
+        refuse(&caller_stack, "with_call", &[address_input(other), u64_input(1)], "calls another function");
+        // A function that the program does not hold.
+        assert!(evaluate(&stack, "missing", &input).is_err());
     }
 }

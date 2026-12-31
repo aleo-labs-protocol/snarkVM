@@ -24,6 +24,9 @@ pub use snarkvm_console_types::prelude::*;
 pub mod bhp;
 pub use bhp::{BHP, BHP256, BHP512, BHP768, BHP1024};
 
+mod blake2b;
+pub use blake2b::Blake2b512;
+
 mod blake2xs;
 pub use blake2xs::Blake2Xs;
 
@@ -33,8 +36,16 @@ pub use elligator2::Elligator2;
 mod ecdsa;
 pub use ecdsa::*;
 
+mod ecdsa_p521;
+pub use ecdsa_p521::*;
+
 mod keccak;
 pub use keccak::*;
+
+mod mldsa65;
+pub use mldsa65::MLDSA65;
+#[cfg(feature = "test-helpers")]
+pub use mldsa65::mldsa65_acvp_vector;
 
 mod pedersen;
 pub use pedersen::{Pedersen, Pedersen64, Pedersen128};
