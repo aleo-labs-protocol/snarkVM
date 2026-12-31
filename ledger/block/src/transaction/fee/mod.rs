@@ -128,7 +128,10 @@ impl<N: Network> Fee<N> {
         // Retrieve the payer.
         match self.transition.outputs().last() {
             Some(Output::Future(_, Some(future))) => match future.arguments().first() {
-                Some(Argument::Plaintext(Plaintext::Literal(Literal::Address(address), _))) => Some(*address),
+                Some(Argument::Plaintext(Plaintext::Literal(
+                    Literal::Address(console::account::Identity::Old(address)),
+                    _,
+                ))) => Some(*address),
                 _ => None,
             },
             _ => None,

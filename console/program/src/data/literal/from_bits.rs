@@ -20,7 +20,7 @@ impl<N: Network> Literal<N> {
     pub fn from_bits_le(variant: u8, bits_le: &[bool]) -> Result<Self> {
         let literal = bits_le;
         let literal = match variant {
-            0 => Literal::Address(Address::new(Group::from_x_coordinate(Field::<N>::from_bits_le(literal)?)?)),
+            0 => Literal::from(Address::new(Group::from_x_coordinate(Field::<N>::from_bits_le(literal)?)?)),
             1 => match bits_le.len() {
                 1 => Literal::Boolean(Boolean::new(literal[0])),
                 _ => bail!("Expected a boolean literal, but found a list of {} bits.", bits_le.len()),
@@ -50,7 +50,10 @@ impl<N: Network> Literal<N> {
                 }
             }
             17 => Literal::Identifier(Box::new(IdentifierLiteral::from_bits_le(literal)?)),
-            18.. => bail!("Failed to initialize literal variant {variant} from bits (LE)"),
+            Self::SHORT_IDENTITY_VARIANT if literal.len() == Self::SHORT_IDENTITY_BITS => Literal::Address(
+                crate::Identity::New(ShortIdentity::from_bytes_le(&Vec::<u8>::from_bits_le(literal)?)?),
+            ),
+            _ => bail!("Failed to initialize literal variant {variant} from bits (LE)"),
         };
         Ok(literal)
     }
@@ -59,7 +62,7 @@ impl<N: Network> Literal<N> {
     pub fn from_bits_be(variant: u8, bits_be: &[bool]) -> Result<Self> {
         let literal = bits_be;
         let literal = match variant {
-            0 => Literal::Address(Address::new(Group::from_x_coordinate(Field::from_bits_be(literal)?)?)),
+            0 => Literal::from(Address::new(Group::from_x_coordinate(Field::from_bits_be(literal)?)?)),
             1 => match bits_be.len() {
                 1 => Literal::Boolean(Boolean::new(literal[0])),
                 _ => bail!("Expected a boolean literal, but found a list of {} bits.", bits_be.len()),
@@ -89,7 +92,10 @@ impl<N: Network> Literal<N> {
                 }
             }
             17 => Literal::Identifier(Box::new(IdentifierLiteral::from_bits_be(literal)?)),
-            18.. => bail!("Failed to initialize literal variant {variant} from bits (BE)"),
+            Self::SHORT_IDENTITY_VARIANT if literal.len() == Self::SHORT_IDENTITY_BITS => Literal::Address(
+                crate::Identity::New(ShortIdentity::from_bytes_le(&Vec::<u8>::from_bits_be(literal)?)?),
+            ),
+            _ => bail!("Failed to initialize literal variant {variant} from bits (BE)"),
         };
         Ok(literal)
     }
@@ -119,7 +125,7 @@ mod tests {
             let private_key = snarkvm_console_account::PrivateKey::<CurrentNetwork>::new(rng)?;
 
             // Address
-            check_serialization(Literal::<CurrentNetwork>::Address(Address::try_from(private_key)?))?;
+            check_serialization(Literal::<CurrentNetwork>::from(Address::try_from(private_key)?))?;
             // Boolean
             check_serialization(Literal::<CurrentNetwork>::Boolean(Boolean::new(Uniform::rand(rng))))?;
             // Field

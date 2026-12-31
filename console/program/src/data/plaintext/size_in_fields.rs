@@ -18,6 +18,10 @@ use super::*;
 impl<N: Network> Visibility for Plaintext<N> {
     type Boolean = Boolean<N>;
 
+    fn contains_record_identity(&self) -> bool {
+        self.contains_identity()
+    }
+
     /// Returns the number of field elements to encode `self`.
     fn size_in_fields(&self) -> Result<u16> {
         // Compute the number of bits.

@@ -116,7 +116,7 @@ fn account_balance<N: Network, F: FinalizeStorage<N>>(
     address: &Address<N>,
 ) -> Result<u64> {
     // Retrieve the balance from the finalize store.
-    match get_mapping_value(store, "credits.aleo", "account", Literal::Address(*address))? {
+    match get_mapping_value(store, "credits.aleo", "account", Literal::from(*address))? {
         Some(Value::Plaintext(Plaintext::Literal(Literal::U64(balance), _))) => Ok(*balance),
         _ => bail!("Missing or malformed account balance for {address}"),
     }
@@ -129,14 +129,14 @@ fn committee_state<N: Network, F: FinalizeStorage<N>>(
     address: &Address<N>,
 ) -> Result<Option<(u64, bool, u8)>> {
     // Retrieve the committee state from the finalize store.
-    let committee_state = match get_mapping_value(store, "credits.aleo", "committee", Literal::Address(*address))? {
+    let committee_state = match get_mapping_value(store, "credits.aleo", "committee", Literal::from(*address))? {
         Some(Value::Plaintext(Plaintext::Struct(state, _))) => state,
         None => return Ok(None),
         _ => bail!("Malformed committee state for {address}"),
     };
 
     // Retrieve the delegated microcredits from the finalize store.
-    let staked_microcredits = match get_mapping_value(store, "credits.aleo", "delegated", Literal::Address(*address))? {
+    let staked_microcredits = match get_mapping_value(store, "credits.aleo", "delegated", Literal::from(*address))? {
         Some(Value::Plaintext(Plaintext::Literal(Literal::U64(microcredits), _))) => microcredits,
         None => return Ok(None),
         _ => bail!("Malformed delegate state for {address}"),
@@ -164,7 +164,7 @@ fn delegated_state<N: Network, F: FinalizeStorage<N>>(
     address: &Address<N>,
 ) -> Result<Option<u64>> {
     // Retrieve the delegated state from the finalize store.
-    let state = match get_mapping_value(store, "credits.aleo", "delegated", Literal::Address(*address))? {
+    let state = match get_mapping_value(store, "credits.aleo", "delegated", Literal::from(*address))? {
         Some(Value::Plaintext(Plaintext::Literal(Literal::U64(microcredits), _))) => microcredits,
         None => return Ok(None),
         _ => bail!("Malformed delegate state for {address}"),
@@ -180,7 +180,7 @@ fn bond_state<N: Network, F: FinalizeStorage<N>>(
     address: &Address<N>,
 ) -> Result<Option<(Address<N>, u64)>> {
     // Retrieve the bond state from the finalize store.
-    let state = match get_mapping_value(store, "credits.aleo", "bonded", Literal::Address(*address))? {
+    let state = match get_mapping_value(store, "credits.aleo", "bonded", Literal::from(*address))? {
         Some(Value::Plaintext(Plaintext::Struct(state, _))) => state,
         None => return Ok(None),
         _ => bail!("Malformed bond state for {address}"),
@@ -188,7 +188,7 @@ fn bond_state<N: Network, F: FinalizeStorage<N>>(
 
     // Retrieve `validator` from the bond state.
     let validator = match state.get(&Identifier::from_str("validator")?) {
-        Some(Plaintext::Literal(Literal::Address(address), _)) => *address,
+        Some(Plaintext::Literal(Literal::Address(console::account::Identity::Old(address)), _)) => *address,
         _ => bail!("`validator` not found for: {address}"),
     };
 
@@ -208,7 +208,7 @@ fn unbond_state<N: Network, F: FinalizeStorage<N>>(
     address: &Address<N>,
 ) -> Result<Option<(u64, u32)>> {
     // Retrieve the unbond state from the finalize store.
-    let state = match get_mapping_value(store, "credits.aleo", "unbonding", Literal::Address(*address))? {
+    let state = match get_mapping_value(store, "credits.aleo", "unbonding", Literal::from(*address))? {
         Some(Value::Plaintext(Plaintext::Struct(state, _))) => state,
         None => return Ok(None),
         _ => bail!("Malformed unbond state for {address}"),
@@ -235,8 +235,11 @@ fn withdraw_state<N: Network, F: FinalizeStorage<N>>(
     address: &Address<N>,
 ) -> Result<Option<Address<N>>> {
     // Retrieve the withdraw state from the finalize store.
-    let withdrawal_address = match get_mapping_value(store, "credits.aleo", "withdraw", Literal::Address(*address))? {
-        Some(Value::Plaintext(Plaintext::Literal(Literal::Address(withdrawal_address), _))) => withdrawal_address,
+    let withdrawal_address = match get_mapping_value(store, "credits.aleo", "withdraw", Literal::from(*address))? {
+        Some(Value::Plaintext(Plaintext::Literal(
+            Literal::Address(console::account::Identity::Old(withdrawal_address)),
+            _,
+        ))) => withdrawal_address,
         None => return Ok(None),
         _ => bail!("Malformed withdraw state for {address}"),
     };
@@ -261,7 +264,7 @@ fn initialize_account<N: Network, F: FinalizeStorage<N>>(
     }
 
     // Initialize the account with the given balance.
-    let key = Plaintext::from(Literal::Address(*address));
+    let key = Plaintext::from(Literal::from(*address));
     let value = Value::from(Literal::U64(U64::new(balance)));
     finalize_store.insert_key_value(
         ProgramID::from_str("credits.aleo")?,
@@ -308,7 +311,7 @@ fn initialize_stakers<N: Network, F: FinalizeStorage<N>>(
         let balance = 100_000_000_000_000u64;
 
         // Add the balance directly to the finalize store.
-        let key = Plaintext::from(Literal::Address(address));
+        let key = Plaintext::from(Literal::from(address));
         let value = Value::from(Literal::U64(U64::new(balance)));
         finalize_store.insert_key_value(*program.id(), mapping, key, value)?;
         assert_eq!(balance, account_balance(finalize_store, &address).unwrap());

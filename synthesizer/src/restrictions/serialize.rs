@@ -122,7 +122,7 @@ mod tests {
                 // Add the literals.
                 let mut literals = IndexMap::new();
                 for _ in 0..NUM_RESTRICTIONS {
-                    let literal = Literal::Address(Address::rand(rng));
+                    let literal = Literal::from(Address::rand(rng));
                     let range = sample_block_range(rng);
                     literals.insert(literal, range);
                 }

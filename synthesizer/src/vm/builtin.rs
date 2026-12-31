@@ -51,6 +51,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     pub(super) fn check_builtins_for_finalize(&self, height: u32, transactions: &Transactions<N>) -> Result<()> {
         for transaction in transactions.iter() {
             let transaction = transaction.transaction();
+            Self::ensure_identities_are_active(transaction, height)?;
             if let Transaction::Builtin(id, signed) = transaction {
                 ensure!(
                     !self.block_store().contains_transaction_id(id)?,

@@ -77,6 +77,7 @@ pub mod prelude {
     pub use crate::{
         CommitmentsRoot,
         ConsensusVersion,
+        IDENTITY_CONSENSUS_VERSION,
         MAINNET_V0_CONSENSUS_VERSION_HEIGHTS,
         MainnetV0,
         Network,
@@ -172,6 +173,11 @@ pub trait Network:
     const MAX_SOLUTIONS_AS_POWER_OF_TWO: u8 = 2; // 4 solutions
     /// The maximum number of solutions that can be included per block.
     const MAX_SOLUTIONS: usize = 1 << Self::MAX_SOLUTIONS_AS_POWER_OF_TWO; // 4 solutions
+
+    /// Returns whether a block at this height may hold short identities. An unscheduled version is never active.
+    fn identities_active(height: u32) -> bool {
+        Self::CONSENSUS_HEIGHT(IDENTITY_CONSENSUS_VERSION).is_ok_and(|start| start != u32::MAX && height >= start)
+    }
 
     /// The starting supply of Aleo credits.
     const STARTING_SUPPLY: u64 = 1_500_000_000_000_000; // 1.5B credits
@@ -402,6 +408,14 @@ pub trait Network:
                 }
             }
         }
+    }
+    /// Identity pricing applies to the first candidate block that can store the larger values.
+    fn transaction_fee_version(tip: u32) -> anyhow::Result<ConsensusVersion> {
+        let version = Self::CONSENSUS_VERSION(tip)?;
+        if !version.prices_identities() && Self::identities_active(tip.saturating_add(1)) {
+            return Ok(IDENTITY_CONSENSUS_VERSION);
+        }
+        Ok(version)
     }
     /// Returns the height at which a specified consensus version becomes active.
     #[allow(non_snake_case)]

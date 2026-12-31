@@ -724,7 +724,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                                 "Insufficient public balance for the built-in fee",
                             )),
                             Transaction::SignedExecution(_, signed) => Some((
-                                self.signed_execution_balance_after_fee(signed),
+                                self.signed_execution_balance_after_fee(signed, consensus_version),
                                 "Insufficient public balance for the signed execution fee",
                             )),
                             Transaction::Deploy(..) | Transaction::Execute(..) | Transaction::Fee(..) => None,
@@ -1519,13 +1519,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             }
         }
 
-        // Abort a transaction that uses a program, syntax, array size or kind of root that its consensus version
-        // does not allow, as a node without them would. `check_transaction` rejects such a transaction too, but
-        // `check_speculate` reconstructs a rejected execution or deployment without calling it, and a frozen
-        // deployment never reaches it. Like `check_transaction`, this uses the version at the current tip, and for
-        // the kind of root the version of the block after the tip.
+        // Abort a transaction that uses a program, syntax, array size, kind of root or short identity that its
+        // consensus version does not allow, as a node without them would. `check_transaction` rejects such a
+        // transaction too, but `check_speculate` reconstructs a rejected execution or deployment without calling it,
+        // and a frozen deployment never reaches it. Like `check_transaction`, this uses the version at the current
+        // tip, and for the kind of root and short identities the block after the tip.
         let tip_height = self.block_store().current_block_height();
         if let Err(error) = N::CONSENSUS_VERSION(tip_height).and_then(|tip_version| {
+            Self::ensure_identities_are_active(transaction, tip_height.saturating_add(1))?;
             Self::ensure_protocol_controls_program_is_active(transaction, tip_version)?;
             Self::ensure_deployment_syntax_is_active(transaction, tip_version)?;
             Self::ensure_transition_arrays_are_active(transaction, tip_version)?;
@@ -1885,7 +1886,10 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 // Get the first argument of the transition output if it is a `Future` with a `Plaintext` argument.
                 true => match transition.outputs().first() {
                     Some(Output::Future(_, Some(future))) => future.arguments().first().and_then(|arg| match arg {
-                        Argument::Plaintext(Plaintext::Literal(Literal::Address(address), _)) => Some(*address),
+                        Argument::Plaintext(Plaintext::Literal(
+                            Literal::Address(console::account::Identity::Old(address)),
+                            _,
+                        )) => Some(*address),
                         _ => None,
                     }),
                     _ => None,
@@ -1922,7 +1926,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     .into_iter()
                     .map(|(key, _)| match key {
                         // Extract the address from the key.
-                        Plaintext::Literal(Literal::Address(address), _) => Ok(address),
+                        Plaintext::Literal(Literal::Address(console::account::Identity::Old(address)), _) => {
+                            Ok(address)
+                        }
                         _ => Err(anyhow!("Invalid committee key (missing address) - {key}")),
                     })
                     .collect::<Result<HashSet<_>>>()
@@ -2145,7 +2151,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     let public_balances = public_balances
                         .iter()
                         .map(|(address, amount)| {
-                            (Plaintext::from(Literal::Address(*address)), Value::from(Literal::U64(U64::new(*amount))))
+                            (Plaintext::from(Literal::from(*address)), Value::from(Literal::U64(U64::new(*amount))))
                         })
                         .collect::<Vec<_>>();
 
@@ -2299,7 +2305,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     // Iterate over the proving rewards.
                     for (address, amount) in proving_rewards {
                         // Construct the key.
-                        let key = Plaintext::from(Literal::Address(address));
+                        let key = Plaintext::from(Literal::from(address));
                         // Retrieve the current public balance.
                         let value = store.get_value_speculative(program_id, account_mapping, &key)?;
                         // Compute the next public balance.
@@ -4475,7 +4481,7 @@ finalize compute:
             let mapping_name = Identifier::from_str("entries").unwrap();
             assert!(
                 !vm.finalize_store()
-                    .contains_key_confirmed(program_id, mapping_name, &Plaintext::from(Literal::Address(address)))
+                    .contains_key_confirmed(program_id, mapping_name, &Plaintext::from(Literal::from(address)))
                     .unwrap()
             );
 
@@ -4502,7 +4508,7 @@ finalize compute:
             // Check that the storage was updated correctly.
             let value = vm
                 .finalize_store()
-                .get_value_speculative(program_id, mapping_name, &Plaintext::from(Literal::Address(address)))
+                .get_value_speculative(program_id, mapping_name, &Plaintext::from(Literal::from(address)))
                 .unwrap()
                 .unwrap();
             let expected = Value::<CurrentNetwork>::from_str("3u8").unwrap();
@@ -4722,7 +4728,7 @@ finalize compute:
 
         // The minted and transferred amounts are visible at the heights that wrote them.
         let account = Identifier::from_str("account").unwrap();
-        let caller = Plaintext::from(Literal::Address(caller_address));
+        let caller = Plaintext::from(Literal::from(caller_address));
         let value_at = |height| store.get_value_at_height(program_id, account, &caller, height).unwrap();
         assert_eq!(value_at(first_height), None);
         assert_eq!(value_at(first_height + 1), Some(Value::from_str("20u64").unwrap()));

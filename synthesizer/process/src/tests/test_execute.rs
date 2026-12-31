@@ -75,7 +75,7 @@ pub fn sample_fee<N: Network, A: Aleo<Network = N>, B: BlockStorage<N>, P: Final
     let address = Address::try_from(private_key).unwrap();
 
     // Construct the key.
-    let key = Plaintext::from(Literal::Address(address));
+    let key = Plaintext::from(Literal::from(address));
     // Construct the public balance.
     let value = Value::from(Literal::U64(U64::new(100)));
     // Update the public balance in finalize storage.
@@ -1395,7 +1395,7 @@ finalize compute:
 
     // Check that the account balance is now 8.
     let candidate = finalize_store
-        .get_value_speculative(*program_id, mapping_name, &Plaintext::from(Literal::Address(caller)))
+        .get_value_speculative(*program_id, mapping_name, &Plaintext::from(Literal::from(caller)))
         .unwrap()
         .unwrap();
     assert_eq!(candidate, Value::from_str("8u64").unwrap());
@@ -1522,7 +1522,7 @@ finalize compute:
 
     // Check that the account balance is now 0.
     let candidate = finalize_store
-        .get_value_speculative(*program_id, mapping_name, &Plaintext::from(Literal::Address(caller)))
+        .get_value_speculative(*program_id, mapping_name, &Plaintext::from(Literal::from(caller)))
         .unwrap()
         .unwrap();
     assert_eq!(candidate, Value::from_str("0u64").unwrap());
@@ -1667,7 +1667,7 @@ finalize mint_public:
 
     // Check the account balance.
     let candidate = finalize_store
-        .get_value_speculative(*program_id, mapping_name, &Plaintext::from(Literal::Address(caller)))
+        .get_value_speculative(*program_id, mapping_name, &Plaintext::from(Literal::from(caller)))
         .unwrap()
         .unwrap();
     assert_eq!(candidate, Value::from_str("3u64").unwrap());
@@ -1850,7 +1850,7 @@ finalize init:
 
     // Check the account balance.
     let candidate = finalize_store
-        .get_value_speculative(*program0.id(), mapping_name, &Plaintext::from(Literal::Address(caller)))
+        .get_value_speculative(*program0.id(), mapping_name, &Plaintext::from(Literal::from(caller)))
         .unwrap()
         .unwrap();
     assert_eq!(candidate, Value::from_str("100u64").unwrap());
@@ -1979,7 +1979,7 @@ finalize compute:
 
     // Check that the account balance is now 8.
     let candidate = finalize_store
-        .get_value_speculative(*program_id, mapping_name, &Plaintext::from(Literal::Address(caller)))
+        .get_value_speculative(*program_id, mapping_name, &Plaintext::from(Literal::from(caller)))
         .unwrap()
         .unwrap();
     assert_eq!(candidate, Value::from_str("16u64").unwrap());
@@ -2591,7 +2591,7 @@ finalize compute:
 
     // Check that the struct is stored as expected.
     let candidate = finalize_store
-        .get_value_speculative(*program_id, mapping_name, &Plaintext::from(Literal::Address(caller)))
+        .get_value_speculative(*program_id, mapping_name, &Plaintext::from(Literal::from(caller)))
         .unwrap()
         .unwrap();
     assert_eq!(candidate, Value::from_str("{ count: 3u8, data: 6u8 }").unwrap());

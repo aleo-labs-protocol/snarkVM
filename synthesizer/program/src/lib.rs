@@ -1476,6 +1476,42 @@ impl<N: Network> ProgramCore<N> {
         command_contains || view_output_contains
     }
 
+    /// Checks identity literals without resolving imports or constructing a deployment stack.
+    pub fn check_identity_literals(&self, active: bool) -> Result<()> {
+        let identity =
+            |operand: &Operand<N>| matches!(operand, Operand::Literal(literal) if literal.is_identity_literal());
+        let instructions = self
+            .functions
+            .values()
+            .flat_map(|function| function.instructions())
+            .chain(self.closures.values().flat_map(|closure| closure.instructions()));
+        let mut outputs = self
+            .functions
+            .values()
+            .flat_map(|function| function.outputs())
+            .map(|output| output.operand())
+            .chain(self.closures.values().flat_map(|closure| closure.outputs()).map(|output| output.operand()));
+        ensure!(
+            !instructions.flat_map(|instruction| instruction.operands()).any(identity) && !outputs.any(identity),
+            "Identity literals cannot appear in a proved function or closure"
+        );
+        if !active {
+            let commands = self
+                .functions
+                .values()
+                .filter_map(|function| function.finalize_logic())
+                .flat_map(|finalize| finalize.commands())
+                .chain(self.constructor.iter().flat_map(|constructor| constructor.commands()))
+                .chain(self.views.values().flat_map(|view| view.commands()));
+            let mut outputs = self.views.values().flat_map(|view| view.outputs()).map(|output| output.operand());
+            ensure!(
+                !commands.flat_map(|command| command.operands()).any(identity) && !outputs.any(identity),
+                "Identity literals are inactive"
+            );
+        }
+        Ok(())
+    }
+
     /// Returns `true` if a program contains any V25 syntax.
     /// This includes the `ecdsa.verify.p521.sha512`, `mldsa65.verify` and `mldsa65.verify.ctx` opcodes.
     ///

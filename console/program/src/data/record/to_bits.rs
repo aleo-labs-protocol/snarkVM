@@ -24,7 +24,9 @@ impl<N: Network> ToBits for Record<N, Plaintext<N>> {
         // Construct the owner bits.
         match &self.owner {
             Owner::Public(public) => public.write_bits_le(vec),
-            Owner::Private(Plaintext::Literal(Literal::Address(address), ..)) => address.write_bits_le(vec),
+            Owner::Private(Plaintext::Literal(Literal::Address(crate::Identity::Old(address)), ..)) => {
+                address.write_bits_le(vec)
+            }
             _ => N::halt("Internal error: plaintext to_bits_le corrupted in record owner"),
         };
 
@@ -67,7 +69,9 @@ impl<N: Network> ToBits for Record<N, Plaintext<N>> {
         // Construct the owner bits.
         match &self.owner {
             Owner::Public(public) => public.write_bits_be(vec),
-            Owner::Private(Plaintext::Literal(Literal::Address(address), ..)) => address.write_bits_be(vec),
+            Owner::Private(Plaintext::Literal(Literal::Address(crate::Identity::Old(address)), ..)) => {
+                address.write_bits_be(vec)
+            }
             _ => N::halt("Internal error: plaintext to_bits_be corrupted in record owner"),
         };
 

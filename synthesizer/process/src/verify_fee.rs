@@ -622,7 +622,7 @@ mod tests {
         total: u64,
     ) -> Output<MainnetV0> {
         let future = console::program::Future::new(program_id, function_name, vec![
-            Argument::Plaintext(Plaintext::from(Literal::Address(payer))),
+            Argument::Plaintext(Plaintext::from(Literal::from(payer))),
             Argument::Plaintext(Plaintext::from(Literal::U64(U64::new(total)))),
         ]);
         let id = OutputID::future(function_id, &Value::Future(future.clone()), tcm, 3).unwrap();

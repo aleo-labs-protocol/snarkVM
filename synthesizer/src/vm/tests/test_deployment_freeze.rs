@@ -31,7 +31,7 @@
 
 use super::*;
 
-use console::account::{Signature, ViewKey};
+use console::account::{ShortIdentity, Signature, ViewKey};
 use snarkvm_ledger_block::{
     BuiltinAction,
     BuiltinBody,
@@ -363,7 +363,7 @@ impl Env {
     }
 
     pub(super) fn public_balance(&self, address: Address<CurrentNetwork>) -> u64 {
-        match self.mapping("credits.aleo", "account", Plaintext::from(Literal::Address(address))) {
+        match self.mapping("credits.aleo", "account", Plaintext::from(Literal::from(address))) {
             Some(Value::Plaintext(Plaintext::Literal(Literal::U64(balance), _))) => *balance,
             value => panic!("Unexpected balance {value:?}"),
         }
@@ -413,7 +413,7 @@ impl Env {
 
     /// Returns whether `address` is in the committee.
     fn in_committee(&self, address: Address<CurrentNetwork>) -> bool {
-        self.mapping("credits.aleo", "committee", Plaintext::from(Literal::Address(address))).is_some()
+        self.mapping("credits.aleo", "committee", Plaintext::from(Literal::from(address))).is_some()
     }
 
     /// Builds a `credits.aleo/{function}` transaction signed by `key`.
@@ -2117,4 +2117,48 @@ fn test_deployment_freeze_vote_and_submission_in_one_block() {
         final_states.push(state(&env));
     }
     assert_eq!(final_states[0], final_states[1]);
+}
+
+/// Before `IDENTITY_CONSENSUS_VERSION`, a frozen deployment whose program contains a short identity is aborted, so
+/// that no block stores its program. From that version, it is rejected and pays its fee.
+#[test]
+#[ignore = "slow"]
+fn test_frozen_deployment_with_short_identity() {
+    let rng = &mut TestRng::default();
+    let env = env_at_activation(rng);
+    let activation_height = CurrentNetwork::CONSENSUS_HEIGHT(IDENTITY_CONSENSUS_VERSION).unwrap();
+    env.write_freeze(env.height() + 1, activation_height + 10);
+    env.advance_to(activation_height - 2, rng);
+
+    let identity = ShortIdentity::try_from([1; 65]).unwrap();
+    let mut deploy = |name: &str| {
+        let program = Program::from_str(&format!(
+            r"
+program {name}.aleo;
+
+function check:
+    input r0 as address.public;
+    async check r0 into r1;
+    output r1 as {name}.aleo/check.future;
+
+finalize check:
+    input r0 as address.public;
+    assert.neq r0 {identity};
+
+constructor:
+    assert.eq true true;
+"
+        ))
+        .unwrap();
+        let deployment = sample_vm().process().deploy::<CurrentAleo, _>(&program, rng).unwrap();
+        env.deploy_with(0, deployment, |frozen_min| frozen_min, rng)
+    };
+    let before = deploy("identity_before");
+    let after = deploy("identity_after");
+
+    for (transaction, expected) in [(before, "aborted"), (after, "rejected")] {
+        let block = env.add_block(std::slice::from_ref(&transaction), rng);
+        assert_eq!(outcome(&block, &transaction), expected, "height {}", block.height());
+    }
+    assert_eq!(env.height(), activation_height);
 }

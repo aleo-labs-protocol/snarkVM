@@ -159,6 +159,9 @@ impl<N: Network> Input<N> {
     /// Returns `true` if the input is well-formed.
     /// If the optional value exists, this method checks that it hashes to the input ID.
     pub fn verify(&self, function_id: Field<N>, tcm: &Field<N>, index: usize) -> bool {
+        if matches!(self, Self::Constant(_,Some(p)) | Self::Public(_,Some(p)) if p.contains_identity()) {
+            return false;
+        }
         // Ensure the hash of the value (if the value exists) is correct.
         let result = || match self {
             Input::Constant(hash, Some(input)) => {

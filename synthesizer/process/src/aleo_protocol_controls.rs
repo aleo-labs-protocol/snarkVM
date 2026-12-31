@@ -805,7 +805,7 @@ function check:
             store.initialize_mapping(credits, identifier(mapping)).unwrap();
         }
         for (member, stake) in members.iter().zip_eq(STAKES) {
-            let key = Plaintext::from(Literal::Address(*member));
+            let key = Plaintext::from(Literal::from(*member));
             let state = Value::from_str("{ is_open: true, commission: 0u8 }").unwrap();
             store.insert_key_value(credits, identifier("committee"), key.clone(), state).unwrap();
             let stake = Value::from(Literal::U64(U64::new(stake)));
@@ -813,7 +813,7 @@ function check:
         }
         // The number of committee members is under the zero address.
         let size = Value::from_str(&format!("{}u32", members.len())).unwrap();
-        let key = Plaintext::from(Literal::Address(Address::zero()));
+        let key = Plaintext::from(Literal::from(Address::zero()));
         store.insert_key_value(credits, identifier("metadata"), key, size).unwrap();
 
         let controls = protocol_controls_program_id::<CurrentNetwork>();
