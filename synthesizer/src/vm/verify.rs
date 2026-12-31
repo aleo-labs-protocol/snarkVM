@@ -4682,6 +4682,28 @@ mod inclusion_v2_tests {
         add_block(&vm, &private_key, &[new_transfer, later_transfer], rng);
     }
 
+    /// Ensures each inclusion version accepts a known root of its own kind alone: V0 and V1 a global state root, and V2
+    /// a record commitments anchor. The block store holds both roots.
+    #[test]
+    fn test_accepts_root_takes_the_kind_of_the_inclusion_version() {
+        let rng = &mut TestRng::default();
+        let vm = test_helpers::sample_vm_at_height(activation_height() - 1, rng);
+        let (state_root, anchor) = (current_state_root(&vm), current_anchor(&vm));
+
+        for inclusion_version in [InclusionVersion::V0, InclusionVersion::V1] {
+            assert!(vm.accepts_root(inclusion_version, &state_root).unwrap());
+            assert!(!vm.accepts_root(inclusion_version, &anchor).unwrap());
+        }
+        let v2 = InclusionVersion::V2 { upgrade_leaf_index: None };
+        assert!(vm.accepts_root(v2, &anchor).unwrap());
+        assert!(!vm.accepts_root(v2, &state_root).unwrap());
+
+        // A root that the block store does not hold is rejected as either kind.
+        let unknown = Field::<CurrentNetwork>::rand(rng);
+        assert!(!vm.accepts_root(InclusionVersion::V1, &InclusionRoot::State(unknown.into())).unwrap());
+        assert!(!vm.accepts_root(v2, &InclusionRoot::Commitments(unknown.into())).unwrap());
+    }
+
     /// Ensures that from `V25` on, the kind of the root of an execution or of a fee selects its inclusion version: a
     /// global state root selects inclusion V1, and a record commitments root selects inclusion V2. A record spend and
     /// a private fee that are proven with inclusion V1 are valid, with each other and with one that is proven with
@@ -4716,19 +4738,36 @@ mod inclusion_v2_tests {
         for (transaction, expected_kinds) in transactions.iter().zip_eq(expected_kinds) {
             assert_eq!(kinds(transaction), expected_kinds);
             // The kind of each root selects its inclusion version.
-            let Transaction::Execute(_, _, execution, Some(fee)) = transaction else { panic!("Expected an execution") };
+            let Transaction::Execute(_, execution_id, execution, Some(fee)) = transaction else {
+                panic!("Expected an execution")
+            };
             let versions = [
                 vm.inclusion_version(height, consensus_version, &execution.inclusion_root(), execution.transitions()),
                 vm.inclusion_version(height, consensus_version, &fee.inclusion_root(), [fee.transition()]),
-            ];
+            ]
+            .map(Result::unwrap);
             for (version, is_commitments) in versions.into_iter().zip_eq(expected_kinds) {
                 match is_commitments {
-                    true => assert!(matches!(version.unwrap(), InclusionVersion::V2 { upgrade_leaf_index: Some(_) })),
-                    false => assert_eq!(version.unwrap(), InclusionVersion::V1),
+                    true => assert!(matches!(version, InclusionVersion::V2 { upgrade_leaf_index: Some(_) })),
+                    false => assert_eq!(version, InclusionVersion::V1),
                 }
             }
             assert!(vm.contains_transaction_roots(transaction).unwrap());
             vm.check_transaction(transaction, None, rng).unwrap();
+            // The cache key of the fee proof holds the inclusion version of the fee.
+            let (verifying_key, inputs) =
+                vm.process().verify_fee_transition(consensus_version, fee, *execution_id).unwrap().unwrap();
+            let fee_key = |inclusion_version| {
+                CurrentVM::create_fee_cache_key(fee, &verifying_key, &inputs, consensus_version, inclusion_version)
+                    .unwrap()
+                    .unwrap()
+            };
+            let other_version = match versions[1] {
+                InclusionVersion::V1 => InclusionVersion::V2 { upgrade_leaf_index: None },
+                _ => InclusionVersion::V1,
+            };
+            assert!(vm.verified_fees.read().contains(&fee_key(versions[1])));
+            assert!(!vm.verified_fees.read().contains(&fee_key(other_version)));
             assert_flipped_root_kinds_are_rejected(&vm, &private_key, transaction, rng);
         }
 
