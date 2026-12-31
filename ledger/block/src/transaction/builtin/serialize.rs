@@ -17,6 +17,7 @@ use super::{
     intent::serialize::{canonical, ensure_consumed, take},
     *,
 };
+use console::account::{AccountSignature, Identity};
 use serde_json::{Value, json};
 
 impl<N: Network> SignedBuiltin<N> {
@@ -59,8 +60,11 @@ impl<N: Network> SignedBuiltin<N> {
                 fields["signatures"] = vote
                     .entries
                     .iter()
-                    .map(|(address, signature)| {
-                        json!({ "kind": LEGACY_SIGNER_KIND, "address": address, "signature": signature })
+                    .map(|(address, sig)| match sig {
+                        AccountSignature::Old(s) => json!({"kind":0,"address":address,"signature":s}),
+                        AccountSignature::New(s) => {
+                            json!({"kind":1,"address":address,"signature":s.to_string()})
+                        }
                     })
                     .collect();
             }
@@ -111,19 +115,21 @@ impl<N: Network> BuiltinAction<N> {
                 let signatures: Vec<Value> = take::<D, _>(fields, "signatures")?;
                 // The count is checked before an entry is parsed.
                 ProtocolVote::<N>::check_entry_count(signatures.len()).map_err(de::Error::custom)?;
-                let entries = signatures
-                    .into_iter()
-                    .map(|mut entry| {
-                        let kind: u8 = take::<D, _>(&mut entry, "kind")?;
-                        if kind != LEGACY_SIGNER_KIND {
-                            return Err(de::Error::custom("Invalid protocol vote signer kind"));
+                let mut entries = Vec::with_capacity(signatures.len());
+                for mut entry in signatures {
+                    let kind: u8 = take::<D, _>(&mut entry, "kind")?;
+                    let address = canonical::<D, Identity<N>>(&mut entry, "address")?;
+                    entries.push(match (kind, address) {
+                        (0, Identity::Old(a)) => {
+                            (Identity::Old(a), AccountSignature::Old(canonical::<D, _>(&mut entry, "signature")?))
                         }
-                        let address = canonical::<D, Address<N>>(&mut entry, "address")?;
-                        let signature: Signature<N> = take::<D, _>(&mut entry, "signature")?;
-                        ensure_consumed::<D::Error>(&entry)?;
-                        Ok((address, signature))
-                    })
-                    .collect::<Result<Vec<_>, D::Error>>()?;
+                        (1, Identity::New(a)) => {
+                            (Identity::New(a), AccountSignature::New(canonical::<D, _>(&mut entry, "signature")?))
+                        }
+                        _ => return Err(de::Error::custom("Invalid protocol vote signer kind")),
+                    });
+                    ensure_consumed::<D::Error>(&entry)?;
+                }
                 let vote = ProtocolVote::new(message, entries).map_err(de::Error::custom)?;
                 Ok(Self::ProtocolVote(Box::new(vote)))
             }

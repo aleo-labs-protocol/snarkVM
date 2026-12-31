@@ -13,88 +13,33 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
+use super::{bytes::FramedConfirmedTransaction, *};
+use crate::transaction::{TransactionJson, check_fields};
 
 impl<N: Network> Serialize for ConfirmedTransaction<N> {
     /// Serializes the confirmed transaction into string or bytes.
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match serializer.is_human_readable() {
-            true => match self {
-                Self::AcceptedDeploy(index, transaction, finalize_operations) => {
-                    let mut object = serializer.serialize_struct("ConfirmedTransaction", 5)?;
-                    object.serialize_field("status", "accepted")?;
-                    object.serialize_field("type", "deploy")?;
-                    object.serialize_field("index", index)?;
-                    object.serialize_field("transaction", transaction)?;
-                    object.serialize_field("finalize", finalize_operations)?;
-                    object.end()
+            true => {
+                let kind = match self {
+                    Self::AcceptedDeploy(..) | Self::RejectedDeploy(..) => "deploy",
+                    Self::AcceptedExecute(..) | Self::RejectedExecute(..) => "execute",
+                    Self::AcceptedSignedExecution(..) | Self::RejectedSignedExecution(..) => "signed_execution",
+                    Self::AcceptedBuiltin(..) | Self::RejectedBuiltin(..) => "builtin",
+                };
+                let rejected = self.to_rejected();
+                let mut object =
+                    serializer.serialize_struct("ConfirmedTransaction", 5 + usize::from(rejected.is_some()))?;
+                object.serialize_field("status", if self.is_accepted() { "accepted" } else { "rejected" })?;
+                object.serialize_field("type", kind)?;
+                object.serialize_field("index", &self.index())?;
+                object.serialize_field("transaction", self.transaction())?;
+                if let Some(rejected) = rejected {
+                    object.serialize_field("rejected", rejected)?;
                 }
-                Self::AcceptedExecute(index, transaction, finalize_operations) => {
-                    let mut object = serializer.serialize_struct("ConfirmedTransaction", 5)?;
-                    object.serialize_field("status", "accepted")?;
-                    object.serialize_field("type", "execute")?;
-                    object.serialize_field("index", index)?;
-                    object.serialize_field("transaction", transaction)?;
-                    object.serialize_field("finalize", finalize_operations)?;
-                    object.end()
-                }
-                Self::RejectedDeploy(index, transaction, rejected_deployment, finalize_operations) => {
-                    let mut object = serializer.serialize_struct("ConfirmedTransaction", 6)?;
-                    object.serialize_field("status", "rejected")?;
-                    object.serialize_field("type", "deploy")?;
-                    object.serialize_field("index", index)?;
-                    object.serialize_field("transaction", transaction)?;
-                    object.serialize_field("rejected", &rejected_deployment)?;
-                    object.serialize_field("finalize", finalize_operations)?;
-                    object.end()
-                }
-                Self::RejectedExecute(index, transaction, rejected_execution, finalize_operations) => {
-                    let mut object = serializer.serialize_struct("ConfirmedTransaction", 6)?;
-                    object.serialize_field("status", "rejected")?;
-                    object.serialize_field("type", "execute")?;
-                    object.serialize_field("index", index)?;
-                    object.serialize_field("transaction", transaction)?;
-                    object.serialize_field("rejected", &rejected_execution)?;
-                    object.serialize_field("finalize", finalize_operations)?;
-                    object.end()
-                }
-                Self::AcceptedBuiltin(index, transaction, finalize_operations) => {
-                    let mut object = serializer.serialize_struct("ConfirmedTransaction", 5)?;
-                    object.serialize_field("status", "accepted")?;
-                    object.serialize_field("type", "builtin")?;
-                    object.serialize_field("index", index)?;
-                    object.serialize_field("transaction", transaction)?;
-                    object.serialize_field("finalize", finalize_operations)?;
-                    object.end()
-                }
-                Self::RejectedBuiltin(index, transaction, finalize_operations) => {
-                    let mut object = serializer.serialize_struct("ConfirmedTransaction", 5)?;
-                    object.serialize_field("status", "rejected")?;
-                    object.serialize_field("type", "builtin")?;
-                    object.serialize_field("index", index)?;
-                    object.serialize_field("transaction", transaction)?;
-                    object.serialize_field("finalize", finalize_operations)?;
-                    object.end()
-                }
-                Self::AcceptedSignedExecution(index, transaction, finalize_operations) => {
-                    let mut object = serializer.serialize_struct("ConfirmedTransaction", 5)?;
-                    object.serialize_field("status", "accepted")?;
-                    object.serialize_field("type", "signed_execution")?;
-                    object.serialize_field("index", index)?;
-                    object.serialize_field("transaction", transaction)?;
-                    object.serialize_field("finalize", finalize_operations)?;
-                    object.end()
-                }
-                Self::RejectedSignedExecution(index, transaction, finalize_operations) => {
-                    let mut object = serializer.serialize_struct("ConfirmedTransaction", 5)?;
-                    object.serialize_field("status", "rejected")?;
-                    object.serialize_field("type", "signed_execution")?;
-                    object.serialize_field("index", index)?;
-                    object.serialize_field("transaction", transaction)?;
-                    object.serialize_field("finalize", finalize_operations)?;
-                    object.end()
-                }
-            },
+                object.serialize_field("finalize", self.finalize_operations())?;
+                object.end()
+            }
             false => ToBytesSerializer::serialize_with_size_encoding(self, serializer),
         }
     }
@@ -106,12 +51,22 @@ impl<'de, N: Network> Deserialize<'de> for ConfirmedTransaction<N> {
         match deserializer.is_human_readable() {
             true => {
                 // Parse the confirmed transaction from a string into a value.
-                let mut object = serde_json::Value::deserialize(deserializer)?;
+                let TransactionJson { value: mut object, duplicate } =
+                    TransactionJson::deserialize_receipt(deserializer)?;
 
                 // Parse the index.
                 let index: u32 = DeserializeExt::take_from_value::<D>(&mut object, "index")?;
                 // Parse the transaction.
                 let transaction: Transaction<N> = DeserializeExt::take_from_value::<D>(&mut object, "transaction")?;
+
+                if transaction.is_signed() {
+                    if let Some(duplicate) = duplicate {
+                        return Err(de::Error::custom(format!("Duplicate built-in receipt field '{duplicate}'")));
+                    }
+                    check_fields::<D::Error>(&object, |field| {
+                        matches!(field, "status" | "type" | "index" | "transaction" | "finalize")
+                    })?;
+                }
 
                 // Parse the status and type.
                 let status = object.get("status").and_then(|t| t.as_str());
@@ -148,35 +103,29 @@ impl<'de, N: Network> Deserialize<'de> for ConfirmedTransaction<N> {
                         Self::rejected_execute(index, transaction, rejected, finalize).map_err(de::Error::custom)
                     }
                     (Some("accepted"), Some("builtin")) => {
-                        // Parse the finalize operations.
-                        let finalize: Vec<_> = DeserializeExt::take_from_value::<D>(&mut object, "finalize")?;
-                        // Return the accepted built-in transaction.
+                        let finalize = DeserializeExt::take_from_value::<D>(&mut object, "finalize")?;
                         Self::accepted_builtin(index, transaction, finalize).map_err(de::Error::custom)
                     }
                     (Some("rejected"), Some("builtin")) => {
-                        // Parse the finalize operations.
-                        let finalize: Vec<_> = DeserializeExt::take_from_value::<D>(&mut object, "finalize")?;
-                        // Return the rejected built-in transaction.
+                        let finalize = DeserializeExt::take_from_value::<D>(&mut object, "finalize")?;
                         Self::rejected_builtin(index, transaction, finalize).map_err(de::Error::custom)
                     }
                     (Some("accepted"), Some("signed_execution")) => {
-                        // Parse the finalize operations.
-                        let finalize: Vec<_> = DeserializeExt::take_from_value::<D>(&mut object, "finalize")?;
-                        // Return the accepted signed execution.
+                        let finalize = DeserializeExt::take_from_value::<D>(&mut object, "finalize")?;
                         Self::accepted_signed_execution(index, transaction, finalize).map_err(de::Error::custom)
                     }
                     (Some("rejected"), Some("signed_execution")) => {
-                        // Parse the finalize operations.
-                        let finalize: Vec<_> = DeserializeExt::take_from_value::<D>(&mut object, "finalize")?;
-                        // Return the rejected signed execution.
+                        let finalize = DeserializeExt::take_from_value::<D>(&mut object, "finalize")?;
                         Self::rejected_signed_execution(index, transaction, finalize).map_err(de::Error::custom)
                     }
                     _ => Err(de::Error::custom("Invalid confirmed transaction type")),
                 }
             }
-            false => {
-                FromBytesDeserializer::<Self>::deserialize_with_size_encoding(deserializer, "confirmed transaction")
-            }
+            false => FromBytesDeserializer::<FramedConfirmedTransaction<N>>::deserialize_with_size_encoding(
+                deserializer,
+                "confirmed transaction",
+            )
+            .map(|frame| frame.0),
         }
     }
 }

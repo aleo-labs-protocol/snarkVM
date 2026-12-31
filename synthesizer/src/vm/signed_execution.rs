@@ -101,6 +101,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             Self::is_signed_function_active_at(function, height),
             "Signed executions are inactive at height {height}"
         );
+        Self::ensure_signed_identities_are_active(body.contains_identity(), height)?;
         // The restrictions list applies to the call as it applies to the transitions of an execution: at the
         // height of the tip that the block at `height` extends.
         let (program_id, function_name) = (&call.program_id, &call.function_name);
@@ -112,7 +113,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         // The body of the function accepts the call. No proof shows it, so the VM evaluates the body.
         self.evaluate_signed_call(body)?;
         let consensus_version = N::CONSENSUS_VERSION(height)?;
-        let minimum_base_fee = body.minimum_base_fee_at(consensus_version)?;
+        let minimum_base_fee = signed.minimum_base_fee_at(consensus_version)?;
         let compute_spend = signed_execution_compute_spend_in_microcredits(function, consensus_version);
         self.check_intent_at(transaction, &body.header, minimum_base_fee, compute_spend, height)?;
         // `SignedExecution::verify` checks the network, the nonzero expiry height, the fee sum and the signature.
@@ -168,7 +169,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             self.finalize_store().get_value_confirmed(
                 ProgramID::credits(),
                 Identifier::from_str("account")?,
-                &Plaintext::from(Literal::Address(console::account::Identity::Old(header.signer))),
+                &Plaintext::from(header.signer),
             )?
         else {
             bail!("Signed transaction signer '{}' has no public balance", header.signer)
@@ -195,13 +196,17 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// `Stack::evaluate_function_without_request` refuses.
     pub(super) fn evaluate_signed_call(&self, body: &SignedExecutionBody<N>) -> Result<Vec<Value<N>>> {
         let call = &body.call;
-        call.function()?;
+        if call.function()? != SignedFunction::TransferPublic {
+            body.header.signer.legacy()?;
+            ensure!(!call.inputs.iter().any(Plaintext::contains_identity), "Staking requires legacy addresses");
+        }
 
         macro_rules! logic {
             ($process:expr, $network:path, $aleo:path) => {{
                 let program_id = cast_ref!((call.program_id) as ProgramID<$network>);
                 let function_name = cast_ref!((call.function_name) as Identifier<$network>);
-                let signer = cast_ref!((body.header.signer) as Address<$network>);
+                let signer = Plaintext::from(body.header.signer);
+                let signer = cast_ref!(signer as Plaintext<$network>);
                 let inputs = cast_ref!((call.inputs) as Vec<Plaintext<$network>>);
 
                 let stack = $process.get_stack(program_id)?;
@@ -212,13 +217,20 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     call.edition
                 );
                 let future = stack
-                    .evaluate_function_without_request::<$aleo>(function_name, *signer, inputs)
+                    .evaluate_function_without_request::<$aleo>(function_name, signer.clone(), inputs)
                     .map_err(|error| anyhow!("Signed execution of '{program_id}/{function_name}' failed - {error}"))?;
                 let future = cast_ref!(future as Future<N>);
                 Ok(future.arguments().iter().map(Value::from).collect())
             }};
         }
         process!(self, logic)
+    }
+
+    /// Ensures that a signed transaction in the block at `height` carries no short identity before short identities
+    /// are active. `contains_identity` is `true` if its signer, an input of its call or a voter is a short identity.
+    pub(super) fn ensure_signed_identities_are_active(contains_identity: bool, height: u32) -> Result<()> {
+        ensure!(!contains_identity || N::identities_active(height), "Short identities are inactive at height {height}");
+        Ok(())
     }
 
     /// Returns the total fee of a signed transaction with the given header, after checking its base
@@ -257,7 +269,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         signed: &SignedExecution<N>,
         consensus_version: ConsensusVersion,
     ) -> Result<Option<u64>> {
-        self.intent_balance_after_fee(&signed.body.header, signed.body.minimum_base_fee_at(consensus_version)?)
+        self.intent_balance_after_fee(&signed.body.header, signed.minimum_base_fee_at(consensus_version)?)
     }
 
     /// Returns the speculative public balance of the signer of `header` after the fee of its signed
@@ -268,7 +280,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         header: &IntentHeader<N>,
         minimum_base_fee: u64,
     ) -> Result<Option<u64>> {
-        let signer_key = Plaintext::from(Literal::Address(console::account::Identity::Old(header.signer)));
+        let signer_key = Plaintext::from(header.signer);
         let signer_balance = self.intent_balance(&signer_key)?;
         Ok(signer_balance.checked_sub(Self::intent_fee(header, minimum_base_fee)?))
     }
@@ -294,11 +306,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             Self::is_signed_function_active_at(function, height),
             "Signed executions are inactive at height {height}"
         );
+        Self::ensure_signed_identities_are_active(body.contains_identity(), height)?;
         // Evaluate the body of the function before the fee debit: a call that its body refuses pays no fee.
         let arguments = self.evaluate_signed_call(body)?;
 
         let description = format!("signed execution of '{program_id}/{function_name}'");
-        let minimum_base_fee = body.minimum_base_fee_at(N::CONSENSUS_VERSION(height)?)?;
+        let minimum_base_fee = signed.minimum_base_fee_at(N::CONSENSUS_VERSION(height)?)?;
         self.finalize_intent(&body.header, minimum_base_fee, &description, balance_after_fee, || {
             self.finalize_signed_call(process, state, body, function, arguments)
         })
@@ -334,7 +347,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             },
         };
         let account = Identifier::from_str("account")?;
-        let signer_key = Plaintext::from(Literal::Address(console::account::Identity::Old(header.signer)));
+        let signer_key = Plaintext::from(header.signer);
 
         let store = self.finalize_store();
         ensure!(store.is_atomic_in_progress(), "The finalization of the {description} requires an atomic block scope");
@@ -386,7 +399,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             && let Err(error) = self.ensure_committee_size_after_bonds(
                 state,
                 self.finalize_store(),
-                HashSet::from([body.header.signer]),
+                HashSet::from([body.header.signer.legacy()?]),
             )
         {
             trace!("Failed to finalize the signed execution of '{program_id}/{function_name}' - {error}");

@@ -23,7 +23,6 @@ use super::{
 use console::{
     account::{IntentDomain, PrivateKey},
     program::{Identifier, Plaintext, ProgramID},
-    types::Address,
 };
 
 /// The consensus version from which a block may contain signed executions.
@@ -171,7 +170,7 @@ impl<N: Network> SignedExecutionBody<N> {
         expires_at: u32,
         priority_fee: u64,
         salt: [u8; 32],
-        signer: Address<N>,
+        signer: impl Into<Identity<N>>,
         call: SignedCall<N>,
     ) -> Result<Self> {
         let header = IntentHeader::new(genesis, state_root, expires_at, priority_fee, salt, signer);
@@ -180,17 +179,31 @@ impl<N: Network> SignedExecutionBody<N> {
         Ok(body)
     }
 
-    /// Returns the minimum base fee at the latest consensus version (see `minimum_base_fee_at`).
+    /// Returns the minimum base fee for the complete transaction (see `intent_minimum_base_fee`), with
+    /// the compute charge of the function at the latest consensus version (see
+    /// [`SignedFunction::compute_charge_at`]). A call that a signed execution may not make has no minimum
+    /// base fee.
     pub fn minimum_base_fee(&self) -> Result<u64> {
-        self.minimum_base_fee_at(ConsensusVersion::latest())
+        let scheme = match self.header.signer {
+            Identity::Old(_) => BuiltinScheme::Legacy,
+            Identity::New(_) => BuiltinScheme::MlDsa65,
+        };
+        self.minimum_base_fee_at(scheme, ConsensusVersion::latest())
     }
 
-    /// Returns the minimum base fee for the complete transaction (see `intent_minimum_base_fee`) in a block at
-    /// `consensus_version`, with the compute charge of the function (see [`SignedFunction::compute_charge_at`]).
-    /// A call that a signed execution may not make has no minimum base fee.
-    pub fn minimum_base_fee_at(&self, consensus_version: ConsensusVersion) -> Result<u64> {
+    /// Returns the minimum base fee in a block at `consensus_version`, for an authorization of `scheme`.
+    pub fn minimum_base_fee_at(&self, scheme: BuiltinScheme, consensus_version: ConsensusVersion) -> Result<u64> {
+        ensure!(
+            matches!(self.header.signer, Identity::Old(_)) == (scheme == BuiltinScheme::Legacy),
+            "Signer and signature scheme disagree"
+        );
         let compute_charge = self.call.function()?.compute_charge_at(consensus_version);
-        intent_minimum_base_fee::<N>(self.to_bytes_le()?.len(), compute_charge)
+        intent_minimum_base_fee::<N>(self.to_bytes_le()?.len(), compute_charge, scheme)
+    }
+
+    /// Returns `true` if the signer or an input of the call is a short identity.
+    pub fn contains_identity(&self) -> bool {
+        matches!(self.header.signer, Identity::New(_)) || self.call.inputs.iter().any(Plaintext::contains_identity)
     }
 
     /// Returns the checked sum of the base and priority fees in microcredits.
@@ -221,10 +234,20 @@ impl<N: Network> SignedExecutionBody<N> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedExecution<N: Network> {
     pub body: SignedExecutionBody<N>,
-    authorization: IntentAuthorization<N>,
+    pub(super) authorization: IntentAuthorization<N>,
 }
 
 impl<N: Network> SignedExecution<N> {
+    /// Returns the minimum base fee at the latest consensus version.
+    pub fn minimum_base_fee(&self) -> Result<u64> {
+        self.minimum_base_fee_at(ConsensusVersion::latest())
+    }
+
+    /// Returns the minimum base fee in a block at `consensus_version`.
+    pub fn minimum_base_fee_at(&self, consensus_version: ConsensusVersion) -> Result<u64> {
+        self.body.minimum_base_fee_at(self.authorization.scheme(), consensus_version)
+    }
+
     /// Signs a signed execution with the Aleo account key of the body's signer, under
     /// `IntentDomain::Execution` (see `IntentAuthorization::sign_legacy`).
     pub fn sign_legacy<R: Rng + CryptoRng>(

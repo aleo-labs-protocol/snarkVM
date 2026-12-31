@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{intent::serialize::check_fields, *};
+use super::*;
 
 impl<N: Network> Serialize for Transaction<N> {
     /// Serializes the transaction to a JSON-string or buffer.
@@ -73,7 +73,12 @@ impl<'de, N: Network> Deserialize<'de> for Transaction<N> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         if deserializer.is_human_readable() {
             // Deserialize the transaction into a JSON value.
-            let mut transaction = serde_json::Value::deserialize(deserializer)?;
+            let TransactionJson { value: mut transaction, duplicate } = TransactionJson::deserialize(deserializer)?;
+            if (transaction["type"] == "builtin" || transaction["type"] == "signed_execution")
+                && let Some(duplicate) = duplicate
+            {
+                return Err(de::Error::custom(format!("Duplicate signed intent field '{duplicate}'")));
+            }
             // Retrieve the transaction ID.
             let id: N::TransactionID = DeserializeExt::take_from_value::<D>(&mut transaction, "id")
                 .map_err(|err| de::Error::custom(format!("Failed to parse transaction ID: {err}")))?;

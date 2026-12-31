@@ -90,8 +90,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             "Built-in '{}' transactions are inactive at height {height}",
             body.function_name()
         );
+        Self::ensure_signed_identities_are_active(body.contains_identity(), height)?;
         let compute_spend = builtin_compute_spend_in_microcredits(&body.action);
-        self.check_intent_at(transaction, &body.header, body.minimum_base_fee()?, compute_spend, height)?;
+        self.check_intent_at(transaction, &body.header, signed.minimum_base_fee()?, compute_spend, height)?;
         // `SignedBuiltin::verify` checks the network, the nonzero expiry height, the fee sum, the action and the
         // signature.
         signed.verify()
@@ -110,7 +111,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     /// Returns the speculative public balance of the signer after the fee of the signed built-in
     /// transaction, or `None` if the balance cannot pay the fee.
     pub(super) fn builtin_balance_after_fee(&self, signed: &SignedBuiltin<N>) -> Result<Option<u64>> {
-        self.intent_balance_after_fee(&signed.body.header, signed.body.minimum_base_fee()?)
+        self.intent_balance_after_fee(&signed.body.header, signed.minimum_base_fee()?)
     }
 
     /// Debits the fee from the signer, then applies the action, as `finalize_intent` describes.
@@ -135,11 +136,12 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             "Built-in '{}' transactions are inactive at height {height}",
             body.function_name()
         );
+        Self::ensure_signed_identities_are_active(body.contains_identity(), height)?;
         let description = format!("built-in '{}'", body.function_name());
-        self.finalize_intent(&body.header, body.minimum_base_fee()?, &description, balance_after_fee, || {
-            match &body.action {
-                BuiltinAction::ProtocolVote(vote) => self.finalize_builtin_protocol_vote(vote, state, committee),
-            }
+        self.finalize_intent(&body.header, signed.minimum_base_fee()?, &description, balance_after_fee, || match &body
+            .action
+        {
+            BuiltinAction::ProtocolVote(vote) => self.finalize_builtin_protocol_vote(vote, state, committee),
         })
     }
 }
@@ -243,13 +245,15 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             Some(committee) => committee,
             None => committee.insert(self.committed_committee()?),
         };
+        let Some(signers) = signers.into_iter().map(|id| id.legacy().ok()).collect::<Option<HashSet<_>>>() else {
+            return Ok(None);
+        };
         if !signers.iter().all(|address| committee.is_committee_member(*address))
             || !committee.is_quorum_threshold_reached(&signers)
         {
             return Ok(None);
         }
-        let fields = vote.vote.to_fields::<N>()?;
-        if !cfg_iter!(vote.entries).all(|(address, signature)| signature.verify(address, &fields)) {
+        if !vote.verify_signatures()? {
             return Ok(None);
         }
         Ok(Some(writes))

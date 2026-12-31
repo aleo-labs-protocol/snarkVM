@@ -29,7 +29,6 @@ impl<N: Network> IntentHeader<N> {
         self.expires_at.write_le(&mut writer)?;
         self.base_fee.write_le(&mut writer)?;
         self.priority_fee.write_le(&mut writer)?;
-        LEGACY_SIGNER_KIND.write_le(&mut writer)?;
         self.signer.write_le(writer)
     }
 
@@ -47,34 +46,89 @@ impl<N: Network> IntentHeader<N> {
         let expires_at = u32::read_le(&mut reader)?;
         let base_fee = u64::read_le(&mut reader)?;
         let priority_fee = u64::read_le(&mut reader)?;
-        if u8::read_le(&mut reader)? != LEGACY_SIGNER_KIND {
-            return Err(error("Invalid signed transaction signer kind"));
-        }
-        let signer = Address::read_le(reader)?;
+        let signer = Identity::read_le(reader)?;
         Ok((Self { network, genesis, state_root, expires_at, base_fee, priority_fee, salt, signer }, payload))
     }
 }
 
 impl<N: Network> IntentAuthorization<N> {
-    /// Reads the authorization that follows the body of `signer`.
-    pub(in crate::transaction) fn read_le<R: Read>(signer: &Address<N>, mut reader: R) -> IoResult<Self> {
-        if u8::read_le(&mut reader)? != LEGACY_SIGNER_KIND {
-            return Err(error("Invalid signed transaction authorization tag"));
+    pub(in crate::transaction) fn read_le<R: Read>(signer: &Identity<N>, mut reader: R) -> IoResult<Self> {
+        if Identity::read_le(&mut reader)? != *signer {
+            return Err(error("Authorization address does not match the signer"));
         }
-        if Address::read_le(&mut reader)? != *signer {
-            return Err(error("Legacy authorization address does not match the signer"));
-        }
-        Ok(Self::Legacy(Signature::read_le(reader)?))
+        Ok(Self(Self::read_signature(signer, reader)?))
     }
 
-    /// Writes the authorization that follows the body of `signer`.
-    pub(in crate::transaction) fn write_le<W: Write>(&self, signer: &Address<N>, mut writer: W) -> IoResult<()> {
-        match self {
-            Self::Legacy(signature) => {
-                LEGACY_SIGNER_KIND.write_le(&mut writer)?;
+    pub(in crate::transaction) fn write_le<W: Write>(&self, signer: &Identity<N>, writer: W) -> IoResult<()> {
+        Self::write_entry(signer, &self.0, writer)
+    }
+
+    /// A payer or voter has one kind byte. The signature follows its identity without another tag.
+    pub(in crate::transaction) fn read_signature<R: Read>(
+        signer: &Identity<N>,
+        reader: R,
+    ) -> IoResult<AccountSignature<N>> {
+        match signer {
+            Identity::Old(_) => Signature::read_le(reader).map(AccountSignature::Old),
+            Identity::New(_) => IdentitySignature::read_le(reader).map(AccountSignature::New),
+        }
+    }
+
+    pub(in crate::transaction) fn write_entry<W: Write>(
+        signer: &Identity<N>,
+        signature: &AccountSignature<N>,
+        mut writer: W,
+    ) -> IoResult<()> {
+        match (signer, signature) {
+            (Identity::Old(_), AccountSignature::Old(signature)) => {
                 signer.write_le(&mut writer)?;
                 signature.write_le(writer)
             }
+            (Identity::New(_), AccountSignature::New(signature)) => {
+                signer.write_le(&mut writer)?;
+                signature.write_le(writer)
+            }
+            _ => Err(error("Signature kind does not match the signer")),
         }
+    }
+}
+
+impl<N: Network> ToBytes for IntentAction<N> {
+    fn write_le<W: Write>(&self, writer: W) -> IoResult<()> {
+        match self {
+            Self::Call(call) => call.write_le(writer),
+            Self::ProtocolVote(vote) => vote.write_action(writer),
+        }
+    }
+}
+
+impl<N: Network> ToBytes for IntentBody<N> {
+    fn write_le<W: Write>(&self, writer: W) -> IoResult<()> {
+        self.header().write_body(&self.action, writer)
+    }
+}
+
+impl<N: Network> IntentBody<N> {
+    pub fn from_body_bytes(domain: IntentDomain, bytes: &[u8]) -> Result<Self> {
+        let (header, action) = match domain {
+            IntentDomain::Execution => {
+                let body = SignedExecutionBody::from_bytes_le(bytes)?;
+                (body.header, IntentAction::Call(body.call))
+            }
+            IntentDomain::Builtin => {
+                let body = BuiltinBody::from_bytes_le(bytes)?;
+                let BuiltinAction::ProtocolVote(vote) = body.action;
+                (body.header, IntentAction::ProtocolVote(vote))
+            }
+        };
+        let IntentHeader { network, genesis, state_root, expires_at, base_fee, priority_fee, salt, signer } = header;
+        Ok(Self { network, genesis, state_root, expires_at, base_fee, priority_fee, salt, signer, action })
+    }
+}
+
+impl<N: Network> ToBytes for SignedIntent<N> {
+    fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
+        self.body.write_le(&mut writer)?;
+        self.authorization.write_le(&self.body.signer, writer)
     }
 }

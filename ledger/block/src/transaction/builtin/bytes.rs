@@ -17,11 +17,17 @@ use super::*;
 
 impl<N: Network> ToBytes for BuiltinAction<N> {
     /// Writes the tag of the action, then its arguments.
-    fn write_le<W: Write>(&self, mut writer: W) -> IoResult<()> {
-        self.tag().write_le(&mut writer)?;
+    fn write_le<W: Write>(&self, writer: W) -> IoResult<()> {
         match self {
-            Self::ProtocolVote(vote) => vote.write_arguments(writer),
+            Self::ProtocolVote(vote) => vote.write_action(writer),
         }
+    }
+}
+
+impl<N: Network> ProtocolVote<N> {
+    pub(in crate::transaction) fn write_action<W: Write>(&self, mut writer: W) -> IoResult<()> {
+        PROTOCOL_VOTE_TAG.write_le(&mut writer)?;
+        self.write_arguments(writer)
     }
 }
 

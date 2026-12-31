@@ -2858,10 +2858,10 @@ mod tests {
             ConfirmedTransaction::accepted_signed_execution(
                 0,
                 sample_signed_execution_transaction(rng),
-                operations(2, rng),
+                operations(3, rng),
             ),
             ConfirmedTransaction::accepted_execute(1, execution, vec![]),
-            ConfirmedTransaction::accepted_builtin(2, sample_builtin_transaction(rng), operations(2, rng)),
+            ConfirmedTransaction::accepted_builtin(2, sample_builtin_transaction(rng), operations(3, rng)),
             ConfirmedTransaction::rejected_signed_execution(
                 3,
                 sample_signed_execution_transaction(rng),

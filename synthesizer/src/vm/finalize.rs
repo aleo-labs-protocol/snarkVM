@@ -471,7 +471,7 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let timer = timing_span!("VM::finalize").entered();
 
         // Performs a **real-run** of finalize over the list of ratifications, solutions, and transactions.
-        let ratified_finalize_operations = self.atomic_finalize(state, ratifications, solutions, transactions)?;
+        let ratified_finalize_operations = self.atomic_finalize(state, ratifications, solutions, transactions, None)?;
 
         timing_event!("Finished real-run of finalize");
         drop(timer);
@@ -1076,12 +1076,13 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
     ///
     /// Returns the finalize operations from pre-ratify and post-ratify.
     #[inline]
-    fn atomic_finalize(
+    pub(super) fn atomic_finalize(
         &self,
         state: FinalizeGlobalState,
         ratifications: &Ratifications<N>,
         solutions: &Solutions<N>,
         transactions: &Transactions<N>,
+        expected_finalize_root: Option<Field<N>>,
     ) -> Result<Vec<FinalizeOperation<N>>> {
         // The tests may run this method ad-hoc, outside of the context of add_next_block.
         #[cfg(not(test))]
@@ -1191,6 +1192,9 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                             // Note: This will abort the entire atomic batch.
                             _ => return Err("Expected execute transaction".to_string()),
                         };
+                        if N::identities_active(state.block_height()) {
+                            self.prepare_for_execution(state, store, execution).map_err(|error| error.to_string())?;
+                        }
                         // The finalize operation here involves calling 'update_key_value',
                         // and update the respective leaves of the finalize tree.
                         match process.finalize_execution(state, store, execution, fee.as_ref()) {
@@ -1399,6 +1403,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                 Err(e) => return Err(format!("Failed to post-ratify - {e}")),
             }
 
+            if let Some(expected) = expected_finalize_root {
+                let actual =
+                    transactions.to_finalize_root(ratified_finalize_operations.clone()).map_err(|e| e.to_string())?;
+                if actual != expected {
+                    return Err("Mismatch in the credits block finalize root for short identities".to_string());
+                }
+            }
+
             /* Start the commit process. */
 
             // Program history and finalize state share this atomic batch. An error aborts both.
@@ -1471,8 +1483,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
                     signed.body.function_name()
                 ));
             }
-            // Abort a built-in transaction whose body fails the checks that need no ledger state.
-            if let Err(error) = signed.body.validate() {
+            // Abort a built-in transaction whose body fails the checks that need no ledger state, or that carries a
+            // short identity before short identities are active.
+            let height = self.block_store().current_block_height().saturating_add(1);
+            if let Err(error) = signed
+                .body
+                .validate()
+                .and_then(|()| Self::ensure_signed_identities_are_active(signed.body.contains_identity(), height))
+            {
                 return ShouldAbortResult::Abort(format!("Invalid built-in transaction - {error}"));
             }
             // Abort a built-in transaction whose ID is already in this block or in the ledger. It adds no compute
@@ -1505,8 +1523,14 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
             }
             // Abort a signed execution whose body fails the checks that need no ledger state, whose call is
             // not for the edition of the program, or whose function refuses the call: the inputs do not match
-            // the inputs of the function, or an instruction in the body of the function fails.
-            if let Err(error) = body.validate().and_then(|()| self.evaluate_signed_call(body)) {
+            // the inputs of the function, or an instruction in the body of the function fails. Abort one that carries
+            // a short identity before short identities are active too.
+            let height = self.block_store().current_block_height().saturating_add(1);
+            if let Err(error) = body
+                .validate()
+                .and_then(|()| Self::ensure_signed_identities_are_active(body.contains_identity(), height))
+                .and_then(|()| self.evaluate_signed_call(body))
+            {
                 return ShouldAbortResult::Abort(format!("Invalid signed execution - {error}"));
             }
             // Abort a signed execution whose ID is already in this block or in the ledger. It adds no compute

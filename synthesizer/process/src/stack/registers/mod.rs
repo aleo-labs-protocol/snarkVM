@@ -38,6 +38,8 @@ pub struct Registers<N: Network, A: circuit::Aleo<Network = N>> {
     console_registers: IndexMap<u64, Value<N>>,
     /// The mapping of assigned circuit registers to their values.
     circuit_registers: IndexMap<u64, circuit::Value<A>>,
+    /// The root caller and signer when a public call has no transition request.
+    pub(super) public_signer: Option<Plaintext<N>>,
     /// The transition signer.
     signer: Option<Address<N>>,
     /// The transition signer, as a circuit.
@@ -88,6 +90,7 @@ impl<N: Network, A: circuit::Aleo<Network = N>> Registers<N, A> {
             register_types,
             console_registers: IndexMap::new(),
             circuit_registers: IndexMap::new(),
+            public_signer: None,
             signer: None,
             signer_circuit: None,
             root_tvk: None,
