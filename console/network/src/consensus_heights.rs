@@ -113,6 +113,8 @@ pub enum ConsensusVersion {
     ///      switch: while `aleo_protocol_controls.aleo/freeze[1u8]` is in force, no Varuna proof is accepted,
     ///      executions paying a signed fee are rejected with the fee charged, and other executions are aborted.
     V25 = 25,
+    /// V26: Activates links between nodes, over which blocks are served (snarkOS message version 37).
+    V26 = 26,
 }
 
 impl ToBytes for ConsensusVersion {
@@ -150,6 +152,7 @@ impl FromBytes for ConsensusVersion {
             23 => Ok(Self::V23),
             24 => Ok(Self::V24),
             25 => Ok(Self::V25),
+            26 => Ok(Self::V26),
             _ => Err(io_error("Invalid consensus version")),
         }
     }
@@ -202,6 +205,7 @@ pub const MAINNET_V0_CONSENSUS_VERSION_HEIGHTS: [(ConsensusVersion, u32); NUM_CO
     // Target: December 16, 2026 at ~00:00 UTC (December 15 at 4 PM PST)
     (ConsensusVersion::V24, 24_951_000),
     (ConsensusVersion::V25, u32::MAX),
+    (ConsensusVersion::V26, u32::MAX),
 ];
 
 /// The consensus version heights for `TestnetV0`.
@@ -234,6 +238,7 @@ pub const TESTNET_V0_CONSENSUS_VERSION_HEIGHTS: [(ConsensusVersion, u32); NUM_CO
     // Estimated activation: December 9, 2026 at ~05:08 UTC (December 8 at 9:08 PM PST)
     (ConsensusVersion::V24, 22_366_000),
     (ConsensusVersion::V25, u32::MAX),
+    (ConsensusVersion::V26, u32::MAX),
 ];
 
 /// The consensus version heights when the `dev-network` feature is enabled.
@@ -266,6 +271,7 @@ pub const TEST_CONSENSUS_VERSION_HEIGHTS: [(ConsensusVersion, u32); NUM_CONSENSU
     (ConsensusVersion::V23, 26),
     (ConsensusVersion::V24, 27),
     (ConsensusVersion::V25, 28),
+    (ConsensusVersion::V26, 29),
 ];
 
 /// Asserts that the given consensus version heights are well-formed.
@@ -757,6 +763,7 @@ mod tests {
         assert_eq!(varuna_version_from_consensus(ConsensusVersion::V23), VarunaVersion::V3);
         assert_eq!(varuna_version_from_consensus(ConsensusVersion::V24), VarunaVersion::V3);
         assert_eq!(varuna_version_from_consensus(ConsensusVersion::V25), VarunaVersion::V3);
+        assert_eq!(varuna_version_from_consensus(ConsensusVersion::V26), VarunaVersion::V3);
     }
 
     /// Ensure that every published consensus height table is well-formed.
