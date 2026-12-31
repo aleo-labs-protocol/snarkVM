@@ -418,8 +418,11 @@ impl<N: Network, C: ConsensusStorage<N>> VM<N, C> {
         let bonded_balances = committee
             .members()
             .iter()
-            .map(|(address, (amount, _, _))| (*address, (*address, *address, *amount)))
-            .collect();
+            .map(|(address, (amount, _, _))| {
+                let address = address.legacy()?;
+                Ok((address, (address, address, *amount)))
+            })
+            .collect::<Result<_>>()?;
 
         // Return the genesis block.
         self.genesis_quorum(private_key, committee, public_balances, bonded_balances, rng)
@@ -692,6 +695,11 @@ pub(crate) mod test_helpers {
     pub(crate) type LedgerType = snarkvm_ledger_store::helpers::memory::ConsensusMemory<CurrentNetwork>;
     #[cfg(feature = "rocks")]
     pub(crate) type LedgerType = snarkvm_ledger_store::helpers::rocksdb::ConsensusDB<CurrentNetwork>;
+
+    /// Returns the first height at which short identities are active.
+    pub(crate) fn identities_activation_height() -> u32 {
+        (0..=u32::MAX).find(|height| CurrentNetwork::identities_active(*height)).unwrap()
+    }
 
     /// Samples a new finalize state.
     pub(crate) fn sample_finalize_state(block_height: u32) -> FinalizeGlobalState {
