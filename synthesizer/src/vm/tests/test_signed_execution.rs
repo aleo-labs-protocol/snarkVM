@@ -24,13 +24,21 @@ use super::{
 use crate::vm::SIGNED_EXECUTION_CONSENSUS_VERSION;
 
 use console::account::{IntentDomain, Signature};
-use snarkvm_ledger_block::{IntentHeader, SignedCall, SignedExecution, SignedExecutionBody, Transactions};
+use snarkvm_ledger_block::{
+    IntentHeader,
+    SignedCall,
+    SignedExecution,
+    SignedExecutionBody,
+    SignedFunction,
+    Transactions,
+};
 use snarkvm_ledger_test_helpers::sample_credits_call;
 
 /// The priority fee of every signed execution in these tests.
 pub(super) const PRIORITY_FEE: u64 = 5;
 
-/// The compute spend of a `transfer_public` signed execution at the signed execution version.
+/// The compute charge of a `transfer_public` signed execution at the latest consensus version, which
+/// `SignedExecutionBody::new` pays.
 pub(super) const TRANSFER_PUBLIC_SPEND: u64 = 1_596;
 
 /// Returns the first block height of the signed execution version.
@@ -108,7 +116,7 @@ impl CreditsCall {
 
     /// Returns the compute spend of a signed execution of the function.
     pub(super) fn compute_spend(&self) -> u64 {
-        signed_execution_compute_spend_in_microcredits(self.to_call().function().unwrap())
+        signed_execution_compute_spend_in_microcredits(self.to_call().function().unwrap(), ConsensusVersion::latest())
     }
 }
 
@@ -651,7 +659,8 @@ fn test_signed_execution_duplicate_variants_add_no_spend() {
 
     // A variant of a signed execution in the ledger is aborted, and adds no spend either.
     let late = transfer(&env, 3, recipient, 1, 2, rng);
-    let (_, confirmed, aborted) = speculate_with_spend_limit(&env, &[variants[1].clone(), late.clone()], spend);
+    let (_, confirmed, aborted) =
+        speculate_with_spend_limit(&env, &[variants[1].clone(), late.clone()], transfer_spend(&env));
     let confirmed_ids: Vec<_> = confirmed.iter().map(|tx| tx.to_unconfirmed_transaction_id().unwrap()).collect();
     assert_eq!(confirmed_ids, vec![late.id()]);
     assert_eq!(aborted, vec![(variants[1].clone(), "Duplicate signed execution ID".to_string())]);
@@ -834,7 +843,6 @@ fn test_signed_execution_unpayable_fees_add_no_spend() {
     let payer_key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
     let payer = Address::try_from(&payer_key).unwrap();
     let recipient = fresh_address(rng);
-    let spend = transfer_spend(&env);
     let fee = total_fee(&sign(body(&env, payer, recipient, 1, 10, 0), &payer_key, rng));
     // The payer can pay one fee and transfer one microcredit.
     let funding = transfer(&env, 0, payer, fee + 1, 1, rng);
@@ -849,7 +857,7 @@ fn test_signed_execution_unpayable_fees_add_no_spend() {
     }
     let honest: Vec<_> = (1..4).map(|signer| transfer(&env, signer, recipient, 1, 6, rng)).collect();
     let candidates = [signed_executions.clone(), honest.clone()].concat();
-    let limit = 4 * spend;
+    let limit = 4 * transfer_spend(&env);
 
     // Under a limit of the honest transfers and one signed execution, the first signed execution pays its fee.
     // The others cannot pay theirs: they are aborted before their spend is counted, and the honest transfers are
@@ -1252,7 +1260,8 @@ fn test_signed_execution_with_wrong_inputs_refused() {
 
 /// Returns the compute spend of a `transfer_public` signed execution.
 fn transfer_spend(env: &Env) -> u64 {
-    CreditsCall::TransferPublic { recipient: env.address(0), amount: 1 }.compute_spend()
+    let version = CurrentNetwork::CONSENSUS_VERSION(env.height() + 1).unwrap();
+    signed_execution_compute_spend_in_microcredits(SignedFunction::TransferPublic, version)
 }
 
 /// Returns the finalize state of the env's next block with the given block spend limit.
@@ -1328,10 +1337,10 @@ fn test_signed_execution_compute_spend_matches_execution() {
         transaction_compute_spend_in_microcredits(process, &signed_execution, consensus_version).unwrap();
     assert_eq!(signed_execution_spend, execution_spend);
     assert_eq!(signed_execution_spend, transfer_spend(&env));
-    assert_eq!(signed_execution_spend, TRANSFER_PUBLIC_SPEND);
 
-    // The base fee of the signed execution charges its compute spend, as the base fee of the execution does.
-    assert_eq!(total_fee(&signed_execution), 1_000 + 425 + signed_execution_spend + PRIORITY_FEE);
+    // The base fee of the signed execution covers its compute spend, as the base fee of the execution does.
+    assert_eq!(total_fee(&signed_execution), 1_000 + 425 + TRANSFER_PUBLIC_SPEND + PRIORITY_FEE);
+    assert!(TRANSFER_PUBLIC_SPEND >= signed_execution_spend);
 }
 
 #[test]
@@ -1341,7 +1350,6 @@ fn test_signed_execution_base_fee_without_the_compute_charge_refused() {
     let env = env_before_activation(rng);
     let signer = env.address(3);
     let recipient = fresh_address(rng);
-    let spend = transfer_spend(&env);
 
     // A base fee of the operation cost and the storage charge alone is refused at inclusion, and the block aborts it.
     let mut storage_only = body(&env, signer, recipient, 1, 10, 1);
@@ -1351,9 +1359,9 @@ fn test_signed_execution_base_fee_without_the_compute_charge_refused() {
     let error = env.vm.check_transaction(&storage_only, None, rng).unwrap_err().to_string();
     assert!(error.contains("insufficient base fee"), "{error}");
 
-    // The minimum base fee adds the compute spend, and a signed execution that pays it is accepted.
+    // The quoted base fee adds the compute charge, and a signed execution that pays it is accepted.
     let full = sign(body(&env, signer, recipient, 1, 10, 2), &env.keys[3], rng);
-    assert_eq!(full.signed_execution().unwrap().body.header.base_fee, 1_000 + size + spend);
+    assert_eq!(full.signed_execution().unwrap().body.header.base_fee, 1_000 + size + TRANSFER_PUBLIC_SPEND);
     env.vm.check_transaction(&full, None, rng).unwrap();
     let block = env.add_block(&[storage_only.clone(), full.clone()], rng);
     assert_eq!(outcome(&block, &storage_only), "aborted");
