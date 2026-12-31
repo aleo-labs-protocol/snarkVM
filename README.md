@@ -4,13 +4,13 @@ This development branch prototypes the first release of short identities in [sna
 
 ## Activation and validator migration
 
-The first V25 block accepts short identities, proof-less transfers, staking, protocol votes and validator signatures. Address pricing changes in that block. A signature can authorize a separate `fee_public` once the committed tip is V25. On the default development schedule these heights are 28 and 29 respectively. Proved fees remain valid. Development networks can override that schedule with `CONSENSUS_VERSION_HEIGHTS`. Mainnet and testnet have no V25 date.
+The first V25 block accepts proof-less transfers, staking and protocol votes from legacy accounts. A signature can authorize a separate `fee_public` once the committed tip is V25. The first V26 block accepts short identities and typed validator signatures. Address pricing changes in that block. The default development schedule activates V25 at height 28 and V26 at height 29. Proved fees remain valid. Development networks can override that schedule with `CONSENSUS_VERSION_HEIGHTS`. Mainnet and testnet have no V26 date.
 
 A public transfer or staking transaction is a signed call to `credits.aleo` (variant 4). The body names the program, edition 0, function and up to 16 ordered plaintext inputs. The VM checks the allowlist, restrictions and input types, then evaluates the function with the payer as both signer and caller. A failed body pays nothing. The VM debits the public fee and runs the resulting future through the program’s finalize interpreter. A failed finalize keeps only the fee. Accepted and rejected receipts use tags 6 and 7. The only built-in (variant 3) is `protocol_vote`, with receipt tags 4 and 5.
 
 Legacy payers sign under `aleo/signed_execution/v1` for calls and `aleo/builtin/v1` for votes. Transaction leaves commit to the respective variant and the hash of `aleo/signed_execution/intent/v1` or `aleo/builtin/intent/v1` followed by the body. The VM uses the personalization `Aleo_Sig_PubCall` for new-identity calls, over the 65-byte signer followed by the body. Votes retain `Aleo_Sig_BuiltIn`. Call inputs use standard plaintext encoding, including literal 18 for a short identity. Only the signer, authorization and vote entries use address kind bytes here.
 
-A wallet should quote `transfer_public` with the actual payer scheme and recipient. From V25, finalize prices both kinds of address at 65 bytes. Each transfer costs 1,596 microcredits for finalize and 1,000 for authorization, plus storage. For a signed transaction of `n` bytes, storage costs `max(n, floor(n² / 5000))` microcredits.
+A wallet should quote `transfer_public` with the actual payer scheme and recipient. From V26, finalize prices both kinds of address at 65 bytes. Each transfer costs 1,596 microcredits for finalize and 1,000 for authorization, plus storage. For a signed transaction of `n` bytes, storage costs `max(n, floor(n² / 5000))` microcredits.
 
 | Payer | Recipient | Bytes | Storage | Minimum fee (microcredits) |
 | --- | --- | ---: | ---: | ---: |
@@ -21,11 +21,11 @@ A wallet should quote `transfer_public` with the actual payer scheme and recipie
 | ML-DSA-65 | Legacy | 5,689 | 6,472 | 9,068 |
 | ML-DSA-65 | Short | 5,722 | 6,548 | 9,144 |
 
-The 2,730 and approximately 8,850 microcredit examples in [ARC-54](https://github.com/aleo-labs-protocol/ARCs/tree/master/arc-0054#signed-transactions) use the lower finalize cost. The [wire tests](ledger/block/tests/builtin_transfer.rs) preserve the original ARC-53 fixture and check the V25 minimum separately.
+The 2,730 and approximately 8,850 microcredit examples in [ARC-54](https://github.com/aleo-labs-protocol/ARCs/tree/master/arc-0054#signed-transactions) use the lower finalize cost. The [wire tests](ledger/block/tests/builtin_transfer.rs) preserve the original ARC-53 fixture and check the V26 minimum separately.
 
 The other permitted functions are `bond_validator`, `bond_public`, `unbond_public`, `claim_unbond_public` and `set_validator_state`. Delegators can choose a validator and a withdrawal address of either kind. The program permits delegating before the validator registers. An existing position can be topped up with the same validator and withdrawal destination. The withdrawal authority can unbond, a validator's withdrawal authority can force an exit, and anyone can submit a matured claim. Proceeds always go to the registered withdrawal destination.
 
-The V25 finalize charges in microcredits are 5,943 for `bond_validator`, 5,211 for `bond_public`, 11,245 for `unbond_public`, 1,920 for `claim_unbond_public` and 859 for `set_validator_state`. A 456-byte legacy delegation costs 6,667 microcredits including storage and authorization. A vote costs 24,820 compute units plus 67,490 per legacy signature, 115,000 per ML-DSA-65 signature and 540,000 per P-521 signature. Divide the sum by 25 and round down to get the finalize cost in microcredits.
+The V26 finalize charges in microcredits are 5,943 for `bond_validator`, 5,211 for `bond_public`, 11,245 for `unbond_public`, 1,920 for `claim_unbond_public` and 859 for `set_validator_state`. A 456-byte legacy delegation costs 6,667 microcredits including storage and authorization. A vote costs 24,820 compute units plus 67,490 per legacy signature, 115,000 per ML-DSA-65 signature and 540,000 per P-521 signature. Divide the sum by 25 and round down to get the finalize cost in microcredits.
 
 A new validator key creates a separate staking position. The operator unbonds, waits for maturity, claims, funds the new identity and calls `bond_validator` with the chosen commission. Stagger exits so the current and recent committees can still reach quorum.
 
@@ -99,7 +99,7 @@ A vote can carry up to 64 entries. With 64 legacy entries and a legacy payer it 
 
 Finalize code can store, compare, hash and commit to short identities, including in compound values. Old-pool proof inputs and outputs, callers, signers and record owners remain legacy. Conversions that require a curve point and legacy fixed-width serialization reject short identities. Existing program identifiers are unchanged.
 
-V25 checks new declarations against the largest public encoding, including 520 bits per address and type and length metadata. A struct member must fit in 65,535 bits. For an address array the size is `34 + n × (16 + 26 + 520)` bits. A new member can hold 116 addresses. An upgrade can retain a larger pre-V25 declaration because the VM checks that its layout is unchanged. New declarations that reuse it must pass the V25 check. Existing raw size, nesting and runtime limits still apply.
+V26 checks new declarations against the largest public encoding, including 520 bits per address and type and length metadata. A struct member must fit in 65,535 bits. For an address array the size is `34 + n × (16 + 26 + 520)` bits. A new member can hold 116 addresses. An upgrade can retain a larger pre-V26 declaration because the VM checks that its layout is unchanged. New declarations that reuse it must pass the V26 check. Existing raw size, nesting and runtime limits still apply.
 
 ### Reproducing raw messages off chain
 
