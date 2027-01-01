@@ -2342,13 +2342,16 @@ mod tests {
     use snarkvm_ledger_committee::{MAX_DELEGATORS, MIN_VALIDATOR_STAKE};
     use snarkvm_synthesizer_program::Program;
 
-    use rand::distr::SampleString;
-
     type CurrentNetwork = test_helpers::CurrentNetwork;
     #[cfg(not(feature = "rocks"))]
     type LedgerType = snarkvm_ledger_store::helpers::memory::ConsensusMemory<CurrentNetwork>;
     #[cfg(feature = "rocks")]
     type LedgerType = snarkvm_ledger_store::helpers::rocksdb::ConsensusDB<CurrentNetwork>;
+
+    /// Sample a random valid program name whose identifier cannot contain the reserved `"aleo"` substring.
+    fn sample_program_name<R: Rng + CryptoRng>(rng: &mut R) -> String {
+        format!("a{:08}.aleo", u32::rand(rng) % 100_000_000)
+    }
 
     /// Sample a new program and deploy it to the VM. Returns the program name.
     fn new_program_deployment<R: Rng + CryptoRng>(
@@ -2358,7 +2361,7 @@ mod tests {
         unspent_records: &mut Vec<Record<CurrentNetwork, Ciphertext<CurrentNetwork>>>,
         rng: &mut R,
     ) -> Result<(String, Block<CurrentNetwork>)> {
-        let program_name = format!("a{}.aleo", Alphanumeric.sample_string(rng, 8).to_lowercase());
+        let program_name = sample_program_name(rng);
 
         let program = Program::<CurrentNetwork>::from_str(&format!(
             "
@@ -2414,9 +2417,15 @@ finalize transfer_public:
 
         // Deploy.
         let transaction = vm.deploy(private_key, &program, credits, 10, None, rng)?;
+        let deployment_id = transaction.id();
 
-        // Construct the new block.
+        // Construct the new block and verify that the deployment was accepted.
         let next_block = sample_next_block(vm, private_key, &[transaction], previous_block, unspent_records, rng)?;
+        assert!(next_block.aborted_transaction_ids().is_empty(), "Deployment of '{program_name}' was aborted");
+        assert!(
+            next_block.transactions().get(&deployment_id).is_some_and(ConfirmedTransaction::is_accepted),
+            "Deployment of '{program_name}' was not accepted"
+        );
 
         Ok((program_name, next_block))
     }
@@ -4728,5 +4737,23 @@ finalize compute:
         assert_eq!(value_at(first_height + 1), Some(Value::from_str("20u64").unwrap()));
         assert_eq!(value_at(first_height + 2), Some(Value::from_str("15u64").unwrap()));
         assert_eq!(value_at(first_height + 3), Some(Value::from_str("15u64").unwrap()));
+    }
+
+    #[test]
+    fn test_sample_program_name_never_contains_aleo() {
+        for seed in [0u64, 704, 13_757_151_033_044_921_882] {
+            let mut rng = TestRng::from_seed(seed);
+            for _ in 0..10_000 {
+                let program_name = sample_program_name(&mut rng);
+                let program = Program::<CurrentNetwork>::from_str(&format!(
+                    "program {program_name};
+function noop:
+    input r0 as u64.public;
+"
+                ))
+                .unwrap();
+                program.check_program_naming_structure().unwrap();
+            }
+        }
     }
 }
