@@ -30,6 +30,15 @@ impl IntentDomain {
     /// Every domain. `Signature::sign` refuses a message that starts with the domain field of any of them.
     const ALL: [Self; 2] = [Self::Execution, Self::Builtin];
 
+    /// Execution messages reserve two fields for the domain and byte length. Built-ins
+    /// can contain many voter signatures. The ledger enforces their exact wire size.
+    fn max_body_bytes<N: Network>(self) -> usize {
+        match self {
+            Self::Execution => (N::MAX_DATA_SIZE_IN_FIELDS as usize - 2) * Field::<N>::size_in_data_bits() / 8,
+            Self::Builtin => N::LATEST_MAX_TRANSACTION_SIZE(),
+        }
+    }
+
     /// Returns the name whose ASCII bytes derive the domain field.
     pub const fn name(&self) -> &'static str {
         match self {
@@ -75,7 +84,6 @@ impl<N: Network> Signature<N> {
         rng: &mut R,
     ) -> Result<Self> {
         let message = Self::intent_message(domain, body)?;
-        Self::ensure_message_size(&message)?;
         Self::sign_unchecked(private_key, &message, rng)
     }
 
@@ -86,6 +94,7 @@ impl<N: Network> Signature<N> {
     /// `sign_bits` and `sign_bytes` pack at most `Field::size_in_data_bits()` bits into a field, so
     /// no message they sign starts with a domain field, and `sign` refuses a message that does.
     pub fn intent_message(domain: IntentDomain, body: &[u8]) -> Result<Vec<Field<N>>> {
+        ensure!(body.len() <= domain.max_body_bytes::<N>(), "Signed intent exceeds maximum size");
         let bits = body.to_bits_le();
         let chunks = bits.chunks(Field::<N>::size_in_data_bits());
         let mut message = Vec::with_capacity(2 + chunks.len());
@@ -242,6 +251,25 @@ mod tests {
             // The domain field is at least 2^252, so a field that packs 252 bits is never equal to it.
             assert!(domain_field.to_bits_le()[252]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_builtin_message_bound() -> Result<()> {
+        let mut rng = TestRng::default();
+        let key = PrivateKey::<CurrentNetwork>::new(&mut rng)?;
+        let address = Address::try_from(&key)?;
+        let execution_limit = IntentDomain::Execution.max_body_bytes::<CurrentNetwork>();
+        let body = vec![0; execution_limit + 1];
+        let fields = Signature::<CurrentNetwork>::intent_message(IntentDomain::Builtin, &body)?;
+        let sig = Signature::sign_intent(&key, IntentDomain::Builtin, &body, &mut rng)?;
+        assert!(sig.verify_builtin(&address, &body)?);
+        assert!(!sig.verify(&address, &fields));
+        assert!(Signature::sign_intent(&key, IntentDomain::Execution, &body, &mut rng).is_err());
+        assert!(Signature::<CurrentNetwork>::intent_message(IntentDomain::Execution, &body[..execution_limit]).is_ok());
+        let oversized = vec![0; CurrentNetwork::LATEST_MAX_TRANSACTION_SIZE() + 1];
+        assert!(Signature::<CurrentNetwork>::intent_message(IntentDomain::Builtin, &oversized).is_err());
+        assert!(sig.verify_builtin(&address, &oversized).is_err());
         Ok(())
     }
 

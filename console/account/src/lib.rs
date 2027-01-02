@@ -24,6 +24,19 @@ pub use snarkvm_console_types::{Address, Field, Group, Scalar};
 
 mod address;
 
+mod identity;
+pub use identity::{
+    AccountSignature,
+    Identity,
+    IdentitySignature,
+    IdentitySigningKey,
+    MlDsa65SigningKey,
+    P521SigningKey,
+    ReceiveHash,
+    ShortIdentity,
+    p521_builtin_public_key,
+};
+
 pub mod compute_key;
 pub use compute_key::*;
 
@@ -35,6 +48,9 @@ pub use private_key::*;
 
 pub mod signature;
 pub use signature::*;
+
+mod validator;
+pub use validator::{ValidatorSigningContext, ValidatorSigningKey};
 
 pub mod view_key;
 pub use view_key::*;
