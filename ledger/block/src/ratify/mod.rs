@@ -82,4 +82,44 @@ mod tests {
     fn check_ratify_size() {
         assert_eq!(std::mem::size_of::<Ratify<console::network::MainnetV0>>(), 32);
     }
+
+    /// Checks that the committee of the shipped genesis block of `N` has the pinned ID, and that the ID is the one
+    /// computed from the committee. Under `dev-network`, whose genesis targets reject the block, it checks nothing.
+    fn check_shipped_genesis_committee<N: Network>(expected_id: &str, expected_num_members: usize) {
+        // `dev-network` lowers the consensus heights and the genesis targets together.
+        if N::CONSENSUS_VERSION_HEIGHTS() != &N::_CONSENSUS_VERSION_HEIGHTS {
+            return;
+        }
+        let block = crate::Block::<N>::read_le(N::genesis_bytes()).unwrap();
+
+        // The genesis block holds one ratification, which holds the genesis committee.
+        let ratifications = block.ratifications().iter().collect::<Vec<_>>();
+        let [Ratify::Genesis(committee, _, _)] = ratifications[..] else {
+            panic!("the genesis block must hold one genesis ratification")
+        };
+        assert_eq!(committee.starting_round(), 0);
+        assert_eq!(committee.num_members(), expected_num_members);
+
+        // Check the committee ID.
+        assert_eq!(committee.id().to_string(), expected_id);
+        assert_eq!(committee.id(), committee.to_id().unwrap());
+        let (members, total_stake) = (committee.members(), committee.total_stake());
+        assert_eq!(committee.id(), Committee::compute_committee_id(0, members, total_stake).unwrap());
+    }
+
+    #[test]
+    fn test_mainnet_genesis_committee_id_is_pinned() {
+        check_shipped_genesis_committee::<console::network::MainnetV0>(
+            "467679028616010701921921406826615984928584722269934597477718907592294556067field",
+            16,
+        );
+    }
+
+    #[test]
+    fn test_testnet_genesis_committee_id_is_pinned() {
+        check_shipped_genesis_committee::<console::network::TestnetV0>(
+            "3933649052753313847739264874790471171576184615606116831712269969488063736687field",
+            15,
+        );
+    }
 }

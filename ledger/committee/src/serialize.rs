@@ -113,4 +113,13 @@ mod tests {
             check_bincode(expected);
         }
     }
+
+    #[test]
+    fn test_committee_json_is_pinned() {
+        let expected_string = r#"{"id":"4605387627982638778007332259288311795419752317099590382722403088176722583900field","starting_round":2,"members":{"aleo1zjgm6uwrc692cgml69f7uqfqagvwlph40ptx5j8kvtdms76geqxs2g6suk":[10000000000000,true,0],"aleo1emmkf6u6h5ghpulfv3l3l5sqphj8wh5rzsqsjkn6swas6wevxgfq5063jl":[10000000000001,false,100],"aleo1uw05e74m9k6drj5v4k3awxznnz76d7uy0kej3wfwz2cjd2y4tvpq043jk4":[20000000000000,true,5]},"total_stake":40000000000001}"#;
+        let committee = crate::to_id::tests::pinned_committee();
+        assert_eq!(committee.to_string(), expected_string);
+        assert_eq!(serde_json::to_string(&committee).unwrap(), expected_string);
+        assert_eq!(committee, Committee::from_str(expected_string).unwrap());
+    }
 }

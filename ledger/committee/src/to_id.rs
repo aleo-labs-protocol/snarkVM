@@ -51,3 +51,81 @@ impl<N: Network> Committee<N> {
         N::hash_bhp1024(&preimage.to_bits_le())
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    type CurrentNetwork = console::network::MainnetV0;
+
+    /// A committee member, as `(address, stake, is_open, commission)`.
+    type Member = (&'static str, u64, bool, u8);
+
+    /// The starting round of the pinned committee.
+    const STARTING_ROUND: u64 = 2;
+
+    /// The members of the pinned committee.
+    const MEMBERS: [Member; 3] = [
+        ("aleo1zjgm6uwrc692cgml69f7uqfqagvwlph40ptx5j8kvtdms76geqxs2g6suk", MIN_VALIDATOR_STAKE, true, 0),
+        ("aleo1emmkf6u6h5ghpulfv3l3l5sqphj8wh5rzsqsjkn6swas6wevxgfq5063jl", MIN_VALIDATOR_STAKE + 1, false, 100),
+        ("aleo1uw05e74m9k6drj5v4k3awxznnz76d7uy0kej3wfwz2cjd2y4tvpq043jk4", 2 * MIN_VALIDATOR_STAKE, true, 5),
+    ];
+
+    /// Returns the committee with the given starting round and members.
+    fn committee(starting_round: u64, members: &[Member]) -> Committee<CurrentNetwork> {
+        // The address literals in these tests are well-formed, so `unwrap` does not panic.
+        let members = members
+            .iter()
+            .map(|(address, stake, is_open, commission)| {
+                (Address::from_str(address).unwrap(), (*stake, *is_open, *commission))
+            })
+            .collect();
+        // Each test passes three members with enough stake and a commission of at most 100, so `unwrap` does not panic.
+        Committee::new(starting_round, members).unwrap()
+    }
+
+    /// Returns the pinned committee.
+    pub(crate) fn pinned_committee() -> Committee<CurrentNetwork> {
+        committee(STARTING_ROUND, &MEMBERS)
+    }
+
+    #[test]
+    fn test_committee_id_is_pinned() {
+        let pinned = pinned_committee();
+        assert_eq!(
+            pinned.id().to_string(),
+            "4605387627982638778007332259288311795419752317099590382722403088176722583900field"
+        );
+        assert_eq!(pinned.id(), pinned.to_id().unwrap());
+        assert_eq!(pinned.total_stake(), 4 * MIN_VALIDATOR_STAKE + 1);
+        let members = pinned.members();
+        assert_eq!(
+            pinned.id(),
+            Committee::compute_committee_id(STARTING_ROUND, members, pinned.total_stake()).unwrap()
+        );
+
+        // A change to the starting round, to a member or to the order of the members gives another committee ID.
+        let changes: [fn(&mut u64, &mut [Member; 3]); 7] = [
+            |starting_round, _| *starting_round += 1,
+            |_, members| members[0].0 = "aleo1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq3ljyzc",
+            |_, members| members[0].1 += 1,
+            // The total stake stays the same.
+            |_, members| {
+                members[1].1 -= 1;
+                members[2].1 += 1;
+            },
+            |_, members| members[0].2 = false,
+            |_, members| members[0].3 = 1,
+            |_, members| members.swap(0, 1),
+        ];
+        let mut ids = HashSet::from([pinned.id()]);
+        for change in changes {
+            let (mut starting_round, mut members) = (STARTING_ROUND, MEMBERS);
+            change(&mut starting_round, &mut members);
+            ids.insert(committee(starting_round, &members).id());
+        }
+        // So does a change to the total stake alone.
+        ids.insert(Committee::compute_committee_id(STARTING_ROUND, members, pinned.total_stake() + 1).unwrap());
+        assert_eq!(ids.len(), changes.len() + 2);
+    }
+}
